@@ -5,6 +5,16 @@ name what a caller sees after that.
 
 ## Unreleased
 
+### New: opt-in `node-typecheck.yml` (issue #468)
+
+A new reusable workflow. Nothing existing changes: a caller sees it only by adding a job that calls it, after it re-pins.
+
+- **`node-typecheck.yml`.** `npm ci --ignore-scripts --no-audit --no-fund`, then `npx --no-install tsc -p .`, from the
+  `working-directory` input (default `.`; relative, no `..`). The commands are fixed, so a caller cannot inject one, and the egress
+  allow-list is fixed (`github.com`, `api.github.com`, `registry.npmjs.org`, the results receiver) with no extension input.
+  Node comes from the runner's tool cache (`node-version`, default `22`). `egress-policy` is `audit` or `block` (default
+  `block`). `contents: read`, no secret, `persist-credentials: false`, harden-runner `disable-sudo`.
+
 ### Added: `skip-docs-only` in tofu-ci (issue #460)
 
 `tofu-ci.yml` takes the same `skip-docs-only`, `docs-only-patterns` and `never-skip-patterns` inputs as python-ci and bash-ci, off by default. With `skip-docs-only: true` the `test-dirs` and `test` jobs leave out a docs-only pull request. Its `never-skip-patterns` default keeps every Terraform and lock file (`.tf`, `.tfvars`, `.hcl`, `.lock`) on the run list even when `docs-only-patterns` names them. The `CI green` gate counts a skipped test only on a docs-only verdict from a successful classifier; with `test: true` a skipped test is otherwise still a failure.

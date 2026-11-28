@@ -61,6 +61,7 @@
 - [lory-audit](Workflow-lory-audit.md)
 - [agent-scan](Workflow-agent-scan.md)
 - [token-drift](Workflow-token-drift.md)
+- [node-typecheck](Workflow-node-typecheck.md)
 - [pr-title-lint](Workflow-pr-title-lint.md)
 - [vendored-drift](Workflow-vendored-drift.md)
 - [repin](Workflow-repin.md)
