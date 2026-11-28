@@ -16,7 +16,13 @@ ON = WORKFLOW.get("on") or WORKFLOW[True]
 
 def test_inputs_cannot_carry_a_command_or_widen_egress():
     names = set(ON["workflow_call"]["inputs"])
-    assert names == {"working-directory", "node-version", "egress-policy", "egress-policy-secretless", "timeout-minutes"}
+    assert names == {
+        "working-directory",
+        "node-version",
+        "egress-policy",
+        "egress-policy-secretless",
+        "timeout-minutes",
+    }
     assert not any("command" in n or "endpoint" in n or "extra" in n for n in names)
 
 
