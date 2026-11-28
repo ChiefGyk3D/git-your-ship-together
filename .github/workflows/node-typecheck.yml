@@ -41,11 +41,11 @@ on:
         type: string
         default: "22"
       egress-policy:
-        description: harden-runner egress policy - `audit` logs outbound connections, `block` allows only the fixed allow-list. Exactly `audit` or `block`.
+        description: Accepted so a caller can pass the same egress inputs to every workflow here, and validated (exactly `audit` or `block`). It changes nothing in this workflow, whose one job holds no secret and so follows `egress-policy-secretless`.
         type: string
         default: block
       egress-policy-secretless:
-        description: Accepted so a caller can pass the same egress inputs to every workflow here, and validated like the other (exactly `audit` or `block`). It changes nothing in this workflow, whose one job follows `egress-policy`.
+        description: harden-runner egress policy for this job, which holds no stored secret, no OIDC token and no write-scoped token (read-only contents) - `audit` logs outbound connections, `block` allows only the fixed allow-list. Exactly `audit` or `block`; any other value fails the job. Defaults to `block` (EX-0001 is closed); `audit` takes effect on GitHub-hosted runners only.
         type: string
         default: block
       timeout-minutes:
@@ -86,6 +86,18 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block' }}
+          allowed-endpoints: >-
+            api.github.com:443
+            github.com:443
+            registry.npmjs.org:443
+            results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block') == 'block' }}
+
       - name: Validate the directory and Node version inputs
         timeout-minutes: 1
         shell: bash
@@ -105,18 +117,6 @@ jobs:
             bad=1
           fi
           exit "$bad"
-
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
-          allowed-endpoints: >-
-            api.github.com:443
-            github.com:443
-            registry.npmjs.org:443
-            results-receiver.actions.githubusercontent.com:443
-          disable-sudo: true
-          # The agent may only stop reporting to StepSecurity in block mode.
-          disable-telemetry: ${{ inputs.egress-policy != 'audit' }}
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

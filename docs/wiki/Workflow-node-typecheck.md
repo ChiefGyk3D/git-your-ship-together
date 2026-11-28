@@ -48,12 +48,12 @@ jobs:
 
 Add the job to the `needs` of your own `CI green` gate.
 
-## Inputs
+<!-- inputs -->
 
-| Input | Default | Meaning |
-|---|---|---|
-| `working-directory` | `.` | Directory with `package.json`, the lockfile and `tsconfig.json` |
-| `node-version` | `22` | Node for `actions/setup-node`; must be in the runner's tool cache |
-| `egress-policy` | `block` | `audit` or `block` |
-| `egress-policy-secretless` | `block` | Accepted for a uniform caller; no effect here |
-| `timeout-minutes` | `10` | Job timeout |
+## What it refuses to do
+
+- It runs no command a caller supplies: there is no input that reaches a shell line, only the two fixed commands above.
+- It runs no install script (`--ignore-scripts`) and never fetches a compiler that is not in the lockfile (`--no-install`).
+- It allows no host beyond `github.com`, `api.github.com`, `registry.npmjs.org` and the results receiver, and has no input to add one.
+- It accepts no working directory that is absolute, climbs with `..` or holds characters outside letters, digits, `.`, `_`, `-` and `/`.
+- It holds no secret and no token beyond the read-only `contents: read` job token, and the checkout does not persist it.

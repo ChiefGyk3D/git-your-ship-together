@@ -1,0 +1,9 @@
+{
+  "name": "gyst-node-typecheck-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A one-file TypeScript project that node-typecheck.yml type-checks in this repository's own CI.",
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

@@ -1591,8 +1591,8 @@ Inputs of `node-typecheck.yml`:
 |---|---|---|
 | `working-directory` | `.` | Directory with `package.json`, the lockfile and `tsconfig.json`; relative, no `..` |
 | `node-version` | `22` | Node for `actions/setup-node`; digits and dots; must be in the runner's tool cache |
-| `egress-policy` | `block` | harden-runner, exactly `audit` or `block` (the allow-list itself is not an input) |
-| `egress-policy-secretless` | `block` | Accepted for a uniform caller, validated, no effect here |
+| `egress-policy-secretless` | `block` | harden-runner policy for the job (it holds no secret), exactly `audit` or `block`; the allow-list itself is not an input |
+| `egress-policy` | `block` | Accepted for a uniform caller, validated, no effect here |
 | `timeout-minutes` | `10` | Job timeout |
 
 ### Vendored-file drift check

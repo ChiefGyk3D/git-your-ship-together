@@ -59,6 +59,7 @@ REUSABLE = [
         "parallel-ci.yml",
         "ci-gate.yml",
         "repin.yml",
+        "node-typecheck.yml",
     )
 ]
 # The subset that fetches CI secrets. The Doppler rules are about those steps,
@@ -91,6 +92,7 @@ DOPPLER = [
         "base-image-digest.yml",
         "parallel-ci.yml",
         "ci-gate.yml",
+        "node-typecheck.yml",
     )
 ]
 # The language CI workflows: each ends in the `CI green` gate branch protection requires.
@@ -152,7 +154,7 @@ def all_steps(path: Path):
 
 
 def test_there_is_something_to_check():
-    assert len(REUSABLE) == 27, "expected the twenty-seven callable workflows"
+    assert len(REUSABLE) == 28, "expected the twenty-eight callable workflows"
     assert len(DOPPLER) == 6, "expected six of them to fetch CI secrets"
     assert [p.name for p in LANGUAGE_CI] == [
         "arduino-ci.yml",
@@ -1119,6 +1121,7 @@ def test_readme_caller_grants_every_permission_used_by_workflow_jobs(workflow_na
 # allowed-endpoints input and a literal list on harden-runner instead.
 LITERAL_ALLOW_LIST = {
     "lory-audit.yml": "holds a third-party bearer token; the caller cannot add hosts",
+    "node-typecheck.yml": "runs the caller's npm packages, so the list is fixed: no input can add a host",
 }
 
 
