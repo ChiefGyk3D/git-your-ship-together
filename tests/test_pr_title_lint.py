@@ -201,6 +201,9 @@ def test_ci_dogfoods_title_lint_and_gates_on_it():
     assert fixture["uses"] == "./.github/workflows/pr-title-lint.yml"
     assert fixture["needs"] == "changes"
     assert fixture["if"] == "needs.changes.outputs.docs-only != 'true'"
+    # Only this self-call widens the lint, and only for the Dependabot prefixes; the strict default stays.
+    assert fixture["with"]["allow-prefixes"] == "build(deps):,build(deps-dev):,docker:,ci(deps):,chore(deps):"
+    assert "pattern" not in fixture["with"]
     gate = jobs["ci-green"]
     assert "fixture-pr-title-lint" in gate["needs"]
     gate_step = next(step for step in gate["steps"] if step.get("name") == "Every job passed")
