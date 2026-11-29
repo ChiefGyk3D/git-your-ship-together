@@ -5,6 +5,10 @@ name what a caller sees after that.
 
 ## Unreleased
 
+### Fixed: Docker Hub blob store in the default egress list (issue #472)
+
+- **`container-release.yml`, `python-docker-release.yml`, `verify-published.yml` and `python-ci.yml` `allowed-endpoints`** gain `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443`. In Reach-Around Release run 46277068843 the setup-buildx pull of `moby/buildkit` was redirected there, the connection was dropped under `block` and the build timed out; the same pull through `production.cloudfront.docker.com` works, so the failure was intermittent. No wildcard, no other host; `base-image-digest.yml` and the distro lists already carried it. A caller that added it to `extra-allowed-endpoints` can remove it.
+
 ### New: opt-in `node-typecheck.yml` (issue #468)
 
 A new reusable workflow. Nothing existing changes: a caller sees it only by adding a job that calls it, after it re-pins.

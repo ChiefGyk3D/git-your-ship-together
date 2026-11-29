@@ -1324,3 +1324,14 @@ def test_ci_runs_the_suite_in_parallel_with_a_locked_xdist():
 def test_the_parallel_suite_guard_bites():
     assert not re.search(r"\bpytest\b.* -n auto\b", "pytest -q")
     assert "pytest-xdist" not in _lock_names("pytest==9.1.1 \\\n    --hash=sha256:aa\n")
+
+
+# Issue 472: setup-buildx pulls moby/buildkit from Docker Hub, which sometimes redirects the blob to the S3 host
+# (Reach-Around Release run 46277068843); under block that connection was dropped and the build timed out.
+@pytest.mark.parametrize(
+    "name", ["container-release.yml", "python-docker-release.yml", "verify-published.yml", "python-ci.yml"]
+)
+def test_the_main_default_allows_the_docker_hub_blob_store_without_a_wildcard(name):
+    endpoints = triggers(load(WORKFLOWS / name))["workflow_call"]["inputs"]["allowed-endpoints"]["default"].split()
+    assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443" in endpoints, name
+    assert not any("*" in e for e in endpoints), f"{name}: allow-list has a wildcard"
