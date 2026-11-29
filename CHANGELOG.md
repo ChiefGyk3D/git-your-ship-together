@@ -5,9 +5,9 @@ name what a caller sees after that.
 
 ## Unreleased
 
-### Fixed: Docker Hub blob store in the default egress list (issue #472)
+### Fixed: setup-buildx no longer pulls BuildKit from Docker Hub (issue #472)
 
-- **`container-release.yml`, `python-docker-release.yml`, `verify-published.yml` and `python-ci.yml` `allowed-endpoints`** gain `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443`. In Reach-Around Release run 46277068843 the setup-buildx pull of `moby/buildkit` was redirected there, the connection was dropped under `block` and the build timed out; the same pull through `production.cloudfront.docker.com` works, so the failure was intermittent. No wildcard, no other host; `base-image-digest.yml` and the distro lists already carried it. A caller that added it to `extra-allowed-endpoints` can remove it.
+- **`container-release.yml` and `python-ci.yml`** (the only workflows that run `docker/setup-buildx-action`) now set `driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:<digest>`, the `moby/buildkit:buildx-stable-1` index digest, which equals Docker Hub's. In Reach-Around Release run 46277068843 the Docker Hub pull was redirected to `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, which is not in the `block` allow-list, and the build timed out. `mirror.gcr.io` is already allowed in `container-release.yml` and served the blobs directly in three `block` runs; `python-ci.yml`'s `allowed-endpoints` default gains `mirror.gcr.io:443` for its docker job. That S3 host is deliberately NOT added: a virtual-hosted S3 hostname lets the HTTP `Host` header pick any bucket, an exfiltration path from a job that holds a secret. The digest is pinned by hand; refresh it when BuildKit is bumped. `tests/test_workflows.py` finds every setup-buildx user, checks the digest pin and its host, and fails on an amazonaws host in an endpoint default (the existing `base-image-digest.yml` and distro-list entries are named exceptions).
 
 ### New: opt-in `node-typecheck.yml` (issue #468)
 

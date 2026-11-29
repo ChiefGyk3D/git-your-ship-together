@@ -1326,12 +1326,63 @@ def test_the_parallel_suite_guard_bites():
     assert "pytest-xdist" not in _lock_names("pytest==9.1.1 \\\n    --hash=sha256:aa\n")
 
 
-# Issue 472: setup-buildx pulls moby/buildkit from Docker Hub, which sometimes redirects the blob to the S3 host
-# (Reach-Around Release run 46277068843); under block that connection was dropped and the build timed out.
-@pytest.mark.parametrize(
-    "name", ["container-release.yml", "python-docker-release.yml", "verify-published.yml", "python-ci.yml"]
-)
-def test_the_main_default_allows_the_docker_hub_blob_store_without_a_wildcard(name):
-    endpoints = triggers(load(WORKFLOWS / name))["workflow_call"]["inputs"]["allowed-endpoints"]["default"].split()
-    assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443" in endpoints, name
-    assert not any("*" in e for e in endpoints), f"{name}: allow-list has a wildcard"
+# Issue 472: setup-buildx pulled moby/buildkit from Docker Hub, which sometimes redirects the blob to the shared S3 host
+# docker-images-prod.s3.dualstack.us-east-1.amazonaws.com, not in the block allow-list (Reach-Around Release run
+# 46277068843). A virtual-hosted S3 host is not safe to allow (the HTTP Host header picks the bucket, so it is an
+# exfiltration path), so the image comes from mirror.gcr.io (allowed) by digest instead.
+BUILDKIT_IMAGE = re.compile(r"^image=(mirror\.gcr\.io)/moby/buildkit@sha256:[0-9a-f]{64}$")
+
+
+def _buildx_steps():
+    found = {}
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        for job in (jobs(load(path)) or {}).values():
+            for step in job.get("steps") or []:
+                if str(step.get("uses", "")).startswith("docker/setup-buildx-action@"):
+                    found.setdefault(path.name, []).append(step)
+    return found
+
+
+def test_the_workflows_that_use_setup_buildx_are_the_expected_set():
+    assert sorted(_buildx_steps()) == ["container-release.yml", "python-ci.yml"]
+
+
+def test_every_setup_buildx_step_pins_buildkit_by_digest_from_an_allowed_host():
+    found = _buildx_steps()
+    assert found, "no setup-buildx step collected"
+    for name, steps in found.items():
+        allowed = triggers(load(WORKFLOWS / name))["workflow_call"]["inputs"]["allowed-endpoints"]["default"].split()
+        for step in steps:
+            opts = (step.get("with") or {}).get("driver-opts", "")
+            m = BUILDKIT_IMAGE.match(str(opts).strip())
+            assert m, f"{name}: setup-buildx does not pin the buildkit image by digest: {opts!r}"
+            assert f"{m.group(1)}:443" in allowed, f"{name}: {m.group(1)} is not in the default allow-list"
+
+
+# Lists that already carried the S3 host before issue 472 (issue 282's distro pull, base-image-digest). They share the
+# Host-header risk and are tracked apart; any other list must not grow one.
+AWS_EXCEPTIONS = {
+    ("base-image-digest.yml", "allowed-endpoints"),
+    ("bash-ci.yml", "distro-allowed-endpoints"),
+    ("python-ci.yml", "distro-allowed-endpoints"),
+}
+
+
+def test_no_other_default_allow_list_names_an_amazonaws_host():
+    seen, with_aws = 0, set()
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        trig = triggers(load(path))
+        call = trig.get("workflow_call") if isinstance(trig, dict) else None
+        inputs = (call or {}).get("inputs") or {}
+        for key, spec in inputs.items():
+            if "endpoints" in key and isinstance(spec, dict) and isinstance(spec.get("default"), str):
+                seen += 1
+                if "amazonaws" in spec["default"]:
+                    with_aws.add((path.name, key))
+    assert seen, "no endpoint default collected"
+    assert with_aws == AWS_EXCEPTIONS, f"unexpected or stale amazonaws entries: {with_aws ^ AWS_EXCEPTIONS}"
+
+
+def test_the_buildkit_guard_bites_on_a_tag_or_an_unallowed_host():
+    assert not BUILDKIT_IMAGE.match("image=mirror.gcr.io/moby/buildkit:buildx-stable-1")
+    assert not BUILDKIT_IMAGE.match("image=moby/buildkit@sha256:" + "a" * 64)
