@@ -1330,33 +1330,91 @@ def test_the_parallel_suite_guard_bites():
 # docker-images-prod.s3.dualstack.us-east-1.amazonaws.com, not in the block allow-list (Reach-Around Release run
 # 46277068843). A virtual-hosted S3 host is not safe to allow (the HTTP Host header picks the bucket, so it is an
 # exfiltration path), so the image comes from mirror.gcr.io (allowed) by digest instead.
-BUILDKIT_IMAGE = re.compile(r"^image=(mirror\.gcr\.io)/moby/buildkit@sha256:[0-9a-f]{64}$")
+BUILDKIT_DIGEST = "sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c"
+# The ONE approved reference; every setup-buildx step must carry exactly this. Dependabot moves the digest in
+# .github/buildkit/Dockerfile (same digest on Docker Hub); a person then edits this constant and the workflows.
+BUILDKIT_IMAGE = f"image=mirror.gcr.io/moby/buildkit@{BUILDKIT_DIGEST}"
 
 
-def _buildx_steps():
+def _buildx_steps(root=REPO):
+    """Every docker/setup-buildx-action step in .github/workflows (.yml and .yaml) and in composite actions."""
+    files = [
+        *(root / ".github" / "workflows").glob("*.y*ml"),
+        *(root / ".github" / "actions").glob("**/action.y*ml"),
+    ]
     found = {}
-    for path in sorted(WORKFLOWS.glob("*.yml")):
-        for job in (jobs(load(path)) or {}).values():
-            for step in job.get("steps") or []:
+    for path in sorted(f for f in files if f.suffix in (".yml", ".yaml")):
+        doc = load(path) or {}
+        blocks = list((doc.get("jobs") or {}).values()) + [doc.get("runs") or {}]
+        for block in blocks:
+            for step in block.get("steps") or []:
                 if str(step.get("uses", "")).startswith("docker/setup-buildx-action@"):
-                    found.setdefault(path.name, []).append(step)
+                    found.setdefault(str(path.relative_to(root / ".github")), []).append(step)
     return found
 
 
+def _buildx_problems(found):
+    return [
+        f"{name}: {(step.get('with') or {}).get('driver-opts')!r}"
+        for name, steps in found.items()
+        for step in steps
+        if str((step.get("with") or {}).get("driver-opts", "")).strip() != BUILDKIT_IMAGE
+    ]
+
+
 def test_the_workflows_that_use_setup_buildx_are_the_expected_set():
-    assert sorted(_buildx_steps()) == ["container-release.yml", "python-ci.yml"]
+    assert sorted(_buildx_steps()) == ["workflows/container-release.yml", "workflows/python-ci.yml"]
 
 
-def test_every_setup_buildx_step_pins_buildkit_by_digest_from_an_allowed_host():
+def test_every_setup_buildx_step_carries_the_one_approved_buildkit_image():
     found = _buildx_steps()
     assert found, "no setup-buildx step collected"
-    for name, steps in found.items():
-        allowed = triggers(load(WORKFLOWS / name))["workflow_call"]["inputs"]["allowed-endpoints"]["default"].split()
-        for step in steps:
-            opts = (step.get("with") or {}).get("driver-opts", "")
-            m = BUILDKIT_IMAGE.match(str(opts).strip())
-            assert m, f"{name}: setup-buildx does not pin the buildkit image by digest: {opts!r}"
-            assert f"{m.group(1)}:443" in allowed, f"{name}: {m.group(1)} is not in the default allow-list"
+    assert _buildx_problems(found) == []
+    for name in found:
+        wf = name.removeprefix("workflows/")
+        allowed = triggers(load(WORKFLOWS / wf))["workflow_call"]["inputs"]["allowed-endpoints"]["default"].split()
+        assert "mirror.gcr.io:443" in allowed, f"{wf}: mirror.gcr.io is not in the default allow-list"
+
+
+def test_a_different_digest_in_one_step_is_rejected():
+    found = _buildx_steps()
+    first = next(iter(found.values()))[0]
+    original = first["with"]["driver-opts"]
+    try:
+        first["with"]["driver-opts"] = "image=mirror.gcr.io/moby/buildkit@sha256:" + "b" * 64
+        assert len(_buildx_problems(found)) == 1
+        first["with"]["driver-opts"] = "image=mirror.gcr.io/moby/buildkit:buildx-stable-1"
+        assert len(_buildx_problems(found)) == 1
+    finally:
+        first["with"]["driver-opts"] = original
+    assert _buildx_problems(found) == []
+
+
+def test_the_collector_sees_a_yaml_workflow_and_a_composite_action(tmp_path):
+    wf = tmp_path / ".github" / "workflows"
+    act = tmp_path / ".github" / "actions" / "x"
+    wf.mkdir(parents=True)
+    act.mkdir(parents=True)
+    (wf / "new.yaml").write_text(
+        "on: push\njobs:\n  b:\n    runs-on: x\n    steps:\n      - uses: docker/setup-buildx-action@" + "a" * 40 + "\n"
+    )
+    (act / "action.yaml").write_text(
+        "runs:\n  using: composite\n  steps:\n    - uses: docker/setup-buildx-action@" + "a" * 40 + "\n"
+    )
+    found = _buildx_steps(tmp_path)
+    assert sorted(found) == ["actions/x/action.yaml", "workflows/new.yaml"]
+    assert len(_buildx_problems(found)) == 2
+
+
+def test_the_dependabot_pin_file_carries_the_approved_digest():
+    """Dependabot cannot edit driver-opts, so it moves the same digest in a Dockerfile it understands."""
+    text = (REPO / ".github" / "buildkit" / "Dockerfile").read_text()
+    assert re.search(rf"^FROM moby/buildkit:buildx-stable-1@{BUILDKIT_DIGEST}$", text, re.M), text
+    cfg = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text())
+    entry = [u for u in cfg["updates"] if u["package-ecosystem"] == "docker" and u["directory"] == "/.github/buildkit"]
+    assert len(entry) == 1
+    assert entry[0]["cooldown"]["default-days"] >= 7
+    assert entry[0]["schedule"]["interval"] == "weekly"
 
 
 # Lists that already carried the S3 host before issue 472 (issue 282's distro pull, base-image-digest). They share the
@@ -1381,8 +1439,3 @@ def test_no_other_default_allow_list_names_an_amazonaws_host():
                     with_aws.add((path.name, key))
     assert seen, "no endpoint default collected"
     assert with_aws == AWS_EXCEPTIONS, f"unexpected or stale amazonaws entries: {with_aws ^ AWS_EXCEPTIONS}"
-
-
-def test_the_buildkit_guard_bites_on_a_tag_or_an_unallowed_host():
-    assert not BUILDKIT_IMAGE.match("image=mirror.gcr.io/moby/buildkit:buildx-stable-1")
-    assert not BUILDKIT_IMAGE.match("image=moby/buildkit@sha256:" + "a" * 64)
