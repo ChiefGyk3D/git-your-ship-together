@@ -1,0 +1,137 @@
+# Reusable TypeScript type-check for a Node project that keeps a lockfile: `npm ci` with install scripts off, then
+# `tsc -p .` from one directory. Nothing is built or published and nothing is fetched except the checkout and the
+# lockfile's own packages from the npm registry.
+#
+# The two commands are fixed on purpose. A caller cannot hand this workflow a command to run, so a pinned `uses:`
+# of it is a reviewable unit that does exactly this and nothing else:
+#
+#   npm ci --ignore-scripts --no-audit --no-fund
+#   npx --no-install tsc -p .
+#
+# `tsc` must therefore come from the project's own lockfile (integrity hashes); `--no-install` fails the job rather
+# than fetching a compiler that is not there. The egress allow-list is fixed too: the checkout (github.com,
+# api.github.com), `npm ci` (registry.npmjs.org; a lockfile that resolves anywhere else fails loudly) and the
+# runner's results receiver. There is no input to extend it. Node comes from the runner's tool cache through
+# `actions/setup-node`, so `node-version` must be a version the GitHub-hosted image already carries; a version it has
+# to download needs hosts this list does not allow, and the job fails rather than widening it.
+#
+# Call it from a repository with:
+#
+#   jobs:
+#     typecheck:
+#       uses: ChiefGyk3D/git-your-ship-together/.github/workflows/node-typecheck.yml@<sha> # vX.Y.Z
+#       permissions:
+#         contents: read
+#       with:
+#         working-directory: mods/claude-fafo
+#
+# No secret is used and the job holds only the read-only token. Name the job in your own `CI green` gate's `needs`.
+
+name: Node type-check (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Repository-relative directory holding package.json, the lockfile and tsconfig.json. Letters, digits, `.`, `_`, `-` and `/` only; no leading `/` and no `..` segment. `.` is the repository root.
+        type: string
+        default: "."
+      node-version:
+        description: Node major or exact version for actions/setup-node, e.g. `22` or `22.23.5`. It must already be in the GitHub-hosted runner's tool cache (the egress list allows no Node download). Digits and dots only.
+        type: string
+        default: "22"
+      egress-policy:
+        description: Accepted so a caller can pass the same egress inputs to every workflow here, and validated (exactly `audit` or `block`). It changes nothing in this workflow, whose one job holds no secret and so follows `egress-policy-secretless`.
+        type: string
+        default: block
+      egress-policy-secretless:
+        description: harden-runner egress policy for this job, which holds no stored secret, no OIDC token and no write-scoped token (read-only contents) - `audit` logs outbound connections, `block` allows only the fixed allow-list. Exactly `audit` or `block`; any other value fails the job. Defaults to `block` (EX-0001 is closed); `audit` takes effect on GitHub-hosted runners only.
+        type: string
+        default: block
+      timeout-minutes:
+        description: Job timeout.
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+jobs:
+  typecheck:
+    name: Node type-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read  # check out the caller's repository; nothing else is read or written
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block' }}
+          allowed-endpoints: >-
+            api.github.com:443
+            github.com:443
+            registry.npmjs.org:443
+            results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block') == 'block' }}
+
+      - name: Validate the directory and Node version inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+          IN_NODE: ${{ inputs.node-version }}
+        run: |
+          set -u
+          bad=0
+          if ! [[ "$IN_DIR" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$IN_DIR" == /* ]] || [[ "/$IN_DIR/" == *"/../"* ]] || [[ "$IN_DIR" == -* ]]; then
+            echo "::error title=working-directory::must be a repository-relative path of letters, digits, '.', '_', '-' and '/' with no '..' segment"
+            bad=1
+          fi
+          if ! [[ "$IN_NODE" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "::error title=node-version::must be digits and dots only, like 22 or 22.23.5"
+            bad=1
+          fi
+          exit "$bad"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      # The lockfile pins the compiler with integrity hashes; install scripts never run.
+      - name: Install the pinned dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Type-check
+        working-directory: ${{ inputs.working-directory }}
+        run: npx --no-install tsc -p .

@@ -76,6 +76,7 @@ Twenty-four reusable workflows and five composite actions:
 | `.github/workflows/repin.yml` | Opt-in scheduled re-pin: when a caller's pins of these workflows are behind the latest release, opens ONE pin-only pull request (SHA and `# vX.Y.Z` comment only), refuses and names it when the release changes an input the caller uses, never merges. Needs a GitHub App (Contents, Pull requests, Workflows: write) whose private key is fetched from Doppler; without one it reports only. See [Scheduled re-pin](#scheduled-re-pin) |
 | `.github/workflows/pin-comments.yml` | Opt-in check that the `# vX.Y.Z` comment on each SHA-pinned `uses:` line names the pinned commit (GitHub API lookup, bounded; an unverifiable lookup fails unless `unverified: warn`). Script: `scripts/check_pin_comments.py`. |
 | `.github/workflows/token-drift.yml` | Opt-in check that a vendored file (brand tokens) still equals its pin, and with `check-live` that the pin still equals the source repository's file at one resolved commit (public source, `api.github.com` only). Read-only, no secret |
+| `.github/workflows/node-typecheck.yml` | Opt-in TypeScript type-check for a Node project with a lockfile: `npm ci --ignore-scripts --no-audit --no-fund` then `npx --no-install tsc -p .` from one directory. The commands and the egress list (`github.com`, `api.github.com`, `registry.npmjs.org`) are fixed; no secret, `contents: read` |
 | `.github/workflows/pr-title-lint.yml` | Opt-in pull request title check: a configurable Python regular expression, length ceiling and prefix bypass list. Reads only the event payload, checks out no code and holds no token |
 | `.github/workflows/base-image-digest.yml` | Opt-in scheduled check of a Dockerfile's `FROM image:tag@sha256:...` pins: resolves today's digest of each tag and fails when the pinned digest has a fixable HIGH or CRITICAL finding (Trivy, container-release.yml's flags) that the current digest does not. Read-only, no secret, no issue write |
 | `.github/workflows/parallel-ci.yml` | One build, then caller-supplied checks as separate jobs that share it: a matrix over a `jobs` list, each leg downloading the one-day build artifact, with path rules that skip checks a change cannot affect (failing closed: a push, a schedule, an unmatched path or an unreadable diff runs everything), pip and tool-download caches keyed on pin files, and one `CI green` gate that counts only deliberate skips as passed. Holds no token |
@@ -1561,6 +1562,37 @@ Inputs of `token-drift.yml`:
 | `check-live` | `false` | Also compare the pin with the source file |
 | `advisory` | `false` | Report drift as a warning (for fixtures); malformed input still fails. Output `drifted` is `false` clean, `true` on advisory drift, empty when the job fails |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, `api.github.com:443 github.com:443`, empty | harden-runner |
+| `timeout-minutes` | `10` | Job timeout |
+
+### Node type-check
+
+`node-typecheck.yml` runs a project's own TypeScript compiler over its sources and nothing else. It installs the lockfile's
+packages with install scripts off (`npm ci --ignore-scripts --no-audit --no-fund`) and runs `npx --no-install tsc -p .` from
+`working-directory`. The two commands are fixed: a caller cannot supply one, so a pinned `uses:` of this workflow can be read
+once and trusted. `--no-install` makes a missing compiler fail the job instead of fetching one, so `typescript` must be in the
+lockfile. The egress allow-list is fixed as well (`github.com`, `api.github.com`, `registry.npmjs.org`, the results receiver)
+and has no extension input; a dependency that resolves anywhere else fails loudly. Node comes from the runner's tool cache, so
+`node-version` must be one the GitHub-hosted image carries (a version that needs a download is blocked). No secret; the job
+holds `contents: read` only.
+
+```yaml
+jobs:
+  typecheck:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/node-typecheck.yml@<sha> # vX.Y.Z
+    permissions:
+      contents: read
+    with:
+      working-directory: mods/claude-fafo
+```
+
+Inputs of `node-typecheck.yml`:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `working-directory` | `.` | Directory with `package.json`, the lockfile and `tsconfig.json`; relative, no `..` |
+| `node-version` | `22` | Node for `actions/setup-node`; digits and dots; must be in the runner's tool cache |
+| `egress-policy-secretless` | `block` | harden-runner policy for the job (it holds no secret), exactly `audit` or `block`; the allow-list itself is not an input |
+| `egress-policy` | `block` | Accepted for a uniform caller, validated, no effect here |
 | `timeout-minutes` | `10` | Job timeout |
 
 ### Vendored-file drift check
