@@ -880,7 +880,15 @@ jobs:
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         if: matrix.platform != 'linux/amd64' && matrix.platform != 'linux/arm64'
 
+      # Pull BuildKit by digest from mirror.gcr.io (allowed), not Docker Hub: Docker Hub blob pulls can redirect to a shared
+
+      # S3 host that is not allowed under block (issue 472). Digest = moby/buildkit:buildx-stable-1 index, 2026-11-29.
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+        with:
+
+          driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       - name: Log in to GHCR
         if: needs.plan.outputs.publish == 'true'
@@ -1266,7 +1274,15 @@ jobs:
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         if: matrix.platform != 'linux/amd64' && matrix.platform != 'linux/arm64'
 
+      # Pull BuildKit by digest from mirror.gcr.io (allowed), not Docker Hub: Docker Hub blob pulls can redirect to a shared
+
+      # S3 host that is not allowed under block (issue 472). Digest = moby/buildkit:buildx-stable-1 index, 2026-11-29.
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+        with:
+
+          driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       - name: Image metadata
         id: meta
@@ -1777,7 +1793,15 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      # Pull BuildKit by digest from mirror.gcr.io (allowed), not Docker Hub: Docker Hub blob pulls can redirect to a shared
+
+      # S3 host that is not allowed under block (issue 472). Digest = moby/buildkit:buildx-stable-1 index, 2026-11-29.
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+        with:
+
+          driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       - name: Log in to GHCR
         if: needs.plan.outputs.publish == 'true'

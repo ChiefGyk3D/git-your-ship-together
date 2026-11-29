@@ -5,6 +5,12 @@ name what a caller sees after that.
 
 ## Unreleased
 
+### Fixed: setup-buildx no longer pulls BuildKit from Docker Hub (issue #472)
+
+- **`container-release.yml` and `python-ci.yml`** (the only users of `docker/setup-buildx-action`; the test collects `.yml`, `.yaml` and composite actions) now set `driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:<digest>`, the `moby/buildkit:buildx-stable-1` index digest, which equals Docker Hub's. In Reach-Around Release run 46277068843 the Docker Hub pull was redirected to `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, which is not in the `block` allow-list, and the build timed out. That S3 host is deliberately NOT added: a virtual-hosted S3 hostname lets the HTTP `Host` header pick any bucket, an exfiltration path from a job that holds a secret. `python-ci.yml`'s `allowed-endpoints` default gains `mirror.gcr.io:443` for its docker job (already allowed in `container-release.yml`).
+- **Evidence.** The pinned image pulled and booted in five `block`-mode runs (harden-runner v2.23.0, `container-release.yml`'s default list without the S3 host) with no denied-domain message: amd64 runs 46280826286, 46280841531, 46280848636 and native arm64 (`ubuntu-24.04-arm`) runs 46281747819, 46281810253. In every run harden-runner's egress report listed `mirror.gcr.io` (dockerd) as the only host the pull contacted. `python-ci.yml`'s own docker job in `block` is covered by CI, not by these runs.
+- **One reference, updated by Dependabot.** `tests/test_workflows.py` holds the single approved reference (`BUILDKIT_IMAGE`) and requires every setup-buildx step to match it exactly. Dependabot cannot edit `driver-opts`, so `.github/buildkit/Dockerfile` (`FROM moby/buildkit:buildx-stable-1@sha256:...` and a non-root `USER` so the Trivy configuration scan passes; never built) is tracked by the `docker` ecosystem on the weekly Monday schedule with the 7-day cooldown; its pull request fails the test until the constant and the four `driver-opts` lines are edited to the same digest. Owner: the repository maintainer. Bound: a BuildKit bump is evaluated in the first weekly run after its 7-day cooldown, and one that fixes a security problem is merged within 14 days.
+
 ### New: opt-in `node-typecheck.yml` (issue #468)
 
 A new reusable workflow. Nothing existing changes: a caller sees it only by adding a job that calls it, after it re-pins.
