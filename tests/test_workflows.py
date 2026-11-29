@@ -1410,6 +1410,7 @@ def test_the_dependabot_pin_file_carries_the_approved_digest():
     """Dependabot cannot edit driver-opts, so it moves the same digest in a Dockerfile it understands."""
     text = (REPO / ".github" / "buildkit" / "Dockerfile").read_text()
     assert re.search(rf"^FROM moby/buildkit:buildx-stable-1@{BUILDKIT_DIGEST}$", text, re.M), text
+    assert re.search(r"^USER (?!root\b|0\b)\S+$", text, re.M), "Trivy DS-0002 needs a non-root USER"
     cfg = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text())
     entry = [u for u in cfg["updates"] if u["package-ecosystem"] == "docker" and u["directory"] == "/.github/buildkit"]
     assert len(entry) == 1
