@@ -605,6 +605,9 @@ jobs:
       # normal: ~1 min
       timeout-minutes: 5
       egress-policy-secretless: block
+      # Dependabot titles it generates from commit history (for example `build(deps-dev): bump ruff from 0.17.3 to
+      # 0.17.6`) never match the imperative default. Only this self-call allows them; the default stays strict.
+      allow-prefixes: "build(deps):,build(deps-dev):,docker:,ci(deps):,chore(deps):"
 
   # token-drift.yml at this ref, in block mode with the workflow's own default list (api.github.com and github.com
   # only, so the live fetch needs nothing else, or this job goes red). `fixture-token-drift` checks a pin with the input
