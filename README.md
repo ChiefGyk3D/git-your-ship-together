@@ -76,6 +76,7 @@ Twenty-four reusable workflows and five composite actions:
 | `.github/workflows/repin.yml` | Opt-in scheduled re-pin: when a caller's pins of these workflows are behind the latest release, opens ONE pin-only pull request (SHA and `# vX.Y.Z` comment only), refuses and names it when the release changes an input the caller uses, never merges. Needs a GitHub App (Contents, Pull requests, Workflows: write) whose private key is fetched from Doppler; without one it reports only. See [Scheduled re-pin](#scheduled-re-pin) |
 | `.github/workflows/pin-comments.yml` | Opt-in check that the `# vX.Y.Z` comment on each SHA-pinned `uses:` line names the pinned commit (GitHub API lookup, bounded; an unverifiable lookup fails unless `unverified: warn`). Script: `scripts/check_pin_comments.py`. |
 | `.github/workflows/token-drift.yml` | Opt-in check that a vendored file (brand tokens) still equals its pin, and with `check-live` that the pin still equals the source repository's file at one resolved commit (public source, `api.github.com` only). Read-only, no secret |
+| `.github/workflows/node-typecheck.yml` | Opt-in TypeScript type-check for a Node project with a lockfile: `npm ci --ignore-scripts --no-audit --no-fund` then `npx --no-install tsc -p .` from one directory. The commands and the egress list (`github.com`, `api.github.com`, `registry.npmjs.org`) are fixed; no secret, `contents: read` |
 | `.github/workflows/pr-title-lint.yml` | Opt-in pull request title check: a configurable Python regular expression, length ceiling and prefix bypass list. Reads only the event payload, checks out no code and holds no token |
 | `.github/workflows/base-image-digest.yml` | Opt-in scheduled check of a Dockerfile's `FROM image:tag@sha256:...` pins: resolves today's digest of each tag and fails when the pinned digest has a fixable HIGH or CRITICAL finding (Trivy, container-release.yml's flags) that the current digest does not. Read-only, no secret, no issue write |
 | `.github/workflows/parallel-ci.yml` | One build, then caller-supplied checks as separate jobs that share it: a matrix over a `jobs` list, each leg downloading the one-day build artifact, with path rules that skip checks a change cannot affect (failing closed: a push, a schedule, an unmatched path or an unreadable diff runs everything), pip and tool-download caches keyed on pin files, and one `CI green` gate that counts only deliberate skips as passed. Holds no token |
@@ -127,7 +128,7 @@ And what keeps the callers honest:
 | `baseline/risk-register.yaml` | Every advisory a pipeline is told to ignore, with the reason, the mitigation, an owner and an expiry. See [Risk register](#risk-register) |
 | `scripts/audit_baseline.py` | Reads each repository's settings and workflows from the API and reports PASS, FAIL or UNKNOWN per baseline item. Exit 0 only when every check passed |
 | `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that, commits on a branch and opens the pull request, applies every BASELINE setting, appends to `baseline/repos.txt`. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
-| `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`. See [repin](docs/wiki/Script-repin.md) |
+| `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
 | `scripts/wait-ci.sh` | The CI watcher behind `.github/actions/wait-ci`: pins the head SHA, waits for the required check and every other check on that commit, optionally squash-merges it. A second line only: the atomic guarantee is GitHub-enforced required checks or a merge queue (`--require-protection` fails when the base branch has none). Tested against a fake `gh` in `tests/test_wait_ci.py` |
 | `scripts/doppler-ci-set.sh` | Sets one secret in the shared Doppler `ci` config. The value is typed twice with echo off and never reaches a command line, shell history or the terminal |
 | `docs/wiki/` | The source of the [GitHub wiki](https://github.com/ChiefGyk3D/git-your-ship-together/wiki), a generated mirror: edit here, never on github.com. A change that alters what a person would read changes the page in the same pull request |
@@ -248,6 +249,7 @@ jobs:
     uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.3.1
     permissions:
       contents: read
+      pull-requests: read   # the skip-docs-only classify job lists the changed files
       id-token: write   # required even with codecov: false; job permissions are static
     secrets:
       DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional fallback, unset means OIDC only
@@ -296,6 +298,9 @@ Inputs of `python-ci.yml`:
 | `distro-allowed-endpoints` | the measured list | The `distro` job's own allow-list, kept apart from `allowed-endpoints`: Docker Hub's image pull (registry, auth, CDN and the S3 blob host), the Debian, Ubuntu, Kali and Parrot mirrors, and PyPI. `extra-allowed-endpoints` is appended to it |
 | `distro-continue-on-error` | `false` | Let a failing distro run leave the gate green, for a suite that assumes a non-root user or a newer Python than the distribution ships. |
 | `pr-python-versions` | `""` (off) | JSON array of versions the `test` matrix runs on a pull request, e.g. `'["3.11", "3.15"]'` (oldest and newest). Empty runs `python-versions` on every event, so a caller that sets nothing sees no change. Push, schedule and dispatch always run the full `python-versions`; add a `schedule` trigger for a weekly full run. Entries must be in `python-versions`, and with `coverage-threshold` set `coverage-python-version` must be one of them (a bad value fails the job). `CI green` is unchanged |
+| `skip-docs-only` | `false` | Leave `test` and `distro` out of a pull request that changes only markdown, with no wiring in your `ci.yml`. A built-in `classify` job (the same classifier as the `classify-changes` action) reads the changed files from the API. Off by default because a workflow cannot read whether a repository is private. Every caller grants `pull-requests: read` in its `permissions:`, whether or not it sets this input; the classifier reads the changed files with it, and without it the classifier fails closed and every job runs. Lint and the security scans never skip, and `CI green` still fails on any failed job |
+| `docs-only-patterns` | `*.md` and `docs/**/*.md` | Globs for the paths that make the tests unnecessary, used with `skip-docs-only`. Anchored at the root, `*` stops at `/`, `**` crosses it |
+| `never-skip-patterns` | `""` | Globs that always run every job, on top of `.github/**`; list a markdown file your tests read |
 | `coverage-python-version` | `3.13` | The matrix leg that uploads coverage |
 | `install-command` | upgrade pip, `pip install -r requirements.txt` | Run before tests on every leg |
 | `test-command` | `pytest` | The test suite |
@@ -387,6 +392,7 @@ jobs:
     uses: ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@<sha> # vX.Y.Z
     permissions:
       contents: read
+      pull-requests: read   # the skip-docs-only classify job lists the changed files
     with:
       shfmt-args: -i 2 -ci
       test-command: ./tests/run.sh
@@ -410,6 +416,9 @@ Inputs of `bash-ci.yml`:
 | Input | Default | Meaning |
 |---|---|---|
 | `paths` | `.` | Space-separated git pathspecs searched for scripts; `:!archive` excludes a directory |
+| `skip-docs-only` | `false` | Leave `test` and `distro` out of a pull request that changes only markdown, with no wiring in your `ci.yml`. A built-in `classify` job (the same classifier as the `classify-changes` action) reads the changed files from the API. Off by default because a workflow cannot read whether a repository is private. Every caller grants `pull-requests: read` in its `permissions:`, whether or not it sets this input; the classifier reads the changed files with it, and without it the classifier fails closed and every job runs. Lint and the security scans never skip, and `CI green` still fails on any failed job |
+| `docs-only-patterns` | `*.md` and `docs/**/*.md` | Globs for the paths that make the tests unnecessary, used with `skip-docs-only`. Anchored at the root, `*` stops at `/`, `**` crosses it |
+| `never-skip-patterns` | `""` | Globs that always run every job, on top of `.github/**`; list a markdown file your tests read |
 | `shellcheck-version`, `shellcheck-sha256` | `0.11.0` and its tarball's hash | The shellcheck release downloaded from koalaman/shellcheck |
 | `shellcheck-severity` | `warning` | Lowest severity that fails: `error`, `warning`, `info`, `style` |
 | `shellcheck-args` | `-x` | Extra arguments; `-x` follows `source`d files |
@@ -849,6 +858,8 @@ Inputs of `dast.yml`:
 | `allowed-endpoints` | the measured list | harden-runner allow-list for `block`: GitHub and GHCR (the ZAP image). Measured by this repository's own `fixture dast` job in `block` mode |
 | `extra-allowed-endpoints` | empty | Appended to the list, for hosts the service or its install command reaches |
 | `timeout-minutes` | `20` | Timeout of the scan job (install, service start and scan); raise it for a `full` scan of a large service |
+| `runs-on` | `'"ubuntu-24.04"'` | Runner for every job, as a JSON string (`runs-on` takes a string, an array or an object), e.g. `'["self-hosted","linux"]'`; see the workflow header for harden-runner on self-hosted runners |
+| `allow-self-hosted` | `false` | On a runner that is not GitHub-hosted the jobs fail unless this is `true`, the caller's attestation that the runner is ephemeral, one job per VM, and isolated from secrets and the network. A self-hosted runner takes only push, schedule, workflow_dispatch, release and same-repository pull_request events, whatever this says |
 
 ### Tofu CI
 
@@ -871,6 +882,7 @@ jobs:
     uses: ChiefGyk3D/git-your-ship-together/.github/workflows/tofu-ci.yml@<sha> # vX.Y.Z
     permissions:
       contents: read
+      pull-requests: read   # the skip-docs-only classify job lists the changed files
       id-token: write   # the plan job's Doppler fetch, off pull requests only
     secrets:
       DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
@@ -1552,6 +1564,37 @@ Inputs of `token-drift.yml`:
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, `api.github.com:443 github.com:443`, empty | harden-runner |
 | `timeout-minutes` | `10` | Job timeout |
 
+### Node type-check
+
+`node-typecheck.yml` runs a project's own TypeScript compiler over its sources and nothing else. It installs the lockfile's
+packages with install scripts off (`npm ci --ignore-scripts --no-audit --no-fund`) and runs `npx --no-install tsc -p .` from
+`working-directory`. The two commands are fixed: a caller cannot supply one, so a pinned `uses:` of this workflow can be read
+once and trusted. `--no-install` makes a missing compiler fail the job instead of fetching one, so `typescript` must be in the
+lockfile. The egress allow-list is fixed as well (`github.com`, `api.github.com`, `registry.npmjs.org`, the results receiver)
+and has no extension input; a dependency that resolves anywhere else fails loudly. Node comes from the runner's tool cache, so
+`node-version` must be one the GitHub-hosted image carries (a version that needs a download is blocked). No secret; the job
+holds `contents: read` only.
+
+```yaml
+jobs:
+  typecheck:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/node-typecheck.yml@<sha> # vX.Y.Z
+    permissions:
+      contents: read
+    with:
+      working-directory: mods/claude-fafo
+```
+
+Inputs of `node-typecheck.yml`:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `working-directory` | `.` | Directory with `package.json`, the lockfile and `tsconfig.json`; relative, no `..` |
+| `node-version` | `22` | Node for `actions/setup-node`; digits and dots; must be in the runner's tool cache |
+| `egress-policy-secretless` | `block` | harden-runner policy for the job (it holds no secret), exactly `audit` or `block`; the allow-list itself is not an input |
+| `egress-policy` | `block` | Accepted for a uniform caller, validated, no effect here |
+| `timeout-minutes` | `10` | Job timeout |
+
 ### Vendored-file drift check
 
 `vendored-drift.yml` is for a file copied from another repository (design tokens, a schema, a shared configuration) that
@@ -1881,7 +1924,7 @@ jobs:
       contents: read
       id-token: write       # PyPI Trusted Publishing; the OIDC token names THIS workflow
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: api.github.com:443 files.pythonhosted.org:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 pkg-containers.githubusercontent.com:443 productionresultssa12.blob.core.windows.net:443 pypi.org:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tuf-repo-cdn.sigstore.dev:443 upload.pypi.org:443 uploads.github.com:443
@@ -2497,6 +2540,8 @@ Inputs of `security.yml`:
 | `semgrep-continue-on-error` | `false` | Report findings without failing (they still reach the Security tab). Without it the scan runs with `--error` and a finding fails the job. A migration aid |
 | `semgrep-egress-policy` | `block` | harden-runner policy for the Semgrep job only |
 | `semgrep-allowed-endpoints` | the measured list | The Semgrep job's own allow-list: PyPI for the pip install, `semgrep.dev` for the rule registry, and GitHub for the SARIF upload. `extra-allowed-endpoints` is appended to it, for a private rule registry or a config fetched from another host |
+| `runs-on` | `'"ubuntu-latest"'` | Runner for every job, as a JSON string (`runs-on` takes a string, an array or an object), e.g. `'["self-hosted","linux"]'`; see the workflow header for harden-runner on self-hosted runners |
+| `allow-self-hosted` | `false` | On a runner that is not GitHub-hosted the jobs fail unless this is `true`, the caller's attestation that the runner is ephemeral, one job per VM, and isolated from secrets and the network. A self-hosted runner takes only push, schedule, workflow_dispatch, release and same-repository pull_request events, whatever this says |
 | `snyk` | `false` | Snyk Code and Snyk Open Source; needs `SNYK_TOKEN` in the Doppler config. Runs only on a trusted ref, never on a pull request |
 | `snyk-on` | `schedule` | When Snyk runs: `schedule` is the weekly cron and `workflow_dispatch` only; `push` adds every push to the default branch and every tag. Snyk's free plan meters tests per month across the whole account, one Code and one Open Source test per run, and ten repositories on `push` spent a month's Code tests in a day. Never on a pull request |
 | `snyk-install-command` | empty | For a repository with no lock (`pip-audit-requirements: ""`) that declares its dependencies in `pyproject.toml`: the install Snyk Open Source scans a freeze of, such as `pip install .`. Empty with no lock leaves Snyk's discovery, which reads no PEP 621 `pyproject.toml` and ends in a "nothing to scan" warning |

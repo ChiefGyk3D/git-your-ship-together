@@ -68,6 +68,7 @@ publish).
 | `parallel-ci.yml` | [CI](Workflow-parallel-ci.md) | One build, checks as parallel jobs sharing it, path rules that fail closed, `CI green` |
 | `ci-gate.yml` | [CI](Workflow-ci-gate.md) | `CI green` over the jobs a caller hands it |
 | `token-drift.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a vendored file no longer matches its pin, or (opt-in) the pin no longer matches the source repository's file |
+| `node-typecheck.yml` | [Automation](Which-workflow-do-I-need.md) | `npm ci` with scripts off, then `tsc -p .` from one directory; fixed commands, fixed egress list |
 | `pr-title-lint.yml` | [Automation](Workflow-pr-title-lint.md) | Fail a pull request whose title breaks the configured pattern or length limit |
 | `vendored-drift.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a vendored file or its generated output no longer matches its lock |
 | `repin.yml` | [Automation](Which-workflow-do-I-need.md) | Scheduled: open one pin-only pull request when a caller's GYST pins are behind the latest release ([repin](Workflow-repin.md)) |
@@ -120,7 +121,8 @@ publish).
 | `.githooks/pre-commit` | The gitleaks hook on staged changes, same pin as `security.yml`; copied byte for byte by `new-repo.sh` |
 | `scripts/new-repo.sh` | Adopt or start a repository: writes callers, opens the PR, applies settings |
 | `scripts/repin.sh` | Re-pins a repository's GYST references to a release, pin-only, optionally as a pull request ([repin](Script-repin.md)) |
-| `examples/dependabot-gyst.yml` | Dependabot template for a caller: a group for GYST references and a short cooldown ([repin](Script-repin.md)) |
+| `examples/dependabot-gyst.yml` | Dependabot template for a caller: a group for GYST references and the 7-day cooldown ([repin](Script-repin.md)) |
+| `examples/dependabot-template.yml` | Dependabot template for any new repository: Actions, pip, docker, npm and gomod, each with a 7-day cooldown that the weekly audit reads ([baseline](Baseline-and-the-weekly-audit.md)) |
 | `scripts/wait-ci.sh` | The CI watcher: pinned head SHA, exit codes 0 to 6, optional pinned squash merge ([wait-ci](Action-wait-ci.md)) |
 | `scripts/parallel_ci_plan.py` | The input validation and path rules `parallel-ci.yml` inlines byte for byte; also runnable locally |
 | `scripts/parallel_ci_gate.py` | The gate rule `parallel-ci.yml` and `ci-gate.yml` inline byte for byte |

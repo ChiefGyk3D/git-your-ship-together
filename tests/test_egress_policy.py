@@ -251,7 +251,11 @@ def evaluate(expression: str, values: dict[str, str], runner=None, environment="
         )
         return "H(R)"
 
-    body = re.sub(r"contains\(fromJSON\('(\[[^']*\])'\), (?:matrix|inputs)\.runner\)", hosted, body)
+    body = re.sub(
+        r"contains\(fromJSON\('(\[[^']*\])'\), (?:matrix\.runner|inputs\.runner|fromJSON\(inputs\.runs-on\))\)",
+        hosted,
+        body,
+    )
     body = re.sub(r"hashFiles\([^)]*\) != ''", "T", body)  # a manifest exists: the cache is wanted
     # parallel-ci.yml: a pin file was named (a needs output is not empty) and the matrix leg asks for the cache
     body = re.sub(r"needs\.[\w.-]+ != ''", "T", body)
@@ -317,13 +321,17 @@ def test_every_job_gets_the_policy_check_before_harden_runner(path, name, job, s
     # One effective policy, written twice: harden-runner and its telemetry switch.
     inner = policy[len("${{ ") : -len(" }}")]
     assert steps[0]["with"]["disable-telemetry"] == "${{ (" + inner + ") == 'block' }}"
-    dynamic = str(job.get("runs-on")) in ("${{ matrix.runner }}", "${{ inputs.runner }}")
+    dynamic = str(job.get("runs-on")) in (
+        "${{ matrix.runner }}",
+        "${{ inputs.runner }}",
+        "${{ fromJSON(inputs.runs-on) }}",
+    )
     secretless = (path.name, name) not in KEPT_BLOCK
     if secretless and not dynamic:
         assert job["runs-on"].lower() in {x.lower() for x in hosted_labels()}, f"{path.name}:{name}: not a hosted label"
     assert ("contains(fromJSON(" in policy) is (secretless and dynamic), f"{path.name}:{name}: runner check misplaced"
     runners = RUNNER_CASES if dynamic else [None]
-    used = sorted(set(re.findall(r"inputs\.([\w-]+)", policy)) - {"runner"})
+    used = sorted(set(re.findall(r"inputs\.([\w-]+)", policy)) - {"runner", "runs-on"})
     assert ("runner.environment == 'github-hosted'" in policy) is secretless, (
         f"{path.name}:{name}: runtime check misplaced"
     )
@@ -353,7 +361,7 @@ def test_the_effective_policy_follows_the_right_inputs():
         if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml"):
             continue
         seen += 1
-        used = set(re.findall(r"inputs\.([\w-]+)", steps[0]["with"]["egress-policy"])) - {"runner"}
+        used = set(re.findall(r"inputs\.([\w-]+)", steps[0]["with"]["egress-policy"])) - {"runner", "runs-on"}
         if (path.name, name) in KEPT_BLOCK:
             assert used == {"egress-policy"}, f"{path.name}:{name}"
         elif (path.name, name) in {("python-ci.yml", "distro"), ("bash-ci.yml", "distro")}:
@@ -392,6 +400,9 @@ KEPT_BLOCK = {
     ("project-sync.yml", "sync"),  # id-token, Doppler, a GitHub App token
     ("repin.yml", "repin"),  # a GitHub App token that can push workflow files and open pull requests
     ("python-ci.yml", "coverage"),  # id-token, Doppler, the Codecov upload
+    ("python-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
+    ("tofu-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
+    ("bash-ci.yml", "classify"),  # likewise
     ("python-package-release.yml", "build"),  # builds the distribution that is published
     ("python-package-release.yml", "github-release"),  # contents: write, id-token, attestations
     ("security.yml", "snyk"),  # id-token, Doppler, SNYK_TOKEN
@@ -664,8 +675,12 @@ def test_no_cache_is_used_when_the_job_is_audit(path, name, job, steps):
     if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml"):
         pytest.skip("hardcoded policy")
     assert uncached_problems(f"{path.name}:{name}", job, policy) == []
-    used = sorted(set(re.findall(r"inputs\.([\w-]+)", policy)) - {"runner"})
-    dynamic = str(job.get("runs-on")) in ("${{ matrix.runner }}", "${{ inputs.runner }}")
+    used = sorted(set(re.findall(r"inputs\.([\w-]+)", policy)) - {"runner", "runs-on"})
+    dynamic = str(job.get("runs-on")) in (
+        "${{ matrix.runner }}",
+        "${{ inputs.runner }}",
+        "${{ fromJSON(inputs.runs-on) }}",
+    )
     for label, kind, expr in cache_sites(job):
         if kind == "hash-verified tool cache":
             continue
@@ -1042,6 +1057,7 @@ EGRESS_POLICY_BASELINE = {
     "lory-audit.yml": "audit",
     "parallel-ci.yml": "block",
     "pin-comments.yml": "block",
+    "node-typecheck.yml": "block",
     "pr-title-lint.yml": "block",
     "project-sync.yml": "audit",
     "python-ci.yml": "audit",
@@ -1063,7 +1079,8 @@ EGRESS_POLICY_BASELINE = {
 # Callers pass the input, so dropping a declaration fails their validation, and a new one needs a reviewed decision.
 SECRETLESS_BASELINE = {
     "agent-scan.yml", "arduino-ci.yml", "base-image-digest.yml", "bash-ci.yml", "ci-gate.yml",
-    "container-release.yml", "dast.yml", "parallel-ci.yml", "pin-comments.yml", "pr-title-lint.yml",
+    "container-release.yml", "dast.yml", "node-typecheck.yml", "parallel-ci.yml", "pin-comments.yml",
+    "pr-title-lint.yml",
     "python-ci.yml", "python-docker-release.yml", "python-fuzz.yml", "python-package-release.yml",
     "security.yml", "threat-model.yml", "tofu-ci.yml", "token-drift.yml", "vendored-drift.yml",
     "verify-published.yml",

@@ -5,6 +5,44 @@ name what a caller sees after that.
 
 ## Unreleased
 
+### Fixed: setup-buildx no longer pulls BuildKit from Docker Hub (issue #472)
+
+- **`container-release.yml` and `python-ci.yml`** (the only users of `docker/setup-buildx-action`; the test collects `.yml`, `.yaml` and composite actions) now set `driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:<digest>`, the `moby/buildkit:buildx-stable-1` index digest, which equals Docker Hub's. In Reach-Around Release run 46277068843 the Docker Hub pull was redirected to `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, which is not in the `block` allow-list, and the build timed out. That S3 host is deliberately NOT added: a virtual-hosted S3 hostname lets the HTTP `Host` header pick any bucket, an exfiltration path from a job that holds a secret. `python-ci.yml`'s `allowed-endpoints` default gains `mirror.gcr.io:443` for its docker job (already allowed in `container-release.yml`).
+- **Evidence.** The pinned image pulled and booted in five `block`-mode runs (harden-runner v2.23.0, `container-release.yml`'s default list without the S3 host) with no denied-domain message: amd64 runs 46280826286, 46280841531, 46280848636 and native arm64 (`ubuntu-24.04-arm`) runs 46281747819, 46281810253. In every run harden-runner's egress report listed `mirror.gcr.io` (dockerd) as the only host the pull contacted. `python-ci.yml`'s own docker job in `block` is covered by CI, not by these runs.
+- **One reference, updated by Dependabot.** `tests/test_workflows.py` holds the single approved reference (`BUILDKIT_IMAGE`) and requires every setup-buildx step to match it exactly. Dependabot cannot edit `driver-opts`, so `.github/buildkit/Dockerfile` (`FROM moby/buildkit:buildx-stable-1@sha256:...` and a non-root `USER` so the Trivy configuration scan passes; never built) is tracked by the `docker` ecosystem on the weekly Monday schedule with the 7-day cooldown; its pull request fails the test until the constant and the four `driver-opts` lines are edited to the same digest. Owner: the repository maintainer. Bound: a BuildKit bump is evaluated in the first weekly run after its 7-day cooldown, and one that fixes a security problem is merged within 14 days.
+
+### New: opt-in `node-typecheck.yml` (issue #468)
+
+A new reusable workflow. Nothing existing changes: a caller sees it only by adding a job that calls it, after it re-pins.
+
+- **`node-typecheck.yml`.** `npm ci --ignore-scripts --no-audit --no-fund`, then `npx --no-install tsc -p .`, from the
+  `working-directory` input (default `.`; relative, no `..`). The commands are fixed, so a caller cannot inject one, and the egress
+  allow-list is fixed (`github.com`, `api.github.com`, `registry.npmjs.org`, the results receiver) with no extension input.
+  Node comes from the runner's tool cache (`node-version`, default `22`). `egress-policy` is `audit` or `block` (default
+  `block`). `contents: read`, no secret, `persist-credentials: false`, harden-runner `disable-sudo`.
+
+### Added: `skip-docs-only` in tofu-ci (issue #460)
+
+`tofu-ci.yml` takes the same `skip-docs-only`, `docs-only-patterns` and `never-skip-patterns` inputs as python-ci and bash-ci, off by default. With `skip-docs-only: true` the `test-dirs` and `test` jobs leave out a docs-only pull request. Its `never-skip-patterns` default keeps every Terraform and lock file (`.tf`, `.tfvars`, `.hcl`, `.lock`) on the run list even when `docs-only-patterns` names them. The `CI green` gate counts a skipped test only on a docs-only verdict from a successful classifier; with `test: true` a skipped test is otherwise still a failure.
+
+### Added: `skip-docs-only` in python-ci and bash-ci, a built-in docs-only skip (issue #460)
+
+`python-ci.yml` and `bash-ci.yml` take `skip-docs-only` (boolean, default `false`), `docs-only-patterns` (default `*.md` and `docs/**/*.md`) and `never-skip-patterns` (default empty). With `skip-docs-only: true` a new `classify` job reads a pull request's changed files from the API, and when every path is on the list the `test` and `distro` jobs are skipped; lint, type check, workflow lint and the security scans still run, and `CI green` still fails on any failed job and now waits on `classify`. Any doubt (a failed or empty classifier, a head that moved, a file outside the list, anything under `.github/`) runs the tests. The `classify` job holds `contents: read` and `pull-requests: read`, and every caller grants both. Nothing changes for a caller that does not set the input: the default is off because a workflow cannot read repository visibility, and the `pr-python-versions` default stays empty. A caller can replace its hand-wired classify, gate and `if:` jobs with the one input; `tofu-ci` now provides the same fast path with Terraform-specific never-skip defaults.
+
+Callers must add `pull-requests: read` to their `permissions:` when they bump, whether or not they set `skip-docs-only`: a reusable job cannot exceed the caller's grant, so a caller that leaves it out fails at startup.
+
+### Added: a Dependabot template with the 7-day cooldown, and an audit that reads the value (issue #445)
+
+`examples/dependabot-template.yml` is a `dependabot.yml` for a new repository with GitHub Actions, pip, docker, npm and gomod entries, each with `cooldown: default-days: 7`. The weekly audit's `dependabot-config` check used to look for the word `cooldown`; it now parses the file and fails a repository whose update entry has no cooldown, no `default-days`, or a `default-days` or `semver-*-days` under 7 (the failure names the ecosystem and value). A cooldown never delays a Dependabot security update. `examples/dependabot-gyst.yml` moved from a 2-day to a 7-day cooldown to match, so a repository that copied it will now fail the audit until it re-copies the value.
+
+### Fixed: failed Semgrep scans show safe finding locations (issue #435)
+
+A Semgrep finding now prints at most 100 compact lines to the job log and job summary after the scan. Each line contains only the rule id, file, start line and severity, with control characters escaped. Matched code, messages and snippets are never printed. A redacted JSON report containing only those four fields for at most 100 findings is retained for 5 days in the `semgrep-findings` artifact, including when the scan fails or Advanced Security is unavailable. The raw SARIF stays local to the job except for the existing code scanning upload when enabled. The scan still owns the job outcome, with no masked exit code.
+
+### Fixed: failed gitleaks scans show safe finding locations (issue #433)
+
+A failed gitleaks history or working-tree scan now prints at most 100 compact finding lines to the job log and job summary. Each line contains only the rule id, file, start line and entropy, plus the short commit id for a history finding. Control characters are escaped, and matched text and secret values are never printed. The same redacted JSON reports are retained for 5 days in the `gitleaks-findings` artifact, including when code scanning or the SARIF upload is unavailable. The planted canary, `--redact`, and the scans' failing exit codes are unchanged.
+
 ## v1.36.0 (2026-11-14)
 
 ### Removed: the egress canary (issue #412)
