@@ -1368,19 +1368,39 @@ FIXTURE_DOCKERFILES = ("fixture/Dockerfile", "fixture/gyst-fixture/Dockerfile")
 MIRRORED_FROM = re.compile(r"mirror\.gcr\.io/library/[a-z0-9._-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
 
 
+def _from_images(text):
+    """(stripped line, image) for each FROM in a Dockerfile: case-insensitive, indented, flags and `AS name` allowed.
+
+    `FROM scratch` and a FROM naming an earlier stage are not pulls, so they are skipped."""
+    found, stages = [], set()
+    for raw in text.splitlines():
+        words = raw.split()
+        if not words or words[0].upper() != "FROM":
+            continue
+        args = [w for w in words[1:] if not w.startswith("--")]
+        if not args:
+            continue
+        image = args[0]
+        if len(args) >= 3 and args[1].upper() == "AS":
+            stages.add(args[2].lower())
+        if image.lower() != "scratch" and image.lower() not in stages - {args[2].lower() if len(args) >= 3 else ""}:
+            found.append((raw.strip(), image))
+    return found
+
+
 def _unmirrored_froms(texts):
     """(name, FROM line) for every FROM in texts (name -> Dockerfile text) not on mirror.gcr.io by digest."""
     return [
         (name, line)
         for name, text in texts.items()
-        for line in text.splitlines()
-        if line.startswith("FROM ") and not MIRRORED_FROM.fullmatch(line.split()[1])
+        for line, image in _from_images(text)
+        if not MIRRORED_FROM.fullmatch(image)
     ]
 
 
 def test_fixture_base_images_come_from_the_mirror_by_digest():
     texts = {name: (REPO / name).read_text() for name in FIXTURE_DOCKERFILES}
-    assert all(any(x.startswith("FROM ") for x in t.splitlines()) for t in texts.values()), "no FROM collected"
+    assert all(_from_images(t) for t in texts.values()), "no FROM collected"
     assert _unmirrored_froms(texts) == []
 
 
@@ -1389,6 +1409,33 @@ def test_the_fixture_mirror_guard_bites_on_an_unmirrored_docker_hub_reference():
     assert _unmirrored_froms({"x": f"FROM python:3.14-slim@{digest}\n"}) == [("x", f"FROM python:3.14-slim@{digest}")]
     assert _unmirrored_froms({"x": f"FROM mirror.gcr.io/library/python:3.14-slim@{digest}\n"}) == []
     assert _unmirrored_froms({"x": "FROM mirror.gcr.io/library/python:3.14-slim\n"}) != []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "from python:3.14-slim@{d}",
+        "  FROM python:3.14-slim@{d}",
+        "\tFrom python:3.14-slim@{d} AS build",
+        "FROM --platform=linux/amd64 python:3.14-slim@{d}",
+        "from --platform=$BUILDPLATFORM python:3.14-slim@{d} as build",
+    ],
+)
+def test_the_fixture_mirror_guard_sees_lowercase_indented_and_flagged_from_lines(line):
+    d = "sha256:" + "a" * 64
+    unmirrored = line.format(d=d)
+    assert _unmirrored_froms({"x": unmirrored + "\n"}) == [("x", unmirrored.strip())]
+    mirrored = unmirrored.replace("python:", "mirror.gcr.io/library/python:")
+    assert _unmirrored_froms({"x": mirrored + "\n"}) == []
+
+
+def test_the_fixture_mirror_guard_skips_scratch_and_earlier_stage_references():
+    d = "sha256:" + "a" * 64
+    text = f"FROM mirror.gcr.io/library/python:3.14-slim@{d} AS build\nfrom scratch\nFROM build AS final\n"
+    assert _unmirrored_froms({"x": text}) == []
+    assert len(_from_images(text)) == 1
+    # a later stage name does not hide a Docker Hub pull of the same name before it is defined
+    assert _unmirrored_froms({"x": f"FROM build\nFROM python:3@{d} AS build\n"}) != []
 
 
 def test_the_workflows_that_use_setup_buildx_are_the_expected_set():
