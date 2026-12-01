@@ -1362,6 +1362,35 @@ def _buildx_problems(found):
     ]
 
 
+# Issue 482: the fixture images' base pulls hit the same Docker Hub to S3 redirect as issue 472 (main run 46549238135,
+# python:3.14-slim). Every FROM in the two fixture Dockerfiles must name mirror.gcr.io and a digest.
+FIXTURE_DOCKERFILES = ("fixture/Dockerfile", "fixture/gyst-fixture/Dockerfile")
+MIRRORED_FROM = re.compile(r"mirror\.gcr\.io/library/[a-z0-9._-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
+
+
+def _unmirrored_froms(texts):
+    """(name, FROM line) for every FROM in texts (name -> Dockerfile text) not on mirror.gcr.io by digest."""
+    return [
+        (name, line)
+        for name, text in texts.items()
+        for line in text.splitlines()
+        if line.startswith("FROM ") and not MIRRORED_FROM.fullmatch(line.split()[1])
+    ]
+
+
+def test_fixture_base_images_come_from_the_mirror_by_digest():
+    texts = {name: (REPO / name).read_text() for name in FIXTURE_DOCKERFILES}
+    assert all(any(x.startswith("FROM ") for x in t.splitlines()) for t in texts.values()), "no FROM collected"
+    assert _unmirrored_froms(texts) == []
+
+
+def test_the_fixture_mirror_guard_bites_on_an_unmirrored_docker_hub_reference():
+    digest = "sha256:" + "a" * 64
+    assert _unmirrored_froms({"x": f"FROM python:3.14-slim@{digest}\n"}) == [("x", f"FROM python:3.14-slim@{digest}")]
+    assert _unmirrored_froms({"x": f"FROM mirror.gcr.io/library/python:3.14-slim@{digest}\n"}) == []
+    assert _unmirrored_froms({"x": "FROM mirror.gcr.io/library/python:3.14-slim\n"}) != []
+
+
 def test_the_workflows_that_use_setup_buildx_are_the_expected_set():
     assert sorted(_buildx_steps()) == ["workflows/container-release.yml", "workflows/python-ci.yml"]
 

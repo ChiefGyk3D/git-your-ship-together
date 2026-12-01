@@ -5,6 +5,11 @@ name what a caller sees after that.
 
 ## Unreleased
 
+### Fixed: the fixture images' bases come from mirror.gcr.io by digest (issue #482)
+
+- **`fixture/Dockerfile` and `fixture/gyst-fixture/Dockerfile`** now start `FROM mirror.gcr.io/library/<image>:<tag>@sha256:<digest>`, with the digests they already had (the mirror serves the same index digests as Docker Hub; checked for both). Main run 46549238135 failed in `fixture / Container build` pulling `python:3.14-slim`: the Docker Hub blob redirect to `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, the same class as #472. That S3 host is still NOT allowed (any bucket can be addressed through the `Host` header); `mirror.gcr.io:443` is already in the allow-lists. No workflow file changes. No caller sees a difference: the images are the fixture's own.
+- **Guard.** `tests/test_workflows.py` fails if a FROM in either fixture Dockerfile is not `mirror.gcr.io/library/...@sha256:...`, with a negative case proving it bites. Dependabot keeps tracking both directories; if its pull request ever rewrites the registry prefix, the test fails it.
+
 ### Fixed: setup-buildx no longer pulls BuildKit from Docker Hub (issue #472)
 
 - **`container-release.yml` and `python-ci.yml`** (the only users of `docker/setup-buildx-action`; the test collects `.yml`, `.yaml` and composite actions) now set `driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:<digest>`, the `moby/buildkit:buildx-stable-1` index digest, which equals Docker Hub's. In Reach-Around Release run 46277068843 the Docker Hub pull was redirected to `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, which is not in the `block` allow-list, and the build timed out. That S3 host is deliberately NOT added: a virtual-hosted S3 hostname lets the HTTP `Host` header pick any bucket, an exfiltration path from a job that holds a secret. `python-ci.yml`'s `allowed-endpoints` default gains `mirror.gcr.io:443` for its docker job (already allowed in `container-release.yml`).
