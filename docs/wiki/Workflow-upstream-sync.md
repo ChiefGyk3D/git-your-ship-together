@@ -52,7 +52,8 @@ and `sha` and leaves everything else as it was. Your build command reads the pin
 
 The record is written only by `publish`, so a build that fails still leaves the first sight on record. Only the pull
 request of this repository's own Actions bot for the branch counts as already open; one from a fork or by another author does
-not suppress an update.
+not suppress an update. A leftover branch is deleted only when no pull request of this repository uses it, whoever opened it, and
+only when its tip was created by the job; otherwise the job fails with a plain message and deletes nothing.
 
 The build job needs the hosts your build reaches, so list them in `extra-allowed-endpoints`; the default is GitHub only, and the
 artifact upload and download go through the Actions service the harden-runner step already allows.

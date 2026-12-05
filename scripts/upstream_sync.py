@@ -15,6 +15,7 @@ Subcommands, each configured through UPSYNC_* environment variables (the workflo
     collect    copy only the pin file and the declared commit paths out of the build tree (the build job)
     apply      validate that output in a fresh checkout and copy it in (the publishing job)
     open-prs   count the open pull requests of this repository's own bot for the branch
+    leftover   say whether an existing branch may be deleted (no pull request uses it, the job created it)
 
 The hold is measured from when THIS job first saw a tag and commit pair, kept in `seen.json` on the branch
 `upstream-seen` as {tag: {"sha": ..., "first_seen": "YYYY-MM-DDTHH:MM:SSZ"}}. Git dates and the release date are
@@ -74,6 +75,7 @@ PUSH_ATTEMPTS = 3
 DEREFERENCE_HOPS = 5
 SAFE_PATH_ENV = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 BOT_LOGIN = "github-actions[bot]"
+BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 MAX_OUTPUT_FILE = 10 << 20
 MAX_OUTPUT_TOTAL = 50 << 20
 MAX_OUTPUT_FILES = 1000
@@ -484,15 +486,14 @@ def fetch_seen(env: Mapping[str, str], cwd: Path) -> tuple[str | None, dict[str,
 def commit_record(env: Mapping[str, str], cwd: Path, tip: str | None, text: str, message: str) -> str:
     """A commit on top of `tip` whose tree is tip's tree with seen.json replaced, built without touching the
     working tree or the index of the checkout."""
-    bot = "41898282+github-actions[bot]@users.noreply.github.com"
     with tempfile.TemporaryDirectory(prefix="upstream-sync-") as scratch:
         index_env = {
             **env,
             "GIT_INDEX_FILE": str(Path(scratch) / "index"),
-            "GIT_AUTHOR_NAME": "github-actions[bot]",
-            "GIT_AUTHOR_EMAIL": bot,
-            "GIT_COMMITTER_NAME": "github-actions[bot]",
-            "GIT_COMMITTER_EMAIL": bot,
+            "GIT_AUTHOR_NAME": BOT_LOGIN,
+            "GIT_AUTHOR_EMAIL": BOT_EMAIL,
+            "GIT_COMMITTER_NAME": BOT_LOGIN,
+            "GIT_COMMITTER_EMAIL": BOT_EMAIL,
         }
         if tip:
             run_git(["read-tree", tip], index_env, cwd)
@@ -672,26 +673,51 @@ def apply_outputs(src: Path, root: Path, cfg: Config, tag: str, sha: str) -> lis
     return files
 
 
-def count_own_open_prs(api: ApiLike, repo: str, branch: str) -> int:
-    """Open pull requests that count as ours: head branch `branch` in THIS repository, opened by the Actions bot.
-    A pull request from a fork, or by anyone else, does not count."""
+def same_repo_open_prs(api: ApiLike, repo: str, branch: str) -> list[dict[str, Any]]:
+    """Open pull requests whose head is `branch` in THIS repository, whoever opened them. One from a fork is
+    left out: its branch is not ours."""
     head = urllib.parse.quote(f"{repo.split('/')[0]}:{branch}", safe="")
     pulls = api.get(f"repos/{repo}/pulls?state=open&head={head}&per_page=100")
     if not isinstance(pulls, list):
         raise SyncError("the pull request answer is not a list")
-    count = 0
+    found = []
     for pr in pulls:
         if not isinstance(pr, dict):
             continue
-        head_info, user = pr.get("head"), pr.get("user")
+        head_info = pr.get("head")
         head_repo = head_info.get("repo") if isinstance(head_info, dict) else None
         if not isinstance(head_info, dict) or head_info.get("ref") != branch or not isinstance(head_repo, dict):
             continue
-        if str(head_repo.get("full_name", "")).lower() != repo.lower():
-            continue
+        if str(head_repo.get("full_name", "")).lower() == repo.lower():
+            found.append(pr)
+    return found
+
+
+def count_own_open_prs(api: ApiLike, repo: str, branch: str) -> int:
+    """Open pull requests that count as ours: head branch `branch` in THIS repository, opened by the Actions bot.
+    A pull request from a fork, or by anyone else, does not count."""
+    count = 0
+    for pr in same_repo_open_prs(api, repo, branch):
+        user = pr.get("user")
         if isinstance(user, dict) and user.get("login") == BOT_LOGIN and user.get("type") == "Bot":
             count += 1
     return count
+
+
+def leftover_problem(api: ApiLike, repo: str, branch: str) -> str | None:
+    """Why the branch must not be deleted, or None when it is safe: never delete a branch that another pull
+    request uses, and only delete a branch the job created (its tip was authored by the identity the job commits as)."""
+    if same_repo_open_prs(api, repo, branch):
+        return "an open pull request uses this branch name; it is not deleted"
+    commit = api.get(f"repos/{repo}/commits/{urllib.parse.quote(branch, safe='')}")
+    info = commit.get("commit") if isinstance(commit, dict) else None
+    author = info.get("author") if isinstance(info, dict) else None
+    linked = commit.get("author") if isinstance(commit, dict) else None
+    if not isinstance(author, dict) or author.get("email") != BOT_EMAIL or author.get("name") != BOT_LOGIN:
+        return "the branch tip was not created by this job; it is not deleted"
+    if not isinstance(linked, dict) or linked.get("login") != BOT_LOGIN:
+        return "the branch tip was not created by this job; it is not deleted"
+    return None
 
 
 # --- command line -----------------------------------------------------------------------------------
@@ -823,6 +849,18 @@ def cmd_open_prs() -> int:
     return 0
 
 
+def cmd_leftover() -> int:
+    """Exit 0 only when the existing branch may be deleted; otherwise fail with a plain message."""
+    cfg = load_config()
+    tag, _ = env_tag_sha()
+    problem = leftover_problem(Api(os.environ.get("GH_TOKEN", "")), env_repository(), branch_name(cfg, tag))
+    if problem:
+        print(f"::error title=reserved branch::{problem}")
+        return 1
+    print("ok   the leftover branch may be deleted")
+    return 0
+
+
 def cmd_recheck() -> int:
     cfg = load_config()
     tag, sha = env_tag_sha()
@@ -845,6 +883,7 @@ COMMANDS = {
     "collect": cmd_collect,
     "apply": cmd_apply,
     "open-prs": cmd_open_prs,
+    "leftover": cmd_leftover,
 }
 
 

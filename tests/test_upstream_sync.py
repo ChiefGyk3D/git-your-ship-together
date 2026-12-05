@@ -1152,3 +1152,73 @@ def test_the_record_and_the_pull_request_are_written_only_by_the_publish_job():
 
 def test_the_dry_run_input_keeps_the_publish_job_from_running():
     assert "!inputs.dry-run" in str(workflow_doc()["jobs"]["publish"]["if"])
+
+
+# --- a leftover branch is deleted only when nothing else uses it and the job created it ---------------
+
+COMMIT_PATH = "repos/example/caller/commits/upstream%2F5.1.0"
+
+
+def tip(
+    name="github-actions[bot]",
+    email="41898282+github-actions[bot]@users.noreply.github.com",
+    login="github-actions[bot]",
+):
+    return {"commit": {"author": {"name": name, "email": email}}, "author": None if login is None else {"login": login}}
+
+
+def leftover_with(pulls, commit):
+    api = FakeApi({PULLS_PATH: pulls, COMMIT_PATH: commit})
+    return us.leftover_problem(api, "example/caller", BRANCH)
+
+
+def test_a_branch_the_job_created_with_no_pull_request_may_be_deleted():
+    assert leftover_with([], tip()) is None
+
+
+def test_a_branch_that_another_pull_request_uses_is_not_deleted_whoever_opened_it():
+    for other in (pull(login="someone", kind="User"), pull(login="other-app[bot]", kind="Bot"), pull()):
+        assert "pull request uses" in leftover_with([other], tip())
+
+
+def test_a_pull_request_from_a_fork_with_the_same_branch_name_does_not_block_the_delete():
+    assert leftover_with([pull(repo="someone/caller", login="someone", kind="User")], tip()) is None
+
+
+@pytest.mark.parametrize(
+    "commit",
+    [
+        tip(name="Someone"),
+        tip(email="someone@example.invalid"),
+        tip(login="someone"),
+        tip(login=None),
+        {"commit": {"author": None}, "author": None},
+        {"message": "Not Found"},
+        [],
+    ],
+)
+def test_a_branch_whose_tip_the_job_did_not_create_is_not_deleted(commit):
+    assert "not created by this job" in leftover_with([], commit)
+
+
+def test_the_leftover_command_fails_with_a_plain_message_and_passes_when_safe(monkeypatch, capsys):
+    for key, value in GOOD_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("UPSYNC_TAG", "5.1.0")
+    monkeypatch.setenv("UPSYNC_SHA", SHA_A)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/caller")
+    monkeypatch.setattr(
+        us, "Api", lambda token="": FakeApi({PULLS_PATH: [pull(login="someone", kind="User")], COMMIT_PATH: tip()})
+    )
+    assert us.main(["leftover"]) == 1
+    assert "::error title=reserved branch::an open pull request uses this branch name" in capsys.readouterr().out
+    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip(login="someone")}))
+    assert us.main(["leftover"]) == 1
+    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip()}))
+    assert us.main(["leftover"]) == 0
+
+
+def test_the_publish_job_checks_the_leftover_before_it_deletes_anything():
+    run = next(s for s in job_steps("publish") if s.get("name") == "Open the pull request")["run"]
+    assert run.index('upstream_sync.py" leftover') < run.index('push origin ":refs/heads/$BRANCH"')
+    assert run.index('upstream_sync.py" open-prs') < run.index('upstream_sync.py" leftover')
