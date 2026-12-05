@@ -1,0 +1,93 @@
+# upstream-sync
+
+**What it does.** Follows another GitHub repository's releases, pins the one you track to a full commit SHA, holds every new
+release for a number of days, runs your build command and opens a pull request. It never merges. The pull request changes the
+pin file and the files you list, nothing else.
+
+**Why it exists.** A project that builds on someone else's release (a stylesheet, a schema, a binary) wants to follow it without
+trusting the newest tag on the day it appears: a tag can be moved, a release can be pulled or compromised. The first caller was
+a repository that rebuilds two stylesheets from a pinned upstream. The watcher is generic: a pin file, a tag filter and your own
+build command.
+
+<!-- inputs -->
+
+## The hold starts when this job first saw the tag
+
+The hold is never measured from a git date or from the release date: whoever publishes chooses both. The job keeps a record on
+a branch of your repository named `upstream-seen`, one file, `seen.json`, mapping each tag to `{"sha": ..., "first_seen": ...}`:
+
+| What the job finds | What it does |
+|---|---|
+| The tag is not in the record | Records it now with its commit SHA and holds. |
+| The tag is there with the same SHA | Holds until `first_seen` plus `hold-days`; then opens the pull request. |
+| The tag is there with a different SHA | The tag moved. Overwrites the record with the new SHA and a fresh `first_seen`, prints a `::warning::` and holds again. No pull request is opened for it in the same run. |
+
+The record is written with one push of that one branch: not forced, three attempts at most (each from a fresh fetch, so two runs
+that race both end up recorded), nothing pushed when the record already says the same, and the branch created when it does not
+exist yet. The job token reaches git as a one-shot `extraheader` set through the environment, never on a command line and never
+in `.git/config`. No other branch is touched except the pull request branch (`branch-prefix` plus the tag) the job owns.
+
+A damaged `seen.json` stops the run with an error rather than starting over, because starting over would hide that someone
+edited it. Anyone with write access to `upstream-seen` can edit the record, so protect that branch like the default branch.
+
+## What the job pins
+
+It lists the newest release (by publish time) whose tag matches `tag-filter` and, with `stable-only`, is neither a pre-release
+nor a draft. Its tag is resolved to a commit: an annotated tag, or a tag that points at another tag, is followed until the object
+is a commit, so the pinned SHA is never a tag object. The tag is resolved again right before the pull request is opened, and the
+job fails if the SHA moved during the run.
+
+## The pin file
+
+A JSON object in your repository with `repo`, `tag`, `sha` and `dist`. `repo` must equal `upstream-repo`; the job rewrites `tag`
+and `sha` and leaves everything else as it was. Your build command reads the pin and fetches by SHA (`raw.githubusercontent.com/<repo>/<sha>/<dist>`).
+
+## Inputs are data
+
+Every input is checked against a strict pattern before anything uses it, reaches the script through an environment variable and
+is never expanded into a `run:` line. `build-command` and `check-command` are code you chose, run with your privileges; the build
+step has no token in its environment. The first step that holds the token after the build is the one that opens the pull request.
+
+## A minimal caller
+
+```yaml
+on:
+  schedule:
+    - cron: '0 7 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/upstream-sync.yml@<sha> # vX.Y.Z
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      upstream-repo: owner/name
+      tag-filter: '^5\.'
+      build-command: bash scripts/build.sh
+      commit-paths: out/styles.css
+```
+
+Set `dry-run: true` to try it out: it plans, builds and checks, and writes nothing.
+
+## What it cannot do
+
+A pull request opened with the job token starts no checks of its own (a GitHub rule); close and reopen it, or push to its
+branch, to run them. The script is `scripts/upstream_sync.py`, standard library only, inlined byte for byte;
+`tests/test_upstream_sync.py` fails if the copy differs.
+
+## What it refuses to do
+
+It never merges, never pushes to the default branch, never forces a push and never touches a branch other than `upstream-seen` and
+its own pull request branch. It opens no pull request for a tag it has not watched for the whole hold, for a tag that moved, for
+a tag that moved while it ran, for a build or check that failed, or when an input does not match its pattern. It never starts
+the hold from a git date or a release date. A reusable workflow cannot declare `concurrency`, so give the caller a group of its own
+(the minimal caller above has one).

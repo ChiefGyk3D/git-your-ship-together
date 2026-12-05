@@ -408,6 +408,7 @@ KEPT_BLOCK = {
     ("security.yml", "snyk"),  # id-token, Doppler, SNYK_TOKEN
     ("security.yml", "scorecard"),  # id-token
     ("tofu-ci.yml", "plan"),  # id-token, Doppler
+    ("upstream-sync.yml", "sync"),  # contents and pull-requests: write; the caller's build command runs in it
     ("token-drift.yml", "drift"),  # the job token goes to api.github.com for the live check; read-only, no secret
     ("verify-published.yml", "verify"),  # packages: read; gh attestation verify with the job token
     ("verify-published.yml", "verify-release"),  # gh release download and attestation verify with the job token
@@ -436,6 +437,7 @@ MUST_STAY_BLOCK = {
     ("wiki-publish.yml", "publish"),  # contents: write
     ("project-sync.yml", "sync"),  # GitHub App token, Doppler
     ("repin.yml", "repin"),  # GitHub App token with contents, pull-requests and workflows write
+    ("upstream-sync.yml", "sync"),  # contents and pull-requests: write
     ("verify-published.yml", "verify"),  # the job token goes to gh attestation verify
     ("verify-published.yml", "verify-release"),  # the job token goes to gh release download
 }
@@ -1069,6 +1071,7 @@ EGRESS_POLICY_BASELINE = {
     "threat-model.yml": "audit",
     "tofu-ci.yml": "audit",
     "token-drift.yml": "block",
+    "upstream-sync.yml": "block",
     "vendored-drift.yml": "block",
     "verify-published.yml": "block",
     "wiki-publish.yml": "audit",

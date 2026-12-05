@@ -30,6 +30,7 @@ the workflow's YAML so it cannot drift; the README is the authority.
 | A vendored file whose upstream moves, checked against the source too (opt-in) | `token-drift.yml` | [token-drift](Workflow-token-drift.md) |
 | TypeScript type-check of a Node project with a lockfile (opt-in) | `node-typecheck.yml` | [node-typecheck](Workflow-node-typecheck.md) |
 | A file vendored from another repository that must not drift (opt-in) | `vendored-drift.yml` | [vendored-drift](Workflow-vendored-drift.md) |
+| An upstream repository's releases pinned by commit SHA, held for days, then a pull request (opt-in) | `upstream-sync.yml` | [upstream-sync](Workflow-upstream-sync.md) |
 | A `# vX.Y.Z` pin comment that must match the pinned SHA (opt-in) | `pin-comments.yml` | [pin-comments](Workflow-pin-comments.md) |
 | A Dockerfile whose base image is pinned by digest and should be rechecked on a schedule (opt-in) | `base-image-digest.yml` | [base-image-digest](Workflow-base-image-digest.md) |
 | Pins of these workflows kept current by a pin-only pull request on a schedule (opt-in, needs a GitHub App) | `repin.yml` | [repin](Workflow-repin.md) |
@@ -55,6 +56,7 @@ from its own caller job, and requires every gate. See
 | `token-drift.yml` | No | No | Yes | No |
 | `node-typecheck.yml` | No | No | Yes | No |
 | `vendored-drift.yml` | No | No | Yes | No |
+| `upstream-sync.yml` | Yes (`contents` and `pull-requests: write`; the build command's step holds no token) | No | No (scheduled) | No, opens a pull request and never merges |
 | `repin.yml` | Only for that fetch (`id-token: write`; the job token is `contents: read`; a GitHub App token does the writes) | The App private key, fetched from the secret store over OIDC (`doppler-project`, `doppler-config`, `doppler-identity-id`) | Reports only | No, opens a pull request and never merges |
 | `pin-comments.yml` | No (`contents: read` only) | No | Yes | No |
 | `parallel-ci.yml` | No (`contents: read` only) | No | Yes | No |

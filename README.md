@@ -73,6 +73,7 @@ Twenty-four reusable workflows and five composite actions:
 | `.github/workflows/python-docker-release.yml` | The old name of the above: a thin caller that forwards every input, the secret and the outputs through a `./` reference at its own commit, so an existing pin keeps working. New callers use `container-release.yml` |
 | `.github/workflows/verify-published.yml` | Consumer-side verification of a published image (cosign signature, SPDX SBOM attestation and build provenance verified from outside, then each platform pulled and checked) or of a GitHub release's assets (checksums, provenance, SBOMs). Read-only, no secret, no token beyond the default one |
 | `.github/workflows/vendored-drift.yml` | Opt-in drift check for a file vendored from another repository: each lock file (path, source repository, commit, sha256) must match the file's hash, and an optional generator run with `--check` must agree. Read-only, no secret |
+| `.github/workflows/upstream-sync.yml` | Opt-in upstream watcher: follows another repository's stable releases, pins one by full commit SHA (tags dereferenced), holds each release for N days counted from when the job FIRST SAW it (a record on the `upstream-seen` branch, never git dates), runs your build command and opens a pull request. Never merges. Needs `contents: write` and `pull-requests: write`; see [Upstream sync](#upstream-sync) |
 | `.github/workflows/repin.yml` | Opt-in scheduled re-pin: when a caller's pins of these workflows are behind the latest release, opens ONE pin-only pull request (SHA and `# vX.Y.Z` comment only), refuses and names it when the release changes an input the caller uses, never merges. Needs a GitHub App (Contents, Pull requests, Workflows: write) whose private key is fetched from Doppler; without one it reports only. See [Scheduled re-pin](#scheduled-re-pin) |
 | `.github/workflows/pin-comments.yml` | Opt-in check that the `# vX.Y.Z` comment on each SHA-pinned `uses:` line names the pinned commit (GitHub API lookup, bounded; an unverifiable lookup fails unless `unverified: warn`). Script: `scripts/check_pin_comments.py`. |
 | `.github/workflows/token-drift.yml` | Opt-in check that a vendored file (brand tokens) still equals its pin, and with `check-live` that the pin still equals the source repository's file at one resolved commit (public source, `api.github.com` only). Read-only, no secret |
@@ -1644,6 +1645,67 @@ Inputs of `vendored-drift.yml`:
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner; add the package index an `install-command` reaches to the extra list |
 | `egress-policy-secretless` | `block` | harden-runner policy for this job, which holds no secret; exactly `audit` or `block` |
 | `timeout-minutes` | `10` | Job timeout |
+
+### Upstream sync
+
+`upstream-sync.yml` follows another GitHub repository's releases for a project that builds on them (a stylesheet, a schema, a
+binary). It pins the release you track to a full commit SHA (annotated tags are dereferenced), holds every new release for
+`hold-days`, runs your `build-command` and opens a pull request. It never merges.
+
+The hold starts when this job first saw the tag and commit pair, never from a git date or the release date, which whoever
+publishes chooses. The record is one JSON file, `seen.json`, on a branch of your repository named `upstream-seen`, mapping
+each tag to its SHA and `first_seen`. A tag never seen is recorded and held. A tag seen with the same SHA is held until
+`first_seen` plus the hold. A tag whose SHA changed has moved: the record is overwritten with the new SHA and a fresh
+`first_seen`, the job prints a `::warning::` and holds again, and no pull request is opened for it in that run. The record is
+written with one bounded, idempotent, never forced push of that branch; the tag is resolved again right before the pull
+request is opened, and the job fails if the SHA moved. Every input is checked against a strict pattern and reaches the script
+through an environment variable. The script is `scripts/upstream_sync.py`, inlined in the workflow byte for byte. A pull
+request opened with the job token starts no checks of its own (a GitHub rule). Run the caller from the default branch.
+
+```yaml
+on:
+  schedule:
+    - cron: '0 7 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/upstream-sync.yml@<sha> # vX.Y.Z
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      upstream-repo: owner/name
+      tag-filter: '^5\.'
+      build-command: bash scripts/build.sh
+      commit-paths: out/styles.css
+```
+
+Inputs of `upstream-sync.yml`:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `upstream-repo` | required | `owner/name` of the upstream; must equal `repo` in the pin file |
+| `pin-file` | `upstream.json` | JSON with `repo`, `tag`, `sha`, `dist`; the job rewrites `tag` and `sha` |
+| `tag-filter` | empty | Python regular expression a release tag must match (searched), for example `^5\.` |
+| `stable-only` | `true` | Skip pre-releases; a draft is never followed |
+| `hold-days` | `7` | Whole days, 1 to 365, from the job's first sight of the tag |
+| `build-command` | required | Shell, from the repository root, after the new pin is written; no token in its step |
+| `check-command` | empty | Shell run after the build; a non-zero exit stops the job before any pull request |
+| `commit-paths` | empty | Space-separated files to commit besides the pin file |
+| `branch-prefix` | `upstream/` | Pull request branch is `<prefix><tag>`; a leftover branch of that name with no open pull request is replaced |
+| `pr-title-template` | `Update {repo} to {tag}` | Pull request title and commit message; only `{tag}` and `{repo}` are replaced |
+| `runner` | `ubuntu-24.04` | The runner label |
+| `dry-run` | `false` | Plan, build and check; write no record, no branch and no pull request |
+| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner; add the hosts a build command reaches to the extra list |
+| `timeout-minutes` | `15` | Job timeout |
 
 ### Pin comment check
 

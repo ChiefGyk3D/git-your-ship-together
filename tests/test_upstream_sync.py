@@ -1,0 +1,789 @@
+"""scripts/upstream_sync.py and upstream-sync.yml: pin an upstream release only after this job has watched it.
+
+The script's functions are imported and driven directly: the GitHub API layer is a fake, and git runs against a
+real bare repository in a temp directory standing in for the caller's `origin`. Every negative case has a positive
+twin, so a check that rejects everything cannot pass this file. The workflow carries the script byte for byte.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "scripts" / "upstream_sync.py"
+WORKFLOW = REPO / ".github" / "workflows" / "upstream-sync.yml"
+
+spec = importlib.util.spec_from_file_location("upstream_sync", SCRIPT)
+us = importlib.util.module_from_spec(spec)
+sys.modules["upstream_sync"] = us
+spec.loader.exec_module(us)
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+SHA_C = "c" * 40
+NOW = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+
+GOOD_ENV = {
+    "UPSYNC_UPSTREAM_REPO": "example/upstream",
+    "UPSYNC_PIN_FILE": "upstream.json",
+    "UPSYNC_TAG_FILTER": r"^5\.",
+    "UPSYNC_STABLE_ONLY": "true",
+    "UPSYNC_HOLD_DAYS": "7",
+    "UPSYNC_BUILD_COMMAND": "bash scripts/build.sh",
+    "UPSYNC_CHECK_COMMAND": "",
+    "UPSYNC_COMMIT_PATHS": "out/a.css out/b.css",
+    "UPSYNC_BRANCH_PREFIX": "upstream/",
+    "UPSYNC_TITLE_TEMPLATE": "Update {repo} to {tag}",
+    "UPSYNC_RUNNER": "ubuntu-24.04",
+    "UPSYNC_DRY_RUN": "false",
+}
+
+
+def config(**over):
+    cfg, problems = us.parse_config({**GOOD_ENV, **over})
+    assert problems == [], problems
+    return cfg
+
+
+class FakeApi:
+    """The API layer: path -> answer. A path nobody planned raises, so a stray lookup fails the test."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+
+    def get(self, path):
+        self.calls.append(path)
+        if path not in self.answers:
+            raise AssertionError(f"unplanned API call {path}")
+        return self.answers[path]
+
+
+def release(tag, published="2026-12-01T00:00:00Z", prerelease=False, draft=False):
+    return {"tag_name": tag, "published_at": published, "prerelease": prerelease, "draft": draft}
+
+
+def lightweight(sha):
+    return {"object": {"type": "commit", "sha": sha}}
+
+
+# --- input validation -------------------------------------------------------------------------------
+
+
+def test_the_good_inputs_are_accepted():
+    cfg = config()
+    assert cfg.repo == "example/upstream" and cfg.hold_days == 7 and cfg.stable_only is True
+    assert cfg.commit_paths == ("out/a.css", "out/b.css") and cfg.dry_run is False
+
+
+def test_an_empty_commit_path_list_and_check_command_are_fine():
+    cfg = config(UPSYNC_COMMIT_PATHS="", UPSYNC_CHECK_COMMAND="")
+    assert cfg.commit_paths == () and cfg.check_command == ""
+
+
+BAD_INPUTS = [
+    ("UPSYNC_UPSTREAM_REPO", ""),
+    ("UPSYNC_UPSTREAM_REPO", "no-slash"),
+    ("UPSYNC_UPSTREAM_REPO", "a/b/c"),
+    ("UPSYNC_UPSTREAM_REPO", "../x"),
+    ("UPSYNC_UPSTREAM_REPO", "owner/name;rm -rf"),
+    ("UPSYNC_UPSTREAM_REPO", "owner/na me"),
+    ("UPSYNC_UPSTREAM_REPO", "owner/name\n::error::x"),
+    ("UPSYNC_PIN_FILE", ""),
+    ("UPSYNC_PIN_FILE", "/etc/passwd"),
+    ("UPSYNC_PIN_FILE", "../upstream.json"),
+    ("UPSYNC_PIN_FILE", "a/../b.json"),
+    ("UPSYNC_PIN_FILE", ".git/config"),
+    ("UPSYNC_PIN_FILE", "-rf"),
+    ("UPSYNC_PIN_FILE", "a b.json"),
+    ("UPSYNC_PIN_FILE", "x$(id).json"),
+    ("UPSYNC_TAG_FILTER", "("),
+    ("UPSYNC_TAG_FILTER", "a\nb"),
+    ("UPSYNC_TAG_FILTER", "a" * 201),
+    ("UPSYNC_STABLE_ONLY", "True"),
+    ("UPSYNC_STABLE_ONLY", ""),
+    ("UPSYNC_STABLE_ONLY", "yes"),
+    ("UPSYNC_HOLD_DAYS", "0"),
+    ("UPSYNC_HOLD_DAYS", "366"),
+    ("UPSYNC_HOLD_DAYS", "-1"),
+    ("UPSYNC_HOLD_DAYS", "7.5"),
+    ("UPSYNC_HOLD_DAYS", "7; id"),
+    ("UPSYNC_HOLD_DAYS", ""),
+    ("UPSYNC_BUILD_COMMAND", ""),
+    ("UPSYNC_BUILD_COMMAND", "   \n"),
+    ("UPSYNC_BUILD_COMMAND", "make\x00"),
+    ("UPSYNC_BUILD_COMMAND", "x" * 4001),
+    ("UPSYNC_CHECK_COMMAND", "x" * 4001),
+    ("UPSYNC_COMMIT_PATHS", "ok.txt ../evil"),
+    ("UPSYNC_COMMIT_PATHS", "--force"),
+    ("UPSYNC_COMMIT_PATHS", ".git/hooks/pre-commit"),
+    ("UPSYNC_COMMIT_PATHS", "/abs"),
+    ("UPSYNC_COMMIT_PATHS", " ".join(f"f{i}.txt" for i in range(51))),
+    ("UPSYNC_BRANCH_PREFIX", ""),
+    ("UPSYNC_BRANCH_PREFIX", "upstream"),
+    ("UPSYNC_BRANCH_PREFIX", "/upstream/"),
+    ("UPSYNC_BRANCH_PREFIX", "../"),
+    ("UPSYNC_BRANCH_PREFIX", "a/b/c/d/"),
+    ("UPSYNC_BRANCH_PREFIX", "up stream/"),
+    ("UPSYNC_BRANCH_PREFIX", "x.lock/"),
+    ("UPSYNC_TITLE_TEMPLATE", ""),
+    ("UPSYNC_TITLE_TEMPLATE", "Update $(id)"),
+    ("UPSYNC_TITLE_TEMPLATE", "Update `id`"),
+    ("UPSYNC_TITLE_TEMPLATE", "Update to {sha}"),
+    ("UPSYNC_TITLE_TEMPLATE", "Update to {tag"),
+    ("UPSYNC_TITLE_TEMPLATE", "line\nbreak"),
+    ("UPSYNC_TITLE_TEMPLATE", "x" * 201),
+    ("UPSYNC_RUNNER", ""),
+    ("UPSYNC_RUNNER", "ubuntu 24"),
+    ("UPSYNC_RUNNER", '["self-hosted"]'),
+    ("UPSYNC_DRY_RUN", "1"),
+    ("UPSYNC_DRY_RUN", ""),
+]
+
+
+@pytest.mark.parametrize(("name", "value"), BAD_INPUTS, ids=lambda v: repr(v)[:28])
+def test_each_hostile_or_malformed_input_is_refused_and_named(name, value):
+    cfg, problems = us.parse_config({**GOOD_ENV, name: value})
+    assert cfg is None
+    assert len(problems) == 1, problems
+    assert "\n" not in problems[0]
+    assert len(value) < 12 or value not in problems[0], "a long or hostile value must never be echoed"
+
+
+def test_every_bad_input_is_reported_not_just_the_first():
+    cfg, problems = us.parse_config({**GOOD_ENV, "UPSYNC_UPSTREAM_REPO": "x", "UPSYNC_HOLD_DAYS": "0"})
+    assert cfg is None and len(problems) == 2
+
+
+def test_a_missing_variable_is_refused():
+    env = {k: v for k, v in GOOD_ENV.items() if k != "UPSYNC_BUILD_COMMAND"}
+    cfg, problems = us.parse_config(env)
+    assert cfg is None and any("build-command" in p for p in problems)
+
+
+def test_a_title_template_renders_only_its_two_placeholders():
+    cfg = config(UPSYNC_TITLE_TEMPLATE="Bump {repo} to {tag} (pin) #1")
+    assert us.render_title(cfg, "5.0.1") == "Bump example/upstream to 5.0.1 (pin) #1"
+
+
+def test_the_branch_name_is_the_prefix_plus_a_safe_tag_and_never_the_record_branch():
+    cfg = config()
+    assert us.branch_name(cfg, "5.0.1-2026-12-02") == "upstream/5.0.1-2026-12-02"
+    for tag in ("../x", "a..b", "x.lock", "-x", "a b", ""):
+        with pytest.raises(us.SyncError):
+            us.branch_name(cfg, tag)
+    bare = us.Config(**{**cfg.__dict__, "branch_prefix": ""})  # a prefix the validator would refuse, as a guard
+    with pytest.raises(us.SyncError):
+        us.branch_name(bare, "upstream-seen")
+
+
+def test_the_validate_command_prints_a_fixed_error_line_and_exits_1(monkeypatch, capsys):
+    for key, value in {**GOOD_ENV, "UPSYNC_HOLD_DAYS": "0"}.items():
+        monkeypatch.setenv(key, value)
+    assert us.main(["validate"]) == 1
+    out = capsys.readouterr().out
+    assert "::error title=input::hold-days" in out and "::error title=upstream sync::an input is not valid" in out
+    for key, value in GOOD_ENV.items():
+        monkeypatch.setenv(key, value)
+    assert us.main(["validate"]) == 0
+
+
+# --- tag filtering ----------------------------------------------------------------------------------
+
+
+def test_the_newest_matching_stable_release_wins():
+    releases = [
+        release("5.0.0", "2026-11-01T00:00:00Z"),
+        release("5.1.0", "2026-12-01T00:00:00Z"),
+        release("4.9.0", "2026-12-05T00:00:00Z"),  # newer, but the filter says 5.x
+    ]
+    assert us.select_release(releases, r"^5\.", True) == "5.1.0"
+    assert us.select_release(releases, r"^4\.", True) == "4.9.0"
+    assert us.select_release(releases, "", True) == "4.9.0"
+
+
+def test_prereleases_and_drafts_are_skipped_when_stable_only_and_prereleases_count_otherwise():
+    releases = [
+        release("5.0.0", "2026-11-01T00:00:00Z"),
+        release("5.1.0-rc1", "2026-12-01T00:00:00Z", prerelease=True),
+        release("5.2.0", "2026-12-03T00:00:00Z", draft=True),
+    ]
+    assert us.select_release(releases, r"^5\.", True) == "5.0.0"
+    assert us.select_release(releases, r"^5\.", False) == "5.1.0-rc1"  # a draft is never eligible
+
+
+def test_a_release_with_a_hostile_or_missing_tag_or_time_is_ignored():
+    releases = [
+        release("5.0.0", "2026-11-01T00:00:00Z"),
+        release("5.9.9\n::error::x", "2026-12-09T00:00:00Z"),
+        release("../5.8", "2026-12-08T00:00:00Z"),
+        {"tag_name": "5.7.0", "prerelease": False, "draft": False},  # no published_at
+        {"tag_name": "5.6.0", "published_at": "2026-12-07T00:00:00Z"},  # no prerelease/draft flags
+        "not a dict",
+        release(None, "2026-12-06T00:00:00Z"),
+    ]
+    assert us.select_release(releases, r"^5\.", True) == "5.0.0"
+
+
+def test_no_match_is_none_and_a_non_list_is_an_error():
+    assert us.select_release([release("4.0.0")], r"^5\.", True) is None
+    with pytest.raises(us.SyncError):
+        us.select_release({"message": "rate limited"}, r"^5\.", True)
+
+
+# --- dereferencing annotated tags -------------------------------------------------------------------
+
+
+def test_a_lightweight_tag_resolves_to_its_commit_in_one_call():
+    api = FakeApi({"repos/example/upstream/git/ref/tags/5.0.0": lightweight(SHA_A)})
+    assert us.resolve_tag(api, "example/upstream", "5.0.0") == SHA_A
+    assert len(api.calls) == 1
+
+
+def test_an_annotated_tag_is_dereferenced_to_the_commit_not_the_tag_object():
+    api = FakeApi(
+        {
+            "repos/example/upstream/git/ref/tags/5.0.0": {"object": {"type": "tag", "sha": SHA_B}},
+            f"repos/example/upstream/git/tags/{SHA_B}": {"object": {"type": "commit", "sha": SHA_A}},
+        }
+    )
+    assert us.resolve_tag(api, "example/upstream", "5.0.0") == SHA_A  # never SHA_B, the tag object
+
+
+def test_a_tag_pointing_at_a_tag_is_followed_to_the_end():
+    api = FakeApi(
+        {
+            "repos/example/upstream/git/ref/tags/5.0.0": {"object": {"type": "tag", "sha": SHA_B}},
+            f"repos/example/upstream/git/tags/{SHA_B}": {"object": {"type": "tag", "sha": SHA_C}},
+            f"repos/example/upstream/git/tags/{SHA_C}": {"object": {"type": "commit", "sha": SHA_A}},
+        }
+    )
+    assert us.resolve_tag(api, "example/upstream", "5.0.0") == SHA_A
+
+
+def test_a_chain_of_tags_that_never_ends_is_refused():
+    answers = {"repos/example/upstream/git/ref/tags/5.0.0": {"object": {"type": "tag", "sha": SHA_B}}}
+    answers[f"repos/example/upstream/git/tags/{SHA_B}"] = {"object": {"type": "tag", "sha": SHA_B}}
+    with pytest.raises(us.SyncError, match="nested"):
+        us.resolve_tag(FakeApi(answers), "example/upstream", "5.0.0")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"object": {"type": "tree", "sha": SHA_A}},
+        {"object": {"type": "blob", "sha": SHA_A}},
+        {"object": {"type": "commit", "sha": "abc123"}},
+        {"object": {"type": "commit", "sha": SHA_A.upper()}},
+        {"object": {"type": "commit"}},
+        {"object": "commit"},
+        {"message": "Not Found"},
+        [],
+    ],
+)
+def test_anything_that_is_not_a_full_commit_sha_is_refused(answer):
+    api = FakeApi({"repos/example/upstream/git/ref/tags/5.0.0": answer})
+    with pytest.raises(us.SyncError):
+        us.resolve_tag(api, "example/upstream", "5.0.0")
+
+
+def test_a_tag_name_that_could_change_the_api_path_is_refused_before_any_call():
+    api = FakeApi({})
+    for tag in ("../../x", "a/b", "a?b=c", "a b", ""):
+        with pytest.raises(us.SyncError):
+            us.resolve_tag(api, "example/upstream", tag)
+    assert api.calls == []
+
+
+def test_the_api_client_refuses_redirects_and_a_plain_http_base():
+    with pytest.raises(us.SyncError):
+        us.Api("t", base="http://api.github.com")
+    handler = us._NoRedirect()
+    assert handler.redirect_request(None, None, 301, "x", {}, "https://evil.example/") is None
+
+
+# --- the first-seen state machine -------------------------------------------------------------------
+
+
+def plan_for(record, now=NOW, tag="5.1.0", sha=SHA_A, current="5.0.0", hold=7):
+    cfg = config(UPSYNC_HOLD_DAYS=str(hold))
+    api = FakeApi(
+        {
+            "repos/example/upstream/releases?per_page=100": [release(current), release(tag, "2026-12-09T00:00:00Z")],
+            f"repos/example/upstream/git/ref/tags/{tag}": lightweight(sha),
+        }
+    )
+    return us.decide(cfg, api, record, {"repo": "example/upstream", "tag": current}, now)
+
+
+def seen(sha, days_ago, now=NOW):
+    return {"sha": sha, "first_seen": us.stamp(now - timedelta(days=days_ago))}
+
+
+def test_an_unseen_tag_is_recorded_now_and_held_even_if_upstream_says_it_is_old():
+    plan = plan_for({})  # the release was published long ago; only our own first sight counts
+    assert plan.action == "hold" and plan.outcome == "new" and plan.seen_changed is True
+    assert plan.first_seen == "2026-12-10T12:00:00Z"
+    assert plan.warnings == ()
+
+
+def test_a_seen_tag_with_the_same_sha_holds_until_first_seen_plus_the_hold():
+    plan = plan_for({"5.1.0": seen(SHA_A, 3)})
+    assert plan.action == "hold" and plan.outcome == "same" and plan.seen_changed is False
+    assert plan.first_seen == "2026-12-07T12:00:00Z"  # the hold runs from the recorded time, not from now
+
+
+def test_the_hold_ends_exactly_at_the_hold_and_not_a_second_before():
+    just_short = {"5.1.0": {"sha": SHA_A, "first_seen": us.stamp(NOW - timedelta(days=7) + timedelta(seconds=1))}}
+    exactly = {"5.1.0": {"sha": SHA_A, "first_seen": us.stamp(NOW - timedelta(days=7))}}
+    assert plan_for(just_short).action == "hold"
+    done = plan_for(exactly)
+    assert done.action == "update" and done.seen_changed is False and done.warnings == ()
+
+
+def test_a_seen_tag_past_the_hold_is_an_update_and_the_record_is_not_touched():
+    plan = plan_for({"5.1.0": seen(SHA_A, 30)})
+    assert plan.action == "update" and plan.sha == SHA_A and plan.first_seen == "2026-11-10T12:00:00Z"
+
+
+def test_a_tag_whose_sha_changed_is_held_again_with_a_warning_and_a_fresh_first_seen():
+    # first seen 30 days ago at SHA_B, so the old record alone would allow an update; the tag now says SHA_A.
+    plan = plan_for({"5.1.0": seen(SHA_B, 30)})
+    assert plan.action == "hold" and plan.outcome == "moved" and plan.seen_changed is True
+    assert plan.first_seen == "2026-12-10T12:00:00Z" and plan.sha == SHA_A
+    assert len(plan.warnings) == 1 and SHA_B in plan.warnings[0] and SHA_A in plan.warnings[0]
+
+
+def test_a_moved_tag_never_becomes_an_update_whatever_the_hold_is():
+    for hold in (1, 7, 365):
+        assert plan_for({"5.1.0": seen(SHA_B, 400)}, hold=hold).action == "hold"
+
+
+def test_the_record_function_is_pure_and_overwrites_only_the_moved_tag():
+    old = {"5.0.0": seen(SHA_C, 50), "5.1.0": seen(SHA_B, 10)}
+    before = json.dumps(old, sort_keys=True)
+    new, outcome = us.record_seen(old, "5.1.0", SHA_A, NOW)
+    assert json.dumps(old, sort_keys=True) == before, "the input record was modified"
+    assert outcome == "moved" and new["5.1.0"] == {"sha": SHA_A, "first_seen": "2026-12-10T12:00:00Z"}
+    assert new["5.0.0"] == old["5.0.0"]
+    again, outcome2 = us.record_seen(new, "5.1.0", SHA_A, NOW + timedelta(days=3))
+    assert outcome2 == "same" and again == new  # idempotent: a second sighting changes nothing
+    added, outcome3 = us.record_seen(new, "5.2.0", SHA_C, NOW)
+    assert outcome3 == "new" and set(added) == {"5.0.0", "5.1.0", "5.2.0"}
+
+
+def test_the_current_tag_is_none_and_records_nothing():
+    plan = plan_for({}, tag="5.0.0", current="5.0.0")
+    assert plan.action == "none" and plan.seen_changed is False
+
+
+def test_no_matching_release_and_a_bad_pin_are_errors():
+    cfg = config()
+    empty = FakeApi({"repos/example/upstream/releases?per_page=100": []})
+    with pytest.raises(us.SyncError, match="no release"):
+        us.decide(cfg, empty, {}, {"tag": "5.0.0"}, NOW)
+    for pin in ({}, {"tag": 5}, {"tag": "../x"}):
+        with pytest.raises(us.SyncError):
+            us.decide(cfg, empty, {}, pin, NOW)
+
+
+GOOD_SEEN = {"5.1.0": {"sha": SHA_A, "first_seen": "2026-12-01T00:00:00Z"}}
+
+
+def test_a_well_formed_record_round_trips():
+    assert us.parse_seen(us.dump_seen(GOOD_SEEN)) == GOOD_SEEN
+    assert us.parse_seen("") == {} and us.parse_seen("{}") == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "not json",
+        "[]",
+        '{"5.1.0": []}',
+        '{"5.1.0": {"sha": "' + SHA_A + '"}}',
+        '{"5.1.0": {"sha": "' + SHA_A + '", "first_seen": "2026-12-01T00:00:00Z", "extra": 1}}',
+        '{"5.1.0": {"sha": "short", "first_seen": "2026-12-01T00:00:00Z"}}',
+        '{"5.1.0": {"sha": "' + SHA_A + '", "first_seen": "yesterday"}}',
+        '{"5.1.0": {"sha": "' + SHA_A + '", "first_seen": "2026-13-45T99:00:00Z"}}',
+        '{"../x": {"sha": "' + SHA_A + '", "first_seen": "2026-12-01T00:00:00Z"}}',
+        '{"5.1.0": {"sha": "' + SHA_A + '", "first_seen": "2026-12-01T00:00:00Z"}, "5.1.0": {}}',
+        "[" * 100000,
+        " " * (1 << 20) + "{}",
+    ],
+)
+def test_a_damaged_record_is_an_error_not_a_silent_restart(text):
+    with pytest.raises(us.SyncError):
+        us.parse_seen(text)
+
+
+# --- the record branch: bounded, idempotent, nothing else touched -----------------------------------
+
+
+def sh(*args, cwd, env=None):
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True, env=env)
+    return done.stdout.strip()
+
+
+@pytest.fixture
+def clones(tmp_path, monkeypatch):
+    """A bare `origin` with a main branch, plus a function that makes a clone of it."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(key, raising=False)
+    origin = tmp_path / "origin.git"
+    sh("init", "--bare", "-b", "main", str(origin), cwd=tmp_path)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    sh("init", "-b", "main", cwd=seed)
+    (seed / "README").write_text("hello\n")
+    sh("add", "README", cwd=seed)
+    sh("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-m", "seed", cwd=seed)
+    sh("push", str(origin), "main", cwd=seed)
+
+    def clone(name):
+        work = tmp_path / name
+        sh("clone", "-q", str(origin), str(work), cwd=tmp_path)
+        return work
+
+    return origin, clone
+
+
+def seen_on_origin(origin):
+    text = sh("show", f"{us.SEEN_BRANCH}:{us.SEEN_FILE}", cwd=origin)
+    return json.loads(text)
+
+
+def env_for():
+    return us.git_env("", "https://github.com")
+
+
+def test_the_branch_is_created_when_it_does_not_exist_yet_and_main_is_left_alone(clones):
+    origin, clone = clones
+    work = clone("w1")
+    main_before = sh("rev-parse", "main", cwd=origin)
+    assert us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW) == "pushed"
+    assert seen_on_origin(origin) == {"5.1.0": {"sha": SHA_A, "first_seen": "2026-12-10T12:00:00Z"}}
+    assert sh("rev-parse", "main", cwd=origin) == main_before
+    assert sorted(sh("for-each-ref", "--format=%(refname)", cwd=origin).split()) == [
+        "refs/heads/main",
+        f"refs/heads/{us.SEEN_BRANCH}",
+    ]
+    assert sh("status", "--porcelain", cwd=work) == "", "the checkout was touched"
+    assert sh("rev-parse", "--abbrev-ref", "HEAD", cwd=work) == "main"
+
+
+def test_a_second_run_with_the_same_sighting_pushes_nothing(clones):
+    origin, clone = clones
+    work = clone("w1")
+    us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW)
+    tip = sh("rev-parse", us.SEEN_BRANCH, cwd=origin)
+    later = NOW + timedelta(days=2)
+    assert us.publish_seen(env_for(), clone("w2"), "5.1.0", SHA_A, later) == "unchanged"
+    assert sh("rev-parse", us.SEEN_BRANCH, cwd=origin) == tip
+    assert seen_on_origin(origin)["5.1.0"]["first_seen"] == "2026-12-10T12:00:00Z", "first_seen must not move"
+
+
+def test_a_new_tag_is_added_beside_the_old_ones_and_a_moved_tag_is_overwritten(clones):
+    origin, clone = clones
+    work = clone("w1")
+    us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW)
+    us.publish_seen(env_for(), work, "5.2.0", SHA_B, NOW + timedelta(days=1))
+    us.publish_seen(env_for(), work, "5.1.0", SHA_C, NOW + timedelta(days=2))  # the tag moved
+    record = seen_on_origin(origin)
+    assert set(record) == {"5.1.0", "5.2.0"}
+    assert record["5.1.0"] == {"sha": SHA_C, "first_seen": "2026-12-12T12:00:00Z"}
+    assert record["5.2.0"] == {"sha": SHA_B, "first_seen": "2026-12-11T12:00:00Z"}
+    assert int(sh("rev-list", "--count", us.SEEN_BRANCH, cwd=origin)) == 3
+
+
+def test_other_files_on_the_branch_survive_a_record_update(clones):
+    origin, clone = clones
+    work = clone("w1")
+    us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW)
+    other = clone("w2")
+    sh("checkout", "-q", "-b", "tmp", f"origin/{us.SEEN_BRANCH}", cwd=other)
+    (other / "NOTES").write_text("keep me\n")
+    sh("add", "NOTES", cwd=other)
+    sh("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "notes", cwd=other)
+    sh("push", "-q", "origin", f"tmp:{us.SEEN_BRANCH}", cwd=other)
+    us.publish_seen(env_for(), work, "5.2.0", SHA_B, NOW)
+    assert sh("show", f"{us.SEEN_BRANCH}:NOTES", cwd=origin) == "keep me"
+    assert set(seen_on_origin(origin)) == {"5.1.0", "5.2.0"}
+
+
+def test_a_rejected_push_is_retried_from_a_fresh_fetch_and_keeps_both_sightings(clones, monkeypatch):
+    origin, clone = clones
+    work, rival = clone("w1"), clone("w2")
+    us.publish_seen(env_for(), work, "5.0.0", SHA_C, NOW)
+    real = us.run_git
+    state = {"raced": False}
+
+    def racing(args, env, cwd, input_text=None, check=True):
+        if args[0] == "push" and not state["raced"]:
+            state["raced"] = True  # someone else records a tag after our fetch and before our push
+            us.publish_seen(env_for(), rival, "5.9.0", SHA_B, NOW, sleep=lambda s: None)
+        return real(args, env, cwd, input_text, check)
+
+    monkeypatch.setattr(us, "run_git", racing)
+    sleeps = []
+    assert us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW, sleep=sleeps.append) == "pushed"
+    assert state["raced"] and len(sleeps) == 1
+    assert set(seen_on_origin(origin)) == {"5.0.0", "5.1.0", "5.9.0"}
+
+
+def test_a_push_that_keeps_failing_stops_after_three_attempts(clones):
+    origin, clone = clones
+    work = clone("w1")
+    hook = origin / "hooks" / "pre-receive"
+    hook.write_text('#!/bin/sh\necho x >> "$(dirname "$0")/../attempts"\nexit 1\n')
+    hook.chmod(0o755)
+    sleeps = []
+    with pytest.raises(us.SyncError, match="3 attempts"):
+        us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW, sleep=sleeps.append)
+    assert (origin / "attempts").read_text().count("x") == 3
+    assert sleeps == [2, 4]
+    assert sh("for-each-ref", "--format=%(refname)", cwd=origin) == "refs/heads/main"
+
+
+def test_a_damaged_record_on_the_branch_stops_the_run_and_is_not_overwritten(clones):
+    origin, clone = clones
+    other = clone("w2")
+    sh("checkout", "-q", "--orphan", "x", cwd=other)
+    sh("rm", "-rf", "-q", ".", cwd=other)
+    (other / us.SEEN_FILE).write_text("{ not json")
+    sh("add", us.SEEN_FILE, cwd=other)
+    sh("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "bad", cwd=other)
+    sh("push", "-q", "origin", f"x:{us.SEEN_BRANCH}", cwd=other)
+    tip = sh("rev-parse", us.SEEN_BRANCH, cwd=origin)
+    with pytest.raises(us.SyncError):
+        us.publish_seen(env_for(), clone("w1"), "5.1.0", SHA_A, NOW)
+    assert sh("rev-parse", us.SEEN_BRANCH, cwd=origin) == tip
+
+
+def test_the_auth_header_goes_through_the_environment_never_the_command_line(capsys):
+    env = us.git_env("tok-123", "https://github.com")
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    assert env["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic ")
+    assert "tok-123" not in " ".join(env["GIT_CONFIG_VALUE_0"].split()[-1:])  # base64, not the bare token
+    assert "::add-mask::" in capsys.readouterr().out
+    assert "GIT_CONFIG_KEY_0" not in us.git_env("", "https://github.com")
+    with pytest.raises(us.SyncError):
+        us.git_env("tok", "http://github.com")
+
+
+# --- the whole plan command, with a fake API and a real origin --------------------------------------
+
+
+def run_plan(monkeypatch, work, tmp_path, api_answers, tag="5.1.0", current="5.0.0"):
+    (work / "upstream.json").write_text(json.dumps({"repo": "example/upstream", "tag": current, "dist": "d"}))
+    for key, value in GOOD_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(work)
+    out = tmp_path / "github_output"
+    out.write_text("")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr(us, "Api", lambda token="": FakeApi(api_answers))
+    code = us.main(["plan"])
+    return code, dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+def answers(tag="5.1.0", sha=SHA_A, current="5.0.0"):
+    return {
+        "repos/example/upstream/releases?per_page=100": [
+            release(current, "2019-01-01T00:00:00Z"),
+            release(tag, "2020-01-01T00:00:00Z"),
+        ],
+        f"repos/example/upstream/git/ref/tags/{tag}": lightweight(sha),
+    }
+
+
+def test_plan_end_to_end_unseen_then_held_then_moved(clones, monkeypatch, tmp_path, capsys):
+    origin, clone = clones
+    work = clone("w1")
+    code, out = run_plan(monkeypatch, work, tmp_path, answers())
+    assert code == 0 and out["action"] == "hold" and out["seen_changed"] == "true"
+    assert out["tag"] == "5.1.0" and out["sha"] == SHA_A and out["branch"] == "upstream/5.1.0"
+    assert out["title"] == "Update example/upstream to 5.1.0"
+    # the record step the workflow runs next, with the time the plan chose
+    us.publish_seen(env_for(), work, out["tag"], out["sha"], us.parse_stamp(out["now"]))
+    assert seen_on_origin(origin)["5.1.0"]["sha"] == SHA_A
+    # a later run: same sha, still inside the hold, so nothing to record
+    code, out = run_plan(monkeypatch, work, tmp_path, answers())
+    assert code == 0 and out["action"] == "hold" and out["seen_changed"] == "false"
+    # the tag moves upstream: warning, hold again, record to be overwritten
+    capsys.readouterr()
+    code, out = run_plan(monkeypatch, work, tmp_path, answers(sha=SHA_B))
+    assert code == 0 and out["action"] == "hold" and out["seen_changed"] == "true" and out["sha"] == SHA_B
+    assert "::warning title=tag moved::" in capsys.readouterr().out
+
+
+def test_plan_reports_update_once_the_recorded_hold_is_over(clones, monkeypatch, tmp_path):
+    origin, clone = clones
+    work = clone("w1")
+    us.publish_seen(env_for(), work, "5.1.0", SHA_A, datetime.now(UTC) - timedelta(days=9))
+    code, out = run_plan(monkeypatch, work, tmp_path, answers())
+    assert code == 0 and out["action"] == "update" and out["seen_changed"] == "false"
+
+
+def test_plan_refuses_a_pin_file_for_another_repository(clones, monkeypatch, tmp_path, capsys):
+    _, clone = clones
+    work = clone("w1")
+    (work / "upstream.json").write_text(json.dumps({"repo": "someone/else", "tag": "5.0.0"}))
+    for key, value in GOOD_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(work)
+    assert us.main(["plan"]) == 1
+    assert "pin file's repo" in capsys.readouterr().out
+
+
+# --- the pin file and the re-check ------------------------------------------------------------------
+
+
+def test_the_pin_keeps_every_other_field_and_changes_only_tag_and_sha(tmp_path):
+    (tmp_path / "upstream.json").write_text(
+        json.dumps({"repo": "example/upstream", "tag": "5.0.0", "dist": "dist/x.css", "sha": SHA_C})
+    )
+    us.write_pin(tmp_path, "upstream.json", "example/upstream", "5.1.0", SHA_A)
+    pin = json.loads((tmp_path / "upstream.json").read_text())
+    assert pin == {"repo": "example/upstream", "tag": "5.1.0", "dist": "dist/x.css", "sha": SHA_A}
+    assert (tmp_path / "upstream.json").read_text().endswith("\n")
+
+
+def test_the_pin_refuses_a_bad_tag_a_bad_sha_another_repository_and_a_symlink_out(tmp_path):
+    (tmp_path / "root").mkdir()
+    root = tmp_path / "root"
+    (root / "upstream.json").write_text(json.dumps({"repo": "example/upstream", "tag": "5.0.0"}))
+    for tag, sha in (("../x", SHA_A), ("5.1.0", "abc"), ("5.1.0", SHA_A.upper())):
+        with pytest.raises(us.SyncError):
+            us.write_pin(root, "upstream.json", "example/upstream", tag, sha)
+    with pytest.raises(us.SyncError):
+        us.write_pin(root, "upstream.json", "other/repo", "5.1.0", SHA_A)
+    (tmp_path / "outside.json").write_text(json.dumps({"repo": "example/upstream", "tag": "5.0.0"}))
+    (root / "link.json").symlink_to(tmp_path / "outside.json")
+    with pytest.raises(us.SyncError):
+        us.write_pin(root, "link.json", "example/upstream", "5.1.0", SHA_A)
+    assert json.loads((tmp_path / "outside.json").read_text())["tag"] == "5.0.0"
+    for name in ("missing.json",):
+        with pytest.raises(us.SyncError):
+            us.read_pin(root, name, "example/upstream")
+
+
+@pytest.mark.parametrize("text", ["[]", "{", '{"repo": "example/upstream", "repo": "x"}'])
+def test_a_malformed_pin_file_is_refused(tmp_path, text):
+    (tmp_path / "upstream.json").write_text(text)
+    with pytest.raises(us.SyncError):
+        us.read_pin(tmp_path, "upstream.json", "example/upstream")
+
+
+def test_recheck_passes_when_the_tag_still_points_at_the_planned_sha_and_fails_when_it_moved(monkeypatch, capsys):
+    for key, value in GOOD_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("UPSYNC_TAG", "5.1.0")
+    monkeypatch.setenv("UPSYNC_SHA", SHA_A)
+    monkeypatch.setattr(
+        us, "Api", lambda token="": FakeApi({"repos/example/upstream/git/ref/tags/5.1.0": lightweight(SHA_A)})
+    )
+    assert us.main(["recheck"]) == 0
+    monkeypatch.setattr(
+        us, "Api", lambda token="": FakeApi({"repos/example/upstream/git/ref/tags/5.1.0": lightweight(SHA_B)})
+    )
+    assert us.main(["recheck"]) == 1
+    assert "moved from" in capsys.readouterr().out
+
+
+def test_record_and_pin_refuse_a_missing_or_malformed_tag_and_sha(monkeypatch, capsys):
+    for key, value in GOOD_ENV.items():
+        monkeypatch.setenv(key, value)
+    for tag, sha in (("", ""), ("5.1.0", "abc"), ("../x", SHA_A)):
+        monkeypatch.setenv("UPSYNC_TAG", tag)
+        monkeypatch.setenv("UPSYNC_SHA", sha)
+        assert us.main(["pin"]) == 1
+        assert us.main(["recheck"]) == 1
+    assert capsys.readouterr().out.count("::error title=upstream sync::") == 6
+
+
+def test_an_output_value_with_a_newline_is_refused():
+    with pytest.raises(us.SyncError):
+        us.write_outputs({"title": "a\nb=c"})
+
+
+# --- the workflow carries this script byte for byte -------------------------------------------------
+
+
+def inlined_script(text: str) -> str:
+    """The heredoc body of the install step: the script, indented ten columns."""
+    start = text.index("<<'PY'\n") + len("<<'PY'\n")
+    body = text[start:]
+    body = body[: body.index("\n          PY\n")]
+    return "".join(line[10:] + "\n" if line.strip() else "\n" for line in body.split("\n"))
+
+
+def test_the_workflow_inlines_the_script_byte_for_byte():
+    assert inlined_script(WORKFLOW.read_text()) == SCRIPT.read_text()
+
+
+def test_the_identity_guard_bites_on_a_changed_copy():
+    text = WORKFLOW.read_text()
+    assert inlined_script(text.replace("PUSH_ATTEMPTS = 3", "PUSH_ATTEMPTS = 30", 1)) != SCRIPT.read_text()
+    assert inlined_script(text.replace("          import", "          import os\n          import", 1)) != (
+        SCRIPT.read_text()
+    )
+
+
+def test_the_script_has_no_line_that_could_end_the_heredoc_early():
+    assert not any(line.strip() == "PY" for line in SCRIPT.read_text().splitlines())
+
+
+# --- the workflow: every input goes through the environment -----------------------------------------
+
+
+def workflow_doc():
+    return yaml.safe_load(WORKFLOW.read_text())
+
+
+def test_no_run_block_reads_an_input_or_event_expression_directly():
+    jobs = workflow_doc()["jobs"]
+    seen_runs = 0
+    for job in jobs.values():
+        for step in job["steps"]:
+            if "run" in step:
+                seen_runs += 1
+                assert not re.search(r"\$\{\{", step["run"]), f"step {step.get('name')!r} interpolates into run:"
+    assert seen_runs >= 6
+
+
+def test_every_input_reaches_the_script_as_an_upsync_variable_that_the_script_reads():
+    text = WORKFLOW.read_text()
+    doc = workflow_doc()
+    declared = set((doc.get("on") or doc.get(True))["workflow_call"]["inputs"])
+    routed = {
+        "upstream-repo": "UPSYNC_UPSTREAM_REPO",
+        "pin-file": "UPSYNC_PIN_FILE",
+        "tag-filter": "UPSYNC_TAG_FILTER",
+        "stable-only": "UPSYNC_STABLE_ONLY",
+        "hold-days": "UPSYNC_HOLD_DAYS",
+        "build-command": "UPSYNC_BUILD_COMMAND",
+        "check-command": "UPSYNC_CHECK_COMMAND",
+        "commit-paths": "UPSYNC_COMMIT_PATHS",
+        "branch-prefix": "UPSYNC_BRANCH_PREFIX",
+        "pr-title-template": "UPSYNC_TITLE_TEMPLATE",
+        "runner": "UPSYNC_RUNNER",
+        "dry-run": "UPSYNC_DRY_RUN",
+    }
+    assert set(routed) <= declared
+    script = SCRIPT.read_text()
+    for name, var in routed.items():
+        assert f"${{{{ inputs.{name} }}}}" in text, name
+        assert var in text
+        assert var.removeprefix("UPSYNC_") in script, var

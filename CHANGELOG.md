@@ -5,6 +5,14 @@ name what a caller sees after that.
 
 ## Unreleased
 
+### New: opt-in `upstream-sync.yml` (issue #484)
+
+A new reusable workflow generalized from the upstream watcher in Mastodon_Tweaks. Nothing existing changes: a caller sees it only by adding a job that calls it, after it re-pins.
+
+- **`upstream-sync.yml`.** Follows an upstream repository's stable releases, pins the one it tracks to a full commit SHA (annotated tags dereferenced), holds each new release for `hold-days`, runs the caller's `build-command` (and optional `check-command`) and opens a pull request; never merges. Inputs: `upstream-repo`, `pin-file`, `tag-filter`, `stable-only`, `hold-days`, `build-command`, `check-command`, `commit-paths`, `branch-prefix`, `pr-title-template`, `runner`, `dry-run`, plus the usual egress and timeout inputs. The caller grants `contents: write` and `pull-requests: write`.
+- **First-seen record.** The hold starts when the job first saw a tag and commit pair, never from git dates or the release date. The record is `seen.json` on the `upstream-seen` branch of the caller's repository (tag to sha and first_seen). A moved tag (same tag, new SHA) overwrites its record, prints a `::warning::`, holds again and opens no pull request in that run. The push is bounded (three attempts), idempotent and never forced, and touches no other branch. The tag is resolved again right before the pull request is opened.
+- **Script and tests.** `scripts/upstream_sync.py` (standard library only) is inlined in the workflow byte for byte; `tests/test_upstream_sync.py` holds the copy identical and covers input validation, tag filtering, tag dereferencing against a fake API, the first-seen state machine and the record branch against a real bare repository.
+
 ### Fixed: the fixture images' bases come from mirror.gcr.io by digest (issue #482)
 
 - **`fixture/Dockerfile` and `fixture/gyst-fixture/Dockerfile`** now start `FROM mirror.gcr.io/library/<image>:<tag>@sha256:<digest>`, with the digests they already had (the mirror serves the same index digests as Docker Hub; checked for both). Main run 46549238135 failed in `fixture / Container build` pulling `python:3.14-slim`: the Docker Hub blob redirect to `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, the same class as #472. That S3 host is still NOT allowed (any bucket can be addressed through the `Host` header); `mirror.gcr.io:443` is already in the allow-lists. No workflow file changes. No caller sees a difference: the images are the fixture's own.

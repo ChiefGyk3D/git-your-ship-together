@@ -60,6 +60,7 @@ REUSABLE = [
         "ci-gate.yml",
         "repin.yml",
         "node-typecheck.yml",
+        "upstream-sync.yml",
     )
 ]
 # The subset that fetches CI secrets. The Doppler rules are about those steps,
@@ -93,6 +94,7 @@ DOPPLER = [
         "parallel-ci.yml",
         "ci-gate.yml",
         "node-typecheck.yml",
+        "upstream-sync.yml",
     )
 ]
 # The language CI workflows: each ends in the `CI green` gate branch protection requires.
@@ -154,7 +156,7 @@ def all_steps(path: Path):
 
 
 def test_there_is_something_to_check():
-    assert len(REUSABLE) == 28, "expected the twenty-eight callable workflows"
+    assert len(REUSABLE) == 29, "expected the twenty-nine callable workflows"
     assert len(DOPPLER) == 6, "expected six of them to fetch CI secrets"
     assert [p.name for p in LANGUAGE_CI] == [
         "arduino-ci.yml",
@@ -349,6 +351,13 @@ ALLOWED_WRITES = {
     ("ci.yml", "fixture-project-sync", "id-token"),
     ("ci.yml", "fixture-repin", "id-token"),  # what a caller grants for the Doppler fetch
     ("ci.yml", "fixture-wiki", "contents"),
+    # upstream-sync.yml: one job holds both writes (the `upstream-seen` record and the pull request branch, then the
+    # pull request). The caller's build command runs in a step that has no token. The fixture call below is a
+    # dry run and writes nothing, but must grant what the called job declares.
+    ("upstream-sync.yml", "sync", "contents"),
+    ("upstream-sync.yml", "sync", "pull-requests"),
+    ("ci.yml", "fixture-upstream-sync", "contents"),
+    ("ci.yml", "fixture-upstream-sync", "pull-requests"),
 }
 
 
