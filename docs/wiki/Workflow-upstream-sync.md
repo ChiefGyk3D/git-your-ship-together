@@ -42,11 +42,26 @@ job fails if the SHA moved during the run.
 A JSON object in your repository with `repo`, `tag`, `sha` and `dist`. `repo` must equal `upstream-repo`; the job rewrites `tag`
 and `sha` and leaves everything else as it was. Your build command reads the pin and fetches by SHA (`raw.githubusercontent.com/<repo>/<sha>/<dist>`).
 
+## Three jobs, so your commands never share a job with the write token
+
+| Job | Scopes | What it does |
+|---|---|---|
+| `plan` | `contents: read`, `pull-requests: read` | Reads the releases and the record, decides none, hold or update. Runs none of your commands. |
+| `build` | `contents: read` | Writes the pin, runs `build-command` and `check-command`. No token in any step. Uploads only the pin file and the `commit-paths`, each a regular file within a size cap. |
+| `publish` | `contents: write`, `pull-requests: write` | Checks out fresh, installs its own copy of the script, records the first sight, downloads the artifact and validates every file (the pin file or under a declared path, no link, no `.git`, the pin holding exactly the planned repo, tag and commit), resolves the tag again, then commits and opens the pull request. Runs none of your commands; git runs without hooks and with a fixed `PATH`. |
+
+The record is written only by `publish`, so a build that fails still leaves the first sight on record. Only the pull
+request of this repository's own Actions bot for the branch counts as already open; one from a fork or by another author does
+not suppress an update.
+
+The build job needs the hosts your build reaches, so list them in `extra-allowed-endpoints`; the default is GitHub only, and the
+artifact upload and download go through the Actions service the harden-runner step already allows.
+
 ## Inputs are data
 
 Every input is checked against a strict pattern before anything uses it, reaches the script through an environment variable and
-is never expanded into a `run:` line. `build-command` and `check-command` are code you chose, run with your privileges; the build
-step has no token in its environment. The first step that holds the token after the build is the one that opens the pull request.
+is never expanded into a `run:` line. `build-command` and `check-command` are code you chose, run with your privileges in the
+`build` job only.
 
 ## A minimal caller
 
@@ -86,7 +101,7 @@ branch, to run them. The script is `scripts/upstream_sync.py`, standard library 
 
 ## What it refuses to do
 
-It never merges, never pushes to the default branch, never forces a push and never touches a branch other than `upstream-seen` and
+It never merges, never runs your commands in the job that holds the write token, never pushes to the default branch, never forces a push and never touches a branch other than `upstream-seen` and
 its own pull request branch. It opens no pull request for a tag it has not watched for the whole hold, for a tag that moved, for
 a tag that moved while it ran, for a build or check that failed, or when an input does not match its pattern. It never starts
 the hold from a git date or a release date. A reusable workflow cannot declare `concurrency`, so give the caller a group of its own

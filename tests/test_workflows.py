@@ -351,11 +351,12 @@ ALLOWED_WRITES = {
     ("ci.yml", "fixture-project-sync", "id-token"),
     ("ci.yml", "fixture-repin", "id-token"),  # what a caller grants for the Doppler fetch
     ("ci.yml", "fixture-wiki", "contents"),
-    # upstream-sync.yml: one job holds both writes (the `upstream-seen` record and the pull request branch, then the
-    # pull request). The caller's build command runs in a step that has no token. The fixture call below is a
-    # dry run and writes nothing, but must grant what the called job declares.
-    ("upstream-sync.yml", "sync", "contents"),
-    ("upstream-sync.yml", "sync", "pull-requests"),
+    # upstream-sync.yml: the `publish` job alone holds the two writes (the `upstream-seen` record and the pull
+    # request branch, then the pull request) and runs none of the caller's commands; those run in `build`, which
+    # holds contents: read and no token. The fixture call below is a dry run and writes nothing, but must grant
+    # what the called job declares.
+    ("upstream-sync.yml", "publish", "contents"),
+    ("upstream-sync.yml", "publish", "pull-requests"),
     ("ci.yml", "fixture-upstream-sync", "contents"),
     ("ci.yml", "fixture-upstream-sync", "pull-requests"),
 }

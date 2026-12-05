@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -585,11 +586,15 @@ def test_the_auth_header_goes_through_the_environment_never_the_command_line(cap
 # --- the whole plan command, with a fake API and a real origin --------------------------------------
 
 
+PULLS_PATH = "repos/example/caller/pulls?state=open&head=example%3Aupstream%2F5.1.0&per_page=100"
+
+
 def run_plan(monkeypatch, work, tmp_path, api_answers, tag="5.1.0", current="5.0.0"):
     (work / "upstream.json").write_text(json.dumps({"repo": "example/upstream", "tag": current, "dist": "d"}))
     for key, value in GOOD_ENV.items():
         monkeypatch.setenv(key, value)
     monkeypatch.chdir(work)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/caller")
     out = tmp_path / "github_output"
     out.write_text("")
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
@@ -605,6 +610,7 @@ def answers(tag="5.1.0", sha=SHA_A, current="5.0.0"):
             release(tag, "2020-01-01T00:00:00Z"),
         ],
         f"repos/example/upstream/git/ref/tags/{tag}": lightweight(sha),
+        PULLS_PATH: [],
     }
 
 
@@ -721,23 +727,32 @@ def test_an_output_value_with_a_newline_is_refused():
 # --- the workflow carries this script byte for byte -------------------------------------------------
 
 
-def inlined_script(text: str) -> str:
-    """The heredoc body of the install step: the script, indented ten columns."""
-    start = text.index("<<'PY'\n") + len("<<'PY'\n")
-    body = text[start:]
-    body = body[: body.index("\n          PY\n")]
-    return "".join(line[10:] + "\n" if line.strip() else "\n" for line in body.split("\n"))
+def inlined_scripts(text: str) -> list[str]:
+    """The heredoc body of every install step: the script, indented ten columns."""
+    copies = []
+    start = 0
+    while (at := text.find("<<'PY'\n", start)) != -1:
+        body = text[at + len("<<'PY'\n") :]
+        body = body[: body.index("\n          PY\n")]
+        copies.append("".join(line[10:] + "\n" if line.strip() else "\n" for line in body.split("\n")))
+        start = at + 1
+    return copies
 
 
-def test_the_workflow_inlines_the_script_byte_for_byte():
-    assert inlined_script(WORKFLOW.read_text()) == SCRIPT.read_text()
+def test_every_job_that_installs_the_script_carries_it_byte_for_byte():
+    copies = inlined_scripts(WORKFLOW.read_text())
+    assert len(copies) == 3, "the plan, build and publish jobs each install their own copy"
+    assert all(copy == SCRIPT.read_text() for copy in copies)
 
 
 def test_the_identity_guard_bites_on_a_changed_copy():
     text = WORKFLOW.read_text()
-    assert inlined_script(text.replace("PUSH_ATTEMPTS = 3", "PUSH_ATTEMPTS = 30", 1)) != SCRIPT.read_text()
-    assert inlined_script(text.replace("          import", "          import os\n          import", 1)) != (
-        SCRIPT.read_text()
+    changed = text.replace("PUSH_ATTEMPTS = 3", "PUSH_ATTEMPTS = 30", 1)
+    assert any(copy != SCRIPT.read_text() for copy in inlined_scripts(changed))
+    last = text.rindex("          import os\n")
+    assert any(
+        copy != SCRIPT.read_text()
+        for copy in inlined_scripts(text[:last] + "          import os\n          import os\n" + text[last + 20 :])
     )
 
 
@@ -787,3 +802,353 @@ def test_every_input_reaches_the_script_as_an_upsync_variable_that_the_script_re
         assert f"${{{{ inputs.{name} }}}}" in text, name
         assert var in text
         assert var.removeprefix("UPSYNC_") in script, var
+
+
+# --- which open pull requests count -----------------------------------------------------------------
+
+BRANCH = "upstream/5.1.0"
+
+
+def pull(ref=BRANCH, repo="example/caller", login="github-actions[bot]", kind="Bot"):
+    return {
+        "state": "open",
+        "head": {"ref": ref, "repo": None if repo is None else {"full_name": repo}},
+        "user": {"login": login, "type": kind},
+    }
+
+
+def count_with(*pulls):
+    return us.count_own_open_prs(FakeApi({PULLS_PATH: list(pulls)}), "example/caller", BRANCH)
+
+
+def test_this_repositorys_own_bot_pull_request_counts():
+    assert count_with(pull()) == 1
+    assert count_with(pull(repo="Example/Caller")) == 1, "repository names compare without case"
+    assert count_with() == 0
+
+
+def test_a_pull_request_from_another_repository_does_not_count():
+    assert count_with(pull(repo="someone/upstream")) == 0
+    assert count_with(pull(repo=None)) == 0  # a head repository that no longer exists
+
+
+def test_a_pull_request_by_another_author_does_not_count():
+    assert count_with(pull(login="someone", kind="User")) == 0
+    assert count_with(pull(login="github-actions[bot]", kind="User")) == 0
+    assert count_with(pull(login="other-app[bot]", kind="Bot")) == 0
+
+
+def test_only_the_named_branch_counts_and_a_mix_counts_each_own_one():
+    assert count_with(pull(ref="upstream/5.2.0")) == 0
+    assert count_with(pull(), pull(repo="someone/upstream"), pull(login="someone", kind="User"), pull()) == 2
+    assert count_with("junk", {"head": "x"}, {"head": {"ref": BRANCH}, "user": None}) == 0
+
+
+def test_a_pull_request_answer_that_is_not_a_list_is_an_error():
+    with pytest.raises(us.SyncError):
+        us.count_own_open_prs(FakeApi({PULLS_PATH: {"message": "x"}}), "example/caller", BRANCH)
+
+
+def test_the_branch_in_the_query_is_encoded():
+    api = FakeApi({PULLS_PATH: []})
+    us.count_own_open_prs(api, "example/caller", BRANCH)
+    assert api.calls == [PULLS_PATH]
+
+
+def test_plan_counts_only_own_pull_requests_for_an_update(clones, monkeypatch, tmp_path):
+    origin, clone = clones
+    work = clone("w1")
+    us.publish_seen(env_for(), work, "5.1.0", SHA_A, datetime.now(UTC) - timedelta(days=9))
+    api = answers()
+    api[PULLS_PATH] = [pull(repo="someone/upstream"), pull(login="someone", kind="User")]
+    code, out = run_plan(monkeypatch, work, tmp_path, api)
+    assert code == 0 and out["action"] == "update" and out["open"] == "0"
+    api[PULLS_PATH] = [pull()]
+    code, out = run_plan(monkeypatch, work, tmp_path, api)
+    assert out["open"] == "1"
+
+
+# --- what the build hands over ----------------------------------------------------------------------
+
+
+def build_tree(tmp_path):
+    root = tmp_path / "tree"
+    (root / "out").mkdir(parents=True)
+    (root / ".github" / "workflows").mkdir(parents=True)
+    (root / "upstream.json").write_text(json.dumps({"repo": "example/upstream", "tag": "5.1.0", "sha": SHA_A}))
+    (root / "out" / "a.css").write_text("a")
+    (root / "out" / "b.css").write_text("b")
+    (root / "stray.txt").write_text("not declared")
+    (root / ".github" / "workflows" / "x.yml").write_text("on: push")
+    return root
+
+
+def out_config():
+    return config(UPSYNC_COMMIT_PATHS="out")
+
+
+def test_collect_takes_the_pin_file_and_the_declared_paths_and_nothing_else(tmp_path):
+    root = build_tree(tmp_path)
+    files = us.collect_outputs(root, out_config(), tmp_path / "art")
+    assert sorted(files) == ["out/a.css", "out/b.css", "upstream.json"]
+    found = sorted(p.relative_to(tmp_path / "art").as_posix() for p in (tmp_path / "art").rglob("*") if p.is_file())
+    assert found == sorted(files)
+
+
+def test_collect_refuses_a_link_a_fifo_a_missing_path_and_oversize(tmp_path, monkeypatch):
+    root = build_tree(tmp_path)
+    (root / "outside.txt").write_text("x")
+    (root / "out" / "link").symlink_to(root / "outside.txt")
+    with pytest.raises(us.SyncError):
+        us.collect_outputs(root, out_config(), tmp_path / "a1")
+    (root / "out" / "link").unlink()
+    os.mkfifo(root / "out" / "pipe")
+    with pytest.raises(us.SyncError):
+        us.collect_outputs(root, out_config(), tmp_path / "a2")
+    (root / "out" / "pipe").unlink()
+    with pytest.raises(us.SyncError):
+        us.collect_outputs(root, config(UPSYNC_COMMIT_PATHS="out nothing-here"), tmp_path / "a3")
+    monkeypatch.setattr(us, "MAX_OUTPUT_FILE", 1)
+    (root / "out" / "a.css").write_text("two")
+    with pytest.raises(us.SyncError, match="larger"):
+        us.collect_outputs(root, out_config(), tmp_path / "a4")
+
+
+def test_collect_refuses_a_file_name_outside_the_safe_alphabet(tmp_path):
+    root = build_tree(tmp_path)
+    (root / "out" / "bad name").write_text("x")
+    with pytest.raises(us.SyncError, match="not allowed"):
+        us.collect_outputs(root, out_config(), tmp_path / "art")
+
+
+@pytest.fixture
+def artifact(tmp_path):
+    root = build_tree(tmp_path)
+    cfg = out_config()
+    art = tmp_path / "artifact"
+    us.collect_outputs(root, cfg, art)
+    fresh = tmp_path / "fresh"
+    (fresh / "out").mkdir(parents=True)
+    (fresh / "upstream.json").write_text(json.dumps({"repo": "example/upstream", "tag": "5.0.0"}))
+    return cfg, art, fresh
+
+
+def test_apply_writes_the_validated_files_into_the_fresh_checkout(artifact):
+    cfg, art, fresh = artifact
+    files = us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+    assert sorted(files) == ["out/a.css", "out/b.css", "upstream.json"]
+    assert (fresh / "out" / "a.css").read_text() == "a"
+    assert json.loads((fresh / "upstream.json").read_text())["tag"] == "5.1.0"
+    assert not (fresh / "stray.txt").exists()
+
+
+def test_apply_refuses_a_file_that_is_neither_the_pin_nor_under_a_commit_path(artifact):
+    cfg, art, fresh = artifact
+    for rel in ("extra.txt", ".github/workflows/x.yml", "outside/a.css", "out2/a.css"):
+        path = art / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+        with pytest.raises(us.SyncError, match="not the pin file"):
+            us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+        path.unlink()
+    us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)  # the twin: nothing extra, so it passes
+
+
+def test_apply_allows_a_listed_hidden_directory_but_only_when_listed(tmp_path):
+    root = build_tree(tmp_path)
+    listed = config(UPSYNC_COMMIT_PATHS=".github/workflows")
+    art = tmp_path / "artifact"
+    us.collect_outputs(root, listed, art)
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    assert ".github/workflows/x.yml" in us.apply_outputs(art, fresh, listed, "5.1.0", SHA_A)
+    with pytest.raises(us.SyncError):
+        us.apply_outputs(art, fresh, out_config(), "5.1.0", SHA_A)
+
+
+def test_apply_refuses_a_link_a_fifo_and_oversize_files_in_the_artifact(artifact, monkeypatch, tmp_path):
+    cfg, art, fresh = artifact
+    (tmp_path / "other").write_text("s")
+    (art / "out" / "ln").symlink_to(tmp_path / "other")
+    with pytest.raises(us.SyncError):
+        us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+    (art / "out" / "ln").unlink()
+    (art / "out" / "dirlink").symlink_to(tmp_path)
+    with pytest.raises(us.SyncError, match="symbolic link"):
+        us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+    (art / "out" / "dirlink").unlink()
+    os.mkfifo(art / "out" / "pipe")
+    with pytest.raises(us.SyncError, match="regular"):
+        us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+    (art / "out" / "pipe").unlink()
+    monkeypatch.setattr(us, "MAX_OUTPUT_TOTAL", 2)
+    with pytest.raises(us.SyncError, match="in all"):
+        us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+
+
+def test_apply_refuses_a_pin_that_is_not_the_planned_one(artifact):
+    cfg, art, fresh = artifact
+    for tag, sha in (("5.2.0", SHA_A), ("5.1.0", SHA_B)):
+        with pytest.raises(us.SyncError, match="planned"):
+            us.apply_outputs(art, fresh, cfg, tag, sha)
+    (art / "upstream.json").write_text(json.dumps({"repo": "other/repo", "tag": "5.1.0", "sha": SHA_A}))
+    with pytest.raises(us.SyncError, match="planned"):
+        us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+    (art / "upstream.json").unlink()
+    with pytest.raises(us.SyncError, match="no pin file"):
+        us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+
+
+def test_apply_will_not_write_through_a_link_in_the_checkout(artifact, tmp_path):
+    cfg, art, fresh = artifact
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (fresh / "out" / "a.css").symlink_to(elsewhere / "target")
+    with pytest.raises(us.SyncError, match="not a regular file"):
+        us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+    assert not (elsewhere / "target").exists()
+    (fresh / "out" / "a.css").unlink()
+    (fresh / "out").rmdir()
+    (fresh / "out").symlink_to(elsewhere)
+    with pytest.raises(us.SyncError, match="outside"):
+        us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_apply_will_not_write_below_the_git_directory(artifact):
+    cfg, art, fresh = artifact
+    (fresh / ".git").mkdir()
+    (fresh / "out").rmdir()
+    (fresh / "out").symlink_to(fresh / ".git")
+    with pytest.raises(us.SyncError, match="outside"):
+        us.apply_outputs(art, fresh, cfg, "5.1.0", SHA_A)
+    assert list((fresh / ".git").iterdir()) == []
+
+
+def test_the_artifact_name_has_no_slash():
+    assert us.artifact_name("example/upstream") == "upstream-sync-example__upstream"
+
+
+# --- git is run with nothing the build could have left behind ---------------------------------------
+
+
+def test_git_gets_an_explicit_path_and_no_startup_variables(monkeypatch):
+    for key, value in (("BASH_ENV", "/x"), ("ENV", "/y"), ("GIT_EXEC_PATH", "/z"), ("PATH", "/nowhere")):
+        monkeypatch.setenv(key, value)
+    env = us.git_env("", "https://github.com")
+    assert env["PATH"] == us.SAFE_PATH_ENV
+    assert not {"BASH_ENV", "ENV", "GIT_EXEC_PATH"} & set(env)
+
+
+def test_the_hooks_of_the_checkout_are_not_run(clones):
+    origin, clone = clones
+    work = clone("w1")
+    hook = work / ".git" / "hooks" / "pre-push"
+    hook.write_text(f"#!/bin/sh\ntouch '{work}/hook-ran'\nexit 1\n")
+    hook.chmod(0o755)
+    assert us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW) == "pushed"
+    assert not (work / "hook-ran").exists()
+
+
+# --- the shape of the jobs --------------------------------------------------------------------------
+
+
+def job_steps(name):
+    return workflow_doc()["jobs"][name]["steps"]
+
+
+def plain_steps(name):
+    """The job's steps with the inlined script text cut out of the install step (it is checked elsewhere)."""
+    out = []
+    for step in job_steps(name):
+        run = str(step.get("run", ""))
+        if "<<'PY'" in run:
+            step = {**step, "run": run[run.index("\nPY\n") + 4 :]}
+        out.append(step)
+    return out
+
+
+def runs_of(name):
+    joined = "\n".join(str(s.get("run", "")) for s in plain_steps(name))
+    return joined.replace("\\\n", " ")  # a continued line reads as one
+
+
+def uses_of(name):
+    return [str(s.get("uses", "")) for s in job_steps(name)]
+
+
+def test_the_workflow_has_a_plan_a_build_and_a_publish_job():
+    assert list(workflow_doc()["jobs"]) == ["plan", "build", "publish"]
+
+
+def test_only_the_publish_job_holds_a_write_scope():
+    jobs = workflow_doc()["jobs"]
+    assert jobs["publish"]["permissions"] == {"contents": "write", "pull-requests": "write"}
+    assert jobs["build"]["permissions"] == {"contents": "read"}
+    assert jobs["plan"]["permissions"] == {"contents": "read", "pull-requests": "read"}
+
+
+def test_the_job_that_runs_the_callers_commands_holds_no_token_in_any_step():
+    steps = plain_steps("build")
+    text = yaml.safe_dump(steps)
+    assert "github.token" not in text and "GH_TOKEN" not in text and "secrets." not in text
+    ran = [s for s in steps if {"BUILD_COMMAND", "CHECK_COMMAND"} & set(s.get("env") or {})]
+    assert len(ran) == 2
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
+
+
+def test_the_build_job_collects_before_it_uploads_and_uploads_only_the_collected_directory():
+    steps = job_steps("build")
+    names = [s.get("name", "") for s in steps]
+    assert names.index("Collect the pin file and the declared paths") < names.index("Upload the output")
+    upload = next(s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert upload["with"]["path"] == "${{ runner.temp }}/upstream-sync-output"
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert len([u for u in uses_of("build") if u.startswith("actions/upload-artifact@")]) == 1
+
+
+def test_the_publish_job_never_runs_the_callers_commands():
+    text = yaml.safe_dump(plain_steps("publish"))
+    assert "BUILD_COMMAND" not in text.replace("UPSYNC_BUILD_COMMAND", "")
+    assert "CHECK_COMMAND" not in text.replace("UPSYNC_CHECK_COMMAND", "")
+    assert "bash -c" not in text
+    uses = uses_of("publish")
+    assert any(u.startswith("actions/download-artifact@") for u in uses)
+    assert not any(u.startswith("actions/upload-artifact@") for u in uses)
+
+
+def test_the_publish_job_installs_its_own_copy_of_the_script_before_it_applies_anything():
+    steps = job_steps("publish")
+    names = [s.get("name", "") for s in steps]
+    installs = [s for s in steps if "<<'PY'" in str(s.get("run", ""))]
+    assert len(installs) == 1
+    assert names.index(installs[0]["name"]) < names.index("Apply the build output")
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
+
+
+def test_the_publish_job_runs_every_git_command_without_hooks_and_with_a_fixed_environment():
+    step = next(s for s in job_steps("publish") if s.get("name") == "Open the pull request")
+    assert step["env"]["BASH_ENV"] == "" and step["env"]["ENV"] == ""
+    assert step["env"]["PATH"] == us.SAFE_PATH_ENV
+    git_lines = [line.strip() for line in step["run"].splitlines() if line.strip().startswith("git ")]
+    assert len(git_lines) >= 5
+    assert all("core.hooksPath=/dev/null" in line for line in git_lines), git_lines
+
+
+def test_the_record_and_the_pull_request_are_written_only_by_the_publish_job():
+    writes = (r"\bgh pr create\b", r"\bgit\b[^\n]*\b(push|commit)\b", r'upstream_sync\.py" (record|apply)\b')
+    for name in ("plan", "build"):
+        text = runs_of(name)
+        for pattern in writes:
+            assert not re.search(pattern, text), (name, pattern)
+    publish = runs_of("publish")
+    for pattern in (*writes, r'upstream_sync\.py" recheck', r'upstream_sync\.py" open-prs'):
+        assert re.search(pattern, publish), pattern
+    for pattern in (r"\bgit\b[^\n]*\bpush\b", r"\bgit\b[^\n]*\bcommit\b", r'" record', r'" apply'):
+        assert re.search(pattern, publish), pattern
+
+
+def test_the_dry_run_input_keeps_the_publish_job_from_running():
+    assert "!inputs.dry-run" in str(workflow_doc()["jobs"]["publish"]["if"])

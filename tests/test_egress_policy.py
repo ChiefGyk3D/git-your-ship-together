@@ -408,7 +408,9 @@ KEPT_BLOCK = {
     ("security.yml", "snyk"),  # id-token, Doppler, SNYK_TOKEN
     ("security.yml", "scorecard"),  # id-token
     ("tofu-ci.yml", "plan"),  # id-token, Doppler
-    ("upstream-sync.yml", "sync"),  # contents and pull-requests: write; the caller's build command runs in it
+    ("upstream-sync.yml", "plan"),  # the job token reads the API; its outputs choose what the later jobs do
+    ("upstream-sync.yml", "build"),  # runs the caller's commands; its artifact is applied by the privileged `publish`
+    ("upstream-sync.yml", "publish"),  # contents and pull-requests: write
     ("token-drift.yml", "drift"),  # the job token goes to api.github.com for the live check; read-only, no secret
     ("verify-published.yml", "verify"),  # packages: read; gh attestation verify with the job token
     ("verify-published.yml", "verify-release"),  # gh release download and attestation verify with the job token
@@ -437,7 +439,8 @@ MUST_STAY_BLOCK = {
     ("wiki-publish.yml", "publish"),  # contents: write
     ("project-sync.yml", "sync"),  # GitHub App token, Doppler
     ("repin.yml", "repin"),  # GitHub App token with contents, pull-requests and workflows write
-    ("upstream-sync.yml", "sync"),  # contents and pull-requests: write
+    ("upstream-sync.yml", "plan"),  # the job token reads the API
+    ("upstream-sync.yml", "publish"),  # contents and pull-requests: write
     ("verify-published.yml", "verify"),  # the job token goes to gh attestation verify
     ("verify-published.yml", "verify-release"),  # the job token goes to gh release download
 }

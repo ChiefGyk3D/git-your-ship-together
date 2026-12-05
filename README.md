@@ -1659,7 +1659,7 @@ each tag to its SHA and `first_seen`. A tag never seen is recorded and held. A t
 `first_seen`, the job prints a `::warning::` and holds again, and no pull request is opened for it in that run. The record is
 written with one bounded, idempotent, never forced push of that branch; the tag is resolved again right before the pull
 request is opened, and the job fails if the SHA moved. Every input is checked against a strict pattern and reaches the script
-through an environment variable. The script is `scripts/upstream_sync.py`, inlined in the workflow byte for byte. A pull
+through an environment variable. Three jobs keep your commands away from the write token: `plan` and `build` (your commands, `contents: read`, no token in any step) hand over only the pin file and the declared `commit-paths` as an artifact, and `publish` (the write scopes) validates it file by file and opens the pull request. Only this repository's own bot's open pull request for the branch counts as already open. The script is `scripts/upstream_sync.py`, inlined in the workflow byte for byte (once per job). A pull
 request opened with the job token starts no checks of its own (a GitHub rule). Run the caller from the default branch.
 
 ```yaml

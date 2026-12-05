@@ -12,6 +12,9 @@ Subcommands, each configured through UPSYNC_* environment variables (the workflo
     record     write the first-seen record to the `upstream-seen` branch (bounded, idempotent push)
     pin        write the tag and the SHA into the pin file
     recheck    resolve the tag again and fail if it no longer points at the planned SHA
+    collect    copy only the pin file and the declared commit paths out of the build tree (the build job)
+    apply      validate that output in a fresh checkout and copy it in (the publishing job)
+    open-prs   count the open pull requests of this repository's own bot for the branch
 
 The hold is measured from when THIS job first saw a tag and commit pair, kept in `seen.json` on the branch
 `upstream-seen` as {tag: {"sha": ..., "first_seen": "YYYY-MM-DDTHH:MM:SSZ"}}. Git dates and the release date are
@@ -31,11 +34,14 @@ import base64
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -66,6 +72,11 @@ API_RETRIES = 2
 GIT_TIMEOUT = 120
 PUSH_ATTEMPTS = 3
 DEREFERENCE_HOPS = 5
+SAFE_PATH_ENV = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+BOT_LOGIN = "github-actions[bot]"
+MAX_OUTPUT_FILE = 10 << 20
+MAX_OUTPUT_TOTAL = 50 << 20
+MAX_OUTPUT_FILES = 1000
 ACTION_NONE, ACTION_HOLD, ACTION_UPDATE = "none", "hold", "update"
 OUTCOME_NEW, OUTCOME_SAME, OUTCOME_MOVED = "new", "same", "moved"
 
@@ -420,7 +431,8 @@ def decide(
 def git_env(token: str, server_url: str) -> dict[str, str]:
     """The environment for a git command: the one-shot extraheader token, set through GIT_CONFIG_* so it never
     appears in a command line and is never written to .git/config."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("BASH_ENV", "ENV")}
+    env["PATH"] = SAFE_PATH_ENV
     env["GIT_TERMINAL_PROMPT"] = "0"
     if token:
         if not SERVER_RE.fullmatch(server_url):
@@ -438,7 +450,7 @@ def run_git(
 ) -> subprocess.CompletedProcess[str]:
     try:
         done = subprocess.run(
-            ["git", *args],
+            ["git", "-c", "core.hooksPath=/dev/null", *args],
             cwd=cwd,
             env=dict(env),
             input=input_text,
@@ -549,6 +561,139 @@ def write_pin(root: Path, name: str, repo: str, tag: str, sha: str) -> None:
     path.write_text(json.dumps(pin, indent=2) + "\n", encoding="utf-8")
 
 
+# --- what the build hands over ----------------------------------------------------------------------
+
+
+def artifact_name(repo: str) -> str:
+    return "upstream-sync-" + repo.replace("/", "__")
+
+
+def allowed_output(cfg: Config, rel: str) -> bool:
+    """The pin file itself, or a file at or below one of the declared commit paths. Nothing else leaves the build."""
+    return safe_path(rel) and (
+        rel == cfg.pin_file or any(rel == p or rel.startswith(p + "/") for p in cfg.commit_paths)
+    )
+
+
+def list_files(root: Path, rel: str) -> list[str]:
+    """Every regular file at `rel` (a file) or below it (a directory), by relative path. A symlink, a device, a
+    FIFO or a name outside the safe alphabet anywhere on the way is an error."""
+    try:
+        mode = os.lstat(root / rel).st_mode
+    except OSError as exc:
+        raise SyncError(f"the build left no file or directory at {q(rel)}") from exc
+    if stat.S_ISREG(mode):
+        return [rel]
+    if not stat.S_ISDIR(mode):
+        raise SyncError(f"{q(rel)} is not a regular file or a directory")
+    found: list[str] = []
+    for name in sorted(os.listdir(root / rel)):
+        child = f"{rel}/{name}"
+        if not safe_path(child):
+            raise SyncError(f"a file name under {q(rel)} is not allowed")
+        found.extend(list_files(root, child))
+    return found
+
+
+def check_sizes(root: Path, files: list[str]) -> None:
+    if not files or len(files) > MAX_OUTPUT_FILES:
+        raise SyncError(f"the output must be between 1 and {MAX_OUTPUT_FILES} files")
+    total = 0
+    for rel in files:
+        size = os.lstat(root / rel).st_size
+        if size > MAX_OUTPUT_FILE:
+            raise SyncError(f"{q(rel)} is larger than {MAX_OUTPUT_FILE} bytes")
+        total += size
+    if total > MAX_OUTPUT_TOTAL:
+        raise SyncError(f"the output is larger than {MAX_OUTPUT_TOTAL} bytes in all")
+
+
+def collect_outputs(root: Path, cfg: Config, dest: Path) -> list[str]:
+    """Copy the pin file and the declared commit paths out of the build tree into an empty `dest`."""
+    if dest.exists() and any(dest.iterdir()):
+        raise SyncError("the output directory is not empty")
+    files: list[str] = []
+    for rel in (cfg.pin_file, *cfg.commit_paths):
+        for item in list_files(root, rel):
+            if item not in files:
+                files.append(item)
+    check_sizes(root, files)
+    for rel in files:
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / rel, target)
+    return files
+
+
+def list_artifact(src: Path, cfg: Config) -> list[str]:
+    """The files of a downloaded artifact, each checked: relative, allowed, a regular file, no link anywhere."""
+    if src.is_symlink() or not src.is_dir():
+        raise SyncError("the artifact is not a directory")
+    files: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        here = Path(dirpath)
+        for name in dirnames:
+            if (here / name).is_symlink():
+                raise SyncError("the artifact holds a symbolic link")
+        for name in filenames:
+            path = here / name
+            rel = path.relative_to(src).as_posix()
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                raise SyncError(f"the artifact holds something that is not a regular file: {q(rel)}")
+            if not allowed_output(cfg, rel):
+                raise SyncError(f"the artifact holds a file that is not the pin file or under a commit path: {q(rel)}")
+            files.append(rel)
+    files.sort()
+    check_sizes(src, files)
+    return files
+
+
+def apply_outputs(src: Path, root: Path, cfg: Config, tag: str, sha: str) -> list[str]:
+    """Validate a downloaded artifact and copy its files into the fresh checkout `root`."""
+    files = list_artifact(src, cfg)
+    if cfg.pin_file not in files:
+        raise SyncError("the artifact has no pin file")
+    try:
+        pin = json.loads((src / cfg.pin_file).read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates)
+    except (ValueError, RecursionError, UnicodeDecodeError) as exc:
+        raise SyncError("the pinned file in the artifact is not valid JSON") from exc
+    if not isinstance(pin, dict) or pin.get("repo") != cfg.repo or pin.get("tag") != tag or pin.get("sha") != sha:
+        raise SyncError("the pin file in the artifact does not hold the planned repo, tag and commit")
+    base = root.resolve()
+    for rel in files:
+        target = root / rel
+        parent = target.parent.resolve()
+        if not parent.is_relative_to(base) or ".git" in parent.relative_to(base).parts:
+            raise SyncError(f"{q(rel)} would be written outside the allowed tree")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(target) and not stat.S_ISREG(os.lstat(target).st_mode):
+            raise SyncError(f"{q(rel)} exists in the repository and is not a regular file")
+        shutil.copyfile(src / rel, target)
+    return files
+
+
+def count_own_open_prs(api: ApiLike, repo: str, branch: str) -> int:
+    """Open pull requests that count as ours: head branch `branch` in THIS repository, opened by the Actions bot.
+    A pull request from a fork, or by anyone else, does not count."""
+    head = urllib.parse.quote(f"{repo.split('/')[0]}:{branch}", safe="")
+    pulls = api.get(f"repos/{repo}/pulls?state=open&head={head}&per_page=100")
+    if not isinstance(pulls, list):
+        raise SyncError("the pull request answer is not a list")
+    count = 0
+    for pr in pulls:
+        if not isinstance(pr, dict):
+            continue
+        head_info, user = pr.get("head"), pr.get("user")
+        head_repo = head_info.get("repo") if isinstance(head_info, dict) else None
+        if not isinstance(head_info, dict) or head_info.get("ref") != branch or not isinstance(head_repo, dict):
+            continue
+        if str(head_repo.get("full_name", "")).lower() != repo.lower():
+            continue
+        if isinstance(user, dict) and user.get("login") == BOT_LOGIN and user.get("type") == "Bot":
+            count += 1
+    return count
+
+
 # --- command line -----------------------------------------------------------------------------------
 
 
@@ -581,6 +726,14 @@ def env_tag_sha() -> tuple[str, str]:
     return tag, sha
 
 
+def env_repository() -> str:
+    """The repository this job runs in (the caller's), not the upstream."""
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not REPO_RE.fullmatch(repo):
+        raise SyncError("GITHUB_REPOSITORY is missing or not valid")
+    return repo
+
+
 def env_git() -> dict[str, str]:
     return git_env(os.environ.get("GH_TOKEN", ""), os.environ.get("GITHUB_SERVER_URL", "https://github.com"))
 
@@ -597,7 +750,12 @@ def cmd_plan() -> int:
     pin = read_pin(root, cfg.pin_file, cfg.repo)
     _, record = fetch_seen(env_git(), root)
     now = datetime.now(UTC).replace(microsecond=0)
-    plan = decide(cfg, Api(os.environ.get("GH_TOKEN", "")), record, pin, now)
+    api = Api(os.environ.get("GH_TOKEN", ""))
+    plan = decide(cfg, api, record, pin, now)
+    branch = branch_name(cfg, plan.tag)
+    opened = 0
+    if plan.action == ACTION_UPDATE:
+        opened = count_own_open_prs(api, env_repository(), branch)
     for message in plan.warnings:
         print(f"::warning title=tag moved::{message}")
     for message in plan.notices:
@@ -611,8 +769,10 @@ def cmd_plan() -> int:
             "first_seen": plan.first_seen,
             "now": stamp(now),
             "seen_changed": "true" if plan.seen_changed else "false",
-            "branch": branch_name(cfg, plan.tag),
+            "branch": branch,
             "title": render_title(cfg, plan.tag),
+            "artifact": artifact_name(cfg.repo),
+            "open": str(opened),
         }
     )
     return 0
@@ -634,6 +794,35 @@ def cmd_pin() -> int:
     return 0
 
 
+def cmd_collect() -> int:
+    cfg = load_config()
+    dest = Path(os.environ.get("UPSYNC_ARTIFACT_DIR", ""))
+    if not dest.is_absolute():
+        raise SyncError("UPSYNC_ARTIFACT_DIR must be an absolute path")
+    files = collect_outputs(Path.cwd(), cfg, dest)
+    print(f"ok   {len(files)} file(s) collected")
+    return 0
+
+
+def cmd_apply() -> int:
+    cfg = load_config()
+    tag, sha = env_tag_sha()
+    src = Path(os.environ.get("UPSYNC_ARTIFACT_DIR", ""))
+    if not src.is_absolute():
+        raise SyncError("UPSYNC_ARTIFACT_DIR must be an absolute path")
+    files = apply_outputs(src, Path.cwd(), cfg, tag, sha)
+    write_outputs({"branch": branch_name(cfg, tag), "title": render_title(cfg, tag)})
+    print(f"ok   {len(files)} file(s) applied")
+    return 0
+
+
+def cmd_open_prs() -> int:
+    cfg = load_config()
+    tag, _ = env_tag_sha()
+    print(count_own_open_prs(Api(os.environ.get("GH_TOKEN", "")), env_repository(), branch_name(cfg, tag)))
+    return 0
+
+
 def cmd_recheck() -> int:
     cfg = load_config()
     tag, sha = env_tag_sha()
@@ -647,7 +836,16 @@ def cmd_recheck() -> int:
     return 0
 
 
-COMMANDS = {"validate": cmd_validate, "plan": cmd_plan, "record": cmd_record, "pin": cmd_pin, "recheck": cmd_recheck}
+COMMANDS = {
+    "validate": cmd_validate,
+    "plan": cmd_plan,
+    "record": cmd_record,
+    "pin": cmd_pin,
+    "recheck": cmd_recheck,
+    "collect": cmd_collect,
+    "apply": cmd_apply,
+    "open-prs": cmd_open_prs,
+}
 
 
 def main(argv: list[str]) -> int:
