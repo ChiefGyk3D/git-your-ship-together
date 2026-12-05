@@ -1659,7 +1659,7 @@ each tag to its SHA and `first_seen`. A tag never seen is recorded and held. A t
 `first_seen`, the job prints a `::warning::` and holds again, and no pull request is opened for it in that run. The record is
 written with one bounded, idempotent, never forced push of that branch; the tag is resolved again right before the pull
 request is opened, and the job fails if the SHA moved. Every input is checked against a strict pattern and reaches the script
-through an environment variable. Three jobs keep your commands away from the write token: `plan` and `build` (your commands, `contents: read`, no token in any step) hand over only the pin file and the declared `commit-paths` as an artifact, and `publish` (the write scopes) validates it file by file and opens the pull request. Only this repository's own bot's open pull request for the branch counts as already open. The script is `scripts/upstream_sync.py`, inlined in the workflow byte for byte (once per job). A pull
+through an environment variable. Three jobs keep your commands away from the write token: `plan` reads the releases, `build` runs your commands (`contents: read`, no token in any step) and hands over only the pin file and the declared `commit-paths` as an artifact, and `publish` (the write scopes) validates it file by file and opens the pull request. It runs only from a `schedule` or a `workflow_dispatch` on the default branch (`dry-run: true` may run from any event and then runs the plan only). The jobs that hold a token are always `block` with a fixed allow-list; `egress-policy` and the endpoint inputs apply to `build` only. A leftover branch from an earlier run is reused with a lease on the inspected tip, never deleted, and only when no pull request uses it and the job created it. A recorded first sight in the future or before the release was published is not believed and the hold starts over. Protect the `upstream-seen` branch like the default branch (no force pushes, restricted pushes). Only this repository's own bot's open pull request for the branch counts as already open. The script is `scripts/upstream_sync.py`, inlined in the workflow byte for byte (once per job). A pull
 request opened with the job token starts no checks of its own (a GitHub rule). Run the caller from the default branch.
 
 ```yaml
@@ -1704,7 +1704,7 @@ Inputs of `upstream-sync.yml`:
 | `pr-title-template` | `Update {repo} to {tag}` | Pull request title and commit message; only `{tag}` and `{repo}` are replaced |
 | `runner` | `ubuntu-24.04` | The runner label |
 | `dry-run` | `false` | Plan, build and check; write no record, no branch and no pull request |
-| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner; add the hosts a build command reaches to the extra list |
+| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner for the `build` job only (the token jobs are fixed `block`); add the hosts a build command reaches to the extra list |
 | `timeout-minutes` | `15` | Job timeout |
 
 ### Pin comment check

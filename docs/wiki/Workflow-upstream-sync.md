@@ -28,7 +28,13 @@ exist yet. The job token reaches git as a one-shot `extraheader` set through the
 in `.git/config`. No other branch is touched except the pull request branch (`branch-prefix` plus the tag) the job owns.
 
 A damaged `seen.json` stops the run with an error rather than starting over, because starting over would hide that someone
-edited it. Anyone with write access to `upstream-seen` can edit the record, so protect that branch like the default branch.
+edited it. An entry whose `first_seen` is in the future (more than five minutes ahead) or earlier than the time the upstream
+published that release is not believable: the job prints a `::warning::`, records the tag again with the time of this run and
+holds again.
+
+**Protect the `upstream-seen` branch like the default branch** (no force pushes, pushes restricted to the Actions bot and the
+administrators, no deletion). The sanity check above catches an implausible date, not a plausible one: anyone who can rewrite
+that branch can shorten a hold.
 
 ## What the job pins
 
@@ -52,11 +58,20 @@ and `sha` and leaves everything else as it was. Your build command reads the pin
 
 The record is written only by `publish`, so a build that fails still leaves the first sight on record. Only the pull
 request of this repository's own Actions bot for the branch counts as already open; one from a fork or by another author does
-not suppress an update. A leftover branch is deleted only when no pull request of this repository uses it, whoever opened it, and
-only when its tip was created by the job; otherwise the job fails with a plain message and deletes nothing.
+not suppress an update. A branch left by an earlier run is reused, never removed: only when no pull request of this repository uses
+it, whoever opened it, and only when its tip was created by the job, it is updated with a lease on the tip that was just
+inspected (`--force-with-lease`), so a branch that moved in the meantime fails the push instead of being overwritten. In every
+other case the job fails with a plain message and changes nothing.
 
-The build job needs the hosts your build reaches, so list them in `extra-allowed-endpoints`; the default is GitHub only, and the
-artifact upload and download go through the Actions service the harden-runner step already allows.
+Only the build job follows your `egress-policy`, `allowed-endpoints` and `extra-allowed-endpoints`: list the hosts your build
+reaches there. The `plan` and `publish` jobs hold tokens, so they are always `block` with a fixed list (`api.github.com`,
+`github.com` and the Actions results receiver) that no input changes.
+
+## Which events may run it
+
+The `plan` job refuses to run unless the event is a `schedule` or a `workflow_dispatch` and the ref is the default branch; the
+`build` and `publish` jobs then never start. The one exception is `dry-run: true`, which may run from any event but runs the
+plan only: no caller command, no write.
 
 ## Inputs are data
 
@@ -102,7 +117,7 @@ branch, to run them. The script is `scripts/upstream_sync.py`, standard library 
 
 ## What it refuses to do
 
-It never merges, never runs your commands in the job that holds the write token, never pushes to the default branch, never forces a push and never touches a branch other than `upstream-seen` and
+It never merges, never runs your commands in the job that holds the write token, never pushes to the default branch, never deletes a branch, never forces a push except with a lease on the tip it inspected, and never touches a branch other than `upstream-seen` and
 its own pull request branch. It opens no pull request for a tag it has not watched for the whole hold, for a tag that moved, for
 a tag that moved while it ran, for a build or check that failed, or when an input does not match its pattern. It never starts
 the hold from a git date or a release date. A reusable workflow cannot declare `concurrency`, so give the caller a group of its own

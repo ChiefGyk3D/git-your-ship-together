@@ -315,11 +315,17 @@ def test_the_api_client_refuses_redirects_and_a_plain_http_base():
 # --- the first-seen state machine -------------------------------------------------------------------
 
 
+PUBLISHED = "2020-01-01T00:00:00Z"
+
+
 def plan_for(record, now=NOW, tag="5.1.0", sha=SHA_A, current="5.0.0", hold=7):
     cfg = config(UPSYNC_HOLD_DAYS=str(hold))
     api = FakeApi(
         {
-            "repos/example/upstream/releases?per_page=100": [release(current), release(tag, "2026-12-09T00:00:00Z")],
+            "repos/example/upstream/releases?per_page=100": [
+                release(current, "2019-01-01T00:00:00Z"),
+                release(tag, PUBLISHED),
+            ],
             f"repos/example/upstream/git/ref/tags/{tag}": lightweight(sha),
         }
     )
@@ -1154,7 +1160,7 @@ def test_the_dry_run_input_keeps_the_publish_job_from_running():
     assert "!inputs.dry-run" in str(workflow_doc()["jobs"]["publish"]["if"])
 
 
-# --- a leftover branch is deleted only when nothing else uses it and the job created it ---------------
+# --- a leftover branch is reused only when nothing else uses it and the job created it ----------------
 
 COMMIT_PATH = "repos/example/caller/commits/upstream%2F5.1.0"
 
@@ -1164,25 +1170,30 @@ def tip(
     email="41898282+github-actions[bot]@users.noreply.github.com",
     login="github-actions[bot]",
 ):
-    return {"commit": {"author": {"name": name, "email": email}}, "author": None if login is None else {"login": login}}
+    return {
+        "sha": SHA_C,
+        "commit": {"author": {"name": name, "email": email}},
+        "author": None if login is None else {"login": login},
+    }
 
 
 def leftover_with(pulls, commit):
     api = FakeApi({PULLS_PATH: pulls, COMMIT_PATH: commit})
-    return us.leftover_problem(api, "example/caller", BRANCH)
+    return us.inspect_leftover(api, "example/caller", BRANCH)
 
 
-def test_a_branch_the_job_created_with_no_pull_request_may_be_deleted():
-    assert leftover_with([], tip()) is None
+def test_a_branch_the_job_created_with_no_pull_request_may_be_reused_and_names_the_inspected_tip():
+    assert leftover_with([], tip()) == (None, SHA_C)
 
 
-def test_a_branch_that_another_pull_request_uses_is_not_deleted_whoever_opened_it():
+def test_a_branch_that_another_pull_request_uses_is_left_as_it_is_whoever_opened_it():
     for other in (pull(login="someone", kind="User"), pull(login="other-app[bot]", kind="Bot"), pull()):
-        assert "pull request uses" in leftover_with([other], tip())
+        problem, tip_sha = leftover_with([other], tip())
+        assert "pull request uses" in problem and tip_sha == ""
 
 
-def test_a_pull_request_from_a_fork_with_the_same_branch_name_does_not_block_the_delete():
-    assert leftover_with([pull(repo="someone/caller", login="someone", kind="User")], tip()) is None
+def test_a_pull_request_from_a_fork_with_the_same_branch_name_does_not_block_the_reuse():
+    assert leftover_with([pull(repo="someone/caller", login="someone", kind="User")], tip()) == (None, SHA_C)
 
 
 @pytest.mark.parametrize(
@@ -1192,16 +1203,18 @@ def test_a_pull_request_from_a_fork_with_the_same_branch_name_does_not_block_the
         tip(email="someone@example.invalid"),
         tip(login="someone"),
         tip(login=None),
+        {**tip(), "sha": "not-a-sha"},
         {"commit": {"author": None}, "author": None},
         {"message": "Not Found"},
         [],
     ],
 )
-def test_a_branch_whose_tip_the_job_did_not_create_is_not_deleted(commit):
-    assert "not created by this job" in leftover_with([], commit)
+def test_a_branch_whose_tip_the_job_did_not_create_is_left_as_it_is(commit):
+    problem, tip_sha = leftover_with([], commit)
+    assert "not created by this job" in problem and tip_sha == ""
 
 
-def test_the_leftover_command_fails_with_a_plain_message_and_passes_when_safe(monkeypatch, capsys):
+def test_the_leftover_command_fails_with_a_plain_message_and_otherwise_prints_only_the_tip(monkeypatch, capsys):
     for key, value in GOOD_ENV.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("UPSYNC_TAG", "5.1.0")
@@ -1214,11 +1227,230 @@ def test_the_leftover_command_fails_with_a_plain_message_and_passes_when_safe(mo
     assert "::error title=reserved branch::an open pull request uses this branch name" in capsys.readouterr().out
     monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip(login="someone")}))
     assert us.main(["leftover"]) == 1
+    capsys.readouterr()
     monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip()}))
     assert us.main(["leftover"]) == 0
+    assert capsys.readouterr().out == SHA_C + "\n"
 
 
-def test_the_publish_job_checks_the_leftover_before_it_deletes_anything():
-    run = next(s for s in job_steps("publish") if s.get("name") == "Open the pull request")["run"]
-    assert run.index('upstream_sync.py" leftover') < run.index('push origin ":refs/heads/$BRANCH"')
-    assert run.index('upstream_sync.py" open-prs') < run.index('upstream_sync.py" leftover')
+def publish_run():
+    return next(s for s in job_steps("publish") if s.get("name") == "Open the pull request")["run"]
+
+
+def test_an_existing_branch_is_updated_with_a_lease_on_the_inspected_tip_and_nothing_is_removed():
+    run = publish_run()
+    assert '--force-with-lease="refs/heads/$BRANCH:$tip"' in run
+    assert (
+        run.index('upstream_sync.py" open-prs')
+        < run.index('upstream_sync.py" leftover')
+        < run.index("--force-with-lease")
+    )
+    for text in (runs_of("plan"), runs_of("build"), runs_of("publish")):
+        assert "--delete" not in text
+        assert not re.search(r"git\b[^\n]*push[^\n]*\"?\s:refs/", text)
+        assert not re.search(r'push[^\n]*origin "?:refs', text)
+        assert not re.search(r"push[^\n]*--force(?!-with-lease)", text)
+        assert "-X DELETE" not in text and "--method DELETE" not in text
+
+
+def test_the_plain_push_is_used_only_when_the_branch_does_not_exist():
+    run = publish_run()
+    branch_free = run.split('if [ -n "$tip" ]; then')[1]
+    assert (
+        branch_free.index("--force-with-lease")
+        < branch_free.index("else")
+        < branch_free.index('push origin "refs/heads/$BRANCH:refs/heads/$BRANCH"')
+    )
+
+
+def test_a_lease_on_the_inspected_tip_refuses_a_branch_that_moved_since(clones):
+    origin, clone = clones
+    work = clone("w1")
+    sh("checkout", "-q", "-b", "side", cwd=work)
+    (work / "a").write_text("1")
+    sh("add", "a", cwd=work)
+    sh("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "one", cwd=work)
+    sh("push", "-q", "origin", "side:refs/heads/up", cwd=work)
+    inspected = sh("rev-parse", "side", cwd=work)
+    (work / "a").write_text("2")
+    sh("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-am", "two", cwd=work)
+    moved = sh("rev-parse", "side", cwd=work)
+    other = clone("w2")
+    sh("checkout", "-q", "-b", "rival", "origin/main", cwd=other)
+    (other / "b").write_text("x")
+    sh("add", "b", cwd=other)
+    sh("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "rival", cwd=other)
+    sh("push", "-q", "--force", "origin", "rival:refs/heads/up", cwd=other)
+    refused = subprocess.run(
+        ["git", "push", f"--force-with-lease=refs/heads/up:{inspected}", "origin", "side:refs/heads/up"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert refused.returncode != 0
+    assert sh("rev-parse", "up", cwd=origin) != moved
+
+
+# --- only a trusted event on the default branch may build or publish ---------------------------------
+
+
+def gate_step():
+    return next(s for s in job_steps("plan") if s.get("id") == "gate")
+
+
+def run_gate(tmp_path, event, ref, dry_run="false", default="main", gh_default=None):
+    fake = tmp_path / "bin"
+    fake.mkdir(exist_ok=True)
+    answer = gh_default or "main"
+    (fake / "gh").write_text(f"#!/bin/sh\necho {answer}\n")
+    (fake / "gh").chmod(0o755)
+    out = tmp_path / "gh_output"
+    out.write_text("")
+    env = {
+        "PATH": f"{fake}:/usr/bin:/bin",
+        "GITHUB_OUTPUT": str(out),
+        "GH_TOKEN": "t",
+        "GH_REPO": "example/caller",
+        "EVENT_NAME": event,
+        "REF": ref,
+        "DEFAULT_BRANCH": default,
+        "DRY_RUN": dry_run,
+    }
+    done = subprocess.run(
+        ["bash", "-c", gate_step()["run"]], env=env, capture_output=True, text=True, timeout=30, check=False
+    )
+    return done, out.read_text().strip()
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+def test_the_gate_allows_a_schedule_or_a_manual_start_on_the_default_branch(tmp_path, event):
+    done, out = run_gate(tmp_path, event, "refs/heads/main")
+    assert done.returncode == 0 and out == "trusted=true"
+
+
+@pytest.mark.parametrize(
+    "event", ["pull_request", "push", "release", "workflow_run", "issue_comment", "pull_request_target"]
+)
+def test_the_gate_refuses_every_other_event_with_a_clear_error(tmp_path, event):
+    done, out = run_gate(tmp_path, event, "refs/heads/main")
+    assert done.returncode == 1 and out == "trusted=false"
+    assert "::error title=trigger::" in done.stdout and "dry-run" in done.stdout
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/feature", "refs/pull/7/merge", "refs/tags/v1", "refs/heads/main2", "main"])
+def test_the_gate_refuses_a_ref_that_is_not_the_default_branch(tmp_path, ref):
+    for event in ("schedule", "workflow_dispatch"):
+        done, out = run_gate(tmp_path, event, ref)
+        assert done.returncode == 1 and out == "trusted=false", (event, ref)
+
+
+def test_the_gate_asks_the_api_for_the_default_branch_when_the_payload_has_none_and_fails_closed(tmp_path):
+    done, out = run_gate(tmp_path, "schedule", "refs/heads/main", default="", gh_default="main")
+    assert done.returncode == 0 and out == "trusted=true"
+    done, out = run_gate(tmp_path, "schedule", "refs/heads/main", default="", gh_default="trunk")
+    assert done.returncode == 1 and out == "trusted=false"
+
+
+@pytest.mark.parametrize("event", ["pull_request", "push", "release", "workflow_run"])
+def test_a_dry_run_from_any_event_is_allowed_but_is_not_trusted(tmp_path, event):
+    done, out = run_gate(tmp_path, event, "refs/pull/7/merge", dry_run="true")
+    assert done.returncode == 0 and out == "trusted=false"
+    done, out = run_gate(tmp_path, "workflow_dispatch", "refs/heads/feature", dry_run="true")
+    assert done.returncode == 0 and out == "trusted=false"
+
+
+def test_only_a_trusted_run_reaches_the_build_and_publish_jobs_so_an_untrusted_dry_run_plans_only():
+    jobs = workflow_doc()["jobs"]
+    assert jobs["plan"]["outputs"]["trusted"] == "${{ steps.gate.outputs.trusted }}"
+    assert "needs.plan.outputs.trusted == 'true'" in jobs["build"]["if"]
+    assert "needs.plan.outputs.trusted == 'true'" in jobs["publish"]["if"]
+    names = [s.get("name", s.get("uses", "")) for s in job_steps("plan")]
+    assert names.index("Check that this event and ref may run") < next(
+        i for i, n in enumerate(names) if str(n).startswith("actions/checkout@")
+    )
+
+
+# --- fixed egress for the jobs that hold a token ------------------------------------------------------
+
+
+def harden_with(name):
+    step = next(s for s in job_steps(name) if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
+    return step["with"]
+
+
+@pytest.mark.parametrize("name", ["plan", "publish"])
+def test_a_token_job_has_a_fixed_block_policy_and_a_literal_allow_list_no_input_can_change(name):
+    with_ = harden_with(name)
+    assert with_["egress-policy"] == "block"
+    assert "${{" not in yaml.safe_dump(with_) and "inputs." not in yaml.safe_dump(with_)
+    hosts = with_["allowed-endpoints"].split(" ")
+    assert hosts == sorted(hosts) and all(re.fullmatch(r"[a-z0-9.-]+:\d+", h) for h in hosts)
+    assert set(hosts) == {"api.github.com:443", "github.com:443", "results-receiver.actions.githubusercontent.com:443"}
+
+
+def test_only_the_build_job_follows_the_callers_egress_inputs():
+    with_ = harden_with("build")
+    assert "inputs.egress-policy" in with_["egress-policy"]
+    assert "inputs.allowed-endpoints" in with_["allowed-endpoints"]
+    assert "inputs.extra-allowed-endpoints" in with_["allowed-endpoints"]
+
+
+# --- a recorded first sight must be believable --------------------------------------------------------
+
+LONG_AGO = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def test_a_valid_recorded_first_sight_is_kept():
+    entry = seen(SHA_A, 3)
+    new, outcome = us.record_seen({"5.1.0": entry}, "5.1.0", SHA_A, NOW, LONG_AGO)
+    assert outcome == "same" and new["5.1.0"] == entry
+    just_ahead = {"sha": SHA_A, "first_seen": us.stamp(NOW + timedelta(minutes=5))}
+    assert us.record_seen({"5.1.0": just_ahead}, "5.1.0", SHA_A, NOW, LONG_AGO)[1] == "same"  # skew allowed
+
+
+def test_a_first_sight_in_the_future_is_reset_to_now_with_a_warning():
+    future = {"sha": SHA_A, "first_seen": us.stamp(NOW + timedelta(minutes=6))}
+    new, outcome = us.record_seen({"5.1.0": future}, "5.1.0", SHA_A, NOW, LONG_AGO)
+    assert outcome == "reset" and new["5.1.0"] == {"sha": SHA_A, "first_seen": us.stamp(NOW)}
+    plan = plan_for({"5.1.0": {"sha": SHA_A, "first_seen": us.stamp(NOW + timedelta(days=30))}})
+    assert plan.action == "hold" and plan.outcome == "reset" and plan.seen_changed is True
+    assert plan.first_seen == us.stamp(NOW) and len(plan.warnings) == 1 and "not believable" in plan.warnings[0]
+
+
+def test_a_first_sight_before_the_release_was_published_is_reset_to_now_with_a_warning():
+    early = {"sha": SHA_A, "first_seen": "2019-12-31T23:59:59Z"}  # the release was published 2020-01-01
+    plan = plan_for({"5.1.0": early})
+    assert plan.action == "hold" and plan.outcome == "reset" and plan.first_seen == us.stamp(NOW)
+    assert len(plan.warnings) == 1
+    on_time = {"sha": SHA_A, "first_seen": PUBLISHED}
+    assert plan_for({"5.1.0": on_time}).outcome == "same"  # the twin: exactly at the publish time is fine
+
+
+def test_a_reset_entry_never_becomes_an_update_however_old_the_hold_would_have_been():
+    old_looking = {"sha": SHA_A, "first_seen": "2019-01-01T00:00:00Z"}
+    assert plan_for({"5.1.0": old_looking}, hold=1).action == "hold"
+
+
+def test_the_record_branch_replaces_an_unbelievable_entry_instead_of_keeping_it(clones):
+    origin, clone = clones
+    work = clone("w1")
+    us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW + timedelta(days=40), published=LONG_AGO)  # a bogus entry
+    assert seen_on_origin(origin)["5.1.0"]["first_seen"] == us.stamp(NOW + timedelta(days=40))
+    assert us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW, published=LONG_AGO) == "pushed"
+    assert seen_on_origin(origin)["5.1.0"] == {"sha": SHA_A, "first_seen": us.stamp(NOW)}
+    assert us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW, published=LONG_AGO) == "unchanged"
+
+
+def test_plan_names_the_release_publish_time_for_the_record_step(clones, monkeypatch, tmp_path):
+    origin, clone = clones
+    work = clone("w1")
+    code, out = run_plan(monkeypatch, work, tmp_path, answers())
+    assert code == 0 and out["published"] == "2020-01-01T00:00:00Z"
+
+
+def test_a_release_with_no_usable_publish_time_is_an_error():
+    with pytest.raises(us.SyncError):
+        us.release_published([release("5.1.0", "yesterday")], "5.1.0")
+    with pytest.raises(us.SyncError):
+        us.release_published([release("5.2.0")], "5.1.0")

@@ -15,7 +15,7 @@ Subcommands, each configured through UPSYNC_* environment variables (the workflo
     collect    copy only the pin file and the declared commit paths out of the build tree (the build job)
     apply      validate that output in a fresh checkout and copy it in (the publishing job)
     open-prs   count the open pull requests of this repository's own bot for the branch
-    leftover   say whether an existing branch may be deleted (no pull request uses it, the job created it)
+    leftover   say whether an existing branch may be reused (no pull request uses it, the job created it)
 
 The hold is measured from when THIS job first saw a tag and commit pair, kept in `seen.json` on the branch
 `upstream-seen` as {tag: {"sha": ..., "first_seen": "YYYY-MM-DDTHH:MM:SSZ"}}. Git dates and the release date are
@@ -46,7 +46,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -80,7 +80,8 @@ MAX_OUTPUT_FILE = 10 << 20
 MAX_OUTPUT_TOTAL = 50 << 20
 MAX_OUTPUT_FILES = 1000
 ACTION_NONE, ACTION_HOLD, ACTION_UPDATE = "none", "hold", "update"
-OUTCOME_NEW, OUTCOME_SAME, OUTCOME_MOVED = "new", "same", "moved"
+OUTCOME_NEW, OUTCOME_SAME, OUTCOME_MOVED, OUTCOME_RESET = "new", "same", "moved", "reset"
+MAX_SKEW = timedelta(minutes=5)
 
 
 class SyncError(Exception):
@@ -356,24 +357,45 @@ def dump_seen(record: Mapping[str, object]) -> str:
     return json.dumps(record, indent=2, sort_keys=True) + "\n"
 
 
+def entry_valid(entry: Mapping[str, str], now: datetime, published: datetime | None) -> bool:
+    """A recorded first_seen is believable: not in the future (a few minutes of clock skew allowed) and, when the
+    release's publish time is known, not earlier than it."""
+    seen = parse_stamp(entry["first_seen"])
+    return seen <= now + MAX_SKEW and (published is None or seen >= published)
+
+
 def record_seen(
-    record: Mapping[str, dict[str, str]], tag: str, sha: str, now: datetime
+    record: Mapping[str, dict[str, str]], tag: str, sha: str, now: datetime, published: datetime | None = None
 ) -> tuple[dict[str, dict[str, str]], str]:
-    """Apply one sighting. Returns (new record, outcome): new, same or moved. The input is not modified.
+    """Apply one sighting. Returns (new record, outcome): new, same, moved or reset. The input is not modified.
 
     new:   the tag was never seen; it is recorded now.
+    reset: the tag has an entry whose first_seen is not believable (see entry_valid); it is recorded again now.
     same:  the tag was seen with this SHA; the record, and so first_seen, stays as it is.
     moved: the tag was seen with another SHA; the record is overwritten with this SHA and a fresh first_seen.
     """
     out = {k: dict(v) for k, v in record.items()}
     known = out.get(tag)
+    fresh = {"sha": sha, "first_seen": stamp(now)}
     if known is None:
-        out[tag] = {"sha": sha, "first_seen": stamp(now)}
+        out[tag] = fresh
         return out, OUTCOME_NEW
+    if not entry_valid(known, now, published):
+        out[tag] = fresh
+        return out, OUTCOME_RESET
     if known["sha"] == sha:
         return out, OUTCOME_SAME
-    out[tag] = {"sha": sha, "first_seen": stamp(now)}
+    out[tag] = fresh
     return out, OUTCOME_MOVED
+
+
+def release_published(releases: object, tag: str) -> datetime:
+    """When the upstream says the release of `tag` was published (never used to start a hold, only to sanity-check)."""
+    if isinstance(releases, list):
+        for item in releases:
+            if isinstance(item, dict) and item.get("tag_name") == tag and item.get("draft") is False:
+                return parse_stamp(item.get("published_at"))
+    raise SyncError(f"no published release found for {tag}")
 
 
 @dataclass(frozen=True)
@@ -387,6 +409,7 @@ class Plan:
     outcome: str
     warnings: tuple[str, ...]
     notices: tuple[str, ...]
+    published: datetime | None = None
 
 
 def decide(
@@ -406,25 +429,33 @@ def decide(
     sha = resolve_tag(api, cfg.repo, tag)
     if tag == current:
         return Plan(ACTION_NONE, tag, sha, current, "", False, "", (), (f"Already on {tag}.",))
-    new_record, outcome = record_seen(record, tag, sha, now)
+    published = release_published(releases, tag)
+    new_record, outcome = record_seen(record, tag, sha, now, published)
     first_seen = new_record[tag]["first_seen"]
     hold = cfg.hold_days
+    if outcome == OUTCOME_RESET:
+        warning = (
+            f"The recorded first sight of {tag} ({record[tag]['first_seen']}) is not believable (in the future, or "
+            f"before the release was published). Recording it again now: the {hold}-day hold starts over and no "
+            f"pull request is opened in this run."
+        )
+        return Plan(ACTION_HOLD, tag, sha, current, first_seen, True, outcome, (warning,), (), published)
     if outcome == OUTCOME_NEW:
         note = f"First sight of {tag} at {sha}; holding for {hold} day(s) from now."
-        return Plan(ACTION_HOLD, tag, sha, current, first_seen, True, outcome, (), (note,))
+        return Plan(ACTION_HOLD, tag, sha, current, first_seen, True, outcome, (), (note,), published)
     if outcome == OUTCOME_MOVED:
         old = record[tag]
         warning = (
             f"Tag {tag} moved from {old['sha']} to {sha} since it was first seen at {old['first_seen']}. "
             f"Treating it as new: the {hold}-day hold starts over and no pull request is opened in this run."
         )
-        return Plan(ACTION_HOLD, tag, sha, current, first_seen, True, outcome, (warning,), ())
+        return Plan(ACTION_HOLD, tag, sha, current, first_seen, True, outcome, (warning,), (), published)
     seconds = (now - parse_stamp(first_seen)).total_seconds()
     if seconds < hold * 86400:
         note = f"{tag} was first seen {first_seen} ({seconds / 86400:.1f} day(s) ago); holding for {hold} days."
-        return Plan(ACTION_HOLD, tag, sha, current, first_seen, False, outcome, (), (note,))
+        return Plan(ACTION_HOLD, tag, sha, current, first_seen, False, outcome, (), (note,), published)
     note = f"{tag} was first seen {first_seen} ({seconds / 86400:.1f} day(s) ago); the hold of {hold} days is over."
-    return Plan(ACTION_UPDATE, tag, sha, current, first_seen, False, outcome, (), (note,))
+    return Plan(ACTION_UPDATE, tag, sha, current, first_seen, False, outcome, (), (note,), published)
 
 
 # --- git --------------------------------------------------------------------------------------------
@@ -511,6 +542,7 @@ def publish_seen(
     sha: str,
     now: datetime,
     sleep: Callable[[float], None] = time.sleep,
+    published: datetime | None = None,
 ) -> str:
     """Record one sighting on the `upstream-seen` branch. Returns `unchanged` or `pushed`.
 
@@ -520,7 +552,7 @@ def publish_seen(
     """
     for attempt in range(1, PUSH_ATTEMPTS + 1):
         tip, remote = fetch_seen(env, cwd)
-        merged, _ = record_seen(remote, tag, sha, now)
+        merged, _ = record_seen(remote, tag, sha, now, published)
         if tip is not None and merged == remote:
             return "unchanged"
         commit = commit_record(env, cwd, tip, dump_seen(merged), f"Record first sight of {tag}")
@@ -704,20 +736,33 @@ def count_own_open_prs(api: ApiLike, repo: str, branch: str) -> int:
     return count
 
 
-def leftover_problem(api: ApiLike, repo: str, branch: str) -> str | None:
-    """Why the branch must not be deleted, or None when it is safe: never delete a branch that another pull
-    request uses, and only delete a branch the job created (its tip was authored by the identity the job commits as)."""
+def inspect_leftover(api: ApiLike, repo: str, branch: str) -> tuple[str | None, str]:
+    """(problem, tip). A leftover branch is reused only when no open pull request of this repository uses it
+    (whoever opened it) and its tip was created by the identity this job commits as; `tip` is the commit that was
+    inspected, so the push can insist on it."""
     if same_repo_open_prs(api, repo, branch):
-        return "an open pull request uses this branch name; it is not deleted"
+        return "an open pull request uses this branch name; it is left as it is", ""
     commit = api.get(f"repos/{repo}/commits/{urllib.parse.quote(branch, safe='')}")
     info = commit.get("commit") if isinstance(commit, dict) else None
     author = info.get("author") if isinstance(info, dict) else None
     linked = commit.get("author") if isinstance(commit, dict) else None
-    if not isinstance(author, dict) or author.get("email") != BOT_EMAIL or author.get("name") != BOT_LOGIN:
-        return "the branch tip was not created by this job; it is not deleted"
-    if not isinstance(linked, dict) or linked.get("login") != BOT_LOGIN:
-        return "the branch tip was not created by this job; it is not deleted"
-    return None
+    sha = commit.get("sha") if isinstance(commit, dict) else None
+    created = (
+        isinstance(author, dict)
+        and author.get("email") == BOT_EMAIL
+        and author.get("name") == BOT_LOGIN
+        and isinstance(linked, dict)
+        and linked.get("login") == BOT_LOGIN
+        and isinstance(sha, str)
+        and bool(SHA_RE.fullmatch(sha))
+    )
+    if not created:
+        return "the branch tip was not created by this job; it is left as it is", ""
+    return None, str(sha)
+
+
+def leftover_problem(api: ApiLike, repo: str, branch: str) -> str | None:
+    return inspect_leftover(api, repo, branch)[0]
 
 
 # --- command line -----------------------------------------------------------------------------------
@@ -794,6 +839,7 @@ def cmd_plan() -> int:
             "current": plan.current,
             "first_seen": plan.first_seen,
             "now": stamp(now),
+            "published": stamp(plan.published) if plan.published else "",
             "seen_changed": "true" if plan.seen_changed else "false",
             "branch": branch,
             "title": render_title(cfg, plan.tag),
@@ -807,7 +853,8 @@ def cmd_plan() -> int:
 def cmd_record() -> int:
     tag, sha = env_tag_sha()
     now = parse_stamp(os.environ.get("UPSYNC_NOW", ""))
-    result = publish_seen(env_git(), Path.cwd(), tag, sha, now)
+    published = parse_stamp(os.environ.get("UPSYNC_PUBLISHED", ""))
+    result = publish_seen(env_git(), Path.cwd(), tag, sha, now, published=published)
     print(f"ok   {SEEN_BRANCH} {result}")
     return 0
 
@@ -850,14 +897,14 @@ def cmd_open_prs() -> int:
 
 
 def cmd_leftover() -> int:
-    """Exit 0 only when the existing branch may be deleted; otherwise fail with a plain message."""
+    """Exit 0 and print the inspected tip only when the existing branch may be reused; otherwise fail with a message."""
     cfg = load_config()
     tag, _ = env_tag_sha()
-    problem = leftover_problem(Api(os.environ.get("GH_TOKEN", "")), env_repository(), branch_name(cfg, tag))
+    problem, tip = inspect_leftover(Api(os.environ.get("GH_TOKEN", "")), env_repository(), branch_name(cfg, tag))
     if problem:
         print(f"::error title=reserved branch::{problem}")
         return 1
-    print("ok   the leftover branch may be deleted")
+    print(tip)  # the one line the workflow reads: the tip that was inspected
     return 0
 
 

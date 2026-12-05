@@ -403,6 +403,10 @@ def test_every_checkout_refuses_to_persist_credentials(path):
         )
 
 
+# Jobs of a reusable workflow that hold a token and take no egress input (tests/test_egress_policy.py FIXED_BLOCK).
+FIXED_BLOCK_JOBS = {("upstream-sync.yml", "plan"), ("upstream-sync.yml", "publish")}
+
+
 @pytest.mark.parametrize("path", REUSABLE, ids=lambda p: p.name)
 def test_every_reusable_job_starts_with_harden_runner(path):
     """The egress policy is only a policy if it is in place before anything else runs."""
@@ -429,6 +433,11 @@ def test_every_reusable_job_starts_with_harden_runner(path):
                 + own
                 + " == 'audit') && 'audit' || 'block' }}"
             }
+        if (path.name, job_name) in FIXED_BLOCK_JOBS:
+            # a job that holds a token: literal block and a literal allow-list, no input in either
+            assert with_.get("egress-policy") == "block", f"{path.name}: job {job_name!r} must be a literal block"
+            assert "${{" not in with_.get("allowed-endpoints", ""), f"{path.name}: job {job_name!r} allow-list"
+            continue
         assert without_runner_check(with_.get("egress-policy")) in allowed, (
             f"{path.name}: job {job_name!r} harden-runner ignores the {own or 'egress-policy'} input"
         )
