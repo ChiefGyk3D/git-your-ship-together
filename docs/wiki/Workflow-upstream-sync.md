@@ -24,8 +24,8 @@ a branch of your repository named `upstream-seen`, one file, `seen.json`, mappin
 
 The record is written with one push of that one branch: not forced, three attempts at most (each from a fresh fetch, so two runs
 that race both end up recorded), nothing pushed when the record already says the same, and the branch created when it does not
-exist yet. The job token reaches git as a one-shot `extraheader` set through the environment, never on a command line and never
-in `.git/config`. No other branch is touched except the pull request branch (`branch-prefix` plus the tag) the job owns.
+exist yet. The job token reaches git only through a credential helper that reads it from the environment when git asks, never on a
+command line, in `.git/config` or in any file, and nothing is derived from it. No other branch is touched except the pull request branch (`branch-prefix` plus the tag) the job owns.
 
 A damaged `seen.json` stops the run with an error rather than starting over, because starting over would hide that someone
 edited it. An entry whose `first_seen` is in the future (more than five minutes ahead) or earlier than the time the upstream
@@ -34,7 +34,10 @@ holds again.
 
 **Protect the `upstream-seen` branch like the default branch** (no force pushes, pushes restricted to the Actions bot and the
 administrators, no deletion). The sanity check above catches an implausible date, not a plausible one: anyone who can rewrite
-that branch can shorten a hold.
+that branch can shorten a hold. So this is a precondition, not advice: with `require-protected-record` (default `true`) the
+job opens a pull request only when GitHub reports the branch protected. When the branch does not exist yet or is not
+protected, the first sight is recorded as usual, the run stays a hold and prints a `::warning::` saying to protect the branch
+and run again. `require-protected-record: false` opts out; that is not recommended.
 
 ## What the job pins
 
@@ -67,7 +70,19 @@ Only the build job follows your `egress-policy`, `allowed-endpoints` and `extra-
 reaches there. The `plan` and `publish` jobs hold tokens, so they are always `block` with a fixed list (`api.github.com`,
 `github.com` and the Actions results receiver) that no input changes.
 
+## Runners and git
+
+All three jobs run on a GitHub-hosted Linux runner: `runner` accepts only `ubuntu-22.04`, `ubuntu-22.04-arm`, `ubuntu-24.04`,
+`ubuntu-24.04-arm` and `ubuntu-latest`, and any other value fails the first step with a clear error (the job itself is
+scheduled on `ubuntu-24.04`, never on the label that was refused). A runner that is reused between jobs could carry state from
+the build job into the publishing job. Every git call of the script runs in a neutral environment: no inherited `GIT_*`
+variable, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set to `/dev/null`, an empty `HOME`, a fixed `PATH`, and the options
+`core.hooksPath=/dev/null`, `core.fsmonitor=false` and `protocol.ext.allow=never` on every command.
+
 ## Which events may run it
+
+This repository's own check of the workflow (`fixture-upstream-sync.yml`) runs only on a push to the default branch or a
+manual start, never on a pull request, because the called workflow declares write scopes.
 
 The `plan` job refuses to run unless the event is a `schedule` or a `workflow_dispatch` and the ref is the default branch; the
 `build` and `publish` jobs then never start. The one exception is `dry-run: true`, which may run from any event but runs the

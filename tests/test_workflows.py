@@ -357,8 +357,8 @@ ALLOWED_WRITES = {
     # what the called job declares.
     ("upstream-sync.yml", "publish", "contents"),
     ("upstream-sync.yml", "publish", "pull-requests"),
-    ("ci.yml", "fixture-upstream-sync", "contents"),
-    ("ci.yml", "fixture-upstream-sync", "pull-requests"),
+    ("fixture-upstream-sync.yml", "fixture-upstream-sync", "contents"),
+    ("fixture-upstream-sync.yml", "fixture-upstream-sync", "pull-requests"),
 }
 
 

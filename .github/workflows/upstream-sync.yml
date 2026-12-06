@@ -10,7 +10,7 @@
 #   - a tag whose SHA CHANGED has moved: the record is overwritten with the new SHA and a fresh first_seen, the
 #     job prints a ::warning:: and holds again, and no pull request is opened for it in the same run.
 # The record is written with one bounded (three attempts), idempotent, never forced push of that one branch,
-# with the job token passed to git as a one-shot extraheader through the environment. The tag is resolved again
+# with the job token reaching git only through a credential helper that reads it from the environment. The tag is resolved again
 # right before the pull request is opened, and the job fails if the SHA moved. Tags are dereferenced, so the
 # pinned SHA is always a commit, never a tag object.
 #
@@ -112,9 +112,13 @@ on:
         type: string
         default: "Update {repo} to {tag}"
       runner:
-        description: The runner label for the job (a single label such as `ubuntu-24.04`).
+        description: The runner label for all three jobs. Only the GitHub-hosted Linux labels `ubuntu-22.04`, `ubuntu-22.04-arm`, `ubuntu-24.04`, `ubuntu-24.04-arm` and `ubuntu-latest` are accepted, because a runner that is reused between jobs could carry state from the build job into the publishing job. Anything else fails the first step.
         type: string
         default: ubuntu-24.04
+      require-protected-record:
+        description: An update needs the `upstream-seen` branch to exist and be protected (GitHub reports it protected). Otherwise the first sight is recorded as usual but the run never opens a pull request and warns you to protect the branch like the default branch (no force pushes, restricted pushes). The hold is only as good as the record it is measured from. Setting false is not recommended.
+        type: boolean
+        default: true
       dry-run:
         description: Plan, build and check, but write nothing - no record on `upstream-seen`, no branch, no pull request. For trying a caller out. The only way to run from an event other than a schedule or a manual start on the default branch, and then only the plan runs.
         type: boolean
@@ -148,7 +152,8 @@ jobs:
   #            copy of the script, validates the artifact, records the first sight and opens the pull request.
   plan:
     name: Plan
-    runs-on: ${{ inputs.runner }}
+    # GitHub-hosted labels only; any other value runs on the default hosted label and the validation step refuses it.
+    runs-on: ${{ contains(fromJSON('["ubuntu-22.04","ubuntu-22.04-arm","ubuntu-24.04","ubuntu-24.04-arm","ubuntu-latest"]'), inputs.runner) && inputs.runner || 'ubuntu-24.04' }}
     # normal: not measured yet (a new workflow; no runs to take a p50 from)
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
@@ -179,6 +184,7 @@ jobs:
       UPSYNC_TITLE_TEMPLATE: ${{ inputs.pr-title-template }}
       UPSYNC_RUNNER: ${{ inputs.runner }}
       UPSYNC_DRY_RUN: ${{ inputs.dry-run }}
+      UPSYNC_REQUIRE_PROTECTED_RECORD: ${{ inputs.require-protected-record }}
     steps:
       - name: Validate the egress policy inputs
         timeout-minutes: 1
@@ -281,7 +287,7 @@ jobs:
           from __future__ import annotations
 
           import argparse
-          import base64
+          import atexit
           import json
           import os
           import re
@@ -295,7 +301,7 @@ jobs:
           import urllib.parse
           import urllib.request
           from collections.abc import Callable, Mapping
-          from dataclasses import dataclass
+          from dataclasses import dataclass, replace
           from datetime import UTC, datetime, timedelta
           from pathlib import Path
           from typing import Any, Protocol
@@ -309,7 +315,9 @@ jobs:
           PATH_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}")
           PREFIX_RE = re.compile(r"(?:[A-Za-z0-9._-]{1,50}/){1,3}")
           TITLE_RE = re.compile(r"[A-Za-z0-9 ._:/#()\[\]{}+,-]{1,200}")
-          RUNNER_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+          # GitHub-hosted Linux labels only: a runner that is reused between jobs could carry state from the build job into
+          # the publishing job, so no other label is accepted.
+          HOSTED_RUNNERS = ("ubuntu-22.04", "ubuntu-22.04-arm", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-latest")
           TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
           SERVER_RE = re.compile(r"https://[A-Za-z0-9.-]{1,100}")
           PLACEHOLDERS = ("{tag}", "{repo}")
@@ -324,6 +332,11 @@ jobs:
           PUSH_ATTEMPTS = 3
           DEREFERENCE_HOPS = 5
           SAFE_PATH_ENV = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          # Options given to every git call: they outrank any configuration file.
+          GIT_SAFE_OPTIONS = ("core.hooksPath=/dev/null", "core.fsmonitor=false", "protocol.ext.allow=never")
+          # A credential helper that reads the token from the environment when git asks for it: the token is never in an
+          # argument, a configuration file or a derived value.
+          CREDENTIAL_HELPER = '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
           BOT_LOGIN = "github-actions[bot]"
           BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
           MAX_OUTPUT_FILE = 10 << 20
@@ -336,6 +349,10 @@ jobs:
 
           class SyncError(Exception):
               """A problem the job must fail on. The message never contains an unescaped value from outside."""
+
+
+          class NotFound(SyncError):
+              """The API answered 404."""
 
 
           def q(value: object) -> str:
@@ -361,6 +378,7 @@ jobs:
               title_template: str
               runner: str
               dry_run: bool
+              require_protected_record: bool
 
 
           def safe_path(value: str) -> bool:
@@ -425,12 +443,16 @@ jobs:
                   )
 
               runner = get("RUNNER")
-              if not RUNNER_RE.fullmatch(runner):
-                  problems.append("runner must be one runner label (letters, digits, dot, dash, underscore)")
+              if runner not in HOSTED_RUNNERS:
+                  problems.append(f"runner must be one of the GitHub-hosted labels {', '.join(HOSTED_RUNNERS)}")
 
               dry = get("DRY_RUN")
               if dry not in ("true", "false"):
                   problems.append("dry-run must be exactly true or false")
+
+              protected = get("REQUIRE_PROTECTED_RECORD")
+              if protected not in ("true", "false"):
+                  problems.append("require-protected-record must be exactly true or false")
 
               if problems:
                   return None, problems
@@ -448,6 +470,7 @@ jobs:
                       title_template=title,
                       runner=runner,
                       dry_run=dry == "true",
+                      require_protected_record=protected == "true",
                   ),
                   [],
               )
@@ -509,6 +532,8 @@ jobs:
                           return json.loads(body)
                       except urllib.error.HTTPError as exc:
                           last = f"HTTP {exc.code}"
+                          if exc.code == 404:
+                              raise NotFound("the GitHub API answered 404") from exc
                           if exc.code < 500:  # a client error will not get better by asking again
                               break
                       except (urllib.error.URLError, TimeoutError, ValueError) as exc:
@@ -711,20 +736,44 @@ jobs:
           # --- git --------------------------------------------------------------------------------------------
 
 
+          _HOME: list[str] = []
+
+
+          def neutral_home() -> str:
+              """A fresh empty directory used as HOME, so no user-level git configuration can be read."""
+              if not _HOME:
+                  path = tempfile.mkdtemp(prefix="upstream-sync-home-")
+                  atexit.register(shutil.rmtree, path, True)
+                  _HOME.append(path)
+              return _HOME[0]
+
+
           def git_env(token: str, server_url: str) -> dict[str, str]:
-              """The environment for a git command: the one-shot extraheader token, set through GIT_CONFIG_* so it never
-              appears in a command line and is never written to .git/config."""
-              env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("BASH_ENV", "ENV")}
-              env["PATH"] = SAFE_PATH_ENV
-              env["GIT_TERMINAL_PROMPT"] = "0"
+              """The environment for a git command: neutral (no inherited GIT_* variable, no user or system configuration, an
+              empty HOME, a fixed PATH) plus, when there is a token, a credential helper that reads it from the environment
+              when git asks. Nothing derived from the token is built, printed or stored."""
+              env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("BASH_ENV", "ENV", "HOME")}
+              home = neutral_home()
+              env.update(
+                  {
+                      "PATH": SAFE_PATH_ENV,
+                      "HOME": home,
+                      "XDG_CONFIG_HOME": home,
+                      "GIT_CONFIG_GLOBAL": "/dev/null",
+                      "GIT_CONFIG_SYSTEM": "/dev/null",
+                      "GIT_CONFIG_NOSYSTEM": "1",
+                      "GIT_TERMINAL_PROMPT": "0",
+                  }
+              )
               if token:
                   if not SERVER_RE.fullmatch(server_url):
                       raise SyncError("GITHUB_SERVER_URL must be an https URL")
-                  auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-                  print(f"::add-mask::{auth}")
+                  env["GH_TOKEN"] = token
                   env["GIT_CONFIG_COUNT"] = "1"
-                  env["GIT_CONFIG_KEY_0"] = f"http.{server_url}/.extraheader"
-                  env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
+                  env["GIT_CONFIG_KEY_0"] = f"credential.{server_url}.helper"
+                  env["GIT_CONFIG_VALUE_0"] = CREDENTIAL_HELPER
+              else:
+                  env.pop("GH_TOKEN", None)
               return env
 
 
@@ -733,7 +782,7 @@ jobs:
           ) -> subprocess.CompletedProcess[str]:
               try:
                   done = subprocess.run(
-                      ["git", "-c", "core.hooksPath=/dev/null", *args],
+                      ["git", *[x for option in GIT_SAFE_OPTIONS for x in ("-c", option)], *args],
                       cwd=cwd,
                       env=dict(env),
                       input=input_text,
@@ -842,6 +891,33 @@ jobs:
               pin["tag"], pin["sha"] = tag, sha
               path = (root / name).resolve()
               path.write_text(json.dumps(pin, indent=2) + "\n", encoding="utf-8")
+
+
+          def record_branch_protected(api: ApiLike, repo: str) -> bool:
+              """Whether the record branch exists and GitHub reports it protected. A branch that does not exist yet is not
+              protected; any other answer that is not a plain true or false is an error."""
+              try:
+                  data = api.get(f"repos/{repo}/branches/{SEEN_BRANCH}")
+              except NotFound:
+                  return False
+              if not isinstance(data, dict) or not isinstance(data.get("protected"), bool):
+                  raise SyncError("the record branch answer has no usable `protected` value")
+              return data["protected"]
+
+
+          def require_protected_record(plan: Plan, cfg: Config, api: ApiLike, repo: str) -> Plan:
+              """An update needs the record branch to be protected: the hold is only as good as the record it is measured
+              from. Otherwise the first sight is still recorded, and the plan stays a hold with a warning."""
+              if plan.action != ACTION_UPDATE or not cfg.require_protected_record:
+                  return plan
+              if record_branch_protected(api, repo):
+                  return plan
+              warning = (
+                  f"The {SEEN_BRANCH} branch does not exist yet or is not protected, so {plan.tag} is held even though its hold "
+                  f"is over. Protect {SEEN_BRANCH} like the default branch (no force pushes, restrict who can push) and run "
+                  f"again, or set require-protected-record to false (not recommended)."
+              )
+              return replace(plan, action=ACTION_HOLD, warnings=(*plan.warnings, warning))
 
 
           # --- what the build hands over ----------------------------------------------------------------------
@@ -1073,12 +1149,13 @@ jobs:
               now = datetime.now(UTC).replace(microsecond=0)
               api = Api(os.environ.get("GH_TOKEN", ""))
               plan = decide(cfg, api, record, pin, now)
+              plan = require_protected_record(plan, cfg, api, env_repository())
               branch = branch_name(cfg, plan.tag)
               opened = 0
               if plan.action == ACTION_UPDATE:
                   opened = count_own_open_prs(api, env_repository(), branch)
               for message in plan.warnings:
-                  print(f"::warning title=tag moved::{message}")
+                  print(f"::warning title=upstream sync::{message}")
               for message in plan.notices:
                   print(f"::notice::{message}")
               write_outputs(
@@ -1215,7 +1292,8 @@ jobs:
     name: Build
     needs: plan
     if: needs.plan.outputs.action == 'update' && needs.plan.outputs.open == '0' && needs.plan.outputs.trusted == 'true'
-    runs-on: ${{ inputs.runner }}
+    # GitHub-hosted labels only; any other value runs on the default hosted label and the validation step refuses it.
+    runs-on: ${{ contains(fromJSON('["ubuntu-22.04","ubuntu-22.04-arm","ubuntu-24.04","ubuntu-24.04-arm","ubuntu-latest"]'), inputs.runner) && inputs.runner || 'ubuntu-24.04' }}
     # normal: not measured yet (a new workflow; no runs to take a p50 from)
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
@@ -1233,6 +1311,7 @@ jobs:
       UPSYNC_TITLE_TEMPLATE: ${{ inputs.pr-title-template }}
       UPSYNC_RUNNER: ${{ inputs.runner }}
       UPSYNC_DRY_RUN: ${{ inputs.dry-run }}
+      UPSYNC_REQUIRE_PROTECTED_RECORD: ${{ inputs.require-protected-record }}
       UPSYNC_TAG: ${{ needs.plan.outputs.tag }}
       UPSYNC_SHA: ${{ needs.plan.outputs.sha }}
     steps:
@@ -1308,7 +1387,7 @@ jobs:
           from __future__ import annotations
 
           import argparse
-          import base64
+          import atexit
           import json
           import os
           import re
@@ -1322,7 +1401,7 @@ jobs:
           import urllib.parse
           import urllib.request
           from collections.abc import Callable, Mapping
-          from dataclasses import dataclass
+          from dataclasses import dataclass, replace
           from datetime import UTC, datetime, timedelta
           from pathlib import Path
           from typing import Any, Protocol
@@ -1336,7 +1415,9 @@ jobs:
           PATH_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}")
           PREFIX_RE = re.compile(r"(?:[A-Za-z0-9._-]{1,50}/){1,3}")
           TITLE_RE = re.compile(r"[A-Za-z0-9 ._:/#()\[\]{}+,-]{1,200}")
-          RUNNER_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+          # GitHub-hosted Linux labels only: a runner that is reused between jobs could carry state from the build job into
+          # the publishing job, so no other label is accepted.
+          HOSTED_RUNNERS = ("ubuntu-22.04", "ubuntu-22.04-arm", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-latest")
           TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
           SERVER_RE = re.compile(r"https://[A-Za-z0-9.-]{1,100}")
           PLACEHOLDERS = ("{tag}", "{repo}")
@@ -1351,6 +1432,11 @@ jobs:
           PUSH_ATTEMPTS = 3
           DEREFERENCE_HOPS = 5
           SAFE_PATH_ENV = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          # Options given to every git call: they outrank any configuration file.
+          GIT_SAFE_OPTIONS = ("core.hooksPath=/dev/null", "core.fsmonitor=false", "protocol.ext.allow=never")
+          # A credential helper that reads the token from the environment when git asks for it: the token is never in an
+          # argument, a configuration file or a derived value.
+          CREDENTIAL_HELPER = '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
           BOT_LOGIN = "github-actions[bot]"
           BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
           MAX_OUTPUT_FILE = 10 << 20
@@ -1363,6 +1449,10 @@ jobs:
 
           class SyncError(Exception):
               """A problem the job must fail on. The message never contains an unescaped value from outside."""
+
+
+          class NotFound(SyncError):
+              """The API answered 404."""
 
 
           def q(value: object) -> str:
@@ -1388,6 +1478,7 @@ jobs:
               title_template: str
               runner: str
               dry_run: bool
+              require_protected_record: bool
 
 
           def safe_path(value: str) -> bool:
@@ -1452,12 +1543,16 @@ jobs:
                   )
 
               runner = get("RUNNER")
-              if not RUNNER_RE.fullmatch(runner):
-                  problems.append("runner must be one runner label (letters, digits, dot, dash, underscore)")
+              if runner not in HOSTED_RUNNERS:
+                  problems.append(f"runner must be one of the GitHub-hosted labels {', '.join(HOSTED_RUNNERS)}")
 
               dry = get("DRY_RUN")
               if dry not in ("true", "false"):
                   problems.append("dry-run must be exactly true or false")
+
+              protected = get("REQUIRE_PROTECTED_RECORD")
+              if protected not in ("true", "false"):
+                  problems.append("require-protected-record must be exactly true or false")
 
               if problems:
                   return None, problems
@@ -1475,6 +1570,7 @@ jobs:
                       title_template=title,
                       runner=runner,
                       dry_run=dry == "true",
+                      require_protected_record=protected == "true",
                   ),
                   [],
               )
@@ -1536,6 +1632,8 @@ jobs:
                           return json.loads(body)
                       except urllib.error.HTTPError as exc:
                           last = f"HTTP {exc.code}"
+                          if exc.code == 404:
+                              raise NotFound("the GitHub API answered 404") from exc
                           if exc.code < 500:  # a client error will not get better by asking again
                               break
                       except (urllib.error.URLError, TimeoutError, ValueError) as exc:
@@ -1738,20 +1836,44 @@ jobs:
           # --- git --------------------------------------------------------------------------------------------
 
 
+          _HOME: list[str] = []
+
+
+          def neutral_home() -> str:
+              """A fresh empty directory used as HOME, so no user-level git configuration can be read."""
+              if not _HOME:
+                  path = tempfile.mkdtemp(prefix="upstream-sync-home-")
+                  atexit.register(shutil.rmtree, path, True)
+                  _HOME.append(path)
+              return _HOME[0]
+
+
           def git_env(token: str, server_url: str) -> dict[str, str]:
-              """The environment for a git command: the one-shot extraheader token, set through GIT_CONFIG_* so it never
-              appears in a command line and is never written to .git/config."""
-              env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("BASH_ENV", "ENV")}
-              env["PATH"] = SAFE_PATH_ENV
-              env["GIT_TERMINAL_PROMPT"] = "0"
+              """The environment for a git command: neutral (no inherited GIT_* variable, no user or system configuration, an
+              empty HOME, a fixed PATH) plus, when there is a token, a credential helper that reads it from the environment
+              when git asks. Nothing derived from the token is built, printed or stored."""
+              env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("BASH_ENV", "ENV", "HOME")}
+              home = neutral_home()
+              env.update(
+                  {
+                      "PATH": SAFE_PATH_ENV,
+                      "HOME": home,
+                      "XDG_CONFIG_HOME": home,
+                      "GIT_CONFIG_GLOBAL": "/dev/null",
+                      "GIT_CONFIG_SYSTEM": "/dev/null",
+                      "GIT_CONFIG_NOSYSTEM": "1",
+                      "GIT_TERMINAL_PROMPT": "0",
+                  }
+              )
               if token:
                   if not SERVER_RE.fullmatch(server_url):
                       raise SyncError("GITHUB_SERVER_URL must be an https URL")
-                  auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-                  print(f"::add-mask::{auth}")
+                  env["GH_TOKEN"] = token
                   env["GIT_CONFIG_COUNT"] = "1"
-                  env["GIT_CONFIG_KEY_0"] = f"http.{server_url}/.extraheader"
-                  env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
+                  env["GIT_CONFIG_KEY_0"] = f"credential.{server_url}.helper"
+                  env["GIT_CONFIG_VALUE_0"] = CREDENTIAL_HELPER
+              else:
+                  env.pop("GH_TOKEN", None)
               return env
 
 
@@ -1760,7 +1882,7 @@ jobs:
           ) -> subprocess.CompletedProcess[str]:
               try:
                   done = subprocess.run(
-                      ["git", "-c", "core.hooksPath=/dev/null", *args],
+                      ["git", *[x for option in GIT_SAFE_OPTIONS for x in ("-c", option)], *args],
                       cwd=cwd,
                       env=dict(env),
                       input=input_text,
@@ -1869,6 +1991,33 @@ jobs:
               pin["tag"], pin["sha"] = tag, sha
               path = (root / name).resolve()
               path.write_text(json.dumps(pin, indent=2) + "\n", encoding="utf-8")
+
+
+          def record_branch_protected(api: ApiLike, repo: str) -> bool:
+              """Whether the record branch exists and GitHub reports it protected. A branch that does not exist yet is not
+              protected; any other answer that is not a plain true or false is an error."""
+              try:
+                  data = api.get(f"repos/{repo}/branches/{SEEN_BRANCH}")
+              except NotFound:
+                  return False
+              if not isinstance(data, dict) or not isinstance(data.get("protected"), bool):
+                  raise SyncError("the record branch answer has no usable `protected` value")
+              return data["protected"]
+
+
+          def require_protected_record(plan: Plan, cfg: Config, api: ApiLike, repo: str) -> Plan:
+              """An update needs the record branch to be protected: the hold is only as good as the record it is measured
+              from. Otherwise the first sight is still recorded, and the plan stays a hold with a warning."""
+              if plan.action != ACTION_UPDATE or not cfg.require_protected_record:
+                  return plan
+              if record_branch_protected(api, repo):
+                  return plan
+              warning = (
+                  f"The {SEEN_BRANCH} branch does not exist yet or is not protected, so {plan.tag} is held even though its hold "
+                  f"is over. Protect {SEEN_BRANCH} like the default branch (no force pushes, restrict who can push) and run "
+                  f"again, or set require-protected-record to false (not recommended)."
+              )
+              return replace(plan, action=ACTION_HOLD, warnings=(*plan.warnings, warning))
 
 
           # --- what the build hands over ----------------------------------------------------------------------
@@ -2100,12 +2249,13 @@ jobs:
               now = datetime.now(UTC).replace(microsecond=0)
               api = Api(os.environ.get("GH_TOKEN", ""))
               plan = decide(cfg, api, record, pin, now)
+              plan = require_protected_record(plan, cfg, api, env_repository())
               branch = branch_name(cfg, plan.tag)
               opened = 0
               if plan.action == ACTION_UPDATE:
                   opened = count_own_open_prs(api, env_repository(), branch)
               for message in plan.warnings:
-                  print(f"::warning title=tag moved::{message}")
+                  print(f"::warning title=upstream sync::{message}")
               for message in plan.notices:
                   print(f"::notice::{message}")
               write_outputs(
@@ -2263,7 +2413,8 @@ jobs:
     needs: [plan, build]
     # The build job is skipped when there is nothing to build; the first sight is still recorded then.
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.trusted == 'true' && !inputs.dry-run && (needs.plan.outputs.seen_changed == 'true' || needs.build.result == 'success')
-    runs-on: ${{ inputs.runner }}
+    # GitHub-hosted labels only; any other value runs on the default hosted label and the validation step refuses it.
+    runs-on: ${{ contains(fromJSON('["ubuntu-22.04","ubuntu-22.04-arm","ubuntu-24.04","ubuntu-24.04-arm","ubuntu-latest"]'), inputs.runner) && inputs.runner || 'ubuntu-24.04' }}
     # normal: not measured yet (a new workflow; no runs to take a p50 from)
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
@@ -2282,6 +2433,7 @@ jobs:
       UPSYNC_TITLE_TEMPLATE: ${{ inputs.pr-title-template }}
       UPSYNC_RUNNER: ${{ inputs.runner }}
       UPSYNC_DRY_RUN: ${{ inputs.dry-run }}
+      UPSYNC_REQUIRE_PROTECTED_RECORD: ${{ inputs.require-protected-record }}
       UPSYNC_TAG: ${{ needs.plan.outputs.tag }}
       UPSYNC_SHA: ${{ needs.plan.outputs.sha }}
     steps:
@@ -2357,7 +2509,7 @@ jobs:
           from __future__ import annotations
 
           import argparse
-          import base64
+          import atexit
           import json
           import os
           import re
@@ -2371,7 +2523,7 @@ jobs:
           import urllib.parse
           import urllib.request
           from collections.abc import Callable, Mapping
-          from dataclasses import dataclass
+          from dataclasses import dataclass, replace
           from datetime import UTC, datetime, timedelta
           from pathlib import Path
           from typing import Any, Protocol
@@ -2385,7 +2537,9 @@ jobs:
           PATH_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}")
           PREFIX_RE = re.compile(r"(?:[A-Za-z0-9._-]{1,50}/){1,3}")
           TITLE_RE = re.compile(r"[A-Za-z0-9 ._:/#()\[\]{}+,-]{1,200}")
-          RUNNER_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+          # GitHub-hosted Linux labels only: a runner that is reused between jobs could carry state from the build job into
+          # the publishing job, so no other label is accepted.
+          HOSTED_RUNNERS = ("ubuntu-22.04", "ubuntu-22.04-arm", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-latest")
           TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
           SERVER_RE = re.compile(r"https://[A-Za-z0-9.-]{1,100}")
           PLACEHOLDERS = ("{tag}", "{repo}")
@@ -2400,6 +2554,11 @@ jobs:
           PUSH_ATTEMPTS = 3
           DEREFERENCE_HOPS = 5
           SAFE_PATH_ENV = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          # Options given to every git call: they outrank any configuration file.
+          GIT_SAFE_OPTIONS = ("core.hooksPath=/dev/null", "core.fsmonitor=false", "protocol.ext.allow=never")
+          # A credential helper that reads the token from the environment when git asks for it: the token is never in an
+          # argument, a configuration file or a derived value.
+          CREDENTIAL_HELPER = '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
           BOT_LOGIN = "github-actions[bot]"
           BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
           MAX_OUTPUT_FILE = 10 << 20
@@ -2412,6 +2571,10 @@ jobs:
 
           class SyncError(Exception):
               """A problem the job must fail on. The message never contains an unescaped value from outside."""
+
+
+          class NotFound(SyncError):
+              """The API answered 404."""
 
 
           def q(value: object) -> str:
@@ -2437,6 +2600,7 @@ jobs:
               title_template: str
               runner: str
               dry_run: bool
+              require_protected_record: bool
 
 
           def safe_path(value: str) -> bool:
@@ -2501,12 +2665,16 @@ jobs:
                   )
 
               runner = get("RUNNER")
-              if not RUNNER_RE.fullmatch(runner):
-                  problems.append("runner must be one runner label (letters, digits, dot, dash, underscore)")
+              if runner not in HOSTED_RUNNERS:
+                  problems.append(f"runner must be one of the GitHub-hosted labels {', '.join(HOSTED_RUNNERS)}")
 
               dry = get("DRY_RUN")
               if dry not in ("true", "false"):
                   problems.append("dry-run must be exactly true or false")
+
+              protected = get("REQUIRE_PROTECTED_RECORD")
+              if protected not in ("true", "false"):
+                  problems.append("require-protected-record must be exactly true or false")
 
               if problems:
                   return None, problems
@@ -2524,6 +2692,7 @@ jobs:
                       title_template=title,
                       runner=runner,
                       dry_run=dry == "true",
+                      require_protected_record=protected == "true",
                   ),
                   [],
               )
@@ -2585,6 +2754,8 @@ jobs:
                           return json.loads(body)
                       except urllib.error.HTTPError as exc:
                           last = f"HTTP {exc.code}"
+                          if exc.code == 404:
+                              raise NotFound("the GitHub API answered 404") from exc
                           if exc.code < 500:  # a client error will not get better by asking again
                               break
                       except (urllib.error.URLError, TimeoutError, ValueError) as exc:
@@ -2787,20 +2958,44 @@ jobs:
           # --- git --------------------------------------------------------------------------------------------
 
 
+          _HOME: list[str] = []
+
+
+          def neutral_home() -> str:
+              """A fresh empty directory used as HOME, so no user-level git configuration can be read."""
+              if not _HOME:
+                  path = tempfile.mkdtemp(prefix="upstream-sync-home-")
+                  atexit.register(shutil.rmtree, path, True)
+                  _HOME.append(path)
+              return _HOME[0]
+
+
           def git_env(token: str, server_url: str) -> dict[str, str]:
-              """The environment for a git command: the one-shot extraheader token, set through GIT_CONFIG_* so it never
-              appears in a command line and is never written to .git/config."""
-              env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("BASH_ENV", "ENV")}
-              env["PATH"] = SAFE_PATH_ENV
-              env["GIT_TERMINAL_PROMPT"] = "0"
+              """The environment for a git command: neutral (no inherited GIT_* variable, no user or system configuration, an
+              empty HOME, a fixed PATH) plus, when there is a token, a credential helper that reads it from the environment
+              when git asks. Nothing derived from the token is built, printed or stored."""
+              env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("BASH_ENV", "ENV", "HOME")}
+              home = neutral_home()
+              env.update(
+                  {
+                      "PATH": SAFE_PATH_ENV,
+                      "HOME": home,
+                      "XDG_CONFIG_HOME": home,
+                      "GIT_CONFIG_GLOBAL": "/dev/null",
+                      "GIT_CONFIG_SYSTEM": "/dev/null",
+                      "GIT_CONFIG_NOSYSTEM": "1",
+                      "GIT_TERMINAL_PROMPT": "0",
+                  }
+              )
               if token:
                   if not SERVER_RE.fullmatch(server_url):
                       raise SyncError("GITHUB_SERVER_URL must be an https URL")
-                  auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-                  print(f"::add-mask::{auth}")
+                  env["GH_TOKEN"] = token
                   env["GIT_CONFIG_COUNT"] = "1"
-                  env["GIT_CONFIG_KEY_0"] = f"http.{server_url}/.extraheader"
-                  env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
+                  env["GIT_CONFIG_KEY_0"] = f"credential.{server_url}.helper"
+                  env["GIT_CONFIG_VALUE_0"] = CREDENTIAL_HELPER
+              else:
+                  env.pop("GH_TOKEN", None)
               return env
 
 
@@ -2809,7 +3004,7 @@ jobs:
           ) -> subprocess.CompletedProcess[str]:
               try:
                   done = subprocess.run(
-                      ["git", "-c", "core.hooksPath=/dev/null", *args],
+                      ["git", *[x for option in GIT_SAFE_OPTIONS for x in ("-c", option)], *args],
                       cwd=cwd,
                       env=dict(env),
                       input=input_text,
@@ -2918,6 +3113,33 @@ jobs:
               pin["tag"], pin["sha"] = tag, sha
               path = (root / name).resolve()
               path.write_text(json.dumps(pin, indent=2) + "\n", encoding="utf-8")
+
+
+          def record_branch_protected(api: ApiLike, repo: str) -> bool:
+              """Whether the record branch exists and GitHub reports it protected. A branch that does not exist yet is not
+              protected; any other answer that is not a plain true or false is an error."""
+              try:
+                  data = api.get(f"repos/{repo}/branches/{SEEN_BRANCH}")
+              except NotFound:
+                  return False
+              if not isinstance(data, dict) or not isinstance(data.get("protected"), bool):
+                  raise SyncError("the record branch answer has no usable `protected` value")
+              return data["protected"]
+
+
+          def require_protected_record(plan: Plan, cfg: Config, api: ApiLike, repo: str) -> Plan:
+              """An update needs the record branch to be protected: the hold is only as good as the record it is measured
+              from. Otherwise the first sight is still recorded, and the plan stays a hold with a warning."""
+              if plan.action != ACTION_UPDATE or not cfg.require_protected_record:
+                  return plan
+              if record_branch_protected(api, repo):
+                  return plan
+              warning = (
+                  f"The {SEEN_BRANCH} branch does not exist yet or is not protected, so {plan.tag} is held even though its hold "
+                  f"is over. Protect {SEEN_BRANCH} like the default branch (no force pushes, restrict who can push) and run "
+                  f"again, or set require-protected-record to false (not recommended)."
+              )
+              return replace(plan, action=ACTION_HOLD, warnings=(*plan.warnings, warning))
 
 
           # --- what the build hands over ----------------------------------------------------------------------
@@ -3149,12 +3371,13 @@ jobs:
               now = datetime.now(UTC).replace(microsecond=0)
               api = Api(os.environ.get("GH_TOKEN", ""))
               plan = decide(cfg, api, record, pin, now)
+              plan = require_protected_record(plan, cfg, api, env_repository())
               branch = branch_name(cfg, plan.tag)
               opened = 0
               if plan.action == ACTION_UPDATE:
                   opened = count_own_open_prs(api, env_repository(), branch)
               for message in plan.warnings:
-                  print(f"::warning title=tag moved::{message}")
+                  print(f"::warning title=upstream sync::{message}")
               for message in plan.notices:
                   print(f"::notice::{message}")
               write_outputs(
@@ -3324,6 +3547,16 @@ jobs:
           set -euo pipefail
           export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           unset BASH_ENV ENV
+          # A neutral git environment: an empty HOME, no user or system configuration, and every git call below
+          # carries the same fixed options. The token reaches git only through a credential helper that reads it
+          # from the environment when git asks; nothing is derived from it, printed or stored.
+          HOME="$(mktemp -d)"
+          export HOME XDG_CONFIG_HOME="$HOME"
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          safe_git() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.ext.allow=never "$@"; }
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="credential.${SERVER_URL}.helper"
+          export GIT_CONFIG_VALUE_0="!f() { echo username=x-access-token; echo \"password=\$GH_TOKEN\"; }; f"
           # The tag must still point at the commit that was held and built.
           python3 -I "$RUNNER_TEMP/upstream_sync.py" recheck
           base="$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name)"
@@ -3337,16 +3570,11 @@ jobs:
             echo "::notice::An open pull request of this job uses $BRANCH; leaving it alone."
             exit 0
           fi
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          echo "::add-mask::$auth"
-          export GIT_CONFIG_COUNT=1
-          export GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           # A branch left by an earlier run is reused, never removed: when no pull request of this repository uses
           # it and the job created it, it is updated with a lease on the tip that was just inspected, so a branch
           # that moved since fails the push instead of being overwritten.
           rc=0
-          git -c core.hooksPath=/dev/null ls-remote --exit-code --heads origin "refs/heads/$BRANCH" > /dev/null || rc=$?
+          safe_git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" > /dev/null || rc=$?
           tip=""
           if [ "$rc" = "0" ]; then
             out="$(python3 -I "$RUNNER_TEMP/upstream_sync.py" leftover)" || { printf '%s\n' "$out"; exit 1; }
@@ -3357,15 +3585,15 @@ jobs:
             echo "::error::git ls-remote failed with exit code $rc"
             exit 1
           fi
-          git -c core.hooksPath=/dev/null checkout -b "$BRANCH"
+          safe_git checkout -b "$BRANCH"
           read -r -a paths <<< "$COMMIT_PATHS"
-          git -c core.hooksPath=/dev/null add -- "$PIN_FILE" "${paths[@]}"
-          git -c core.hooksPath=/dev/null -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+          safe_git add -- "$PIN_FILE" "${paths[@]}"
+          safe_git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit --quiet --message "$TITLE"
           if [ -n "$tip" ]; then
-            git -c core.hooksPath=/dev/null push --force-with-lease="refs/heads/$BRANCH:$tip" origin "refs/heads/$BRANCH:refs/heads/$BRANCH"
+            safe_git push --force-with-lease="refs/heads/$BRANCH:$tip" origin "refs/heads/$BRANCH:refs/heads/$BRANCH"
           else
-            git -c core.hooksPath=/dev/null push origin "refs/heads/$BRANCH:refs/heads/$BRANCH"
+            safe_git push origin "refs/heads/$BRANCH:refs/heads/$BRANCH"
           fi
           body="Bumps the pinned $UPSTREAM_REPO release from $CURRENT to $UPSYNC_TAG (commit $UPSYNC_SHA). This job first saw that tag and commit at $FIRST_SEEN and held it for $HOLD_DAYS days before opening this pull request; the tag was resolved again just now and still points at that commit. The build command and the check command passed in a separate job; this job applied only the pin file and the declared paths. Review before merging."
           gh pr create --base "$base" --head "$BRANCH" --title "$TITLE" --body "$body"

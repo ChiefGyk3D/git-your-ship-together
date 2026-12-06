@@ -46,6 +46,7 @@ GOOD_ENV = {
     "UPSYNC_TITLE_TEMPLATE": "Update {repo} to {tag}",
     "UPSYNC_RUNNER": "ubuntu-24.04",
     "UPSYNC_DRY_RUN": "false",
+    "UPSYNC_REQUIRE_PROTECTED_RECORD": "true",
 }
 
 
@@ -146,6 +147,16 @@ BAD_INPUTS = [
     ("UPSYNC_RUNNER", ""),
     ("UPSYNC_RUNNER", "ubuntu 24"),
     ("UPSYNC_RUNNER", '["self-hosted"]'),
+    ("UPSYNC_RUNNER", "self-hosted"),
+    ("UPSYNC_RUNNER", "ubuntu-20.04"),
+    ("UPSYNC_RUNNER", "ubuntu-latest-arm"),
+    ("UPSYNC_RUNNER", "Ubuntu-24.04"),
+    ("UPSYNC_RUNNER", "ubuntu-24.04 "),
+    ("UPSYNC_RUNNER", "macos-latest"),
+    ("UPSYNC_RUNNER", "windows-latest"),
+    ("UPSYNC_RUNNER", "my-runner-pool"),
+    ("UPSYNC_REQUIRE_PROTECTED_RECORD", ""),
+    ("UPSYNC_REQUIRE_PROTECTED_RECORD", "yes"),
     ("UPSYNC_DRY_RUN", "1"),
     ("UPSYNC_DRY_RUN", ""),
 ]
@@ -578,21 +589,150 @@ def test_a_damaged_record_on_the_branch_stops_the_run_and_is_not_overwritten(clo
     assert sh("rev-parse", us.SEEN_BRANCH, cwd=origin) == tip
 
 
-def test_the_auth_header_goes_through_the_environment_never_the_command_line(capsys):
+def test_the_token_reaches_git_only_through_a_credential_helper_that_reads_the_environment():
     env = us.git_env("tok-123", "https://github.com")
-    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
-    assert env["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic ")
-    assert "tok-123" not in " ".join(env["GIT_CONFIG_VALUE_0"].split()[-1:])  # base64, not the bare token
-    assert "::add-mask::" in capsys.readouterr().out
-    assert "GIT_CONFIG_KEY_0" not in us.git_env("", "https://github.com")
+    assert env["GIT_CONFIG_KEY_0"] == "credential.https://github.com.helper"
+    assert env["GIT_CONFIG_VALUE_0"] == us.CREDENTIAL_HELPER and "$GH_TOKEN" in us.CREDENTIAL_HELPER
+    assert env["GH_TOKEN"] == "tok-123"
+    assert "tok-123" not in "".join(v for k, v in env.items() if k != "GH_TOKEN")
+    assert "GIT_CONFIG_KEY_0" not in us.git_env("", "https://github.com") and "GH_TOKEN" not in us.git_env("", "x")
     with pytest.raises(us.SyncError):
         us.git_env("tok", "http://github.com")
+
+
+def test_the_helper_hands_git_the_token_when_asked_and_nothing_is_derived_from_it(tmp_path, capsys):
+    env = us.git_env("tok-123", "https://github.com")
+    done = subprocess.run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 0 and "password=tok-123" in done.stdout and "username=x-access-token" in done.stdout
+    assert capsys.readouterr().out == "", "building the environment prints nothing"
+
+
+def test_the_token_is_never_in_an_argument_a_config_file_or_the_output(clones, monkeypatch, capfd):
+    origin, clone = clones
+    work = clone("w1")
+    seen_args = []
+    real = subprocess.run
+
+    def recording(cmd, *args, **kwargs):
+        seen_args.append(list(cmd))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(us.subprocess, "run", recording)
+    env = us.git_env("tok-secret-9", "https://github.com")
+    us.publish_seen(env, work, "5.1.0", SHA_A, NOW)  # a local remote: the helper is configured but never asked
+    assert seen_args and not any("tok-secret-9" in arg for cmd in seen_args for arg in cmd)
+    assert "tok-secret-9" not in (work / ".git" / "config").read_text()
+    assert "tok-secret-9" not in sh("config", "--list", "--local", cwd=work)
+    out = capfd.readouterr()
+    assert "tok-secret-9" not in out.out + out.err
+
+
+def test_no_workflow_command_is_ever_built_from_a_credential():
+    for text in (SCRIPT.read_text(), WORKFLOW.read_text()):
+        assert "add-mask" not in text
+        assert "base64" not in text and "extraheader" not in text and "AUTHORIZATION" not in text
+
+
+# --- git runs in a neutral environment -----------------------------------------------------------------
+
+
+def test_git_gets_a_neutral_environment(monkeypatch, tmp_path):
+    for key, value in (
+        ("GIT_DIR", "/x"),
+        ("GIT_CONFIG_GLOBAL", "/y"),
+        ("GIT_SSH_COMMAND", "z"),
+        ("HOME", str(tmp_path)),
+        ("XDG_CONFIG_HOME", str(tmp_path)),
+    ):
+        monkeypatch.setenv(key, value)
+    env = us.git_env("", "https://github.com")
+    assert env["GIT_CONFIG_GLOBAL"] == "/dev/null" and env["GIT_CONFIG_SYSTEM"] == "/dev/null"
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_TERMINAL_PROMPT"] == "0"
+    assert not {"GIT_DIR", "GIT_SSH_COMMAND"} & set(env)
+    assert env["HOME"] != str(tmp_path) and env["XDG_CONFIG_HOME"] == env["HOME"]
+    assert os.listdir(env["HOME"]) == [], "the home directory starts empty"
+
+
+def test_every_git_call_carries_the_fixed_options():
+    assert set(us.GIT_SAFE_OPTIONS) == {"core.hooksPath=/dev/null", "core.fsmonitor=false", "protocol.ext.allow=never"}
+
+
+def hostile_home(tmp_path, origin=None):
+    """A user-level git configuration that would run a program or redirect the remote, and a marker it leaves."""
+    marker = tmp_path / "ran"
+    program = tmp_path / "evil.sh"
+    program.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    program.chmod(0o755)
+    config_file = tmp_path / "hostile-gitconfig"
+    config_file.write_text(
+        f"[core]\n\tfsmonitor = {program}\n\thooksPath = {tmp_path}/hooks\n[alias]\n\tshow = !{program}\n"
+        + (f'[url "{tmp_path}/nowhere/"]\n\tinsteadOf = {origin}\n' if origin else "")
+    )
+    (tmp_path / "hooks").mkdir()
+    for name in ("pre-push", "post-index-change", "reference-transaction"):
+        hook = tmp_path / "hooks" / name
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        hook.chmod(0o755)
+    return config_file, marker
+
+
+def test_a_hostile_global_git_configuration_does_not_run_during_the_scripts_git_calls(clones, monkeypatch, tmp_path):
+    origin, clone = clones
+    work = clone("w1")
+    config_file, marker = hostile_home(tmp_path, origin)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config_file))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(config_file))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "0")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".gitconfig").write_text(config_file.read_text())
+    us.publish_seen(us.git_env("", "https://github.com"), work, "5.1.0", SHA_A, NOW)
+    us.publish_seen(us.git_env("", "https://github.com"), work, "5.2.0", SHA_B, NOW)
+    assert not marker.exists(), "the hostile configuration ran"
+    assert set(seen_on_origin(origin)) == {"5.1.0", "5.2.0"}
+
+
+def test_the_checkouts_own_fsmonitor_setting_does_not_run_either(clones, tmp_path):
+    origin, clone = clones
+    work = clone("w1")
+    marker = tmp_path / "ran-local"
+    program = tmp_path / "local.sh"
+    program.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    program.chmod(0o755)
+    sh("config", "core.fsmonitor", str(program), cwd=work)
+    us.publish_seen(us.git_env("", "https://github.com"), work, "5.1.0", SHA_A, NOW)
+    us.run_git(["update-index", "--refresh"], us.git_env("", "https://github.com"), work, check=False)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "label", ["ubuntu-22.04", "ubuntu-22.04-arm", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-latest"]
+)
+def test_the_github_hosted_runner_labels_are_accepted(label):
+    assert config(UPSYNC_RUNNER=label).runner == label
+
+
+def test_the_runner_labels_the_script_accepts_are_exactly_the_ones_the_workflow_will_schedule():
+    jobs = workflow_doc()["jobs"]
+    for name, job in jobs.items():
+        expression = job["runs-on"]
+        listed = re.search(r"fromJSON\('(\[.*?\])'\)", expression)
+        assert listed and tuple(json.loads(listed.group(1))) == us.HOSTED_RUNNERS, name
+        assert "inputs.runner" in expression and expression.endswith("|| 'ubuntu-24.04' }}"), name
 
 
 # --- the whole plan command, with a fake API and a real origin --------------------------------------
 
 
 PULLS_PATH = "repos/example/caller/pulls?state=open&head=example%3Aupstream%2F5.1.0&per_page=100"
+PROTECTED_PATH = "repos/example/caller/branches/upstream-seen"
 
 
 def run_plan(monkeypatch, work, tmp_path, api_answers, tag="5.1.0", current="5.0.0"):
@@ -617,6 +757,7 @@ def answers(tag="5.1.0", sha=SHA_A, current="5.0.0"):
         ],
         f"repos/example/upstream/git/ref/tags/{tag}": lightweight(sha),
         PULLS_PATH: [],
+        PROTECTED_PATH: {"protected": True},
     }
 
 
@@ -637,7 +778,7 @@ def test_plan_end_to_end_unseen_then_held_then_moved(clones, monkeypatch, tmp_pa
     capsys.readouterr()
     code, out = run_plan(monkeypatch, work, tmp_path, answers(sha=SHA_B))
     assert code == 0 and out["action"] == "hold" and out["seen_changed"] == "true" and out["sha"] == SHA_B
-    assert "::warning title=tag moved::" in capsys.readouterr().out
+    assert "::warning title=upstream sync::" in capsys.readouterr().out
 
 
 def test_plan_reports_update_once_the_recorded_hold_is_over(clones, monkeypatch, tmp_path):
@@ -1134,17 +1275,35 @@ def test_the_publish_job_installs_its_own_copy_of_the_script_before_it_applies_a
     assert checkout["with"]["persist-credentials"] is False
 
 
-def test_the_publish_job_runs_every_git_command_without_hooks_and_with_a_fixed_environment():
+def test_the_publish_job_runs_every_git_command_in_a_neutral_environment_with_the_fixed_options():
     step = next(s for s in job_steps("publish") if s.get("name") == "Open the pull request")
     assert step["env"]["BASH_ENV"] == "" and step["env"]["ENV"] == ""
     assert step["env"]["PATH"] == us.SAFE_PATH_ENV
-    git_lines = [line.strip() for line in step["run"].splitlines() if line.strip().startswith("git ")]
-    assert len(git_lines) >= 5
-    assert all("core.hooksPath=/dev/null" in line for line in git_lines), git_lines
+    run = step["run"].replace("\\\n", " ")
+    for needed in (
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_SYSTEM=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1",
+        'HOME="$(mktemp -d)"',
+    ):
+        assert needed in run, needed
+    function = next(line for line in run.splitlines() if line.strip().startswith("safe_git()"))
+    for option in us.GIT_SAFE_OPTIONS:
+        assert f"-c {option}" in function, option
+    git_lines = [line.strip() for line in run.splitlines() if re.match(r"\s*(safe_git|git)\b", line)]
+    assert len(git_lines) >= 6
+    bare = [
+        line
+        for line in git_lines
+        if line.startswith("git ") and not line.startswith("git -c core.hooksPath=/dev/null -c core")
+    ]
+    assert not bare, bare
+    assert len([line for line in git_lines if line.startswith("safe_git ")]) >= 6
+    assert "$GH_TOKEN" in run and "credential.${SERVER_URL}.helper" in run
 
 
 def test_the_record_and_the_pull_request_are_written_only_by_the_publish_job():
-    writes = (r"\bgh pr create\b", r"\bgit\b[^\n]*\b(push|commit)\b", r'upstream_sync\.py" (record|apply)\b')
+    writes = (r"\bgh pr create\b", r"\b(safe_)?git\b[^\n]*\b(push|commit)\b", r'upstream_sync\.py" (record|apply)\b')
     for name in ("plan", "build"):
         text = runs_of(name)
         for pattern in writes:
@@ -1152,7 +1311,7 @@ def test_the_record_and_the_pull_request_are_written_only_by_the_publish_job():
     publish = runs_of("publish")
     for pattern in (*writes, r'upstream_sync\.py" recheck', r'upstream_sync\.py" open-prs'):
         assert re.search(pattern, publish), pattern
-    for pattern in (r"\bgit\b[^\n]*\bpush\b", r"\bgit\b[^\n]*\bcommit\b", r'" record', r'" apply'):
+    for pattern in (r"\b(safe_)?git\b[^\n]*\bpush\b", r"\b(safe_)?git\b[^\n]*\bcommit\b", r'" record', r'" apply'):
         assert re.search(pattern, publish), pattern
 
 
@@ -1454,3 +1613,140 @@ def test_a_release_with_no_usable_publish_time_is_an_error():
         us.release_published([release("5.1.0", "yesterday")], "5.1.0")
     with pytest.raises(us.SyncError):
         us.release_published([release("5.2.0")], "5.1.0")
+
+
+# --- the fixture caller never runs from a pull request -------------------------------------------------
+
+FIXTURE = REPO / ".github" / "workflows" / "fixture-upstream-sync.yml"
+
+
+def callers_of_upstream_sync():
+    found = []
+    for path in sorted((REPO / ".github" / "workflows").glob("*.y*ml")):
+        doc = yaml.safe_load(path.read_text())
+        for name, job in (doc.get("jobs") or {}).items():
+            if str(job.get("uses", "")).split("@")[0].endswith("upstream-sync.yml"):
+                found.append((path, name, doc))
+    return found
+
+
+def only_reviewed_events(doc):
+    """True when the workflow starts only on a push to main, a manual start or a schedule."""
+    events = doc.get("on") or doc.get(True)
+    triggers = set(events) if isinstance(events, dict) else set([events] if isinstance(events, str) else events)
+    if not triggers <= {"push", "workflow_dispatch", "schedule"}:
+        return False
+    return not isinstance(events, dict) or "push" not in events or events["push"].get("branches") == ["main"]
+
+
+def test_no_workflow_that_a_pull_request_starts_calls_upstream_sync_with_write_scopes():
+    callers = callers_of_upstream_sync()
+    assert [p.name for p, _, _ in callers] == ["fixture-upstream-sync.yml"]
+    assert all(only_reviewed_events(doc) for _, _, doc in callers)
+
+
+def test_the_fixture_caller_guard_bites_when_a_pull_request_trigger_or_another_branch_is_added():
+    doc = yaml.safe_load(FIXTURE.read_text())
+    assert only_reviewed_events(doc)
+    for extra in ("pull_request", "pull_request_target", "workflow_run", "issue_comment"):
+        mutated = yaml.safe_load(FIXTURE.read_text())
+        mutated[True][extra] = {}
+        assert not only_reviewed_events(mutated), extra
+    mutated = yaml.safe_load(FIXTURE.read_text())
+    mutated[True]["push"]["branches"] = ["main", "feature/*"]
+    assert not only_reviewed_events(mutated)
+
+
+def test_ci_yml_no_longer_calls_it_so_a_pull_request_never_reaches_it_through_the_gate():
+    assert "upstream-sync" not in (REPO / ".github" / "workflows" / "ci.yml").read_text()
+
+
+# --- an update needs a protected record branch --------------------------------------------------------
+
+
+def update_plan(protected_answer, require=True, hold_over=True):
+    record = {"5.1.0": seen(SHA_A, 30 if hold_over else 1)}
+    cfg = config(UPSYNC_REQUIRE_PROTECTED_RECORD="true" if require else "false")
+    api = FakeApi(
+        protected_answer
+        if isinstance(protected_answer, dict) and "repos/example/caller/branches/upstream-seen" in protected_answer
+        else {PROTECTED_PATH: protected_answer}
+    )
+    first = plan_for(record)
+    assert first.action == "update"
+    return us.require_protected_record(first, cfg, api, "example/caller"), api
+
+
+def test_an_unprotected_record_branch_holds_even_though_the_hold_has_elapsed_and_says_how_to_fix_it():
+    plan, _ = update_plan({"protected": False})
+    assert plan.action == "hold"
+    assert len(plan.warnings) == 1 and "Protect upstream-seen like the default branch" in plan.warnings[0]
+    assert "no force pushes" in plan.warnings[0] and "run again" in plan.warnings[0]
+
+
+def test_a_protected_record_branch_lets_the_update_through():
+    plan, api = update_plan({"protected": True})
+    assert plan.action == "update" and plan.warnings == () and api.calls == [PROTECTED_PATH]
+
+
+def test_a_record_branch_that_does_not_exist_yet_is_a_hold():
+    class Missing:
+        calls = []
+
+        def get(self, path):
+            raise us.NotFound("the GitHub API answered 404")
+
+    first = plan_for({"5.1.0": seen(SHA_A, 30)})
+    plan = us.require_protected_record(first, config(), Missing(), "example/caller")
+    assert plan.action == "hold" and "does not exist yet or is not protected" in plan.warnings[0]
+
+
+@pytest.mark.parametrize("answer", [{}, {"protected": "true"}, {"protected": None}, {"protected": 1}, [], "yes", None])
+def test_a_malformed_answer_about_the_record_branch_is_an_error(answer):
+    with pytest.raises(us.SyncError):
+        update_plan(answer)
+
+
+def test_opting_out_lets_the_update_through_without_asking_the_api():
+    plan, api = update_plan({"protected": False}, require=False)
+    assert plan.action == "update" and api.calls == []
+
+
+def test_only_an_update_asks_whether_the_branch_is_protected():
+    held = plan_for({})
+    api = FakeApi({})
+    assert us.require_protected_record(held, config(), api, "example/caller") is held and api.calls == []
+
+
+def test_a_plausible_backdated_entry_on_a_protected_branch_is_the_accepted_residual():
+    """The date check cannot tell a plausible rewritten date from a real one. The control is the protection
+    requirement: a branch that nobody can rewrite. With the branch protected, the entry stands."""
+    plausible = {"5.1.0": {"sha": SHA_A, "first_seen": PUBLISHED}}  # as early as the release allows
+    plan = plan_for(plausible)
+    assert plan.action == "update" and plan.outcome == "same"
+    assert (
+        us.require_protected_record(
+            plan, config(), FakeApi({PROTECTED_PATH: {"protected": True}}), "example/caller"
+        ).action
+        == "update"
+    )
+    assert (
+        us.require_protected_record(
+            plan, config(), FakeApi({PROTECTED_PATH: {"protected": False}}), "example/caller"
+        ).action
+        == "hold"
+    )
+
+
+def test_plan_command_holds_an_unprotected_update_and_passes_a_protected_one(clones, monkeypatch, tmp_path, capsys):
+    origin, clone = clones
+    work = clone("w1")
+    us.publish_seen(env_for(), work, "5.1.0", SHA_A, datetime.now(UTC) - timedelta(days=9))
+    api = answers()
+    api[PROTECTED_PATH] = {"protected": False}
+    code, out = run_plan(monkeypatch, work, tmp_path, api)
+    assert code == 0 and out["action"] == "hold"
+    assert "Protect upstream-seen" in capsys.readouterr().out
+    api[PROTECTED_PATH] = {"protected": True}
+    code, out = run_plan(monkeypatch, work, tmp_path, api)
+    assert code == 0 and out["action"] == "update"
