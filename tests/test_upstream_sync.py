@@ -735,9 +735,9 @@ PULLS_PATH = "repos/example/caller/pulls?state=open&head=example%3Aupstream%2F5.
 PROTECTED_PATH = "repos/example/caller/branches/upstream-seen"
 
 
-def run_plan(monkeypatch, work, tmp_path, api_answers, tag="5.1.0", current="5.0.0"):
+def run_plan(monkeypatch, work, tmp_path, api_answers, tag="5.1.0", current="5.0.0", env=None):
     (work / "upstream.json").write_text(json.dumps({"repo": "example/upstream", "tag": current, "dist": "d"}))
-    for key, value in GOOD_ENV.items():
+    for key, value in {**GOOD_ENV, **(env or {})}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.chdir(work)
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/caller")
@@ -1010,7 +1010,7 @@ def test_plan_counts_only_own_pull_requests_for_an_update(clones, monkeypatch, t
     api[PULLS_PATH] = [pull(repo="someone/upstream"), pull(login="someone", kind="User")]
     code, out = run_plan(monkeypatch, work, tmp_path, api)
     assert code == 0 and out["action"] == "update" and out["open"] == "0"
-    api[PULLS_PATH] = [pull()]
+    api[PULLS_PATH] = [{**pull(), "body": f"Bumps x (commit {SHA_A})."}]  # the bot's body names the commit
     code, out = run_plan(monkeypatch, work, tmp_path, api)
     assert out["open"] == "1"
 
@@ -1750,3 +1750,149 @@ def test_plan_command_holds_an_unprotected_update_and_passes_a_protected_one(clo
     api[PROTECTED_PATH] = {"protected": True}
     code, out = run_plan(monkeypatch, work, tmp_path, api)
     assert code == 0 and out["action"] == "update"
+
+
+# --- review round: prefixes git refuses, more than one page of releases, a moved pinned tag, a stale pull request,
+# --- dry-run candidates and a record branch whose file cannot be read ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "prefix", [".preview/", "a..b/", "x/.hidden/", "a.lock/", "a./", "upstream-seen/", "upstream-seen/x/"]
+)
+def test_a_branch_prefix_git_refuses_or_the_record_branch_namespace_is_refused(prefix):
+    cfg, problems = us.parse_config({**GOOD_ENV, "UPSYNC_BRANCH_PREFIX": prefix})
+    assert cfg is None and any("branch-prefix" in p for p in problems), prefix
+
+
+@pytest.mark.parametrize("prefix", ["upstream/", "release/v1.x/", "upstream-seen-x/", "a.b/c-d/", "bot/upstream/"])
+def test_a_plain_branch_prefix_is_still_accepted(prefix):
+    assert config(UPSYNC_BRANCH_PREFIX=prefix).branch_prefix == prefix
+
+
+def many(prefix, count, published="2026-11-01T00:00:00Z"):
+    return [release(f"{prefix}.{n}.0", published) for n in range(count)]
+
+
+def test_every_page_of_releases_is_read_so_an_old_series_is_found():
+    cfg = config(UPSYNC_TAG_FILTER=r"^4\.")
+    base = "repos/example/upstream/releases?per_page=100"
+    api = FakeApi(
+        {
+            base: many("5", 100),
+            base + "&page=2": [*many("6", 99), release("4.9.9", "2025-01-01T00:00:00Z")],
+            base + "&page=3": [release("4.9.8", "2024-01-01T00:00:00Z")],
+            "repos/example/upstream/git/ref/tags/4.9.9": lightweight(SHA_A),
+        }
+    )
+    plan = us.decide(cfg, api, {}, {"repo": "example/upstream", "tag": "4.9.0"}, NOW)
+    assert plan.tag == "4.9.9" and plan.action == "hold"
+    assert api.calls[:3] == [base, base + "&page=2", base + "&page=3"]
+
+
+def test_a_short_first_page_is_the_only_page_read():
+    api = FakeApi({"repos/example/upstream/releases?per_page=100": many("5", 99)})
+    assert len(us.fetch_releases(api, "example/upstream")) == 99 and len(api.calls) == 1
+
+
+def test_more_pages_than_the_cap_fail_instead_of_choosing_from_part_of_the_list():
+    class Endless:
+        def get(self, path):
+            return many("5", 100)
+
+    with pytest.raises(us.SyncError, match="more than"):
+        us.fetch_releases(Endless(), "example/upstream")
+
+
+def moved_pin_plan(record, pinned_sha, now_sha, hold=7):
+    cfg = config(UPSYNC_HOLD_DAYS=str(hold))
+    api = FakeApi(
+        {
+            "repos/example/upstream/releases?per_page=100": [release("5.0.0", PUBLISHED)],
+            "repos/example/upstream/git/ref/tags/5.0.0": lightweight(now_sha),
+        }
+    )
+    pin = {"repo": "example/upstream", "tag": "5.0.0", **({"sha": pinned_sha} if pinned_sha else {})}
+    return us.decide(cfg, api, record, pin, NOW)
+
+
+def test_the_pinned_tag_pointing_at_the_pinned_commit_is_none():
+    assert moved_pin_plan({}, SHA_A, SHA_A).action == "none"
+    assert moved_pin_plan({}, None, SHA_A).action == "none"  # a pin without a commit id cannot be compared
+
+
+def test_a_moved_pinned_tag_is_recorded_and_held_like_any_new_revision():
+    plan = moved_pin_plan({}, SHA_A, SHA_B)
+    assert plan.action == "hold" and plan.seen_changed is True and plan.sha == SHA_B and plan.outcome == "new"
+    assert moved_pin_plan({"5.0.0": seen(SHA_B, 3)}, SHA_A, SHA_B).action == "hold"
+    assert moved_pin_plan({"5.0.0": seen(SHA_B, 9)}, SHA_A, SHA_B).action == "update"
+    assert moved_pin_plan({"5.0.0": seen(SHA_C, 30)}, SHA_A, SHA_B).outcome == "moved"
+
+
+def bot_pr(body):
+    return {
+        "user": {"login": us.BOT_LOGIN, "type": "Bot"},
+        "head": {"ref": "upstream/5.1.0", "repo": {"full_name": "example/caller"}},
+        "body": body,
+    }
+
+
+def due(clones, monkeypatch, tmp_path, pulls, sha=SHA_A, **kw):
+    origin, clone = clones
+    work = clone("w1")
+    us.publish_seen(env_for(), work, "5.1.0", sha, datetime.now(UTC) - timedelta(days=9))
+    return run_plan(monkeypatch, work, tmp_path, {**answers(sha=sha), PULLS_PATH: pulls}, **kw)
+
+
+def test_an_open_pull_request_for_the_planned_commit_suppresses_the_build(clones, monkeypatch, tmp_path):
+    code, out = due(clones, monkeypatch, tmp_path, [bot_pr(f"Bumps x (commit {SHA_A}).")])
+    assert code == 0 and out["action"] == "update" and out["open"] == "1" and out["build"] == "false"
+
+
+def test_an_open_pull_request_for_an_older_commit_of_a_moved_tag_fails_the_plan(clones, monkeypatch, tmp_path, capsys):
+    code, _ = due(clones, monkeypatch, tmp_path, [bot_pr(f"Bumps x (commit {SHA_B}).")])
+    out = capsys.readouterr().out
+    assert code == 1 and "::error title=upstream sync::" in out and "close it" in out and SHA_A in out
+
+
+def dry_run_plan(clones, monkeypatch, tmp_path, dry, pulls, held):
+    origin, clone = clones
+    work = clone("w1")
+    if not held:
+        us.publish_seen(env_for(), work, "5.1.0", SHA_A, datetime.now(UTC) - timedelta(days=9))
+    code, out = run_plan(monkeypatch, work, tmp_path, {**answers(), PULLS_PATH: pulls}, env={"UPSYNC_DRY_RUN": dry})
+    return code, out
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_a_dry_run_builds_its_candidate_whether_it_is_held_or_has_an_open_pull_request(
+    clones, monkeypatch, tmp_path, held
+):
+    code, out = dry_run_plan(clones, monkeypatch, tmp_path, "true", [bot_pr(f"(commit {SHA_A})")], held)
+    assert code == 0 and out["build"] == "true", (held, out)
+
+
+def test_a_real_run_builds_only_an_update_without_an_open_pull_request(clones, monkeypatch, tmp_path):
+    code, out = dry_run_plan(clones, monkeypatch, tmp_path, "false", [], held=True)
+    assert out["action"] == "hold" and out["build"] == "false"
+
+
+def test_the_build_job_runs_on_the_plans_build_output_and_only_when_trusted():
+    cond = workflow_doc()["jobs"]["build"]["if"]
+    assert "needs.plan.outputs.build == 'true'" in cond and "needs.plan.outputs.trusted == 'true'" in cond
+    assert workflow_doc()["jobs"]["plan"]["outputs"]["build"] == "${{ steps.plan.outputs.build }}"
+
+
+def test_a_record_branch_whose_file_is_missing_is_an_error_not_an_empty_record(clones):
+    origin, clone = clones
+    work = clone("w1")
+    assert us.fetch_seen(env_for(), work) == (None, {})  # only an absent branch starts a record
+    sh("checkout", "-q", "--orphan", "other", cwd=work)
+    sh("rm", "-rf", "-q", ".", cwd=work)
+    (work / "NOTES").write_text("not the record\n")
+    sh("add", "NOTES", cwd=work)
+    sh("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "x", cwd=work)
+    sh("push", "-q", "origin", f"other:{us.SEEN_BRANCH}", cwd=work)
+    with pytest.raises(us.SyncError, match="seen.json"):
+        us.fetch_seen(env_for(), work)
+    with pytest.raises(us.SyncError):
+        us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW)

@@ -68,6 +68,7 @@ PLACEHOLDERS = ("{tag}", "{repo}")
 MAX_COMMAND = 4000
 MAX_FILTER = 200
 MAX_PATHS = 50
+MAX_RELEASE_PAGES = 30
 MAX_JSON_BYTES = 1 << 20
 MAX_API_BYTES = 8 << 20
 API_TIMEOUT = 30
@@ -130,6 +131,15 @@ def safe_path(value: str) -> bool:
     return bool(PATH_RE.fullmatch(value)) and not any(p in ("", ".", "..", ".git") for p in value.split("/"))
 
 
+def prefix_ok(prefix: str) -> bool:
+    """Every directory name must be one git accepts in a ref, and the first may not be the record branch's name
+    (`upstream-seen/x` cannot exist beside the branch `upstream-seen`)."""
+    parts = prefix.split("/")[:-1]
+    if parts[0] == SEEN_BRANCH:
+        return False
+    return not any(p.startswith(".") or p.endswith((".", ".lock")) or ".." in p for p in parts)
+
+
 def parse_config(env: Mapping[str, str]) -> tuple[Config | None, list[str]]:
     """Validate every input. Returns (config, problems); config is None when there is any problem."""
     problems: list[str] = []
@@ -174,7 +184,7 @@ def parse_config(env: Mapping[str, str]) -> tuple[Config | None, list[str]]:
         problems.append(f"commit-paths must be at most {MAX_PATHS} plain relative paths separated by spaces")
 
     prefix = get("BRANCH_PREFIX")
-    if not PREFIX_RE.fullmatch(prefix) or any(p in (".", "..") or p.endswith(".lock") for p in prefix.split("/")):
+    if not PREFIX_RE.fullmatch(prefix) or not prefix_ok(prefix):
         problems.append("branch-prefix must be one to three directory names, ending in a slash (for example upstream/)")
 
     title = get("TITLE_TEMPLATE")
@@ -284,6 +294,21 @@ class Api:
                 last = type(exc).__name__
             time.sleep(2**attempt)
         raise SyncError(f"the GitHub API lookup failed ({last})")
+
+
+def fetch_releases(api: ApiLike, repo: str) -> list[Any]:
+    """Every release, newest first, read a page of 100 at a time. More than MAX_RELEASE_PAGES pages is an error:
+    choosing from part of the list could miss the release the filter is after."""
+    base = f"repos/{repo}/releases?per_page=100"
+    releases: list[Any] = []
+    for page in range(1, MAX_RELEASE_PAGES + 1):
+        batch = api.get(base if page == 1 else f"{base}&page={page}")
+        if not isinstance(batch, list):
+            raise SyncError("the releases answer is not a list")
+        releases.extend(batch)
+        if len(batch) < 100:
+            return releases
+    raise SyncError(f"the upstream has more than {MAX_RELEASE_PAGES * 100} releases; narrow the tag filter")
 
 
 def select_release(releases: object, tag_filter: str, stable_only: bool) -> str | None:
@@ -441,12 +466,14 @@ def decide(
     current = pin.get("tag")
     if not isinstance(current, str) or not valid_tag(current):
         raise SyncError("the pin file has no usable tag")
-    releases = api.get(f"repos/{cfg.repo}/releases?per_page=100")
+    releases = fetch_releases(api, cfg.repo)
     tag = select_release(releases, cfg.tag_filter, cfg.stable_only)
     if tag is None:
         raise SyncError("no release of the upstream matches the tag filter")
     sha = resolve_tag(api, cfg.repo, tag)
-    if tag == current:
+    pinned = pin.get("sha")
+    # The pinned tag is current only while it still points at the pinned commit; a moved one goes through the hold.
+    if tag == current and (not isinstance(pinned, str) or not SHA_RE.fullmatch(pinned) or pinned == sha):
         return Plan(ACTION_NONE, tag, sha, current, "", False, "", (), (f"Already on {tag}.",))
     published = release_published(releases, tag)
     new_record, outcome = record_seen(record, tag, sha, now, published)
@@ -554,7 +581,9 @@ def fetch_seen(env: Mapping[str, str], cwd: Path) -> tuple[str | None, dict[str,
     run_git(["fetch", "--no-tags", "--depth=1", "origin", f"+refs/heads/{SEEN_BRANCH}:{SEEN_REF}"], env, cwd)
     tip = run_git(["rev-parse", "--verify", SEEN_REF], env, cwd).stdout.strip()
     shown = run_git(["show", f"{tip}:{SEEN_FILE}"], env, cwd, check=False)
-    return tip, parse_seen(shown.stdout if shown.returncode == 0 else "")
+    if shown.returncode != 0:  # the branch exists, so a record that cannot be read must not restart tracking
+        raise SyncError(f"{SEEN_BRANCH} exists but {SEEN_FILE} could not be read from it")
+    return tip, parse_seen(shown.stdout)
 
 
 def commit_record(env: Mapping[str, str], cwd: Path, tip: str | None, text: str, message: str) -> str:
@@ -795,15 +824,29 @@ def same_repo_open_prs(api: ApiLike, repo: str, branch: str) -> list[dict[str, A
     return found
 
 
-def count_own_open_prs(api: ApiLike, repo: str, branch: str) -> int:
+def own_open_prs(api: ApiLike, repo: str, branch: str) -> list[dict[str, Any]]:
     """Open pull requests that count as ours: head branch `branch` in THIS repository, opened by the Actions bot.
     A pull request from a fork, or by anyone else, does not count."""
-    count = 0
+    found = []
     for pr in same_repo_open_prs(api, repo, branch):
         user = pr.get("user")
         if isinstance(user, dict) and user.get("login") == BOT_LOGIN and user.get("type") == "Bot":
-            count += 1
-    return count
+            found.append(pr)
+    return found
+
+
+def count_own_open_prs(api: ApiLike, repo: str, branch: str) -> int:
+    return len(own_open_prs(api, repo, branch))
+
+
+def refuse_stale_pr(prs: list[dict[str, Any]], tag: str, sha: str) -> None:
+    """Our pull request names the commit it pins. When the tag has moved since, an open one is for an older commit
+    and would hide the new one for good; fail with the way out instead of skipping silently."""
+    if prs and not any(sha in str(pr.get("body") or "") for pr in prs):
+        raise SyncError(
+            f"an open pull request of this job proposes an older commit of {tag}, which now points at {sha}; "
+            f"close it (the branch is reused) and the next run proposes the new commit"
+        )
 
 
 def inspect_leftover(api: ApiLike, repo: str, branch: str) -> tuple[str | None, str]:
@@ -897,7 +940,11 @@ def cmd_plan() -> int:
     branch = branch_name(cfg, plan.tag)
     opened = 0
     if plan.action == ACTION_UPDATE:
-        opened = count_own_open_prs(api, env_repository(), branch)
+        prs = own_open_prs(api, env_repository(), branch)
+        refuse_stale_pr(prs, plan.tag, plan.sha)
+        opened = len(prs)
+    # A dry run builds and checks whatever candidate there is (held or already proposed); it still writes nothing.
+    build = (plan.action == ACTION_UPDATE and opened == 0) or (cfg.dry_run and plan.action != ACTION_NONE)
     for message in plan.warnings:
         print(f"::warning title=upstream sync::{message}")
     for message in plan.notices:
@@ -916,6 +963,7 @@ def cmd_plan() -> int:
             "title": render_title(cfg, plan.tag),
             "artifact": artifact_name(cfg.repo),
             "open": str(opened),
+            "build": "true" if build else "false",
         }
     )
     return 0
