@@ -60,6 +60,7 @@ REUSABLE = [
         "ci-gate.yml",
         "repin.yml",
         "node-typecheck.yml",
+        "upstream-sync.yml",
     )
 ]
 # The subset that fetches CI secrets. The Doppler rules are about those steps,
@@ -93,6 +94,7 @@ DOPPLER = [
         "parallel-ci.yml",
         "ci-gate.yml",
         "node-typecheck.yml",
+        "upstream-sync.yml",
     )
 ]
 # The language CI workflows: each ends in the `CI green` gate branch protection requires.
@@ -154,7 +156,7 @@ def all_steps(path: Path):
 
 
 def test_there_is_something_to_check():
-    assert len(REUSABLE) == 28, "expected the twenty-eight callable workflows"
+    assert len(REUSABLE) == 29, "expected the twenty-nine callable workflows"
     assert len(DOPPLER) == 6, "expected six of them to fetch CI secrets"
     assert [p.name for p in LANGUAGE_CI] == [
         "arduino-ci.yml",
@@ -349,6 +351,14 @@ ALLOWED_WRITES = {
     ("ci.yml", "fixture-project-sync", "id-token"),
     ("ci.yml", "fixture-repin", "id-token"),  # what a caller grants for the Doppler fetch
     ("ci.yml", "fixture-wiki", "contents"),
+    # upstream-sync.yml: the `publish` job alone holds the two writes (the `upstream-seen` record and the pull
+    # request branch, then the pull request) and runs none of the caller's commands; those run in `build`, which
+    # holds contents: read and no token. The fixture call below is a dry run and writes nothing, but must grant
+    # what the called job declares.
+    ("upstream-sync.yml", "publish", "contents"),
+    ("upstream-sync.yml", "publish", "pull-requests"),
+    ("fixture-upstream-sync.yml", "fixture-upstream-sync", "contents"),
+    ("fixture-upstream-sync.yml", "fixture-upstream-sync", "pull-requests"),
 }
 
 
@@ -393,6 +403,10 @@ def test_every_checkout_refuses_to_persist_credentials(path):
         )
 
 
+# Jobs of a reusable workflow that hold a token and take no egress input (tests/test_egress_policy.py FIXED_BLOCK).
+FIXED_BLOCK_JOBS = {("upstream-sync.yml", "plan"), ("upstream-sync.yml", "publish")}
+
+
 @pytest.mark.parametrize("path", REUSABLE, ids=lambda p: p.name)
 def test_every_reusable_job_starts_with_harden_runner(path):
     """The egress policy is only a policy if it is in place before anything else runs."""
@@ -419,6 +433,11 @@ def test_every_reusable_job_starts_with_harden_runner(path):
                 + own
                 + " == 'audit') && 'audit' || 'block' }}"
             }
+        if (path.name, job_name) in FIXED_BLOCK_JOBS:
+            # a job that holds a token: literal block and a literal allow-list, no input in either
+            assert with_.get("egress-policy") == "block", f"{path.name}: job {job_name!r} must be a literal block"
+            assert "${{" not in with_.get("allowed-endpoints", ""), f"{path.name}: job {job_name!r} allow-list"
+            continue
         assert without_runner_check(with_.get("egress-policy")) in allowed, (
             f"{path.name}: job {job_name!r} harden-runner ignores the {own or 'egress-policy'} input"
         )

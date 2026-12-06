@@ -353,6 +353,11 @@ def test_every_job_gets_the_policy_check_before_harden_runner(path, name, job, s
                 )
 
 
+# Jobs that hold a token and take no egress input at all: a literal `block` and a literal allow-list, so no caller can
+# widen where the token may go (tests/test_upstream_sync.py pins the list). Every one is also in KEPT_BLOCK.
+FIXED_BLOCK = {("upstream-sync.yml", "plan"), ("upstream-sync.yml", "publish")}
+
+
 def test_the_effective_policy_follows_the_right_inputs():
     """audit only when the input the job answers to equals `audit` (GitHub's `==` ignores case); distro and
     semgrep need either to say so. The exact-string control is the policy check, see the test that pins it."""
@@ -362,7 +367,9 @@ def test_the_effective_policy_follows_the_right_inputs():
             continue
         seen += 1
         used = set(re.findall(r"inputs\.([\w-]+)", steps[0]["with"]["egress-policy"])) - {"runner", "runs-on"}
-        if (path.name, name) in KEPT_BLOCK:
+        if (path.name, name) in FIXED_BLOCK:
+            assert steps[0]["with"]["egress-policy"] == "block" and used == set(), f"{path.name}:{name}"
+        elif (path.name, name) in KEPT_BLOCK:
             assert used == {"egress-policy"}, f"{path.name}:{name}"
         elif (path.name, name) in {("python-ci.yml", "distro"), ("bash-ci.yml", "distro")}:
             assert used == {"egress-policy-secretless", "distro-egress-policy"}
@@ -408,6 +415,9 @@ KEPT_BLOCK = {
     ("security.yml", "snyk"),  # id-token, Doppler, SNYK_TOKEN
     ("security.yml", "scorecard"),  # id-token
     ("tofu-ci.yml", "plan"),  # id-token, Doppler
+    ("upstream-sync.yml", "plan"),  # the job token reads the API; its outputs choose what the later jobs do
+    ("upstream-sync.yml", "build"),  # runs the caller's commands; its artifact is applied by the privileged `publish`
+    ("upstream-sync.yml", "publish"),  # contents and pull-requests: write
     ("token-drift.yml", "drift"),  # the job token goes to api.github.com for the live check; read-only, no secret
     ("verify-published.yml", "verify"),  # packages: read; gh attestation verify with the job token
     ("verify-published.yml", "verify-release"),  # gh release download and attestation verify with the job token
@@ -436,6 +446,8 @@ MUST_STAY_BLOCK = {
     ("wiki-publish.yml", "publish"),  # contents: write
     ("project-sync.yml", "sync"),  # GitHub App token, Doppler
     ("repin.yml", "repin"),  # GitHub App token with contents, pull-requests and workflows write
+    ("upstream-sync.yml", "plan"),  # the job token reads the API
+    ("upstream-sync.yml", "publish"),  # contents and pull-requests: write
     ("verify-published.yml", "verify"),  # the job token goes to gh attestation verify
     ("verify-published.yml", "verify-release"),  # the job token goes to gh release download
 }
@@ -1069,6 +1081,7 @@ EGRESS_POLICY_BASELINE = {
     "threat-model.yml": "audit",
     "tofu-ci.yml": "audit",
     "token-drift.yml": "block",
+    "upstream-sync.yml": "block",
     "vendored-drift.yml": "block",
     "verify-published.yml": "block",
     "wiki-publish.yml": "audit",
@@ -1318,3 +1331,12 @@ def test_the_secretless_inventory_is_pinned_both_ways(tmp_path):
     repin.write_text(added)
     problems = policy_default_problems(policy_defaults(collect_workflows(tmp_path)))
     assert any(p.startswith("repin.yml: egress-policy-secretless is declared but has no baseline") for p in problems)
+
+
+def test_the_fixed_block_jobs_are_literal_block_with_a_literal_allow_list_and_are_kept_in_block():
+    assert FIXED_BLOCK <= KEPT_BLOCK
+    found = {(p.name, n): s[0]["with"] for p, n, _j, s in workflow_jobs() if (p.name, n) in FIXED_BLOCK}
+    assert set(found) == FIXED_BLOCK
+    for key, with_ in found.items():
+        assert with_["egress-policy"] == "block", key
+        assert "${{" not in with_["allowed-endpoints"] and "inputs." not in str(with_), key
