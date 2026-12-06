@@ -67,7 +67,8 @@ not suppress an update. A branch left by an earlier run is reused, never removed
 it, whoever opened it, and only when its tip was created by the job, it is updated with a lease on the tip that was just
 inspected (`--force-with-lease`), so a branch that moved in the meantime fails the push instead of being overwritten. In every
 other case the job fails with a plain message and changes nothing. If an open pull request of this job proposes an older commit
-for a moved tag, the plan fails and tells you to close it; the next run can propose the new commit. The job does not refresh the
+for a moved tag, the plan fails once the new commit's hold has ended and an update is planned (not on the run that first records
+the move), and tells you to close it; the next run can propose the new commit. The job does not refresh the
 open pull request automatically.
 
 Only the build job follows your `egress-policy`, `allowed-endpoints` and `extra-allowed-endpoints`: list the hosts your build

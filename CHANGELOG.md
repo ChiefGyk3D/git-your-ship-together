@@ -8,7 +8,7 @@ name what a caller sees after that.
 ### Documented: upstream sync planning behavior (issue #486)
 
 - Release listing reads 100 per page and fails if all 30 pages are full instead of choosing from a partial list. A pinned tag that moves to another SHA is recorded and held as a new revision.
-- An open pull request of this job for an older commit of a moved tag makes the plan fail with an instruction to close it; the next run can propose the new commit. The job does not refresh the pull request automatically.
+- Once the new commit's hold has ended and an update is planned, an open pull request of this job for an older commit of a moved tag makes the plan fail with an instruction to close it; the next run can propose the new commit. The job does not refresh the pull request automatically.
 - The plan has a `build` output. On a schedule or manual start on the default branch, a dry run builds and checks any candidate, including one held or already proposed, and writes nothing; from any other event or ref it plans only. `branch-prefix` rejects Git-invalid names and the reserved `upstream-seen/` namespace; an unreadable `seen.json` on an existing record branch fails the run.
 
 ### New: opt-in `upstream-sync.yml` (issue #484)
