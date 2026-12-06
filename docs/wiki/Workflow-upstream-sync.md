@@ -27,7 +27,7 @@ that race both end up recorded), nothing pushed when the record already says the
 exist yet. The job token reaches git only through a credential helper that reads it from the environment when git asks, never on a
 command line, in `.git/config` or in any file, and nothing is derived from it. No other branch is touched except the pull request branch (`branch-prefix` plus the tag) the job owns.
 
-A damaged `seen.json` stops the run with an error rather than starting over, because starting over would hide that someone
+An unreadable or damaged `seen.json` on an existing `upstream-seen` branch stops the run with an error rather than starting over, because starting over would hide that someone
 edited it. An entry whose `first_seen` is in the future (more than five minutes ahead) or earlier than the time the upstream
 published that release is not believable: the job prints a `::warning::`, records the tag again with the time of this run and
 holds again.
@@ -44,7 +44,9 @@ and run again. `require-protected-record: false` opts out; that is not recommend
 It lists the newest release (by publish time) whose tag matches `tag-filter` and, with `stable-only`, is neither a pre-release
 nor a draft. Its tag is resolved to a commit: an annotated tag, or a tag that points at another tag, is followed until the object
 is a commit, so the pinned SHA is never a tag object. The tag is resolved again right before the pull request is opened, and the
-job fails if the SHA moved during the run.
+job fails if the SHA moved during the run. Releases are listed 100 per page; if all 30 pages are full, the job fails with an
+error instead of choosing from a partial list. A pinned tag that now resolves to a different SHA is recorded and held like a new
+revision, even though its tag name has not changed.
 
 ## The pin file
 
@@ -64,7 +66,9 @@ request of this repository's own Actions bot for the branch counts as already op
 not suppress an update. A branch left by an earlier run is reused, never removed: only when no pull request of this repository uses
 it, whoever opened it, and only when its tip was created by the job, it is updated with a lease on the tip that was just
 inspected (`--force-with-lease`), so a branch that moved in the meantime fails the push instead of being overwritten. In every
-other case the job fails with a plain message and changes nothing.
+other case the job fails with a plain message and changes nothing. If an open pull request of this job proposes an older commit
+for a moved tag, the plan fails and tells you to close it; the next run can propose the new commit. The job does not refresh the
+open pull request automatically.
 
 Only the build job follows your `egress-policy`, `allowed-endpoints` and `extra-allowed-endpoints`: list the hosts your build
 reaches there. The `plan` and `publish` jobs hold tokens, so they are always `block` with a fixed list (`api.github.com`,
@@ -85,14 +89,18 @@ This repository's own check of the workflow (`fixture-upstream-sync.yml`) runs o
 manual start, never on a pull request, because the called workflow declares write scopes.
 
 The `plan` job refuses to run unless the event is a `schedule` or a `workflow_dispatch` and the ref is the default branch; the
-`build` and `publish` jobs then never start. The one exception is `dry-run: true`, which may run from any event but runs the
-plan only: no caller command, no write.
+`build` and `publish` jobs then never start. The one exception is `dry-run: true`, which may run from any event. From an event or ref that
+may not build it runs the plan only; on a schedule or manual start on the default branch it also runs the build and check
+commands for a candidate, but never the publish job, and writes nothing. The plan
+exposes a `build` output: normally it is true for an update with no open pull request of this job; in a dry run it is also true
+for a held or already proposed candidate. No build runs when the plan finds the pin already current.
 
 ## Inputs are data
 
 Every input is checked against a strict pattern before anything uses it, reaches the script through an environment variable and
 is never expanded into a `run:` line. `build-command` and `check-command` are code you chose, run with your privileges in the
-`build` job only.
+`build` job only. `branch-prefix` must form a Git-valid branch name and cannot use the reserved `upstream-seen/`
+namespace.
 
 ## A minimal caller
 
@@ -122,7 +130,7 @@ jobs:
       commit-paths: out/styles.css
 ```
 
-Set `dry-run: true` to try it out: it plans, builds and checks, and writes nothing.
+Set `dry-run: true` to try it out: it plans, builds and checks any candidate, including one held or already proposed, and writes nothing.
 
 ## What it cannot do
 
