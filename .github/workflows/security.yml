@@ -448,13 +448,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ inputs.codeql-languages }}
           queries: ${{ inputs.codeql-queries }}
           config: ${{ inputs.codeql-config }}
 
-      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
 
   gitleaks:
     name: Secret scan (gitleaks)
@@ -1069,7 +1069,7 @@ jobs:
 
       - name: Upload gitleaks results
         if: always() && inputs.gitleaks-upload-sarif && inputs.advanced-security != 'false' && hashFiles('gitleaks.sarif') != ''
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: gitleaks.sarif
           category: gitleaks
@@ -1837,7 +1837,7 @@ jobs:
 
       - name: Upload Semgrep results
         if: always() && inputs.advanced-security != 'false' && hashFiles('semgrep.sarif') != ''
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: semgrep.sarif
           category: semgrep
@@ -2038,7 +2038,7 @@ jobs:
 
       - name: Fetch CI secrets from Doppler (OIDC)
         if: steps.doppler.outputs.mode == 'oidc'
-        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        uses: dopplerhq/secrets-fetch-action@b2b4eeeab4991d60546bcba16f46a189eda9e764 # v2.0.1
         with:
           auth-method: oidc
           doppler-identity-id: ${{ inputs.doppler-identity-id }}
@@ -2048,7 +2048,7 @@ jobs:
 
       - name: Fetch CI secrets from Doppler (Service Token)
         if: steps.doppler.outputs.mode == 'token'
-        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        uses: dopplerhq/secrets-fetch-action@b2b4eeeab4991d60546bcba16f46a189eda9e764 # v2.0.1
         with:
           doppler-token: ${{ secrets.DOPPLER_TOKEN }}
           doppler-project: ${{ inputs.doppler-project }}
@@ -2183,14 +2183,14 @@ jobs:
       # old scan report would otherwise upload it as if it were fresh.
       - name: Upload Snyk Code results
         if: steps.token.outputs.present == 'true' && hashFiles('snyk-code.sarif') != ''
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: snyk-code.sarif
           category: snyk-code
 
       - name: Upload Snyk Open Source results
         if: steps.token.outputs.present == 'true' && hashFiles('snyk-opensource.sarif') != ''
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: snyk-opensource.sarif
           category: snyk-opensource
@@ -2298,7 +2298,7 @@ jobs:
           path: results.sarif
           retention-days: 5
 
-      - uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: results.sarif
           category: scorecard
