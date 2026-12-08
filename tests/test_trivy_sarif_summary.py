@@ -9,6 +9,7 @@ fixtures, hold the copies identical, and pin the step so it can never change pas
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -64,14 +65,17 @@ SECRET = rule("gcp-service-account", "secret", "HIGH", "8.0")
 CVE = rule("CVE-2026-0001", "vulnerability", "CRITICAL", "9.8")
 
 
-def run(tmp_path: Path, doc: object | None, *, raw: str | None = None) -> subprocess.CompletedProcess[str]:
+def run(
+    tmp_path: Path, doc: object | None, *, raw: str | None = None, gate: str = "", outcome: str = ""
+) -> subprocess.CompletedProcess[str]:
     target = tmp_path / "trivy-results.sarif"
     if raw is not None:
         target.write_text(raw)
     elif doc is not None:
         target.write_text(json.dumps(doc))
     return subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), str(target)], capture_output=True, text=True, check=False, timeout=60
+        [sys.executable, "-I", str(SCRIPT), str(target)], capture_output=True, text=True, check=False, timeout=60,
+        env={**os.environ, "TRIVY_GATE_SEVERITY": gate, "TRIVY_SCAN_OUTCOME": outcome},
     )
 
 
@@ -223,10 +227,26 @@ def test_the_step_runs_only_after_a_failure_reads_only_the_sarif_and_cannot_chan
         assert step["if"] == "inputs.trivy && failure()", name
         assert step.get("timeout-minutes") and step["timeout-minutes"] <= 5, name
         assert "continue-on-error" not in step, name  # the script exits 0 itself; no verdict is weakened
-        assert "env" not in step and "with" not in step, name
+        assert step["env"] == {"TRIVY_GATE_SEVERITY": "${{ inputs.trivy-severity }}",
+                               "TRIVY_SCAN_OUTCOME": "${{ steps.trivy_scan.outcome }}"}, name
+        assert steps[scan]["id"] == "trivy_scan"
+        assert "with" not in step, name
         assert step["run"].split("\n", 1)[0] == "python3 -I - trivy-results.sarif <<'PY'", name
         assert step["run"].rstrip().endswith("\nPY"), name
         for banned in ("docker", "trivy ", "secrets.", "GITHUB_ENV", "exit 1", "http"):
             assert banned not in step["run"], (name, banned)
         assert steps[scan]["with"]["exit-code"] == "${{ inputs.trivy-exit-code }}", name
     assert seen == 2
+
+
+def test_failed_scan_with_only_medium_explains_the_discrepancy(tmp_path):
+    medium = rule("CVE-medium", "vulnerability", "MEDIUM")
+    doc = sarif([medium], [result("CVE-medium", APP)])
+    out = run(tmp_path, doc, gate="CRITICAL,HIGH", outcome="failure")
+    assert "CRITICAL=0 HIGH=0 MEDIUM=1 LOW=0 UNKNOWN=0" in out.stdout
+    assert "No findings at or above the gate severity" in out.stdout
+    assert "vendor severity different from the SARIF level" in out.stdout
+    assert "SARIF run scanning all severities" in out.stdout
+    assert "trivy-limit-severities-for-sarif" in out.stdout
+    assert "No findings at or above" not in run(tmp_path, doc, gate="HIGH", outcome="success").stdout
+    assert "No findings at or above" not in run(tmp_path, doc, gate="MEDIUM", outcome="failure").stdout

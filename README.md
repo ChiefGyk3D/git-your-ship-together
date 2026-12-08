@@ -1303,6 +1303,7 @@ Inputs of `container-release.yml`:
 | `provenance` | `true` | GitHub Artifact Attestation (SLSA provenance) |
 | `trivy` | `true` | Scan the image, upload SARIF |
 | `trivy-severity` | `CRITICAL,HIGH` | Severities reported |
+| `trivy-limit-severities-for-sarif` | `false` | Limit SARIF to `trivy-severity`; lower severities are omitted from code scanning |
 | `trivy-exit-code` | `"1"` | `"1"` makes a finding fail the job, `"0"` reports only. A caller with a fixable high or critical goes red until its base image or dependency moves |
 | `trivy-ignore-unfixed` | `true` | Skip an advisory that has no fix in the distribution, so it does not block |
 | `trivyignores` | empty | Path to the caller's `.trivyignore`, passed to trivy-action's `trivyignores` input. Give each entry a reason and a review date |
