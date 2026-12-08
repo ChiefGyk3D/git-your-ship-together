@@ -74,7 +74,11 @@ def run(
     elif doc is not None:
         target.write_text(json.dumps(doc))
     return subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), str(target)], capture_output=True, text=True, check=False, timeout=60,
+        [sys.executable, "-I", str(SCRIPT), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
         env={**os.environ, "TRIVY_GATE_SEVERITY": gate, "TRIVY_SCAN_OUTCOME": outcome},
     )
 
@@ -227,8 +231,10 @@ def test_the_step_runs_only_after_a_failure_reads_only_the_sarif_and_cannot_chan
         assert step["if"] == "inputs.trivy && failure()", name
         assert step.get("timeout-minutes") and step["timeout-minutes"] <= 5, name
         assert "continue-on-error" not in step, name  # the script exits 0 itself; no verdict is weakened
-        assert step["env"] == {"TRIVY_GATE_SEVERITY": "${{ inputs.trivy-severity }}",
-                               "TRIVY_SCAN_OUTCOME": "${{ steps.trivy_scan.outcome }}"}, name
+        assert step["env"] == {
+            "TRIVY_GATE_SEVERITY": "${{ inputs.trivy-severity }}",
+            "TRIVY_SCAN_OUTCOME": "${{ steps.trivy_scan.outcome }}",
+        }, name
         assert steps[scan]["id"] == "trivy_scan"
         assert "with" not in step, name
         assert step["run"].split("\n", 1)[0] == "python3 -I - trivy-results.sarif <<'PY'", name
