@@ -77,7 +77,7 @@ def location_of(result):
         return "(no path)"
 
 
-def summarize(doc):
+def summarize(doc, gate_severity="", scan_failed=False):
     """Return (lines, hits) for a parsed SARIF document; hits maps (rule id, path, secret?) to a count."""
     totals = dict.fromkeys(SEVERITIES, 0)
     hits = {}
@@ -98,6 +98,15 @@ def summarize(doc):
     lines = ["Trivy scan diagnostic (rule ids and paths only; matched text is never printed)"]
     counts = " ".join(f"{s}={totals[s]}" for s in SEVERITIES)
     lines.append(f"Results by severity: {counts} (total {sum(totals.values())})")
+    selected = {s.strip().upper() for s in gate_severity.split(",")}
+    if scan_failed and selected and selected <= set(SEVERITIES):
+        threshold = max(SEVERITIES.index(s) for s in selected)
+        if not any(totals[s] for s in SEVERITIES[: threshold + 1]):
+            lines.append(
+                "No findings at or above the gate severity appear in the counts. The exit code can come from a "
+                "vendor severity different from the SARIF level or from the SARIF run scanning all severities; "
+                "see trivy-limit-severities-for-sarif."
+            )
     if not hits:
         lines.append("No results in the SARIF.")
         return lines
@@ -127,7 +136,8 @@ def main(argv):
         if not isinstance(doc, dict):
             print(f"Trivy scan diagnostic: {clean(path)} is not a SARIF object.")
             return 0
-        print("\n".join(summarize(doc)))
+        print("\n".join(summarize(doc, os.environ.get("TRIVY_GATE_SEVERITY", ""),
+                                  os.environ.get("TRIVY_SCAN_OUTCOME") == "failure")))
     except Exception as exc:  # the diagnostic must never change pass or fail
         print(f"Trivy scan diagnostic: could not summarize {clean(path)} ({type(exc).__name__}).")
     return 0

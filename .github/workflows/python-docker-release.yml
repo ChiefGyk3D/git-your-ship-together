@@ -131,6 +131,10 @@ on:
         description: Severities Trivy reports.
         type: string
         default: CRITICAL,HIGH
+      trivy-limit-severities-for-sarif:
+        description: Limit SARIF findings to trivy-severity.
+        type: boolean
+        default: false
       trivy-exit-code:
         description: Trivy exit code when findings exist. "1" (the default) makes findings fail the job; "0" reports only.
         type: string
@@ -255,6 +259,7 @@ jobs:
       allow-unsigned-publish: ${{ inputs.allow-unsigned-publish }}
       trivy: ${{ inputs.trivy }}
       trivy-severity: ${{ inputs.trivy-severity }}
+      trivy-limit-severities-for-sarif: ${{ inputs.trivy-limit-severities-for-sarif }}
       trivy-exit-code: ${{ inputs.trivy-exit-code }}
       trivy-ignore-unfixed: ${{ inputs.trivy-ignore-unfixed }}
       skip-secret-scan-in-site-packages: ${{ inputs.skip-secret-scan-in-site-packages }}

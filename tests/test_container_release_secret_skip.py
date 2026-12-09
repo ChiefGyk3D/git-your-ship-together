@@ -44,6 +44,7 @@ TRIVY_WITH = {
     "format": "sarif",
     "output": "trivy-results.sarif",
     "severity": "${{ inputs.trivy-severity }}",
+    "limit-severities-for-sarif": "${{ inputs.trivy-limit-severities-for-sarif }}",
     "exit-code": "${{ inputs.trivy-exit-code }}",
     "ignore-unfixed": "${{ inputs.trivy-ignore-unfixed }}",
     "trivyignores": "${{ inputs.trivyignores }}",
@@ -132,7 +133,7 @@ def problems(doc: dict) -> list[str]:
         t = step(job, TRIVY, doc)
         if t.get("with") != TRIVY_WITH:
             out.append(f"{job}: the Trivy step's inputs changed: {t.get('with')}")
-        if t.get("if") != "inputs.trivy" or set(t) - {"name", "if", "uses", "with"}:
+        if t.get("if") != "inputs.trivy" or set(t) - {"name", "id", "if", "uses", "with"}:
             out.append(f"{job}: the Trivy step's condition or keys changed")
     if step("build", ALLOW, doc) != step("build-local", ALLOW, doc):
         out.append("the allow step differs between the jobs")
@@ -272,3 +273,13 @@ def test_each_mutation_is_refused_by_the_checker(mutation):
     doc = copy.deepcopy(load(RELEASE))
     mutation(doc)
     assert problems(doc), mutation.__name__
+
+
+def test_sarif_severity_input_wiring_and_default():
+    doc = load(RELEASE)
+    spec = triggers(doc)["workflow_call"]["inputs"]["trivy-limit-severities-for-sarif"]
+    assert spec["type"] == "boolean" and spec["default"] is False
+    for job in JOBS:
+        scan = step(job, TRIVY, doc)
+        assert scan["with"]["format"] == "sarif"
+        assert scan["with"]["limit-severities-for-sarif"] == "${{ inputs.trivy-limit-severities-for-sarif }}"
