@@ -99,11 +99,6 @@ jobs:
 - **The signing certificate names the innermost workflow.** Verify with `--certificate-identity-regexp`
   (`^https://github.com/ChiefGyk3D/git-your-ship-together/`), which matches this file and the old name alike.
 
-| Input | Default | Meaning |
-|---|---|---|
-| `trivy-severity` | `CRITICAL,HIGH` | Severities used by the scan gate |
-| `trivy-limit-severities-for-sarif` | `false` | Limit SARIF to the configured severities |
-
 With `trivy-limit-severities-for-sarif: true`, SARIF uses the gate severities and the scan exit code applies to those severities. With the default `CRITICAL,HIGH` gate, Medium and Low findings are not uploaded to code scanning. The configured severity gate is unchanged. The default `false` preserves the existing all-severity SARIF upload and can make the SARIF scan fail on lower-severity findings.
 
 <!-- inputs -->
