@@ -23,7 +23,7 @@ GitHub-signed JWT in the environment of every step, so a build command running t
 ## Order inside the deploy job
 
 1. Validate the inputs it uses (project name, branch, `wrangler` version and integrity).
-2. For a tag only: a full checkout, so the decide step can check that the tagged commit is in the default branch's history. Nothing in it is run.
+2. For a tag only: a full checkout, and a step that fails the job unless the tagged commit is proven to be in the default branch's history (a missing ref, a shallow history or a git error all stop it). Nothing in the checkout is run. The wrangler install runs from a clean directory under `RUNNER_TEMP` with empty npm config files and the public registry named, so a committed `.npmrc` cannot steer it.
 3. Install `wrangler` at the exact version, install scripts off, and compare the lock's integrity with `wrangler-integrity`. No credential exists yet. Never `npx`.
 4. Download the build to the runner's temp directory and compare its digest with the one the build job recorded.
 5. Decide how to authenticate (the same script as `.github/actions/doppler-secrets`: trusted refs only), then fetch from Doppler. The values are masked step outputs, never environment variables for the rest of the job.

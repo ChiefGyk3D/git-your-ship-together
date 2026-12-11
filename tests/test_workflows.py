@@ -903,6 +903,53 @@ def live_check_problems(body: str) -> list[str]:
         problems.append("the step executes or sources something")
     if re.search(r"\|\s*(?:ba|z|da)?sh\b", code_lines(body)):
         problems.append("the step pipes into a shell")
+    problems.extend(live_check_allowlist_problems(body))
+    return problems
+
+
+# The only command words the live-check step may use, and the only places the fetched file may be named. Everything
+# else (an interpreter, a helper, a redirection that starts a command, any substitution) is outside the pinned shape.
+LIVE_ALLOWED_WORDS = {"curl", "grep", "echo", "exit", "sleep", "[", "TEST", "true", "false", ":", "set", "trap"}
+LIVE_KEYWORDS = {"if", "then", "else", "elif", "fi", "while", "do", "done", "!"}
+LIVE_BODY_USES = ('--output "$body"', 'grep -qF -- "$NEEDLE" "$body"', 'rm -f -- "$body"')
+LIVE_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+
+
+def live_check_allowlist_problems(body: str) -> list[str]:
+    """The live-check step as an allowlist: a mktemp file, curl and `grep -qF` on it, plain control flow, and the
+    echo/exit/sleep/test builtins. Any other command word, any substitution or here-document, and any use of the
+    fetched file outside `--output`, `grep -qF` and the cleanup trap is a problem."""
+    problems = []
+    code = re.sub(r"\\\n\s*", " ", code_lines(body))
+    stripped = code
+    for use in LIVE_BODY_USES:
+        stripped = stripped.replace(use, "")
+    if re.search(r"\$\{?body\b|\$\{!?body", stripped):
+        problems.append("the fetched file is used outside --output, grep -qF and the cleanup trap")
+    code = code.replace("body=$(mktemp)", "body=MKTEMP")
+    code = re.sub(r"\$\(\(.*?\)\)", "0", code)
+    if re.search(r"`|\$\(|<\(|>\(|<<", code):
+        problems.append("a command substitution, process substitution or here-document is not part of the pinned shape")
+    code = re.sub(r"\[\[\s.*?\s\]\]", " TEST ", code, flags=re.S)
+    trap = re.search(r"^\s*trap\s+('rm -f -- \"\$body\"')\s+EXIT\s*$", code, re.M)
+    if not trap or len(re.findall(r"\btrap\b", code)) != 1:
+        problems.append("the cleanup is not exactly: trap 'rm -f -- \"$body\"' EXIT")
+    masked = LIVE_QUOTED.sub("Q", code)
+    for segment in re.split(r"&&|\|\||[;|&\n(){}]", masked):
+        words = segment.split()
+        while words and words[0] in LIVE_KEYWORDS:
+            words.pop(0)
+        if not words:
+            continue
+        first = words[0]
+        if re.fullmatch(r"(?:body=MKTEMP|n=[0-9]+)", first):
+            continue
+        if first not in LIVE_ALLOWED_WORDS:
+            problems.append(f"command word {first!r} is not allowed in the live check")
+        elif first == "set" and not re.fullmatch(r"set -[euo]+(?: pipefail)?", " ".join(words)):
+            problems.append("set is only for -e/-u/-o pipefail")
+        elif first == "grep" and " ".join(words) != "grep -qF -- Q Q":
+            problems.append("grep is only for the pinned grep -qF")
     return problems
 
 

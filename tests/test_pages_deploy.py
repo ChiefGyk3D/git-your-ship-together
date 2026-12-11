@@ -533,3 +533,264 @@ def test_the_build_is_checked_against_the_recorded_digest():
 def test_the_workflow_file_is_where_the_readme_says():
     assert (REPO / "docs" / "wiki" / "Workflow-pages-deploy.md").is_file()
     assert ".github/workflows/pages-deploy.yml@" in (REPO / "README.md").read_text()
+
+
+# --- the tag must be proven to be in the default branch history (fails closed) ---------------------------------------
+
+TAG_STEP = ("deploy", "Check the tag is in the default branch history")
+
+
+def git(repo: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.test",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.test",
+    }
+    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, env=env)
+    return out.stdout.strip()
+
+
+def tag_repo(tmp_path: Path) -> dict:
+    """main has c1 and c2; `side` holds c3 (not in main); origin/main points at c2; `shallow` is a depth-1 clone."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    shas = []
+    for n in (1, 2):
+        (repo / "f").write_text(str(n))
+        git(repo, "add", "f")
+        git(repo, "commit", "-q", "-m", f"c{n}")
+        shas.append(git(repo, "rev-parse", "HEAD"))
+    git(repo, "update-ref", "refs/remotes/origin/main", shas[1])
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "f").write_text("3")
+    git(repo, "commit", "-q", "-am", "c3")
+    side = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    shallow = tmp_path / "shallow"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{repo}", str(shallow)], check=True)
+    return {"repo": repo, "old": shas[0], "tip": shas[1], "side": side, "shallow": shallow}
+
+
+def run_tag_step(repo: Path, sha: str, *, default_branch: str = "main", path_dir: Path | None = None):
+    env = {"DEFAULT_BRANCH": default_branch, "TAG_SHA": sha, "WORKSPACE": str(repo)}
+    return run_script(*TAG_STEP, env, path_dir=path_dir)
+
+
+def test_a_tag_is_trusted_only_when_proven_to_be_in_the_default_branch_history(tmp_path):
+    r = tag_repo(tmp_path)
+    for sha in (r["tip"], r["old"]):
+        assert run_tag_step(r["repo"], sha).returncode == 0, sha
+    refused = {
+        "not an ancestor": run_tag_step(r["repo"], r["side"]),
+        "no such commit": run_tag_step(r["repo"], "0" * 40),
+        "malformed sha": run_tag_step(r["repo"], "not-a-sha"),
+        "missing remote ref": run_tag_step(r["repo"], r["tip"], default_branch="nope"),
+        "empty default branch": run_tag_step(r["repo"], r["tip"], default_branch=""),
+        "shallow history": run_tag_step(r["shallow"], r["tip"]),
+        "no repository": run_tag_step(tmp_path / "missing", r["tip"]),
+        "not a repository": run_tag_step(tmp_path, r["tip"]),
+    }
+    for label, result in refused.items():
+        assert result.returncode != 0, label
+        assert "::error" in result.stdout, label
+        assert "::notice" not in result.stdout, label
+
+
+def test_a_git_error_while_deciding_fails_closed_not_open(tmp_path):
+    """merge-base itself erroring (neither 0 nor 1) must stop the job."""
+    r = tag_repo(tmp_path)
+    bin_dir = tmp_path / "gitbin"
+    bin_dir.mkdir()
+    real = subprocess.run(["which", "git"], capture_output=True, text=True, check=True).stdout.strip()
+    shim = bin_dir / "git"
+    shim.write_text(f'#!/usr/bin/env bash\ncase "$*" in *merge-base*) exit 128;; esac\nexec {real} "$@"\n')
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+    assert run_tag_step(r["repo"], r["tip"]).returncode == 0
+    result = run_tag_step(r["repo"], r["tip"], path_dir=bin_dir)
+    assert result.returncode != 0 and "::error" in result.stdout
+
+
+def test_the_tag_check_runs_on_every_tag_before_any_secret_exists():
+    step = step_named(*TAG_STEP)
+    assert step["if"] == "startsWith(github.ref, 'refs/tags/')"
+    order = [n for j, n, _ in named_steps(DOC) if j == "deploy"]
+    assert order.index("Check out the history for the tag check") < order.index(TAG_STEP[1])
+    assert order.index(TAG_STEP[1]) < order.index("Decide how to authenticate to Doppler")
+    assert "continue-on-error" not in step
+    assert "unknown" not in str(step["run"])
+
+
+# --- the wrangler install is isolated from repository and runner npm configuration ----------------------------------
+
+
+def install_problems(run: str) -> list[str]:
+    problems = []
+    cd = re.search(r'^\s*cd "\$prefix"\s*$', run, re.M)
+    npm = re.search(r"^\s*npm install\b", run, re.M)
+    if not cd or not npm or cd.start() > npm.start():
+        problems.append("npm does not run after cd into the clean directory")
+    if 'prefix="$RUNNER_TEMP/' not in run:
+        problems.append("the clean directory is not under RUNNER_TEMP")
+    found = re.search(r"^\s*npm install\b.*$", run, re.M)
+    line = found.group(0) if found else ""
+    for needle in (
+        '--userconfig "$prefix/',
+        '--globalconfig "$prefix/',
+        "--registry=https://registry.npmjs.org/",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+        '"wrangler@$WRANGLER_VERSION"',
+    ):
+        if needle not in line:
+            problems.append(f"npm install lacks {needle}")
+    if not re.search(r"npm_config_", run, re.I) or "unset" not in run:
+        problems.append("the npm_config_* environment is not unset")
+    return problems
+
+
+def test_the_wrangler_install_runs_from_a_clean_directory_with_an_isolated_npm_configuration():
+    run = str(step_named("deploy", "Install the pinned wrangler")["run"])
+    assert install_problems(run) == []
+    assert "package-lock.json" in run and "$WRANGLER_INTEGRITY" in run
+
+
+def test_the_install_guard_bites():
+    run = str(step_named("deploy", "Install the pinned wrangler")["run"])
+    moved = run.replace('cd "$prefix"\n', "")
+    mutations = {
+        "no cd": moved,
+        "cd after npm": moved.replace("--no-fund", 'cd "$prefix" --no-fund'),
+        "no registry": run.replace("--registry=https://registry.npmjs.org/ ", ""),
+        "no userconfig": re.sub(r'--userconfig "[^"]*" ', "", run),
+        "no globalconfig": re.sub(r'--globalconfig "[^"]*" ', "", run),
+        "workspace dir": run.replace('prefix="$RUNNER_TEMP/', 'prefix="$GITHUB_WORKSPACE/'),
+        "scripts on": run.replace("--ignore-scripts ", ""),
+        "env kept": run.replace("unset", "echo"),
+    }
+    for label, mutated in mutations.items():
+        assert mutated != run, label
+        assert install_problems(mutated), label
+
+
+def test_the_wrangler_install_ignores_a_hostile_npmrc_and_npm_environment(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".npmrc").write_text("registry=https://evil.example.test/\n")
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "npm.log"
+    version = "4.171.0"
+    lock = json.dumps({"packages": {"node_modules/wrangler": {"version": version, "integrity": GOOD_INTEGRITY}}})
+    npm = bin_dir / "npm"
+    npm.write_text(
+        "#!/usr/bin/env bash\n"
+        f'{{ echo "cwd=$PWD"; echo "args=$*"; env | grep -i "^npm_config_" || true; }} > "{log}"\n'
+        "mkdir -p node_modules/.bin\n"
+        'printf "#!/usr/bin/env bash\\necho 4.171.0\\n" > node_modules/.bin/wrangler\n'
+        "chmod +x node_modules/.bin/wrangler\n"
+        f"cat > package-lock.json <<'JSON'\n{lock}\nJSON\n"
+    )
+    npm.chmod(npm.stat().st_mode | stat.S_IXUSR)
+    env = {
+        "RUNNER_TEMP": str(runner_temp),
+        "WRANGLER_VERSION": version,
+        "WRANGLER_INTEGRITY": GOOD_INTEGRITY,
+        "NPM_CONFIG_REGISTRY": "https://evil.example.test/",
+        "npm_config_userconfig": str(work / ".npmrc"),
+        "NPM_CONFIG_GLOBALCONFIG": str(work / ".npmrc"),
+    }
+    result = run_script("deploy", "Install the pinned wrangler", env, path_dir=bin_dir, cwd=work)
+    assert result.returncode == 0, result.stdout + result.stderr
+    seen = log.read_text()
+    assert f"cwd={runner_temp}/" in seen
+    assert "--registry=https://registry.npmjs.org/" in seen
+    assert "evil.example.test" not in seen
+    assert not [line for line in seen.splitlines() if line.lower().startswith("npm_config_")]
+
+
+# --- the live-check exemption is an allowlist ------------------------------------------------------------------------
+
+INTERPRETERS = (
+    "python", "python3", "perl", "ruby", "node", "bash", "sh", "zsh", "eval", "source", ".", "xargs", "awk",
+    "sed -e 's/x/y/e'", "env", "exec", "php", "lua", "busybox sh", "command python3", "time python3",
+    "\\python3", "nohup python3", "timeout 5 python3", "sudo python3",
+)  # fmt: skip
+
+
+def live_body() -> str:
+    from test_workflows import LIVE_CHECK_STEPS
+
+    name = next(iter(LIVE_CHECK_STEPS))[1]
+    return str(step_named("verify", name)["run"])
+
+
+def test_the_live_check_exemption_holds_for_the_shipped_step():
+    from test_workflows import live_check_problems
+
+    assert live_check_problems(live_body()) == []
+
+
+@pytest.mark.parametrize("interp", INTERPRETERS)
+@pytest.mark.parametrize(
+    "form",
+    [
+        '{i} "$body"',
+        "{i} '$body'",
+        'cat "$body" | {i}',
+        '{i} < "$body"',
+        'if true; then {i} "$body"; fi',
+        'true && {i} "$body"',
+    ],
+)
+def test_an_interpreter_run_on_the_fetched_body_loses_the_exemption(interp, form):
+    from test_workflows import live_check_problems
+
+    mutated = live_body() + "\n" + form.format(i=interp)
+    assert live_check_problems(mutated), form.format(i=interp)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        'x=`cat "$body"`',
+        "x=`cat $body`",
+        'x=$(cat "$body")',
+        'x=$(< "$body")',
+        'cat <(cat "$body")',
+        'cat <<< "$body"',
+        'cat <<EOF\n$(cat "$body")\nEOF',
+        'diff <(echo a) "$body"',
+        'tee >(cat) < "$body"',
+        'echo "$body"',
+        'echo "${body}"',
+        'cat "$body"',
+        'sed -n p "$body"',
+        'sed -e "1e id" "$body"',
+        'awk "BEGIN{system(1)}" "$body"',
+        'mapfile -t lines < "$body"',
+        'read -r line < "$body"',
+        'cp "$body" ./x',
+        'chmod +x "$body"',
+        'printf "%s" "$body"',
+        '. "$body"',
+        'source "$body"',
+        'eval "$(cat "$body")"',
+        'grep -q -- "$NEEDLE" "$body"',
+        'grep -E -- "$NEEDLE" "$body"',
+        'grep -qF -- "$NEEDLE" "$body" > ./out',
+        'other="$body"',
+        "curl --version",
+        'python3 -c "print(1)"',
+        "helper() { :; }",
+    ],
+)
+def test_every_other_use_of_the_body_or_any_other_command_loses_the_exemption(extra):
+    from test_workflows import live_check_problems
+
+    assert live_check_problems(live_body() + "\n" + extra), extra
