@@ -1,4 +1,4 @@
-"""pages-deploy.yml: a pull request builds but never deploys, the Cloudflare token reaches one step, and every action is pinned.
+"""pages-deploy.yml: a pull request builds but never deploys, the Cloudflare token reaches one step, actions are pinned.
 
 The structural guards read the workflow as text or as a parsed mapping through functions that also take a mutated copy,
 so each has a negative case proving it bites. The scripts the workflow runs (input validation, the public build
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import json
 import os
 import re
 import stat
@@ -99,9 +100,18 @@ def test_the_credentials_reach_only_the_deploy_step():
 
 def test_the_credential_guard_bites():
     leaks = {
-        "a later step reads the fetch output": ("deploy", {"name": "Echo", "env": {"X": "${{ steps.doppler-oidc.outputs.CLOUDFLARE_API_TOKEN }}"}, "run": "true"}),
-        "a build step names the token": ("build", {"name": "Build leak", "env": {"CLOUDFLARE_API_TOKEN": "x"}, "run": "true"}),
-        "a build step reads secrets": ("build", {"name": "Build leak", "env": {"T": "${{ secrets.DOPPLER_TOKEN }}"}, "run": "true"}),
+        "a later step reads the fetch output": (
+            "deploy",
+            {"name": "Echo", "env": {"X": "${{ steps.doppler-oidc.outputs.CLOUDFLARE_API_TOKEN }}"}, "run": "true"},
+        ),
+        "a build step names the token": (
+            "build",
+            {"name": "Build leak", "env": {"CLOUDFLARE_API_TOKEN": "x"}, "run": "true"},
+        ),
+        "a build step reads secrets": (
+            "build",
+            {"name": "Build leak", "env": {"T": "${{ secrets.DOPPLER_TOKEN }}"}, "run": "true"},
+        ),
         "a step writes the environment": ("deploy", {"name": "Env", "run": 'echo "X=1" >> "$GITHUB_ENV"'}),
     }
     for label, (job, step) in leaks.items():
@@ -126,7 +136,9 @@ def test_only_the_deploy_job_holds_the_oidc_grant_and_it_runs_no_caller_command(
         perms = job.get("permissions") or {}
         assert (perms.get("id-token") == "write") is (job_name == "deploy"), job_name
         assert perms.get("contents") == "read", job_name
-        assert all(v in ("read", "write") and (k, v) in {("contents", "read"), ("id-token", "write")} for k, v in perms.items())
+        assert all(
+            v in ("read", "write") and (k, v) in {("contents", "read"), ("id-token", "write")} for k, v in perms.items()
+        )
     deploy = yaml.safe_dump(jobs(DOC)["deploy"])
     assert "build-command" not in deploy and "install-command" not in deploy and "build-env" not in deploy
     assert not [s for s in jobs(DOC)["build"]["steps"] if str(s.get("uses", "")).startswith("dopplerhq/")]
@@ -136,9 +148,11 @@ def test_only_the_deploy_job_holds_the_oidc_grant_and_it_runs_no_caller_command(
 
 
 def evaluate_if(expression: str, *, event: str, ref: str, default_branch: str = "main", deploy: bool = True) -> bool:
-    """The `if:` of the deploy job, evaluated for one event. Handles exactly the operators it uses; anything else raises."""
+    """The `if:` of the deploy job, evaluated for one event. Handles only the operators it uses; else it raises."""
     py = expression
-    py = re.sub(r"format\('refs/heads/\{0\}', github\.event\.repository\.default_branch\)", "('refs/heads/' + DEFAULT)", py)
+    py = re.sub(
+        r"format\('refs/heads/\{0\}', github\.event\.repository\.default_branch\)", "('refs/heads/' + DEFAULT)", py
+    )
     py = re.sub(r"startsWith\(github\.ref, '([^']*)'\)", r"REF.startswith('\1')", py)
     py = py.replace("github.event_name", "EVENT").replace("github.ref", "REF").replace("inputs.deploy", "DEPLOY")
     py = py.replace("&&", " and ").replace("||", " or ")
@@ -213,7 +227,9 @@ def test_the_build_runs_on_every_event():
 
 def test_the_pull_request_guard_bites():
     without_pr_clauses = gate_of(DOC).replace(
-        "github.event_name != 'pull_request' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && ", ""
+        "github.event_name != 'pull_request' && "
+        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && ",
+        "",
     )
     assert without_pr_clauses != gate_of(DOC)
     assert evaluate_if(without_pr_clauses, event="pull_request", ref="refs/heads/main") is True
@@ -274,7 +290,7 @@ def test_wrangler_is_installed_at_a_pinned_version_and_checked():
     assert tool_problems(TEXT) == []
     run = str(step_named("deploy", "Install the pinned wrangler")["run"])
     assert "--ignore-scripts" in run and '"wrangler@$WRANGLER_VERSION"' in run
-    assert 'package-lock.json' in run and "$WRANGLER_INTEGRITY" in run
+    assert "package-lock.json" in run and "$WRANGLER_INTEGRITY" in run
     inputs = triggers(DOC)["workflow_call"]["inputs"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", inputs["wrangler-version"]["default"])
     assert re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", inputs["wrangler-integrity"]["default"])
@@ -398,8 +414,19 @@ def test_the_public_build_variables_are_loaded_and_the_dangerous_names_refused(t
     result, written = build_env(tmp_path, '{"HUGO_PARAMS_ENVIRONMENT":"staging","SITE_URL":"https://x.test"}')
     assert result.returncode == 0, result.stderr
     assert written == "HUGO_PARAMS_ENVIRONMENT=staging\nSITE_URL=https://x.test\n"
-    for name in ("PATH", "NODE_OPTIONS", "BASH_ENV", "LD_PRELOAD", "GITHUB_PATH", "CLOUDFLARE_API_TOKEN", "DOPPLER_TOKEN", "HOME", "lower", "A B"):
-        result, written = build_env(tmp_path, '{"%s":"x"}' % name)
+    for name in (
+        "PATH",
+        "NODE_OPTIONS",
+        "BASH_ENV",
+        "LD_PRELOAD",
+        "GITHUB_PATH",
+        "CLOUDFLARE_API_TOKEN",
+        "DOPPLER_TOKEN",
+        "HOME",
+        "lower",
+        "A B",
+    ):
+        result, written = build_env(tmp_path, json.dumps({name: "x"}))
         assert result.returncode != 0 and written == "", name
     for value in ('{"A":"x\\nB=injected"}', '{"A":1}', '["A"]', "not json", '{"A":"x\\r"}'):
         result, written = build_env(tmp_path, value)
@@ -416,6 +443,7 @@ def stub_bin(tmp_path: Path, curl: str) -> Path:
     return bin_dir
 
 
+SAVE_BODY = 'out=""; while [ $# -gt 0 ]; do case "$1" in --output) out="$2"; shift;; esac; shift; done\n'
 VERIFY_ENV = {"URL": "https://example.test/", "NEEDLE": "abc123", "ATTEMPTS": "5", "DELAY": "1"}
 VERIFY = ("verify", "Check that the live URL serves the deployed content")
 
@@ -424,7 +452,7 @@ def test_the_live_check_passes_when_the_body_has_the_string_after_a_retry(tmp_pa
     counter = tmp_path / "count"
     counter.write_text("0")
     curl = (
-        f'n=$(( $(cat {counter}) + 1 )); echo $n > {counter}\n'
+        f"n=$(( $(cat {counter}) + 1 )); echo $n > {counter}\n"
         'out=""; while [ $# -gt 0 ]; do case "$1" in --output) out="$2"; shift;; esac; shift; done\n'
         'if [ "$n" -ge 3 ]; then echo "deployed abc123" > "$out"; else echo old > "$out"; fi'
     )
@@ -437,7 +465,7 @@ def test_the_live_check_is_bounded_and_fails_on_a_miss(tmp_path):
     counter = tmp_path / "count"
     counter.write_text("0")
     curl = (
-        f'n=$(( $(cat {counter}) + 1 )); echo $n > {counter}\n'
+        f"n=$(( $(cat {counter}) + 1 )); echo $n > {counter}\n"
         'out=""; while [ $# -gt 0 ]; do case "$1" in --output) out="$2"; shift;; esac; shift; done\n'
         'echo old > "$out"'
     )
@@ -456,7 +484,7 @@ def test_the_live_check_fails_when_the_fetch_fails_and_refuses_bad_input(tmp_pat
 
 
 def test_the_live_check_treats_the_needle_as_a_fixed_string(tmp_path):
-    curl = 'out=""; while [ $# -gt 0 ]; do case "$1" in --output) out="$2"; shift;; esac; shift; done\necho "abcd" > "$out"'
+    curl = SAVE_BODY + 'echo "abcd" > "$out"'
     env = {**VERIFY_ENV, "NEEDLE": "a.c", "ATTEMPTS": "1"}
     assert run_script(*VERIFY, env, path_dir=stub_bin(tmp_path, curl)).returncode != 0
 

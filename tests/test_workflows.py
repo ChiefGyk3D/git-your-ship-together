@@ -883,7 +883,14 @@ def live_check_problems(body: str) -> list[str]:
     if count != 1:
         problems.append(f"exactly one curl invocation is allowed, found {count}")
     else:
-        for needle in ("--fail", "--proto '=https'", "--proto-redir '=https'", "--max-time", "--max-filesize", '--output "$body"'):
+        for needle in (
+            "--fail",
+            "--proto '=https'",
+            "--proto-redir '=https'",
+            "--max-time",
+            "--max-filesize",
+            '--output "$body"',
+        ):
             if needle not in call:
                 problems.append(f"the curl call does not carry {needle}")
         if '-- "$URL"' not in call or call.count("$URL") != 1:
