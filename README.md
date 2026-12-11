@@ -85,6 +85,7 @@ Twenty-four reusable workflows and five composite actions:
 | `.github/workflows/python-package-release.yml` | Build the sdist and wheel, `twine check`, refuse a tag that disagrees with the packaged version, smoke-test from the wheel, then publish to the GitHub release with SHA256SUMS and build provenance; PyPI is published from a job in the caller's own workflow with a download step and the pypa publish action as direct steps (Trusted Publishing cannot use a reusable workflow). No secret anywhere |
 | `.github/workflows/artifact-release.yml` | For a file rather than an image (a `.deb`, a firmware binary, a bundle): build it with a command, then publish it to the GitHub release with SHA256SUMS, a keyless cosign signature bundle per file and build provenance. No secret anywhere |
 | `.github/workflows/docs-pages.yml` | Build a static documentation site with a command you supply (MkDocs strict by default) on every pull request; upload it and deploy it to GitHub Pages from the default branch only. The two Pages writes sit on the deploy job alone |
+| `.github/workflows/pages-deploy.yml` | Build a static site with a command you supply on every event and deploy it to a Cloudflare Pages project with a pinned, integrity-checked wrangler from a push or manual run of the default branch or a version tag; never from a pull request. The Cloudflare token and account id come from Doppler over OIDC and reach one step, the deploy; nothing is stored in a workflow file or a GitHub secret. An optional check that the live URL serves the deployed content. The OIDC grant sits on the deploy job alone, which runs none of your commands |
 | `.github/workflows/threat-model.yml` | Validate an OWASP Threat Dragon v2 model (shape, ids, flows, trust boundary, a status, severity and mitigation on every threat, required AI topics, an optional bar on Open threats), and on a pull request fail when the AI surface changes with no model change and no recorded `threat-model: n/a - <reason>`. Reads only; holds `contents: read` |
 | `.github/workflows/agent-scan.yml` | Optional, advisory scans of agent content with two Cisco AI Defense scanners, static engines only: `cisco-ai-skill-scanner` over the skill directories or entry files you name, `cisco-ai-mcp-scanner` (`static` mode) over MCP `tools/list` JSON files. Off unless you pass paths, advisory unless you pass `fail-on-severity`; SARIF to code scanning and a job summary. No LLM engine, no cloud engine, no key. The scan jobs hold `contents: read`; two upload jobs hold the one write |
 | `.github/workflows/lory-audit.yml` | A scheduled or on-demand deep-dive audit by Lory (Lorikeet Security's AI pentester) through its pipeline scan API. Advisory by default, `fail-on-findings` to block; a failed, oversize or malformed call always fails the job. Findings are not copied into GitHub. Not a per-pull-request gate. Holds `contents: read` and one secret, `LORY_PIPELINE_TOKEN`, in one step. See [Lory audit](#lory-audit) |
@@ -2233,6 +2234,78 @@ jobs:
 
 It came from Hammunition's `pages.yml`, which published its MkDocs site; the
 project-specific parts (its site, its extra, its nav) stayed there.
+
+### Pages deploy
+
+Builds a static site on every event and deploys it to a Cloudflare Pages project from a push or manual run of the default branch or a `v`
+tag. Both the install and build commands are inputs, so anything that writes a directory of static files fits (Hugo, Astro, a script).
+Full page: [pages-deploy](docs/wiki/Workflow-pages-deploy.md).
+
+```yaml
+name: Site
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/pages-deploy.yml@<sha> # vX.Y.Z
+    permissions:
+      contents: read
+      id-token: write      # the deploy job only: the Doppler OIDC fetch
+    with:
+      project-name: my-site
+      build-command: hugo --minify
+      output-dir: public
+      doppler-project: my-site
+      doppler-config: ci
+      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}
+      verify-url: https://my-site.pages.dev/
+      verify-grep: ${{ github.sha }}
+```
+
+- The `build` job runs your commands with `contents: read`, no OIDC token and no secret, on every event, so a pull request that breaks the
+  build fails its review. It uploads the output only when the deploy will run.
+- The `deploy` job never runs on a pull request and runs none of your commands. It alone holds `id-token: write`. It installs `wrangler` at an
+  exact version (refused unless the tarball's integrity is the pinned one; never `npx`), re-checks the build against the digest the build job
+  recorded, fetches the credentials from Doppler on a trusted ref only, then runs the deploy. The Cloudflare token and account id are read by that one step.
+  A deploy that is refused the credentials fails; it never skips.
+- The `verify` job (only with `verify-url`) fetches the URL up to `verify-attempts` times, `verify-delay-seconds` apart, and fails unless the body contains `verify-grep`
+  (a fixed string, for example the commit SHA the site prints).
+- **You set up once:** the Pages project (this workflow does not create it), a Doppler config holding exactly `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, and a
+  Doppler identity trusted for the repository.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `project-name` | required | The Pages project |
+| `build-command` | required | Builds the site into `output-dir`; a non-zero exit fails the job |
+| `output-dir` | required | The directory the build writes, deployed as the site root |
+| `install-command` | empty | Run before the build; no secret, no OIDC token |
+| `build-env` | empty | JSON object of PUBLIC build variables for the build job; never a secret |
+| `doppler-project` | required | Doppler project holding the two Cloudflare values |
+| `doppler-config` | required | A dedicated config holding only those two values |
+| `doppler-identity-id` | empty | Doppler Service Account Identity UUID for OIDC |
+| `doppler-trusted-refs-only` | `true` | Fetch only on the default branch, a version tag or a schedule. Leave it on |
+| `branch` | `main` | The Pages branch published to, the project's production branch |
+| `deploy` | `true` | `false` only builds |
+| `node-version` | `22` | Node for wrangler, from the runner's tool cache |
+| `wrangler-version` | `4.171.0` | Exact wrangler version; change with `wrangler-integrity` |
+| `wrangler-integrity` | that version's `sha512-` | Its npm `dist.integrity`; a different tarball fails the deploy |
+| `verify-url` | empty | `https://` URL to check after a deploy; empty skips |
+| `verify-grep` | empty | Fixed string the body must contain; required with `verify-url` |
+| `verify-attempts` | `12` | Fetches before the check fails, 1 to 30 |
+| `verify-delay-seconds` | `10` | Seconds between fetches, 0 to 60 |
+| `egress-policy` | `audit` | harden-runner on the build and deploy jobs |
+| `egress-policy-secretless` | `block` | harden-runner on the verify job |
+| `allowed-endpoints` | GitHub hosts | Allow-list of the build job for `block` |
+| `extra-allowed-endpoints` | empty | Appended to the build job's list only |
+| `deploy-allowed-endpoints` | Cloudflare, Doppler, GitHub, npm | Allow-list of the deploy job for `block`; the build's list never reaches it |
+| `verify-allowed-endpoints` | `api.github.com:443` | Allow-list of the verify job for `block`; add the host of `verify-url` |
+| `timeout-minutes` | `10` | Per-job timeout |
 
 ### Wiki publish
 
