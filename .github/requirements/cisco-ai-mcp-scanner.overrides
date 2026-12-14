@@ -4,3 +4,7 @@
 # scan 2026-11-02). Re-check on an mcp-scanner bump: drop this once it requires a
 # fixed litellm itself.
 litellm==1.100.4
+# filelock resolves to 4.2.7 here (same litellm<4.0 cap as the skill scanner). Bumped to
+# 4.3.3, fixing GHSA-22wc-j8c9-7gxg/-c7vg-7rqj-fjhq/-cx2x-xp53-fq3w/-fmp2-7mgr-gp5h/-jcf5-mpj4-xfg8
+# (security scan 2026-12-14). Re-check on an mcp-scanner or litellm bump.
+filelock==4.3.3
