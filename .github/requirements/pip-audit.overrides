@@ -1,0 +1,5 @@
+# pip-audit resolves filelock transitively (via cyclonedx-python-lib/pip-requirements-parser) with no
+# litellm-style cap, but the lock stayed at 4.2.9. Bumped to 4.3.3, fixing
+# GHSA-22wc-j8c9-7gxg/-c7vg-7rqj-fjhq/-cx2x-xp53-fq3w/-fmp2-7mgr-gp5h/-jcf5-mpj4-xfg8
+# (security scan 2026-12-14). Drop this once a fresh relock resolves 4.3.3+ on its own.
+filelock==4.3.3
