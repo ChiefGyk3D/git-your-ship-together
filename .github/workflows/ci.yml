@@ -379,6 +379,30 @@ jobs:
         cp fixture/site-src/index.html site/index.html
       egress-policy: block
 
+  # pages-deploy.yml at this ref with deploy: false: the build job runs (a pull request never deploys, and neither does
+  # this); the deploy job is skipped, so no Doppler identity or Cloudflare account is needed. That a pull request never
+  # deploys, and that the credentials reach only the wrangler step, is proved by tests/test_pages_deploy.py.
+  fixture-pages-deploy:
+    name: fixture pages deploy
+    needs: changes
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.docs-only != 'true'
+    uses: ./.github/workflows/pages-deploy.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+      id-token: write  # the deploy job declares it for the path deploy: false skips
+    with:
+      # normal: not yet measured
+      timeout-minutes: 5
+      deploy: false
+      project-name: fixture-site
+      build-command: |
+        mkdir -p site
+        cp fixture/site-src/index.html site/index.html
+      output-dir: site
+      doppler-project: fixture
+      doppler-config: ci
+      egress-policy: block
+
   # wiki-publish.yml at this ref with a generator that writes two pages:
   # generate and keep the tree, never publish. contents: write is what the
   # publish job declares for the path publish: false skips.
@@ -1094,7 +1118,7 @@ jobs:
   ci-green:
     name: CI green
     if: always()
-    needs: [changes, actionlint, zizmor, test, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-node-typecheck, fixture-pin-comments, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
+    needs: [changes, actionlint, zizmor, test, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-pages-deploy, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-node-typecheck, fixture-pin-comments, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
     runs-on: ubuntu-latest
     # normal: ~1 min (p50 0.2, p95 0.4; last ~30 green runs)
     timeout-minutes: 5
@@ -1124,8 +1148,8 @@ jobs:
         uses: ./.github/actions/ci-gate # zizmor: ignore[self-repository]
         with:
           needs: ${{ toJSON(needs) }}
-          required-jobs: changes actionlint zizmor test fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
-          skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
+          required-jobs: changes actionlint zizmor test fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
+          skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
           classifier-job: changes
-          fork-skippable-jobs: fixture-package fixture-artifact fixture-pages fixture-wiki fixture-release fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
+          fork-skippable-jobs: fixture-package fixture-artifact fixture-pages fixture-pages-deploy fixture-wiki fixture-release fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
           fork-pull-request: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}

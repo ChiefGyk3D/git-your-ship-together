@@ -61,6 +61,7 @@ REUSABLE = [
         "repin.yml",
         "node-typecheck.yml",
         "upstream-sync.yml",
+        "pages-deploy.yml",
     )
 ]
 # The subset that fetches CI secrets. The Doppler rules are about those steps,
@@ -156,8 +157,8 @@ def all_steps(path: Path):
 
 
 def test_there_is_something_to_check():
-    assert len(REUSABLE) == 29, "expected the twenty-nine callable workflows"
-    assert len(DOPPLER) == 6, "expected six of them to fetch CI secrets"
+    assert len(REUSABLE) == 30, "expected the thirty callable workflows"
+    assert len(DOPPLER) == 7, "expected seven of them to fetch CI secrets"
     assert [p.name for p in LANGUAGE_CI] == [
         "arduino-ci.yml",
         "bash-ci.yml",
@@ -246,6 +247,9 @@ ALLOWED_WRITES = {
     ("security.yml", "scorecard", "id-token"),
     ("project-sync.yml", "sync", "id-token"),  # the project token comes from Doppler over OIDC
     ("repin.yml", "repin", "id-token"),  # the re-pin App key comes from Doppler over OIDC
+    # The Cloudflare Pages deploy: the deploy job alone holds the grant (the Cloudflare credentials come from Doppler
+    # over OIDC); it runs no caller command and never on a pull request, and the build job holds contents: read only.
+    ("pages-deploy.yml", "deploy", "id-token"),
     # Publishing the image, its signature, SBOM attestation and provenance.
     ("container-release.yml", "build", "packages"),  # the per-platform temporary tag
     ("container-release.yml", "merge", "packages"),
@@ -350,6 +354,7 @@ ALLOWED_WRITES = {
     ("ci.yml", "fixture-pages", "id-token"),
     ("ci.yml", "fixture-project-sync", "id-token"),
     ("ci.yml", "fixture-repin", "id-token"),  # what a caller grants for the Doppler fetch
+    ("ci.yml", "fixture-pages-deploy", "id-token"),  # likewise; deploy: false skips the job that uses it
     ("ci.yml", "fixture-wiki", "contents"),
     # upstream-sync.yml: the `publish` job alone holds the two writes (the `upstream-seen` record and the pull
     # request branch, then the pull request) and runs none of the caller's commands; those run in `build`, which
@@ -531,6 +536,7 @@ def test_the_inlined_doppler_script_matches_the_composite_action():
         "security.yml": [composite[0]],
         "project-sync.yml": [composite[0]],
         "repin.yml": [composite[0]],
+        "pages-deploy.yml": [composite[0]],
     }, "an inlined Doppler script differs from .github/actions/doppler-secrets/action.yml"
 
 
@@ -819,6 +825,10 @@ DOWNLOAD = re.compile(r"\bcurl\b")
 # The one curl that calls an API instead of downloading a tool. The exemption is a name AND a shape: the step must
 # still look like a bounded API call, and a step of that name that stops looking like one loses it.
 API_CALL_STEPS = {("lory-audit.yml", "Call the Lory pipeline scan API")}
+# The one curl that reads a live web page to look for a string in it. Its output is a temporary file that grep reads and
+# nothing runs; the exemption is a name AND a shape (live_check_problems), and a step of that name that stops looking
+# like one loses it.
+LIVE_CHECK_STEPS = {("pages-deploy.yml", "Check that the live URL serves the deployed content")}
 EXECUTES = re.compile(
     r"\b(?:bash|sh|zsh|dash)\b\s+\S|\beval\b|\bsource\b|\bchmod\b|\btar\b|\bunzip\b|\binstall\b|\bxargs\b|\bexec\b"
 )
@@ -865,6 +875,84 @@ def api_call_problems(body: str) -> list[str]:
     return problems
 
 
+def live_check_problems(body: str) -> list[str]:
+    """What an exempt live-page check must still be: ONE curl, https only, bounded in time and size, the URL taken from
+    the environment and checked first, its output a temporary file that only grep reads, nothing run or sourced."""
+    problems = []
+    count, call = curl_invocations(body)
+    if count != 1:
+        problems.append(f"exactly one curl invocation is allowed, found {count}")
+    else:
+        for needle in (
+            "--fail",
+            "--proto '=https'",
+            "--proto-redir '=https'",
+            "--max-time",
+            "--max-filesize",
+            '--output "$body"',
+        ):
+            if needle not in call:
+                problems.append(f"the curl call does not carry {needle}")
+        if '-- "$URL"' not in call or call.count("$URL") != 1:
+            problems.append('the only URL must be "$URL", once, after --')
+    if "mktemp" not in body or 'grep -qF -- "$NEEDLE" "$body"' not in body:
+        problems.append("the body must be a mktemp file that grep -qF reads")
+    if [line for line in code_lines(body).splitlines() if re.search(r"https?://", line) and "=~" not in line]:
+        problems.append("no URL literal belongs in the script outside its validation pattern")
+    if EXECUTES.search(code_lines(body)):
+        problems.append("the step executes or sources something")
+    if re.search(r"\|\s*(?:ba|z|da)?sh\b", code_lines(body)):
+        problems.append("the step pipes into a shell")
+    problems.extend(live_check_allowlist_problems(body))
+    return problems
+
+
+# The only command words the live-check step may use, and the only places the fetched file may be named. Everything
+# else (an interpreter, a helper, a redirection that starts a command, any substitution) is outside the pinned shape.
+LIVE_ALLOWED_WORDS = {"curl", "grep", "echo", "exit", "sleep", "[", "TEST", "true", "false", ":", "set", "trap"}
+LIVE_KEYWORDS = {"if", "then", "else", "elif", "fi", "while", "do", "done", "!"}
+LIVE_BODY_USES = ('--output "$body"', 'grep -qF -- "$NEEDLE" "$body"', 'rm -f -- "$body"')
+LIVE_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+
+
+def live_check_allowlist_problems(body: str) -> list[str]:
+    """The live-check step as an allowlist: a mktemp file, curl and `grep -qF` on it, plain control flow, and the
+    echo/exit/sleep/test builtins. Any other command word, any substitution or here-document, and any use of the
+    fetched file outside `--output`, `grep -qF` and the cleanup trap is a problem."""
+    problems = []
+    code = re.sub(r"\\\n\s*", " ", code_lines(body))
+    stripped = code
+    for use in LIVE_BODY_USES:
+        stripped = stripped.replace(use, "")
+    if re.search(r"\$\{?body\b|\$\{!?body", stripped):
+        problems.append("the fetched file is used outside --output, grep -qF and the cleanup trap")
+    code = code.replace("body=$(mktemp)", "body=MKTEMP")
+    code = re.sub(r"\$\(\(.*?\)\)", "0", code)
+    if re.search(r"`|\$\(|<\(|>\(|<<", code):
+        problems.append("a command substitution, process substitution or here-document is not part of the pinned shape")
+    code = re.sub(r"\[\[\s.*?\s\]\]", " TEST ", code, flags=re.S)
+    trap = re.search(r"^\s*trap\s+('rm -f -- \"\$body\"')\s+EXIT\s*$", code, re.M)
+    if not trap or len(re.findall(r"\btrap\b", code)) != 1:
+        problems.append("the cleanup is not exactly: trap 'rm -f -- \"$body\"' EXIT")
+    masked = LIVE_QUOTED.sub("Q", code)
+    for segment in re.split(r"&&|\|\||[;|&\n(){}]", masked):
+        words = segment.split()
+        while words and words[0] in LIVE_KEYWORDS:
+            words.pop(0)
+        if not words:
+            continue
+        first = words[0]
+        if re.fullmatch(r"(?:body=MKTEMP|n=[0-9]+)", first):
+            continue
+        if first not in LIVE_ALLOWED_WORDS:
+            problems.append(f"command word {first!r} is not allowed in the live check")
+        elif first == "set" and not re.fullmatch(r"set -[euo]+(?: pipefail)?", " ".join(words)):
+            problems.append("set is only for -e/-u/-o pipefail")
+        elif first == "grep" and " ".join(words) != "grep -qF -- Q Q":
+            problems.append("grep is only for the pinned grep -qF")
+    return problems
+
+
 def download_problem(workflow: str, step: dict) -> str | None:
     """Why this curl step breaks the pinned-hash rule, or None when it is allowed."""
     body = step.get("run")
@@ -872,6 +960,9 @@ def download_problem(workflow: str, step: dict) -> str | None:
         return None
     if (workflow, step.get("name")) in API_CALL_STEPS:
         problems = api_call_problems(body)
+        return "; ".join(problems) if problems else None
+    if (workflow, step.get("name")) in LIVE_CHECK_STEPS:
+        problems = live_check_problems(body)
         return "; ".join(problems) if problems else None
     if "sha256sum -c" not in body:
         return "downloads with curl and never checks a hash"

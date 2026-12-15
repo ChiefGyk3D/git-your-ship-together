@@ -1,0 +1,716 @@
+# Reusable build and deploy of a static site to a Cloudflare Pages project with a pinned wrangler, with the
+# Cloudflare credentials fetched from Doppler at run time over the job's own OIDC identity. No credential is in any
+# workflow file or GitHub secret.
+#
+# Call it from a repository with:
+#
+#   on:
+#     push: { branches: [main] }
+#     pull_request:
+#     workflow_dispatch:
+#   permissions:
+#     contents: read
+#   jobs:
+#     site:
+#       uses: ChiefGyk3D/git-your-ship-together/.github/workflows/pages-deploy.yml@<sha> # vX.Y.Z
+#       permissions:
+#         contents: read
+#         id-token: write       # the deploy job only: the Doppler OIDC fetch
+#       with:
+#         project-name: my-site
+#         build-command: hugo --minify
+#         output-dir: public
+#         doppler-project: my-site
+#         doppler-config: ci
+#         doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}
+#         verify-url: https://my-site.pages.dev/
+#         verify-grep: ${{ github.sha }}
+#
+# Three jobs, each with only what it needs:
+#
+#   build   Runs the caller's commands with `contents: read`, no OIDC token and no secret, on every event, so a pull
+#           request builds but never deploys. A run that will deploy uploads the output directory as an artifact.
+#   deploy  Runs no caller command, and only on a push or manual run of the default branch or a version tag, never on
+#           a pull request. It alone holds `id-token: write`. Order inside it: install the pinned wrangler (no secret
+#           exists yet), download and re-check the build, then fetch the credentials, then deploy. The Cloudflare
+#           token and account id reach ONE step, the wrangler deploy, as that step's environment; they are never in
+#           GITHUB_ENV, a job output or any other step.
+#   verify  Optional. No secret. Checks that the live URL serves content the deploy just published.
+#
+# Why the build and the credentials are in different jobs: a job that holds `id-token: write` puts the request URL and
+# token for a GitHub-signed JWT into the environment of every step in it, so a build command running there could mint
+# a JWT and exchange it with Doppler itself. The build therefore never runs in the job that holds the grant.
+#
+# Doppler is fetched only on a trusted ref (a push or manual run of the default branch, or a version tag vN.N.N in the
+# default branch's history); the decide step below is the one used everywhere in this repository
+# (.github/actions/doppler-secrets), inlined byte for byte because a reusable workflow cannot name the commit it runs
+# from. A deploy that reaches it on any other ref fails, never skips. Doppler returns every secret of the config; put
+# the Cloudflare values in a dedicated config that holds only them. The values are exposed as masked step outputs and
+# the deploy step reads exactly two of them.
+#
+# wrangler is installed from the npm registry at an exact version and refused unless the tarball's integrity matches
+# the pinned `wrangler-integrity`; never `npx`. Its transitive packages are not pinned by this workflow (npm resolves
+# them), they are installed before any credential exists with install scripts off, and wrangler runs from a
+# directory outside the repository, so a repository file such as wrangler.toml cannot steer it.
+#
+# Public build variables (`build-env`) are values the caller passes in, not secrets: the build job has no Doppler
+# access by design.
+
+name: Pages deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      project-name:
+        description: The Cloudflare Pages project to deploy to. It must exist already. Lowercase letters, digits and hyphens, at most 58 characters, not starting or ending with a hyphen.
+        type: string
+        required: true
+      build-command:
+        description: Shell that builds the site into `output-dir`, run in the caller's repository before any credential is fetched, with no secret and no OIDC token. A non-zero exit fails the job, so a pull request that breaks the build fails its review.
+        type: string
+        required: true
+      output-dir:
+        description: Directory the build writes, relative to the repository root. Its contents are uploaded and deployed as the site root. Letters, digits, `.`, `_`, `-` and `/`; never absolute, never a `..` segment.
+        type: string
+        required: true
+      install-command:
+        description: Optional shell run before `build-command`, for the build's tools. Same rules - no secret, no OIDC token.
+        type: string
+        default: ""
+      build-env:
+        description: Optional JSON object of PUBLIC build variables, such as `{"HUGO_PARAMS_ENVIRONMENT":"staging"}`, set for the build job. Not for secrets - every value is visible in the caller's workflow. Names are upper case letters, digits and `_`; names that steer the runner, Node or the shell (`PATH`, `GITHUB_*`, `NODE_*`, `LD_*`, `CLOUDFLARE_*`, `DOPPLER_*` and similar) are refused, and so is a value with a newline.
+        type: string
+        default: ""
+      doppler-project:
+        description: Doppler project slug holding CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+        type: string
+        required: true
+      doppler-config:
+        description: Doppler config slug holding exactly those two values (a dedicated CI config; the whole config is read).
+        type: string
+        required: true
+      doppler-identity-id:
+        description: Doppler Service Account Identity UUID for OIDC. Not a secret; a repository variable is the right home for it.
+        type: string
+        default: ""
+      doppler-trusted-refs-only:
+        description: Fetch only on the default branch, a version tag (vN.N.N) or a schedule. Leave `true`; this workflow deploys only from a push or manual run of the default branch or a `v` tag anyway.
+        type: boolean
+        default: true
+      branch:
+        description: The Pages branch the deployment is published to, the production branch of the Pages project. Not the Git ref being deployed; that is always the caller's default branch or a version tag.
+        type: string
+        default: main
+      deploy:
+        description: Deploy on a push or manual run of the default branch or a `v` tag. `false` only builds, which is what a repository wants while it tries the workflow before the Doppler identity exists. A pull request never deploys, whatever this says.
+        type: boolean
+        default: true
+      node-version:
+        description: Node used to run wrangler, a version in the GitHub-hosted runner's tool cache. Wrangler needs 22.12 or newer. Digits and dots only.
+        type: string
+        default: "22"
+      wrangler-version:
+        description: The exact wrangler version to install, `MAJOR.MINOR.PATCH`. Change it together with `wrangler-integrity`.
+        type: string
+        default: "4.171.0"
+      wrangler-integrity:
+        description: The `dist.integrity` of that wrangler version on the npm registry (`npm view wrangler@<version> dist.integrity`), a `sha512-` value. The deploy refuses a tarball that does not match.
+        type: string
+        default: "sha512-pXilcA3/5anwhJxMXvkI+FAG6s4zReAMdIVqprK14duLgAoV6/CLBsg1Zl30nUuflUCMiIWJzDvAUiFSNJDi3w=="
+      verify-url:
+        description: Optional `https://` URL checked after a deploy. Empty skips the check. The check fetches it, retrying a bounded number of times, until the body contains `verify-grep`.
+        type: string
+        default: ""
+      verify-grep:
+        description: A fixed string (not a pattern) the body of `verify-url` must contain, for example the commit SHA the site prints. Required when `verify-url` is set.
+        type: string
+        default: ""
+      verify-attempts:
+        description: How many times the check fetches `verify-url` before it fails the job, 1 to 30.
+        type: number
+        default: 12
+      verify-delay-seconds:
+        description: Seconds between two fetches, 0 to 60.
+        type: number
+        default: 10
+      egress-policy:
+        description: harden-runner egress policy for the build and deploy jobs - `audit` logs outbound connections, `block` allows only the allow-lists. The deploy job holds the Cloudflare credentials, so a caller that can measure its hosts sets `block`.
+        type: string
+        default: audit
+      egress-policy-secretless:
+        description: harden-runner egress policy for the verify job, which holds no stored secret, no OIDC token and no write-scoped token - `audit` logs outbound connections, `block` allows only `verify-allowed-endpoints`. Exactly `audit` or `block`; any other value fails the job. `audit` takes effect on GitHub-hosted runners only.
+        type: string
+        default: block
+      allowed-endpoints:
+        description: harden-runner allow-list of the build job for `block`, space-separated host:port entries. Wildcards are not supported and a newline-separated list matches nothing. The build's own hosts (a package registry, a theme) go in `extra-allowed-endpoints`.
+        type: string
+        default: "api.github.com:443 github.com:443 objects.githubusercontent.com:443 release-assets.githubusercontent.com:443"
+      extra-allowed-endpoints:
+        description: Appended to `allowed-endpoints` for the build job only, for the hosts the build and install commands reach. Same format. It never reaches the deploy job.
+        type: string
+        default: ""
+      deploy-allowed-endpoints:
+        description: harden-runner allow-list of the deploy job for `block`, the job that holds the Cloudflare credentials. Cloudflare's API, Doppler, GitHub and the npm registry; there is deliberately no way to append to it from the build's list.
+        type: string
+        default: "api.cloudflare.com:443 api.doppler.com:443 api.github.com:443 github.com:443 objects.githubusercontent.com:443 registry.npmjs.org:443 release-assets.githubusercontent.com:443"
+      verify-allowed-endpoints:
+        description: harden-runner allow-list of the verify job for `block`. Add the host of `verify-url` (host:443); the default reaches nothing the check needs.
+        type: string
+        default: "api.github.com:443"
+      timeout-minutes:
+        description: Per-job timeout.
+        type: number
+        default: 10
+    secrets:
+      DOPPLER_TOKEN:
+        description: Doppler Service Token fallback when OIDC is not configured. Leave unset; the credentials are fetched over OIDC.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the site
+    runs-on: ubuntu-24.04
+    # normal: not yet measured
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
+          allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ (inputs.egress-policy == 'audit' && 'audit' || 'block') == 'block' }}
+
+      - name: Validate the inputs
+        timeout-minutes: 1
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.project-name }}
+          OUTPUT_DIR: ${{ inputs.output-dir }}
+          BRANCH: ${{ inputs.branch }}
+          NODE_VERSION: ${{ inputs.node-version }}
+          WRANGLER_VERSION: ${{ inputs.wrangler-version }}
+          WRANGLER_INTEGRITY: ${{ inputs.wrangler-integrity }}
+          VERIFY_URL: ${{ inputs.verify-url }}
+          VERIFY_GREP: ${{ inputs.verify-grep }}
+          VERIFY_ATTEMPTS: ${{ inputs.verify-attempts }}
+          VERIFY_DELAY: ${{ inputs.verify-delay-seconds }}
+        run: |
+          set -u
+          bad=0
+          fail() { echo "::error title=Pages deploy::$1"; bad=1; }
+          [[ "$PROJECT" =~ ^[a-z0-9]([a-z0-9-]{0,56}[a-z0-9])?$ ]] || fail "project-name must be lowercase letters, digits and hyphens, at most 58 characters, not starting or ending with a hyphen"
+          [[ "$OUTPUT_DIR" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] && [[ "/$OUTPUT_DIR/" != *"/../"* ]] || fail "output-dir must be relative, use only letters, digits, '.', '_', '-' and '/', and have no '..' segment"
+          [[ "$BRANCH" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]{0,99}$ ]] || fail "branch must be 1 to 100 characters of letters, digits, '.', '_', '-' and '/', not starting with '-' or '/'"
+          [[ "$NODE_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "node-version must be digits and dots"
+          [[ "$WRANGLER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "wrangler-version must be an exact MAJOR.MINOR.PATCH"
+          [[ "$WRANGLER_INTEGRITY" =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || fail "wrangler-integrity must be a sha512- npm integrity value"
+          if [ -n "$VERIFY_URL" ]; then
+            [[ "$VERIFY_URL" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/?=\&%:@+,\;-]*)?$ ]] || fail "verify-url must be an https:// URL with a plain host name"
+            [ -n "$VERIFY_GREP" ] || fail "verify-grep is required when verify-url is set"
+            [[ "$VERIFY_ATTEMPTS" =~ ^[0-9]+$ ]] && [ "$VERIFY_ATTEMPTS" -ge 1 ] && [ "$VERIFY_ATTEMPTS" -le 30 ] || fail "verify-attempts must be 1 to 30"
+            [[ "$VERIFY_DELAY" =~ ^[0-9]+$ ]] && [ "$VERIFY_DELAY" -le 60 ] || fail "verify-delay-seconds must be 0 to 60"
+          fi
+          exit "$bad"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Public values only. They are written to the job environment, so every later step of THIS job sees them; the job
+      # holds no secret and no OIDC token. Names are checked, values must be one line.
+      - name: Load the public build variables
+        if: inputs.build-env != ''
+        shell: bash
+        env:
+          BUILD_ENV: ${{ inputs.build-env }}
+        run: |
+          set -euo pipefail
+          if ! jq -e 'type == "object" and all(.[]; type == "string")' <<<"$BUILD_ENV" >/dev/null 2>&1; then
+            echo "::error title=Pages deploy::build-env must be a JSON object whose values are all strings"
+            exit 1
+          fi
+          bad=0
+          while IFS= read -r name; do
+            if [[ ! "$name" =~ ^[A-Z][A-Z0-9_]{0,63}$ ]] \
+              || [[ "$name" =~ ^(GITHUB_|RUNNER_|ACTIONS_|CLOUDFLARE_|DOPPLER_|WRANGLER_|NODE_|NPM_|LD_|BASH_|BASH$|ENV$|PATH$|HOME$|SHELL$|IFS$|PS4$|CI$|TMP|TEMP|XDG_) ]]; then
+              echo "::error title=Pages deploy::build-env name $name is not allowed"
+              bad=1
+            fi
+          done < <(jq -r 'keys_unsorted[]' <<<"$BUILD_ENV")
+          [ "$bad" -eq 0 ] || exit 1
+          if jq -e 'any(.[]; explode | any(. < 32 or . == 127))' <<<"$BUILD_ENV" >/dev/null; then
+            echo "::error title=Pages deploy::a build-env value holds a control character or a newline"
+            exit 1
+          fi
+          jq -r 'to_entries[] | "\(.key)=\(.value)"' <<<"$BUILD_ENV" >> "$GITHUB_ENV"
+
+      - name: Install the build tools
+        if: inputs.install-command != ''
+        env:
+          COMMAND: ${{ inputs.install-command }}
+        run: bash -eo pipefail -c "$COMMAND"
+
+      - name: Build the site
+        env:
+          COMMAND: ${{ inputs.build-command }}
+        run: bash -eo pipefail -c "$COMMAND"
+
+      - name: Check the build wrote the output directory
+        env:
+          OUTPUT_DIR: ${{ inputs.output-dir }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "$OUTPUT_DIR" ] || [ -L "$OUTPUT_DIR" ] || [ -z "$(ls -A "$OUTPUT_DIR")" ]; then
+            echo "::error title=Pages deploy::build-command did not write anything to '$OUTPUT_DIR'; set output-dir to the directory the build writes"
+            exit 1
+          fi
+          if [ -n "$(find "$OUTPUT_DIR" -type l -print -quit)" ]; then
+            echo "::error title=Pages deploy::'$OUTPUT_DIR' holds a symbolic link; the deploy would follow it"
+            exit 1
+          fi
+
+      # A digest of the file contents and names, re-computed by the deploy job after it downloads the artifact.
+      - name: Record the digest of the build
+        id: tree
+        env:
+          OUTPUT_DIR: ${{ inputs.output-dir }}
+        run: |
+          set -euo pipefail
+          tree=$(cd "$OUTPUT_DIR" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "build digest: $tree"
+
+      # Only a run that will deploy needs the artifact; a pull request stops at the build. The condition is the deploy
+      # job's `if` (tests/test_pages_deploy.py holds them identical).
+      - name: Upload the build
+        if: inputs.deploy && github.event_name != 'pull_request' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v'))
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pages-deploy-${{ inputs.project-name }}
+          path: ${{ inputs.output-dir }}
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
+  deploy:
+    name: Deploy to Cloudflare Pages
+    needs: build
+    if: inputs.deploy && github.event_name != 'pull_request' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    # normal: not yet measured
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      id-token: write  # Doppler OIDC for the Cloudflare credentials; the only job that holds it, and it runs no caller command
+    # One deployment at a time in the caller's repository; a newer push waits for the one running and none is cancelled.
+    # The group is a fixed word, not built from github.workflow, because a called workflow's github.workflow is the
+    # caller's (tests/test_hygiene.py holds it).
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
+          allowed-endpoints: ${{ inputs.deploy-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ (inputs.egress-policy == 'audit' && 'audit' || 'block') == 'block' }}
+
+      # The deploy job validates for itself what it uses; it does not rely on the build job having done it.
+      - name: Validate the inputs
+        timeout-minutes: 1
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.project-name }}
+          BRANCH: ${{ inputs.branch }}
+          NODE_VERSION: ${{ inputs.node-version }}
+          WRANGLER_VERSION: ${{ inputs.wrangler-version }}
+          WRANGLER_INTEGRITY: ${{ inputs.wrangler-integrity }}
+        run: |
+          set -u
+          bad=0
+          fail() { echo "::error title=Pages deploy::$1"; bad=1; }
+          [[ "$PROJECT" =~ ^[a-z0-9]([a-z0-9-]{0,56}[a-z0-9])?$ ]] || fail "project-name must be lowercase letters, digits and hyphens, at most 58 characters, not starting or ending with a hyphen"
+          [[ "$BRANCH" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]{0,99}$ ]] || fail "branch must be 1 to 100 characters of letters, digits, '.', '_', '-' and '/', not starting with '-' or '/'"
+          [[ "$NODE_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "node-version must be digits and dots"
+          [[ "$WRANGLER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "wrangler-version must be an exact MAJOR.MINOR.PATCH"
+          [[ "$WRANGLER_INTEGRITY" =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || fail "wrangler-integrity must be a sha512- npm integrity value"
+          exit "$bad"
+
+      # A version tag is checked against the default branch's history by the decide step below, which needs the full
+      # history. Nothing in the checkout is run or read by wrangler (it runs elsewhere), and a branch deploy checks out
+      # nothing at all.
+      - name: Check out the history for the tag check
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      # Before any credential exists. The install runs from a clean directory under RUNNER_TEMP, never from the
+      # checkout: on a tag run the checkout holds the tagged repository, and a committed .npmrc (registry=) or an
+      # inherited NPM_CONFIG_* variable (setup-node sets some) could redirect it. npm gets empty user and global config
+      # files, the public registry by name, no scripts and an exact version; then the tarball's integrity is compared
+      # with the pinned value (npm already checks the download against the registry's; this checks it against ours).
+      # Only the direct dependency is pinned here; its transitive packages resolve at install time (see the header).
+      - name: Install the pinned wrangler
+        env:
+          WRANGLER_VERSION: ${{ inputs.wrangler-version }}
+          WRANGLER_INTEGRITY: ${{ inputs.wrangler-integrity }}
+        run: |
+          set -euo pipefail
+          for name in $(compgen -e); do
+            case "${name,,}" in npm_config_*) unset "$name" ;; esac
+          done
+          prefix="$RUNNER_TEMP/wrangler"
+          mkdir -p "$prefix"
+          cd "$prefix"
+          : > "$prefix/empty.npmrc"
+          npm install --prefix "$prefix" --userconfig "$prefix/empty.npmrc" --globalconfig "$prefix/empty.npmrc" --registry=https://registry.npmjs.org/ --ignore-scripts --no-audit --no-fund --save-exact "wrangler@$WRANGLER_VERSION"
+          got=$(jq -r '.packages["node_modules/wrangler"] | "\(.version) \(.integrity)"' "$prefix/package-lock.json")
+          if [ "$got" != "$WRANGLER_VERSION $WRANGLER_INTEGRITY" ]; then
+            echo "::error title=Pages deploy::the installed wrangler is not the pinned version and integrity (version and integrity read from the lock: $got)"
+            exit 1
+          fi
+          shown=$("$prefix/node_modules/.bin/wrangler" --version)
+          case "$shown" in
+            *"$WRANGLER_VERSION"*) echo "wrangler $WRANGLER_VERSION installed and verified" ;;
+            *) echo "::error title=Pages deploy::wrangler reports '$shown', not $WRANGLER_VERSION"; exit 1 ;;
+          esac
+
+      # Outside the workspace, so a checkout (tags) cannot clean it and wrangler never runs beside repository files.
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pages-deploy-${{ inputs.project-name }}
+          path: ${{ runner.temp }}/site
+
+      - name: Check the downloaded build is the one that was built
+        env:
+          SITE: ${{ runner.temp }}/site
+          EXPECTED: ${{ needs.build.outputs.tree }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(find "$SITE" -type l -print -quit)" ]; then
+            echo "::error title=Pages deploy::the downloaded build holds a symbolic link"
+            exit 1
+          fi
+          got=$(cd "$SITE" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          if [ -z "$EXPECTED" ] || [ "$got" != "$EXPECTED" ]; then
+            echo "::error title=Pages deploy::the downloaded build does not match the digest the build job recorded"
+            exit 1
+          fi
+          echo "build present and matches: $(find "$SITE" -type f | wc -l) files"
+
+      # A version tag deploys only when the tagged commit is proven to be in the default branch's history. Unlike the
+      # best-effort check inside the decide step below, nothing here is a notice: a missing remote ref, a shallow
+      # history, a git error or a malformed value stops the job before any credential exists.
+      - name: Check the tag is in the default branch history
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TAG_SHA: ${{ github.sha }}
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -uo pipefail
+          fail() { echo "::error title=Pages deploy::tag refused: $1"; exit 1; }
+          [[ "$DEFAULT_BRANCH" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]{0,99}$ ]] || fail "the default branch name is missing or not usable"
+          [[ "$TAG_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "the tagged commit is not a 40-character SHA"
+          git -C "$WORKSPACE" rev-parse --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" >/dev/null 2>&1 \
+            || fail "origin/$DEFAULT_BRANCH is not in the checkout"
+          git -C "$WORKSPACE" rev-parse --verify --quiet "$TAG_SHA^{commit}" >/dev/null 2>&1 \
+            || fail "the tagged commit is not in the checkout"
+          shallow=$(git -C "$WORKSPACE" rev-parse --is-shallow-repository 2>/dev/null) || fail "git could not say whether the history is complete"
+          [ "$shallow" = "false" ] || fail "the history is shallow, so the tag cannot be placed on $DEFAULT_BRANCH"
+          rc=0
+          git -C "$WORKSPACE" merge-base --is-ancestor "$TAG_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" >/dev/null 2>&1 || rc=$?
+          case "$rc" in
+            0) echo "the tagged commit is in the history of $DEFAULT_BRANCH" ;;
+            1) fail "the tagged commit is not in the history of $DEFAULT_BRANCH" ;;
+            *) fail "git could not decide whether the tagged commit is in the history of $DEFAULT_BRANCH (exit $rc)" ;;
+          esac
+
+      # --- Doppler (same steps as .github/actions/doppler-secrets) ---------
+      - name: Decide how to authenticate to Doppler
+        id: doppler
+        env:
+          IDENTITY_ID: ${{ inputs.doppler-identity-id }}
+          TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+          PROJECT: ${{ inputs.doppler-project }}
+          CONFIG: ${{ inputs.doppler-config }}
+          REQUIRED: "false"
+          TRUSTED_ONLY: ${{ inputs.doppler-trusted-refs-only }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          mode=none
+          skip=""
+          untrusted_tag=false
+          # A trusted run is one only a push by someone with write access, a manual
+          # dispatch by such a person, or the schedule can produce, on the default
+          # branch or a version tag (vN.N.N). The event must be on this allow-list:
+          # any other event (issue_comment, workflow_run, an event added later) is
+          # refused when the gate is on, because the ref alone does not say who
+          # triggered it. A pull request is never trusted, whichever repository its
+          # head is in. For a version tag the job also checks, when it can, that the
+          # tagged commit is in the default branch's history (see the README).
+          trusted=false
+          # An inherited BASHOPTS must not make a comparison below case-insensitive.
+          shopt -u nocasematch nocaseglob
+          # The gate is parsed strictly: true or false in any casing, and anything else
+          # stops the job. A typo must never switch the gate off.
+          case "${TRUSTED_ONLY,,}" in
+            true) TRUSTED_ONLY=true ;;
+            false) TRUSTED_ONLY=false ;;
+            *)
+              echo "::error title=Doppler::trusted-refs-only must be true or false"
+              exit 1 ;;
+          esac
+          case "$EVENT" in
+            schedule) trusted=true ;;
+            push|workflow_dispatch)
+              if [ -n "$DEFAULT_BRANCH" ] && [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
+                trusted=true
+              elif [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                trusted=true
+                # Best effort: refuse a tag only on a clean "not an ancestor" answer from a
+                # complete history. No checkout, a shallow clone, a missing remote ref or any
+                # git error cannot show where the tag points, so the name rule stands and a
+                # notice says the tag was not verified.
+                if [ "$TRUSTED_ONLY" = "true" ]; then
+                  verdict=unknown
+                  if [ -n "$DEFAULT_BRANCH" ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${GITHUB_SHA:-}" ] \
+                    && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" >/dev/null 2>&1 \
+                    && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "$GITHUB_SHA^{commit}" >/dev/null 2>&1 \
+                    && [ "$(git -C "$GITHUB_WORKSPACE" rev-parse --is-shallow-repository 2>/dev/null)" = "false" ]; then
+                    rc=0
+                    git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" >/dev/null 2>&1 || rc=$?
+                    case "$rc" in
+                      0) verdict=in ;;
+                      1) verdict=out ;;
+                    esac
+                  fi
+                  case "$verdict" in
+                    out) trusted=false ;;
+                    unknown) echo "::notice title=Doppler::tag $REF not verified against the default branch history (no checkout, incomplete history or git error); only its name was checked" ;;
+                  esac
+                fi
+              fi ;;
+            *) trusted=false ;;
+          esac
+          if [ "$IS_FORK" = "true" ]; then
+            # A fork's pull request has no id-token and must never receive a
+            # secret. Silent skip is correct here, whatever `required` says.
+            skip="pull request from a fork"
+          elif [ "$TRUSTED_ONLY" = "true" ] && [ "$trusted" != "true" ]; then
+            skip="$EVENT on $REF is not a push or dispatch on the default branch or a version tag (vN.N.N, in the default branch history), or a schedule (trusted-refs-only)"
+            # A tag this rule refused is reported, so a job that was asked for a
+            # secret-backed feature can fail instead of skipping it quietly.
+            case "$REF" in refs/tags/*) untrusted_tag=true ;; esac
+          elif [ -n "$IDENTITY_ID" ]; then
+            mode=oidc
+          elif [ -n "$TOKEN" ]; then
+            mode=token
+          fi
+          if [ -n "$skip" ]; then
+            echo "::notice title=Doppler::$skip - no secrets are fetched"
+          fi
+          if [ "$mode" != "none" ] && { [ -z "$PROJECT" ] || [ -z "$CONFIG" ]; }; then
+            echo "::error title=Doppler::project and config are required when authenticating"
+            exit 1
+          fi
+          if [ "$mode" = "none" ] && [ -z "$skip" ]; then
+            if [ "$REQUIRED" = "true" ]; then
+              echo "::error title=Doppler::no identity-id and no DOPPLER_TOKEN; this job needs one (see README, 'Doppler setup')"
+              exit 1
+            fi
+            echo "::notice title=Doppler::not configured (no identity-id, no DOPPLER_TOKEN) - continuing without CI secrets"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "untrusted-tag=$untrusted_tag" >> "$GITHUB_OUTPUT"
+          echo "Doppler auth mode: $mode"
+
+      - name: Fetch CI secrets from Doppler (OIDC)
+        id: doppler-oidc
+        if: steps.doppler.outputs.mode == 'oidc'
+        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        with:
+          auth-method: oidc
+          doppler-identity-id: ${{ inputs.doppler-identity-id }}
+          doppler-project: ${{ inputs.doppler-project }}
+          doppler-config: ${{ inputs.doppler-config }}
+          # Step outputs (masked), not the environment: only the deploy step reads the credentials.
+          inject-env-vars: false
+
+      - name: Fetch CI secrets from Doppler (Service Token)
+        id: doppler-token
+        if: steps.doppler.outputs.mode == 'token'
+        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        with:
+          doppler-token: ${{ secrets.DOPPLER_TOKEN }}
+          doppler-project: ${{ inputs.doppler-project }}
+          doppler-config: ${{ inputs.doppler-config }}
+          inject-env-vars: false
+      # ---------------------------------------------------------------------
+
+      # The only step that reads the Cloudflare credentials. A missing one fails the job: this step never skips, so a
+      # run that was refused the fetch (an untrusted ref, a missing identity) does not pass as a deploy.
+      - name: Publish with wrangler
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ steps.doppler-oidc.outputs.CLOUDFLARE_API_TOKEN || steps.doppler-token.outputs.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ steps.doppler-oidc.outputs.CLOUDFLARE_ACCOUNT_ID || steps.doppler-token.outputs.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+          PROJECT: ${{ inputs.project-name }}
+          BRANCH: ${{ inputs.branch }}
+          COMMIT_SHA: ${{ github.sha }}
+          SITE: ${{ runner.temp }}/site
+          WRANGLER_DIR: ${{ runner.temp }}/wrangler
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          if [ -n "$missing" ]; then
+            echo "::error title=Pages deploy::missing:${missing}. Doppler did not supply them: this ref is not trusted for secrets, no identity-id is set, or the config lacks them. Nothing was deployed."
+            exit 1
+          fi
+          cd "$RUNNER_TEMP"
+          "$WRANGLER_DIR/node_modules/.bin/wrangler" pages deploy "$SITE" \
+            --project-name "$PROJECT" \
+            --branch "$BRANCH" \
+            --commit-hash "$COMMIT_SHA" \
+            --commit-message "Deploy $COMMIT_SHA"
+
+  verify:
+    name: Verify the live site
+    needs: deploy
+    if: needs.deploy.result == 'success' && inputs.verify-url != ''
+    runs-on: ubuntu-24.04
+    # normal: not yet measured
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block' }}
+          allowed-endpoints: ${{ inputs.verify-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block') == 'block' }}
+
+      # The inputs were checked by the build job (the same run); this step checks again what it uses.
+      - name: Check that the live URL serves the deployed content
+        env:
+          URL: ${{ inputs.verify-url }}
+          NEEDLE: ${{ inputs.verify-grep }}
+          ATTEMPTS: ${{ inputs.verify-attempts }}
+          DELAY: ${{ inputs.verify-delay-seconds }}
+        run: |
+          set -uo pipefail
+          if [[ ! "$URL" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/?=\&%:@+,\;-]*)?$ ]] \
+            || [ -z "$NEEDLE" ] \
+            || [[ ! "$ATTEMPTS" =~ ^[0-9]+$ ]] || [ "$ATTEMPTS" -lt 1 ] || [ "$ATTEMPTS" -gt 30 ] \
+            || [[ ! "$DELAY" =~ ^[0-9]+$ ]] || [ "$DELAY" -gt 60 ]; then
+            echo "::error title=Pages deploy::verify-url, verify-grep, verify-attempts or verify-delay-seconds is not valid"
+            exit 1
+          fi
+          body=$(mktemp)
+          trap 'rm -f -- "$body"' EXIT
+          n=1
+          while [ "$n" -le "$ATTEMPTS" ]; do
+            if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 3 \
+              --max-time 20 --max-filesize 10000000 --header 'Cache-Control: no-cache' --output "$body" -- "$URL" \
+              && grep -qF -- "$NEEDLE" "$body"; then
+              echo "attempt $n of $ATTEMPTS: the live site serves the expected content"
+              exit 0
+            fi
+            echo "attempt $n of $ATTEMPTS: the live site does not serve the expected content yet"
+            n=$((n + 1))
+            [ "$n" -le "$ATTEMPTS" ] && sleep "$DELAY"
+          done
+          echo "::error title=Pages deploy::$URL did not serve the expected content after $ATTEMPTS attempts"
+          exit 1
