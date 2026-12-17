@@ -464,3 +464,102 @@ def test_gitleaks_pinned_release_catches_a_planted_key(tmp_path):
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "SCAN_ARGS": "--redact --no-banner --exit-code 1"}
     done = subprocess.run(["bash", "-c", canary["run"]], env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+# --- Snyk CLI pinned download (issue #508) ----------------------------------
+
+
+def test_snyk_cli_is_pinned_hash_checked_and_uses_no_sudo():
+    snyk = jobs(DOC)["snyk"]
+    assert not any("snyk/actions/setup" in str(s.get("uses", "")) for s in steps_of(snyk))
+    assert steps_of(snyk)[0]["with"].get("disable-sudo") is True
+    assert re.fullmatch(r"\d+\.\d+\.\d+", INPUTS["snyk-version"]["default"])
+    for key in ("snyk-sha256-amd64", "snyk-sha256-arm64"):
+        assert re.fullmatch(r"[0-9a-f]{64}", INPUTS[key]["default"]), key
+    install = next(s for s in steps_of(snyk) if s.get("name") == "Install Snyk CLI at the pinned version")
+    assert install["if"] == "steps.token.outputs.present == 'true'"
+    assert "sudo" not in install["run"]
+    assert "fetch_release" in install["run"]
+    assert install["env"]["SNYK_VERSION"] == "${{ inputs.snyk-version }}"
+    assert install["env"]["AMD64_SHA256"] == "${{ inputs.snyk-sha256-amd64 }}"
+    assert install["env"]["ARM64_SHA256"] == "${{ inputs.snyk-sha256-arm64 }}"
+
+
+def _run_snyk_cli_install(tmp_path, *, version, arch, payload=b"#!/bin/sh\necho snyk\n", override_hash=None):
+    import hashlib
+
+    snyk = jobs(DOC)["snyk"]
+    install = next(s for s in steps_of(snyk) if s.get("name") == "Install Snyk CLI at the pinned version")
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    gh_path = tmp_path / "github-path"
+    gh_path.write_text("")
+    url_log = tmp_path / "url.log"
+    payload_file = tmp_path / "payload"
+    payload_file.write_bytes(payload)
+    digest = override_hash if override_hash is not None else hashlib.sha256(payload).hexdigest()
+
+    fake_uname = fake_bin / "uname"
+    fake_uname.write_text(f"#!/usr/bin/env bash\necho {arch!r}\n")
+    fake_uname.chmod(0o755)
+
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text(
+        "#!/usr/bin/env bash\n"
+        'out=""; url=""\n'
+        "while [ $# -gt 0 ]; do\n"
+        '  case $1 in -o) out=$2; shift ;; https://*) url=$1 ;; esac\n'
+        "  shift\n"
+        "done\n"
+        'printf "%s\\n" "$url" >> "$URL_LOG"\n'
+        'cp "$PAYLOAD_FILE" "$out"\n'
+        "printf '200'\n"
+    )
+    fake_curl.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_PATH": str(gh_path),
+        "URL_LOG": str(url_log),
+        "PAYLOAD_FILE": str(payload_file),
+        "SNYK_VERSION": version,
+        "AMD64_SHA256": digest if arch in ("x86_64", "amd64") else "0" * 64,
+        "ARM64_SHA256": digest if arch in ("aarch64", "arm64") else "0" * 64,
+    }
+    res = subprocess.run(["bash", "-c", install["run"]], env=env, capture_output=True, text=True, timeout=30)
+    return res, runner_temp, gh_path, url_log
+
+
+@pytest.mark.parametrize(("arch", "asset"), [("x86_64", "snyk-linux"), ("aarch64", "snyk-linux-arm64")])
+def test_snyk_cli_install_selects_arch_verifies_hash_and_updates_path(tmp_path, arch, asset):
+    res, runner_temp, gh_path, url_log = _run_snyk_cli_install(tmp_path, version="1.1309.1", arch=arch)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert url_log.read_text().strip() == f"https://github.com/snyk/cli/releases/download/v1.1309.1/{asset}"
+    installed = runner_temp / "snyk-bin" / "snyk"
+    assert installed.is_file() and os.access(installed, os.X_OK)
+    assert str(runner_temp / "snyk-bin") in gh_path.read_text().splitlines()
+
+
+@pytest.mark.parametrize("bad_version", ["", "latest", "v1.1309.1", "1.2.3/../../evil", "1.2"])
+def test_snyk_cli_install_rejects_bad_version(tmp_path, bad_version):
+    res, _, _, url_log = _run_snyk_cli_install(tmp_path, version=bad_version, arch="x86_64")
+    assert res.returncode != 0
+    assert not url_log.exists(), "must fail before downloading"
+
+
+def test_snyk_cli_install_rejects_unsupported_arch(tmp_path):
+    res, _, _, url_log = _run_snyk_cli_install(tmp_path, version="1.1309.1", arch="s390x")
+    assert res.returncode != 0
+    assert not url_log.exists(), "must fail before downloading"
+
+
+def test_snyk_cli_install_rejects_hash_mismatch(tmp_path):
+    res, runner_temp, _, _ = _run_snyk_cli_install(
+        tmp_path, version="1.1309.1", arch="x86_64", override_hash="f" * 64
+    )
+    assert res.returncode != 0
+    assert not (runner_temp / "snyk-bin" / "snyk").exists()
