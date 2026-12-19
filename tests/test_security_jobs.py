@@ -510,7 +510,7 @@ def _run_snyk_cli_install(tmp_path, *, version, arch, payload=b"#!/bin/sh\necho 
         "#!/usr/bin/env bash\n"
         'out=""; url=""\n'
         "while [ $# -gt 0 ]; do\n"
-        '  case $1 in -o) out=$2; shift ;; https://*) url=$1 ;; esac\n'
+        "  case $1 in -o) out=$2; shift ;; https://*) url=$1 ;; esac\n"
         "  shift\n"
         "done\n"
         'printf "%s\\n" "$url" >> "$URL_LOG"\n'
@@ -558,8 +558,6 @@ def test_snyk_cli_install_rejects_unsupported_arch(tmp_path):
 
 
 def test_snyk_cli_install_rejects_hash_mismatch(tmp_path):
-    res, runner_temp, _, _ = _run_snyk_cli_install(
-        tmp_path, version="1.1309.1", arch="x86_64", override_hash="f" * 64
-    )
+    res, runner_temp, _, _ = _run_snyk_cli_install(tmp_path, version="1.1309.1", arch="x86_64", override_hash="f" * 64)
     assert res.returncode != 0
     assert not (runner_temp / "snyk-bin" / "snyk").exists()
