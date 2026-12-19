@@ -131,7 +131,8 @@ jobs:
   existing caller is unchanged. The value must be exactly `true` or `false`: a new always-running job, `advanced-security-check`,
   fails the call, loudly, on anything else (`False`, empty, a typo). It is not a gate: the scans do not wait for it and run as before, so a check that fails for another reason (a flaky canary) never switches a scan off. Only the literal `false` (any casing) skips CodeQL and dependency review; any other bad value runs them and still fails the check. Do not mask that red run: `continue-on-error` on the calling job, or a downstream aggregator that treats a skipped or failed called workflow as success, hides it.
 - **Semgrep suppression** is partly unsettled (issue #83); see the scanning page.
-- **The Actions allow-list** needs subdirectory forms for `github/codeql-action/init` and `snyk/actions/setup`; see
+- **Snyk CLI is pinned and installed without `sudo`.** `snyk/actions/setup` ran `sudo` (blocked by `harden-runner` `disable-sudo: true`) and downloaded `latest` without a hash check (issue #508). `security.yml` now downloads the pinned `snyk/cli` binary via `fetch_release`, verifies its SHA-256, and puts it on `PATH` under `$RUNNER_TEMP/snyk-bin`.
+- **The Actions allow-list** needs subdirectory forms for `github/codeql-action/init` (and `snyk/actions/setup` stays listed until older callers re-pin); see
   [The baseline and the weekly audit](Baseline-and-the-weekly-audit.md).
 - **Scorecard findings** are filed as issues weekly; one open item (#87) is a `pip install` in this workflow not yet
   pinned by hash.
