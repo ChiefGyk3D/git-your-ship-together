@@ -2049,6 +2049,7 @@ jobs:
           echo "Doppler auth mode: $mode"
 
       - name: Fetch CI secrets from Doppler (OIDC)
+        id: doppler-oidc
         if: steps.doppler.outputs.mode == 'oidc'
         uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
         with:
@@ -2056,16 +2057,18 @@ jobs:
           doppler-identity-id: ${{ inputs.doppler-identity-id }}
           doppler-project: ${{ inputs.doppler-project }}
           doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
+          # Step outputs (masked), not GITHUB_ENV: only Snyk steps receive SNYK_TOKEN.
+          inject-env-vars: false
 
       - name: Fetch CI secrets from Doppler (Service Token)
+        id: doppler-token
         if: steps.doppler.outputs.mode == 'token'
         uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
         with:
           doppler-token: ${{ secrets.DOPPLER_TOKEN }}
           doppler-project: ${{ inputs.doppler-project }}
           doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
+          inject-env-vars: false
       # ---------------------------------------------------------------------
 
       # No token means no scan, said out loud in the run's annotations rather
@@ -2075,6 +2078,7 @@ jobs:
         env:
           UNTRUSTED_TAG: ${{ steps.doppler.outputs.untrusted-tag }}
           REF: ${{ github.ref }}
+          SNYK_TOKEN: ${{ steps.doppler-oidc.outputs.SNYK_TOKEN || steps.doppler-token.outputs.SNYK_TOKEN }}
         run: |
           if [ "${UNTRUSTED_TAG:-}" = "true" ]; then
             # Asked for, and refused on this ref: fail rather than report a scan that never ran.
@@ -2240,6 +2244,8 @@ jobs:
       # scan that broke.
       - name: Snyk Code (SAST)
         if: steps.token.outputs.present == 'true'
+        env:
+          SNYK_TOKEN: ${{ steps.doppler-oidc.outputs.SNYK_TOKEN || steps.doppler-token.outputs.SNYK_TOKEN }}
         run: |
           if snyk code test --sarif-file-output=snyk-code.sarif; then rc=0; else rc=$?; fi
           case "$rc" in
@@ -2253,6 +2259,7 @@ jobs:
         env:
           REQUIREMENTS: ${{ inputs.pip-audit-requirements }}
           INSTALL: ${{ inputs.snyk-install-command }}
+          SNYK_TOKEN: ${{ steps.doppler-oidc.outputs.SNYK_TOKEN || steps.doppler-token.outputs.SNYK_TOKEN }}
         run: |
           # Snyk's pip resolver reads the requirements file itself and refuses
           # the whole file when a line names a package that is not installed.

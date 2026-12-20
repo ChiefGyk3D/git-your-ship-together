@@ -40,6 +40,7 @@ INPUTS = {
     "max-len": 4096,
     "install-command": "pip install -e .",
     "runner": "ubuntu-24.04",
+    "allow-self-hosted": False,
 }
 
 
@@ -144,6 +145,15 @@ def test_the_job_holds_nothing_beyond_read_only_and_no_sudo():
     assert job["permissions"] == {"contents": "read"}
     harden = steps_of(job)[0]
     assert harden["with"]["disable-sudo"] is True
+    guard = steps_of(job)[1]
+    assert guard["name"] == "Refuse an untrusted self-hosted runner"
+    assert guard["env"] == {
+        "RUNNER_ENV": "${{ runner.environment }}",
+        "EVENT_NAME": "${{ github.event_name }}",
+        "HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name }}",
+        "THIS_REPO": "${{ github.repository }}",
+        "ALLOW_SELF_HOSTED": "${{ inputs.allow-self-hosted }}",
+    }
 
 
 def test_caller_values_never_reach_the_shell_by_template_expansion():

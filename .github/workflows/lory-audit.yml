@@ -66,9 +66,9 @@ on:
         type: number
         default: 1048576
       egress-policy:
-        description: harden-runner egress policy - `audit` logs outbound connections, `block` allows only the hosts fixed in this workflow (the Lory API and what the runner needs; no input adds one). This job holds a secret, so it does not follow `egress-policy-secretless`; exactly `audit` or `block`, anything else fails the job.
+        description: harden-runner egress policy - `block` (default) allows only the hosts fixed in this workflow (the Lory API and what the runner needs; no input adds one), `audit` logs outbound connections. This job holds a secret, so it does not follow `egress-policy-secretless`; exactly `audit` or `block`, anything else fails the job.
         type: string
-        default: audit
+        default: block
       timeout-minutes:
         description: Job timeout. Keep it above `request-timeout-seconds`.
         type: number
@@ -115,8 +115,30 @@ jobs:
         with:
           egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
           allowed-endpoints: api.github.com:443 github.com:443 lorikeetsecurity.com:443 results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
           # The agent may only stop reporting to StepSecurity in block mode.
           disable-telemetry: ${{ (inputs.egress-policy == 'audit' && 'audit' || 'block') == 'block' }}
+
+      - name: Check that this event and ref may run
+        timeout-minutes: 1
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -u
+          case "$EVENT_NAME" in
+            schedule | workflow_dispatch) ;;
+            *)
+              echo "::error title=Lory audit::this workflow runs only from schedule or workflow_dispatch, never from $EVENT_NAME"
+              exit 1
+              ;;
+          esac
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error title=Lory audit::this workflow runs only on the default branch (refs/heads/${DEFAULT_BRANCH:-unknown}), not $REF"
+            exit 1
+          fi
 
 
       # The only step that holds the token. It saves the body for the next step and its own failure line to the job

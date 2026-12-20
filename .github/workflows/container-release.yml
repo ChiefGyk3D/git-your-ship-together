@@ -1768,6 +1768,7 @@ jobs:
           echo "Doppler auth mode: $mode"
 
       - name: Fetch CI secrets from Doppler (OIDC)
+        id: doppler-oidc
         if: steps.doppler.outputs.mode == 'oidc'
         uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
         with:
@@ -1775,16 +1776,18 @@ jobs:
           doppler-identity-id: ${{ inputs.doppler-identity-id }}
           doppler-project: ${{ inputs.doppler-project }}
           doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
+          # Step outputs (masked), not GITHUB_ENV: only Docker Hub steps receive Docker Hub credentials.
+          inject-env-vars: false
 
       - name: Fetch CI secrets from Doppler (Service Token)
+        id: doppler-token
         if: steps.doppler.outputs.mode == 'token'
         uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
         with:
           doppler-token: ${{ secrets.DOPPLER_TOKEN }}
           doppler-project: ${{ inputs.doppler-project }}
           doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
+          inject-env-vars: false
       # ---------------------------------------------------------------------
 
       - name: Resolve image names
@@ -1794,6 +1797,8 @@ jobs:
           IMAGE_NAME: ${{ inputs.image-name }}
           DOCKERHUB: ${{ inputs.dockerhub }}
           DOCKERHUB_REPOSITORY: ${{ inputs.dockerhub-repository }}
+          DOCKERHUB_USERNAME: ${{ steps.doppler-oidc.outputs.DOCKERHUB_USERNAME || steps.doppler-token.outputs.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ steps.doppler-oidc.outputs.DOCKERHUB_TOKEN || steps.doppler-token.outputs.DOCKERHUB_TOKEN }}
           PUSH: ${{ needs.plan.outputs.publish }}
           UNTRUSTED_TAG: ${{ steps.doppler.outputs.untrusted-tag }}
           REF: ${{ github.ref }}
@@ -1850,8 +1855,8 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: docker.io
-          username: ${{ env.DOCKERHUB_USERNAME }}
-          password: ${{ env.DOCKERHUB_TOKEN }}
+          username: ${{ steps.doppler-oidc.outputs.DOCKERHUB_USERNAME || steps.doppler-token.outputs.DOCKERHUB_USERNAME }}
+          password: ${{ steps.doppler-oidc.outputs.DOCKERHUB_TOKEN || steps.doppler-token.outputs.DOCKERHUB_TOKEN }}
 
       - name: Image metadata
         id: meta

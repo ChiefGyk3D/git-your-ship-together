@@ -187,6 +187,7 @@ jobs:
         with:
           egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443 github.com:443
+          disable-sudo: true
           # The agent may only stop reporting to StepSecurity in block mode.
           disable-telemetry: ${{ (inputs.egress-policy == 'audit' && 'audit' || 'block') == 'block' }}
 
@@ -296,6 +297,7 @@ jobs:
           echo "Doppler auth mode: $mode"
 
       - name: Fetch CI secrets from Doppler (OIDC)
+        id: doppler-oidc
         if: steps.doppler.outputs.mode == 'oidc'
         uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
         with:
@@ -303,16 +305,18 @@ jobs:
           doppler-identity-id: ${{ inputs.doppler-identity-id }}
           doppler-project: ${{ inputs.doppler-project }}
           doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
+          # Step outputs (masked), not GITHUB_ENV: only the safo step reads the App key.
+          inject-env-vars: false
 
       - name: Fetch CI secrets from Doppler (Service Token)
+        id: doppler-token
         if: steps.doppler.outputs.mode == 'token'
         uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
         with:
           doppler-token: ${{ secrets.DOPPLER_TOKEN }}
           doppler-project: ${{ inputs.doppler-project }}
           doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
+          inject-env-vars: false
       # ---------------------------------------------------------------------
 
       # The key reaches safo as an input, never a command line; with no key (a
@@ -322,7 +326,7 @@ jobs:
         if: ${{ inputs.reconcile || (github.event_name != 'schedule' && github.event_name != 'workflow_dispatch') }}
         uses: ChiefGyk3D/scrum-around-and-find-out@180002332e359b883c33aa4d512b5ba29b2c7657 # v0.2.0
         with:
-          mode: ${{ inputs.dry-run && env.PROJECTS_APP_PRIVATE_KEY == '' && 'validate' || (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'reconcile' || 'sync' }}
+          mode: ${{ inputs.dry-run && (steps.doppler-oidc.outputs.PROJECTS_APP_PRIVATE_KEY || steps.doppler-token.outputs.PROJECTS_APP_PRIVATE_KEY) == '' && 'validate' || (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'reconcile' || 'sync' }}
           project-url: ${{ inputs.project-url }}
           status-field: ${{ inputs.status-field }}
           status-open-issue: ${{ inputs.status-open-issue }}
@@ -336,5 +340,5 @@ jobs:
           client-id: ${{ inputs.client-id }}
           app-id: ${{ inputs.app-id }}
           app-owner: ${{ inputs.app-owner }}
-          private-key: ${{ env.PROJECTS_APP_PRIVATE_KEY }}
+          private-key: ${{ steps.doppler-oidc.outputs.PROJECTS_APP_PRIVATE_KEY || steps.doppler-token.outputs.PROJECTS_APP_PRIVATE_KEY }}
           repositories: ${{ inputs.repositories || github.event.repository.name }}

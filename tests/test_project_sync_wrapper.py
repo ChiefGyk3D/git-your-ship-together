@@ -139,8 +139,14 @@ def test_the_token_is_limited_to_the_named_repositories_else_the_calling_one_and
     with_ = safo_step()["with"]
     # a caller whose board belongs to another account names that account's repositories; otherwise the calling one
     assert with_["repositories"] == "${{ inputs.repositories || github.event.repository.name }}"
-    assert with_["private-key"] == "${{ env.PROJECTS_APP_PRIVATE_KEY }}"
-    assert any(str(s.get("uses", "")).startswith("dopplerhq/secrets-fetch-action@") for s in steps())
+    expected_key = (
+        "${{ steps.doppler-oidc.outputs.PROJECTS_APP_PRIVATE_KEY"
+        " || steps.doppler-token.outputs.PROJECTS_APP_PRIVATE_KEY }}"
+    )
+    assert with_["private-key"] == expected_key
+    fetches = [s for s in steps() if str(s.get("uses", "")).startswith("dopplerhq/secrets-fetch-action@")]
+    assert fetches
+    assert all((s.get("with") or {}).get("inject-env-vars") is False for s in fetches)
 
 
 def test_harden_runner_runs_first_and_the_default_list_lets_safo_install_pyyaml():

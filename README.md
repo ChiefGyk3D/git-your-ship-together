@@ -330,8 +330,8 @@ Inputs of `python-ci.yml`:
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes verbatim as code or a build output (`test` is a stated EX-0001 extension: its coverage report is a data file that the privileged `coverage` job sends to Codecov); exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `allowed-endpoints` | the measured list | harden-runner allow-list for `block`, space-separated `host:port`; see [Egress](#egress) |
 | `extra-allowed-endpoints` | empty | Appended to the list, for hosts only this repository reaches |
-| `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
-| `doppler-trusted-refs-only` | `true` | Fetch CI secrets only on the default branch, a version tag (vN.N.N) or a schedule; never on a pull request. See [Doppler setup](#doppler-setup) |
+| `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | Deprecated no-ops kept for caller compatibility; `python-ci.yml` uploads to Codecov over OIDC and fetches no Doppler secrets |
+| `doppler-trusted-refs-only` | `true` | Deprecated no-op kept for caller compatibility |
 | `timeout-minutes` | `15` | Per-job timeout |
 
 Every command input (`lint-command`, `test-command`, `smoke-command`,
@@ -543,6 +543,7 @@ Inputs of `python-fuzz.yml`:
 | `max-len` | `4096` | Longest input libFuzzer generates, in bytes |
 | `install-command` | `pip install -e .` | Installs the project under test before Atheris; override for extras |
 | `runner` | `ubuntu-24.04` | Must be x86_64 Linux: Atheris publishes no aarch64 wheel |
+| `allow-self-hosted` | `false` | On a runner that is not GitHub-hosted the job fails unless this is `true`, the caller's attestation that the runner is ephemeral, one job per VM and isolated; even then a self-hosted runner refuses fork pull requests and non-allowlisted events |
 | `egress-policy` | `audit` | harden-runner policy; see [Egress](#egress) |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `allowed-endpoints` | the measured list | harden-runner allow-list for `block`: GitHub and PyPI. Measured by this repository's own `fixture fuzz` job in `block` mode |
@@ -2510,7 +2511,7 @@ jobs:
 | `fail-on-findings` | `false` | Fail the job on a nonzero `exit_code`. Off reports it in the job summary and passes |
 | `request-timeout-seconds` | `900` | curl `--max-time` for the whole call |
 | `max-response-bytes` | `1048576` | Largest body accepted; a longer one fails the job |
-| `egress-policy` | `audit` | harden-runner on the job; exactly `audit` or `block`. `block` allows only the hosts fixed in the workflow |
+| `egress-policy` | `block` | harden-runner on the job; exactly `audit` or `block`. `block` (default) allows only the hosts fixed in the workflow |
 | `timeout-minutes` | `30` | Job timeout; keep it above `request-timeout-seconds` |
 
 | Secret | Required | Meaning |

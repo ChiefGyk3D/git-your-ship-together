@@ -1066,7 +1066,7 @@ EGRESS_POLICY_BASELINE = {
     "dast.yml": "audit",
     "dependabot-auto-merge.yml": "audit",
     "docs-pages.yml": "audit",
-    "lory-audit.yml": "audit",
+    "lory-audit.yml": "block",
     "parallel-ci.yml": "block",
     "pin-comments.yml": "block",
     "node-typecheck.yml": "block",
