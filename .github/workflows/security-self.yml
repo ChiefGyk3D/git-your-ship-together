@@ -1,9 +1,9 @@
-# This repository's own security checks, run through the reusable workflow it
-# ships: CodeQL over the workflow files themselves (the `actions` language),
-# Semgrep over the fixture Python and the workflows, gitleaks over the
-# history, pip-audit over the test dependencies, and the generic
-# `audit-command` path over the fixture's lock, so both ways of naming a
-# dependency audit are exercised here before a caller uses them.
+# This repository runs its own reusable security workflow. CodeQL scans
+# Python in `scripts/` (python) and the workflows (actions). Semgrep scans
+# the fixture Python and workflows, and gitleaks scans the history.
+# pip-audit checks the test dependencies. The `audit-command` loop audits
+# `fixture/requirements.txt` and every `.github/requirements/*.txt` tool lock
+# separately because the tools can pin different versions of the same package.
 name: Security
 
 on:
@@ -37,10 +37,16 @@ jobs:
     with:
       # normal: ~1 min (p50 1.2, p95 2.1; last ~30 green runs)
       timeout-minutes: 10
-      codeql-languages: actions  # no Python package here; `python` would find nothing and fail
+      codeql-languages: python,actions
       pip-audit-requirements: requirements-dev.txt
       # Semgrep is LGPL-2.1-or-later and its lock is a manifest the review reads; it is a CLI this
       # repository runs, not code it links or ships.
       dependency-review-allow-dependencies-licenses: pkg:pypi/semgrep
-      audit-command: pip-audit --requirement fixture/requirements.txt --strict
+      audit-command: |
+        status=0
+        for lock in fixture/requirements.txt .github/requirements/*.txt; do
+          printf 'Auditing %s\n' "$lock"
+          pip-audit --requirement "$lock" --strict --no-deps --disable-pip || status=1
+        done
+        exit "$status"
       scorecard: true

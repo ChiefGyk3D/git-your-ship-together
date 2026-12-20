@@ -14,7 +14,9 @@ fix - a check that cannot fail is decoration.
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
@@ -937,6 +939,64 @@ def test_security_defaults_are_neutral_where_they_can_be():
     assert audit["permissions"] == {"contents": "read"}, "the audit runs a caller's command; it holds nothing"
     names = [s.get("name") for s in steps_of(audit)]
     assert names.index("Audit pinned dependencies (pip-audit)") < names.index("Audit dependencies (audit-command)")
+
+
+def test_security_self_scans_python_and_actions():
+    inputs = jobs(load(WORKFLOWS / "security-self.yml"))["security"]["with"]
+    assert set(inputs["codeql-languages"].split(",")) == {"python", "actions"}
+
+
+def test_security_self_keeps_the_dev_dependency_audit():
+    inputs = jobs(load(WORKFLOWS / "security-self.yml"))["security"]["with"]
+    assert inputs["pip-audit-requirements"] == "requirements-dev.txt"
+    assert "pip-audit-continue-on-error" not in inputs
+    assert "audit-continue-on-error" not in inputs
+
+
+def _security_self_locks():
+    return [
+        "fixture/requirements.txt",
+        *sorted(str(p.relative_to(REPO)) for p in REPO.glob(".github/requirements/*.txt")),
+    ]
+
+
+def _run_security_self_audit(fail_lock=""):
+    command = jobs(load(WORKFLOWS / "security-self.yml"))["security"]["with"]["audit-command"]
+    with TemporaryDirectory() as directory:
+        stub = Path(directory) / "pip-audit"
+        stub.write_text('#!/bin/sh\nprintf "call %s\\n" "$*"\n[ "$2" != "$FAIL_LOCK" ]\n')
+        stub.chmod(0o700)
+        return subprocess.run(
+            ["/bin/bash", "-eo", "pipefail", "-c", command],
+            cwd=REPO,
+            env={"PATH": directory, "FAIL_LOCK": fail_lock},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+
+def test_security_self_audits_fixture_and_every_tool_lock():
+    result = _run_security_self_audit()
+    assert result.returncode == 0, result.stderr
+    calls = [line for line in result.stdout.splitlines() if line.startswith("call ")]
+    assert calls == [f"call --requirement {lock} --strict --no-deps --disable-pip" for lock in _security_self_locks()]
+
+
+def test_security_self_audit_reports_all_locks_and_fails_on_findings():
+    locks = _security_self_locks()
+    result = _run_security_self_audit(fail_lock=locks[1])
+    assert result.returncode != 0
+    lines = result.stdout.splitlines()
+    assert [line for line in lines if line.startswith("Auditing ")] == [f"Auditing {lock}" for lock in locks]
+    assert [line.split()[2] for line in lines if line.startswith("call ")] == locks
+
+
+def test_security_audit_command_runs_through_environment():
+    audit = jobs(load(WORKFLOWS / "security.yml"))["dependency-audit"]
+    step = next(s for s in steps_of(audit) if s.get("name") == "Audit dependencies (audit-command)")
+    assert step["env"]["COMMAND"] == "${{ inputs.audit-command }}"
+    assert step["run"] == 'bash -eo pipefail -c "$COMMAND"'
 
 
 def test_snyk_open_source_scans_a_freeze_of_the_installed_environment():
