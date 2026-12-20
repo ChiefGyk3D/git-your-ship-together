@@ -201,6 +201,18 @@ on:
         description: Shell that installs the project's dependencies for Snyk Open Source when `pip-audit-requirements` is empty, for a repository that declares them in `pyproject.toml` and keeps no lock (`pip install .`, `pip install .[all]`). Snyk then scans a freeze of the result, written over `pyproject.toml` in the checkout so the SARIF names the file that declares the dependencies. Empty with an empty `pip-audit-requirements` leaves Snyk's own discovery, which reads no PEP 621 `pyproject.toml` and ends in a "nothing to scan" warning.
         type: string
         default: ""
+      snyk-version:
+        description: Snyk CLI release to download (snyk/cli), without the `v`. Changing it means changing both `snyk-sha256-*` inputs.
+        type: string
+        default: "1.1309.1"
+      snyk-sha256-amd64:
+        description: SHA-256 of the `snyk-linux` (amd64) binary for `snyk-version`.
+        type: string
+        default: "728976a87371c5c631bd51a2d6f7d8dfcdcb59033cb020894c2ea85acb498d15"
+      snyk-sha256-arm64:
+        description: SHA-256 of the `snyk-linux-arm64` (arm64) binary for `snyk-version`.
+        type: string
+        default: "f24207b461e084421101b2dab14911dae81c1f4436f726f5f244c8da7df02cf0"
       scorecard:
         description: Run OpenSSF Scorecard and publish the result. Runs only on the default branch (push or schedule).
         type: boolean
@@ -2106,8 +2118,115 @@ jobs:
             eval "$INSTALL"
           fi
 
-      - uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+      # Pinned, hash-verified Snyk CLI binary installed into RUNNER_TEMP with no sudo.
+      # Replaces snyk/actions/setup, which called sudo (blocked by harden-runner disable-sudo: true)
+      # and installed an unpinned latest release without a SHA-256 check (issue #508).
+      - name: Install Snyk CLI at the pinned version
         if: steps.token.outputs.present == 'true'
+        env:
+          FETCH_RELEASE_TOKEN: ${{ github.token }}
+          SNYK_VERSION: ${{ inputs.snyk-version }}
+          AMD64_SHA256: ${{ inputs.snyk-sha256-amd64 }}
+          ARM64_SHA256: ${{ inputs.snyk-sha256-arm64 }}
+        run: |
+          set -euo pipefail
+          # BEGIN fetch_release
+          fetch_release() {
+            local xt=0 rc
+            case $- in *x*) xt=1 ;; esac
+            set +x
+            if _fetch_release "$@"; then rc=0; else rc=$?; fi
+            if [ "$xt" = 1 ]; then set -x; fi
+            return "$rc"
+          }
+          _fetch_release() {
+            local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
+            local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
+            local start=$SECONDS n=0 left cap pause step tmp code rc have
+            case $url in https://?*) ;; *)
+              echo "::error title=fetch_release::the URL must start with https://"
+              return 2
+              ;;
+            esac
+            if [ -z "$out" ]; then
+              echo "::error title=fetch_release::no output file given"
+              return 2
+            fi
+            case $want in *[!0-9a-fA-F]*) want="" ;; esac
+            if [ "${#want}" -ne 64 ]; then
+              echo "::error title=fetch_release::a SHA-256 of exactly 64 hex digits is required for $url"
+              return 2
+            fi
+            case $budget in '' | *[!0-9]*) budget=170 ;; esac
+            case $delay in '' | *[!0-9]*) delay=2 ;; esac
+            if [ "$budget" -gt 170 ]; then budget=170; fi
+            case $url in https://github.com/*) ;; *) token="" ;; esac
+            case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+            tmp=$(mktemp "${out}.XXXXXX") || return 1
+            step=$delay
+            while [ "$n" -lt "$tries" ]; do
+              n=$((n + 1))
+              left=$((budget - (SECONDS - start)))
+              if [ "$left" -lt 1 ]; then break; fi
+              cap=$((left < 45 ? left : 45))
+              if [ -n "$token" ]; then have="header = \"Authorization: Bearer ${token}\""; else have="# anonymous"; fi
+              if code=$(printf '%s\n' "$have" | curl -q -sSfL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+                --connect-timeout 10 --max-time "$cap" -K - -w '%{http_code}' -o "$tmp" "$url"); then
+                rc=0
+              else
+                rc=$?
+              fi
+              if [ "$rc" -eq 0 ]; then
+                have=$(sha256sum "$tmp" | cut -d' ' -f1)
+                if [ "$have" != "$(printf '%s' "$want" | tr 'A-F' 'a-f')" ]; then
+                  rm -f "$tmp"
+                  echo "::error title=fetch_release::SHA-256 mismatch for $url: expected $want, got $have"
+                  return 1
+                fi
+                mv -f "$tmp" "$out"
+                return 0
+              fi
+              echo "fetch_release: attempt $n of $tries failed for $url (curl exit $rc, HTTP ${code:-none})" >&2
+              case $code in 401 | 403) token="" ;; esac
+              if [ "$n" -ge "$tries" ]; then break; fi
+              pause=$((step + RANDOM % (step / 2 + 1)))
+              left=$((budget - (SECONDS - start)))
+              if [ "$pause" -ge "$left" ]; then break; fi
+              echo "fetch_release: waiting ${pause}s before the next try" >&2
+              sleep "$pause"
+              step=$((step * 2))
+            done
+            rm -f "$tmp"
+            echo "::error title=fetch_release::could not download $url after $n tries (last curl exit ${rc:-none}); nothing was written to the output file"
+            return 1
+          }
+          # END fetch_release
+          if ! [[ "${SNYK_VERSION-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error title=Snyk::snyk-version must be a MAJOR.MINOR.PATCH version string"
+            exit 1
+          fi
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64 | amd64)
+              asset="snyk-linux"
+              SNYK_SHA256="$AMD64_SHA256"
+              ;;
+            aarch64 | arm64)
+              asset="snyk-linux-arm64"
+              SNYK_SHA256="$ARM64_SHA256"
+              ;;
+            *)
+              echo "::error title=Snyk::unsupported Linux architecture '$arch' for Snyk CLI download"
+              exit 1
+              ;;
+          esac
+          bindir="$RUNNER_TEMP/snyk-bin"
+          mkdir -p "$bindir"
+          bin="$bindir/snyk"
+          fetch_release "https://github.com/snyk/cli/releases/download/v${SNYK_VERSION}/${asset}" "$bin" "${SNYK_SHA256}"
+          printf '%s  %s\n' "${SNYK_SHA256}" "${bin}" | sha256sum -c -
+          chmod 0755 "$bin"
+          echo "$bindir" >> "$GITHUB_PATH"
 
       # Snyk exits 1 when it finds something, 2 when it could not run at all
       # (an expired or revoked SNYK_TOKEN included) and 3 when it found
