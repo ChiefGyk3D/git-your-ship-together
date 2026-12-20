@@ -144,12 +144,11 @@ message, a branch name or a pull request title reaches a `run:` block through
 `env:`, never through `${{ }}` inside the script. The tests scan every `run:`
 block for it.
 
-**Every job starts with harden-runner.** The input defaults to `audit`,
-which writes every outbound connection into the job summary; every calling
-repository runs `block`, which refuses any host not on the allow-list each
-workflow carries as its default. Those lists were measured from a day of
-audit runs across the callers, not written from guesses, and a host only one
-repository reaches goes in that caller's `extra-allowed-endpoints`. A new
+**Every job starts with harden-runner.** Each workflow sets its own
+`egress-policy` default. Use `audit` to log outbound connections and measure
+the hosts a job needs. In `block` mode, harden-runner refuses hosts outside
+the allow-list. A host only one repository reaches goes in that caller's
+`extra-allowed-endpoints`. A new
 dependency announces itself as a `domain not allowed` line.
 
 **These workflows never reference this repository by branch.** A reusable

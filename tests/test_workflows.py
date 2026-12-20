@@ -1217,10 +1217,12 @@ def dogfood_callers():
 
 
 def test_the_old_release_name_forwards_everything_to_container_release():
-    """A caller pinned to python-docker-release.yml must see no difference: same inputs, defaults, secret, outputs."""
+    """The legacy wrapper keeps its audit default and forwards every input unchanged."""
     thin = triggers(load(WORKFLOWS / "python-docker-release.yml"))["workflow_call"]
     real = triggers(load(WORKFLOWS / "container-release.yml"))["workflow_call"]
-    assert thin["inputs"] == real["inputs"], "an input, default or description differs between the two names"
+    policy = real["inputs"]["egress-policy"]
+    assert policy["default"] == "block"
+    assert thin["inputs"] == {**real["inputs"], "egress-policy": {**policy, "default": "audit"}}
     assert thin["secrets"] == real["secrets"]
     assert set(thin["outputs"]) == set(real["outputs"])
     job = jobs(load(WORKFLOWS / "python-docker-release.yml"))["release"]

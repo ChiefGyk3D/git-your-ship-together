@@ -63,9 +63,9 @@ set).
 ## Every job starts with harden-runner
 
 **Why.** It is the only way to see what a job talks to without instrumenting it,
-and the audit summary is what a `block` allow-list is later written from. The
-input defaults to `audit`; every caller in `baseline/repos.txt` runs `block`
-with the measured list each workflow carries. A blocked connection reads
+and the audit summary is what a `block` allow-list is later written from. Each
+workflow sets its own `egress-policy` default. Callers can explicitly select
+`block` to enforce the allow-list. A blocked connection reads
 `domain not allowed: <host>`, which is also how a new dependency announces
 itself. Measured lessons: the allow-list is one space-separated line, because a
 YAML literal block keeps its newlines and matches nothing; wildcards are not

@@ -155,10 +155,9 @@ Applied throughout, and each one is a test:
   pass through `env:`. That includes every command a caller supplies.
 - **Every job has a timeout**, and every checkout sets
   `persist-credentials: false`.
-- **Every job starts with harden-runner.** The input defaults to `audit`,
-  which logs every outbound connection; every caller in `baseline/repos.txt`
-  runs `block`, which allows only the measured list each workflow carries as
-  its default. See [Egress](#egress).
+- **Every job starts with harden-runner.** The `egress-policy` default
+  varies by workflow. `audit` logs outbound connections and `block` allows only
+  listed endpoints. See [Egress](#egress).
 - **The job that runs the caller's code holds no OIDC token.** The test job
   has `contents: read` and nothing else. Coverage goes to Codecov from a
   separate job that only ever touches the report artifact.
@@ -1266,11 +1265,14 @@ The certificate identity is the *reusable* workflow, not the caller. That is
 how Sigstore attributes a job that runs inside a reusable workflow, and it is
 the point: one identity to trust across every repository that calls it.
 
-A caller pinned to `.github/workflows/python-docker-release.yml@<sha>` sees
-no difference: that file forwards every input, the secret and the outputs to
-`container-release.yml` at the same commit, and a test holds the two sets of
-inputs identical. Move to the new name at the next pin bump. One thing to
-know when verifying: the signing job's OIDC identity names the innermost
+The legacy wrapper at `.github/workflows/python-docker-release.yml@<sha>`
+forwards every input, the secret and the outputs to
+`container-release.yml` at the same commit. Only the `egress-policy` default
+differs. The old name forwards `audit` when you omit the input. The new name
+defaults to `block`. When switching names, list any additional build hosts
+in `extra-allowed-endpoints`.
+
+For signature verification, the signing job's OIDC identity names the innermost
 workflow, so a `--certificate-identity` written out in full says
 `container-release.yml`; the `--certificate-identity-regexp` shown above
 matches either.
@@ -1308,7 +1310,7 @@ Inputs of `container-release.yml`:
 | `trivy-ignore-unfixed` | `true` | Skip an advisory that has no fix in the distribution, so it does not block |
 | `trivyignores` | empty | Path to the caller's `.trivyignore`, passed to trivy-action's `trivyignores` input. Give each entry a reason and a review date |
 | `skip-secret-scan-in-site-packages` | `false` | Suppress all Trivy secret findings (every secret rule, not one rule id; Trivy still reads the files, so this is not a performance boundary) from files under a short fixed list of roots: `usr/lib`, `usr/lib64`, `usr/local/lib`, `usr/local/lib64` and `opt/venv/lib`, each followed by `pythonX.Y/site-packages/` (numeric version), anchored at the image root (so `home/x/lib/python3.12/site-packages/` and `app/cache/lib/...` are still scanned). Why: a package's docstring text can match a secret rule with no credential in it; Boon-Tube-Daemon's image failed on 11 CRITICAL `gcp-service-account` findings inside the installed `anthropic` SDK, text about an API enum value, present in the newest version with no fix. Tradeoff: a genuine secret shipped by a dependency under those roots will NOT be detected. The vulnerability scan, `trivy-severity`, `trivy-ignore-unfixed` and `trivy-exit-code` are unchanged, and every other path is still scanned. Mechanism: one global `allow-rules` entry with a `path` in a `trivy-secret.yaml` written to the runner temp directory and passed through `TRIVY_SECRET_CONFIG` (Trivy secret scanning docs, "Allow Rules"). It is path-wide, not limited to the `gcp-service-account` rule: Trivy documents per-rule `allow-rules` only inside a custom rule, and a custom rule with a built-in's id runs beside the built-in instead of replacing it (measured, Trivy 0.76.2), so limiting it to one rule would need `disable-rules`, which rewrites a built-in. Fork pull requests: a caller that passes this input on `pull_request` events lets an untrusted pull request's image weaken only its own secret detection; publishing is already gated off for pull requests. |
-| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `audit`, the measured list, empty | harden-runner, as in `python-ci.yml` |
+| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner enforces the allow-list by default |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
 | `doppler-trusted-refs-only` | `true` | Fetch CI secrets only on the default branch, a version tag (vN.N.N) or a schedule; never on a pull request. See [Doppler setup](#doppler-setup) |
@@ -2069,7 +2071,7 @@ Inputs of `python-package-release.yml`:
 | `syft-version` | `1.56.0` | syft release to download, without the `v`. Changing it means changing `syft-sha256` |
 | `syft-sha256` | the 1.56.0 linux_amd64 tarball's | SHA-256 of that tarball |
 | `attest` | `true` | Record SLSA build provenance for every file, SBOMs included |
-| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `audit`, the measured list, empty | harden-runner, as in `python-ci.yml`. The build's hosts were measured in block mode here; the release job's hosts are GitHub's and Sigstore's documented ones |
+| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner enforces the allow-list by default. The build's hosts were measured in block mode here; the release job's hosts are GitHub's and Sigstore's documented ones |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `timeout-minutes` | `20` | Per-job timeout |
 
@@ -2612,7 +2614,7 @@ Inputs of `security.yml`:
 | `snyk-version`, `snyk-sha256-amd64`, `snyk-sha256-arm64` | `1.1309.1` and its amd64/arm64 binary hashes | Pinned Snyk CLI release downloaded from `snyk/cli` via `fetch_release` into `$RUNNER_TEMP/snyk-bin` with SHA-256 verification and no `sudo` |
 | `scorecard` | `false` | OpenSSF Scorecard, published; runs only on the default branch (push or schedule) |
 | `python-version` | `3.13` | Python for pip-audit, Semgrep and Snyk. The tool locks cover CPython 3.11 through 3.14 |
-| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `audit`, the measured list, empty | harden-runner, as in `python-ci.yml` |
+| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner enforces the allow-list by default |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token (`dependency-review` also holds its comment-scoped pull-requests write grant, a stated EX-0001 deviation), and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
 | `doppler-trusted-refs-only` | `true` | Fetch CI secrets only on the default branch, a version tag (vN.N.N) or a schedule; never on a pull request. See [Doppler setup](#doppler-setup) |
@@ -2852,8 +2854,8 @@ Inputs of `project-sync.yml`:
 | `app-owner` | empty (the repository's owner) | A repository on a personal account whose board is in an organization: the organization whose installation of the App mints the token. Needs a public repository; see [A repository on a personal account, a board in an organization](#a-repository-on-a-personal-account-a-board-in-an-organization) |
 | `repositories` | empty (the calling repository) | Repository names, no owner, the token is limited to. Required with `app-owner` naming another account: name repositories that account owns and the App is installed on |
 | `pull-request-events` | `true` | `false` skips the whole job on a `pull_request_target` run, so a caller that keeps that trigger without a Doppler identity that covers it stays green; see below |
-| `egress-policy` | `audit` | harden-runner: `audit` or `block` |
-| `allowed-endpoints` | `api.doppler.com:443 api.github.com:443` | The allow-list for `block`; these two are all the job reaches |
+| `egress-policy` | `block` | harden-runner allows only listed endpoints by default |
+| `allowed-endpoints` | `api.doppler.com:443 api.github.com:443 files.pythonhosted.org:443 pypi.org:443` | Doppler, the GitHub API and PyPI |
 | `extra-allowed-endpoints` | empty | Appended to the list |
 | `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
 | `doppler-trusted-refs-only` | `true` | Fetch the App key only on the default branch, a version tag (vN.N.N) or a schedule. A caller that triggers on `pull_request_target` sets it `false`; see below |
@@ -3244,14 +3246,21 @@ plan. On a Developer plan, use path 2 and skip the identity step below.
 ## Egress
 
 Every job starts with harden-runner. In `audit` mode it logs each outbound
-connection; in `block` mode it refuses any host not on `allowed-endpoints`.
+connection. In `block` mode it refuses hosts outside the allow-list.
+
+Check each workflow's input table for the `egress-policy` default.
+`container-release.yml`, `python-package-release.yml`, `project-sync.yml` and
+`security.yml` all default to `block`. This repository also passes `block`
+explicitly in `security-self.yml`. Workflows with unmeasured or caller-specific
+hosts, such as `artifact-release.yml`, still default to `audit`.
+
 The three Python workflows carry a measured list as that input's default:
 every host their jobs reached across the calling repositories in a day of
 audit-mode runs, with the runner's own infrastructure left out because the
 agent allows it on its own. `bash-ci.yml`'s list was measured the other way
 round: this repository runs it on itself in `block` mode with the default
 list, so a host the list lacks fails here, named in the log, before any
-caller meets it. A caller turns blocking on with one line:
+caller meets it. To require blocking explicitly, pass the following input.
 
 ```yaml
 with:
@@ -3273,9 +3282,9 @@ GYST_TEST_SEMGREP_REGISTRY=1 pytest tests/test_security_jobs.py -k resolves_in_r
 The offline response-format and repository-content contracts still run by
 default; only live registry resolution requires this opt-in.
 
-Every caller in `baseline/repos.txt` runs `block` on all three workflows.
-`block` governs the jobs that hold a secret; the jobs that hold none follow `egress-policy-secretless`, which
-defaults to `block` again since security exception EX-0001 was closed on 2026-11-02 (see below).
+Jobs that hold a secret follow `egress-policy`. Jobs covered by `egress-policy-secretless`
+use that input independently. Its default returned to `block` when security exception
+EX-0001 closed on 2026-11-02 (see below).
 A host only one repository reaches, such as an apt repository or an
 installer its Dockerfile pulls, goes in `extra-allowed-endpoints` on that
 caller, not in the shared default. A blocked connection shows in the job log
