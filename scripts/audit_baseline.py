@@ -48,6 +48,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
 
@@ -709,24 +710,43 @@ OPT_OUT_VALUES = {
 }
 
 
+WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+
+
+@lru_cache(maxsize=128)
+def _audit_defaults(path: Path) -> tuple[str, ...]:
+    """Use the local contract as the baseline, independent of the caller's pinned revision."""
+    import yaml
+
+    if not path.is_file():
+        return ()
+    workflow = yaml.load(path.read_text(), Loader=_safe_loader())  # noqa: S506 - a SafeLoader subclass
+    # PyYAML treats unquoted on as the boolean True.
+    events = workflow.get("on", workflow.get(True))
+    call = events.get("workflow_call") if isinstance(events, dict) else None
+    inputs = call.get("inputs", {}) if isinstance(call, dict) else {}
+    return tuple(
+        key for key in ("egress-policy", "egress-policy-secretless") if inputs.get(key, {}).get("default") == "audit"
+    )
+
+
+def _caller_defaults(uses: str) -> tuple[str, ...]:
+    target, _, ref = uses.partition("@")
+    if ref and target.lower().startswith(REUSABLE_PREFIX.lower()):
+        target = "./" + target[len(REUSABLE_PREFIX) :]
+    elif ref:
+        return ()
+    match = re.fullmatch(r"\./\.github/workflows/([A-Za-z0-9_.-]+\.yml)", target)
+    return _audit_defaults(WORKFLOWS / match[1]) if match else ()
+
+
 def caller_opt_outs(name: str, text: str) -> list[str]:
     """Inspect only reusable workflow calls, excluding action steps and input declarations."""
     import yaml
 
     if len(text.encode()) > MAX_WORKFLOW_BYTES:
         raise UnsafeYaml("too large")
-    # Bound nesting and refuse aliases before constructing the document.
-    depth = 0
-    for event in yaml.parse(text, Loader=yaml.SafeLoader):
-        if isinstance(event, yaml.AliasEvent):
-            raise UnsafeYaml("alias")
-        if isinstance(event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
-            depth += 1
-            if depth > MAX_YAML_DEPTH:
-                raise UnsafeYaml("nesting")
-        elif isinstance(event, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
-            depth -= 1
-    workflow = yaml.safe_load(text)
+    workflow = yaml.load(text, Loader=_safe_loader())  # noqa: S506 - a SafeLoader subclass
     if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
         raise UnsafeYaml("jobs")
     findings = []
@@ -738,13 +758,18 @@ def caller_opt_outs(name: str, text: str) -> list[str]:
         inputs = job.get("with", {})
         if not isinstance(inputs, dict):
             raise UnsafeYaml("inputs")
+        supplied = set()
         for key, value in inputs.items():
             if not isinstance(key, str) or isinstance(value, (dict, list)):
                 raise UnsafeYaml("input")
             field = key.lower()
+            supplied.add(field)
             forbidden = "true" if field.endswith("-continue-on-error") else OPT_OUT_VALUES.get(field)
             if forbidden == str(value).strip().lower():
                 findings.append(f"{shown(name)}: jobs.{shown(job_id)}.with.{shown(key)}")
+        for key in _caller_defaults(job["uses"]):
+            if key not in supplied:
+                findings.append(f"{shown(name)}: jobs.{shown(job_id)}.with.{key} (defaults to audit)")
     return findings
 
 
@@ -979,7 +1004,7 @@ COMPLEX = "<complex>"
 
 
 class UnsafeYaml(Exception):
-    """A dependabot.yml that is refused rather than parsed: an alias, anchor, duplicate key, merge key or depth."""
+    """A YAML document that is refused rather than parsed: an alias, anchor, duplicate key, merge key or depth."""
 
 
 def _safe_loader():

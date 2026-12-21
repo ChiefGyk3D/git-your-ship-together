@@ -30,12 +30,14 @@ REPO_NAME = f"{OWNER}/example"
 
 PIN = "d5d9556afeeb06f78419b91ecb5d146e789c6d51"
 SHARED = "ChiefGyk3D/git-your-ship-together/.github/workflows/"
-CALLER = (
+CALLER_UNSET = (
     "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  ci:\n"
     f"    uses: {SHARED}python-ci.yml@{PIN} # v1.0.0\n"
     "    secrets:\n      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}\n"
     "    with:\n      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}\n"
 )
+
+CALLER = CALLER_UNSET + "      egress-policy: block\n      egress-policy-secretless: block\n"
 
 # A caller that never reads Doppler: no identity input, no token secret.
 CALLER_WITHOUT_DOPPLER = (
@@ -2426,10 +2428,56 @@ def test_main_clears_the_limits_when_rendering_fails(monkeypatch):
 )
 def test_caller_opt_out_identifies_the_job_and_input(setting):
     answers = good_answers()
-    answers[f"/repos/{REPO_NAME}/contents/.github/workflows/ci.yml"] = (200, encoded(CALLER + f"      {setting}\n"))
+    answers[f"/repos/{REPO_NAME}/contents/.github/workflows/ci.yml"] = (
+        200,
+        encoded(CALLER_UNSET + f"      {setting}\n"),
+    )
     status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["caller-opt-outs"]
     assert status == audit.FAIL
     assert "ci.yml" in detail and "jobs.ci.with." + setting.split(":")[0] in detail
+
+
+@pytest.mark.parametrize("policy", ["egress-policy", "egress-policy-secretless"])
+@pytest.mark.parametrize("default", ["audit", "block"])
+def test_caller_omitted_egress_defaults(tmp_path, monkeypatch, policy, default):
+    monkeypatch.setattr(audit, "WORKFLOWS", tmp_path, raising=False)
+    (tmp_path / "example.yml").write_text(
+        f"'on':\n  workflow_call:\n    inputs:\n      {policy}: {{type: string, default: {default}}}\n"
+    )
+    for target in (
+        f"{SHARED}example.yml@{PIN}",
+        f"{SHARED.lower()}example.yml@main",
+        "./.github/workflows/example.yml",
+    ):
+        text = f"jobs:\n  ci:\n    uses: {target}\n"
+        findings = audit.caller_opt_outs("ci.yml", text)
+        if default == "audit":
+            assert len(findings) == 1 and f"jobs.ci.with.{policy}" in findings[0]
+        else:
+            assert findings == []
+        assert audit.caller_opt_outs("ci.yml", text + f"    with: {{{policy}: block}}\n") == []
+
+
+@pytest.mark.parametrize("path", sorted((REPO / ".github/workflows").glob("*.yml")), ids=lambda path: path.name)
+def test_caller_workflow_egress_defaults(path):
+    import yaml
+
+    events = yaml.load(path.read_text(), Loader=yaml.BaseLoader)["on"]  # noqa: S506 - strings only
+    call = events.get("workflow_call") if isinstance(events, dict) else None
+    inputs = call.get("inputs", {}) if isinstance(call, dict) else {}
+    expected = {
+        key for key in ("egress-policy", "egress-policy-secretless") if inputs.get(key, {}).get("default") == "audit"
+    }
+    text = f"jobs:\n  ci:\n    uses: {SHARED}{path.name}@{PIN}\n"
+    findings = audit.caller_opt_outs("ci.yml", text)
+    assert {item.split("jobs.ci.with.")[1].split()[0] for item in findings} == expected
+
+
+def test_caller_duplicate_egress_is_unknown():
+    answers = good_answers()
+    text = CALLER_UNSET + "      egress-policy: audit\n      egress-policy: block\n"
+    answers[f"/repos/{REPO_NAME}/contents/.github/workflows/ci.yml"] = (200, encoded(text))
+    assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["caller-opt-outs"][0] == audit.UNKNOWN
 
 
 def test_caller_opt_out_checks_only_reusable_workflow_inputs():
@@ -2509,5 +2557,23 @@ def test_unreadable_workflow_preserves_caller_findings(order):
     answers[path] = (200, [{"name": name} for name in order])
     answers[f"{path}/extra.yaml"] = (403, {})
     assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["caller-opt-outs"][0] == audit.UNKNOWN
-    answers[f"{path}/ci.yml"] = (200, encoded(CALLER + "      egress-policy: audit\n"))
+    answers[f"{path}/ci.yml"] = (200, encoded(CALLER_UNSET + "      egress-policy: audit\n"))
     assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["caller-opt-outs"][0] == audit.FAIL
+
+
+def test_fixture_trivyignore_matches_risk_register():
+    repo = "ChiefGyk3D/git-your-ship-together"
+    path = "fixture/.trivyignore"
+    text = (REPO / path).read_text()
+    entries = audit.load_register()
+    answers = {
+        f"/repos/{repo}/git/trees/main?recursive=1": (200, {"tree": [{"path": path}], "truncated": False}),
+        f"/repos/{repo}/contents/.trivyignore": (404, {}),
+        f"/repos/{repo}/contents/{path}": (200, encoded(text)),
+    }
+    result = audit.check_trivyignore(repo, fetcher(answers), "main", entries)
+    assert result.status == audit.PASS, result.detail
+
+    answers[f"/repos/{repo}/contents/{path}"] = (200, encoded(text + "\nCVE-2026-12345\n"))
+    result = audit.check_trivyignore(repo, fetcher(answers), "main", entries)
+    assert result.status == audit.FAIL and "CVE-2026-12345" in result.detail
