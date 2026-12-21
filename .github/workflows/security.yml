@@ -1736,6 +1736,30 @@ jobs:
           if [ "$CONTINUE" != "true" ]; then args+=(--error); fi
           semgrep scan --metrics=off --sarif --output semgrep.sarif "${args[@]}" .
 
+      # Semgrep's SARIF writer keeps a nosemgrep-suppressed finding in `results`
+      # and marks it suppressions: [{kind: inSource}] instead of dropping it.
+      # GitHub's code-scanning SARIF ingestion does not read that field, so an
+      # inline nosemgrep comment never closes the alert no matter how many scans
+      # run after it is added (measured: ChiefGyk3D/typo-sniper#20-22 and this
+      # repo's own #75/#82 sat open for months with a correct, matching comment
+      # in place). Drop suppressed results here, before anything reads the file.
+      - name: Drop suppressed Semgrep findings
+        if: always() && hashFiles('semgrep.sarif') != ''
+        run: |
+          set -euo pipefail
+          python3 -I - semgrep.sarif <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          report = json.loads(path.read_text(encoding="utf-8"))
+          for run in report.get("runs", []):
+              results = run.get("results", [])
+              run["results"] = [r for r in results if not r.get("suppressions")]
+          path.write_text(json.dumps(report), encoding="utf-8")
+          PY
+
       # Read only rule id, file, start line and severity from SARIF. Never
       # print the message or snippet. json.dumps escapes controls so a finding
       # stays on one log line. Keep this block byte-identical to
