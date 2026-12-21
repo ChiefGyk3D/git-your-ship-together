@@ -6,16 +6,16 @@
 # Runs gitleaks at the version and sha256 that security.yml in
 # ChiefGyk3D/git-your-ship-together pins for CI (tests/test_pre_commit_hook.py
 # in that repository fails if the two disagree), so the keyboard and the
-# pipeline use the same rules. The release is downloaded once to
-# ~/.cache/gyst/gitleaks/<version>/, verified against the pinned hash on every
-# run, and reused. The repository's own .gitleaks.toml is honoured.
+# pipeline use the same rules. Only the archive is cached, by default in
+# ~/.cache/gyst/gitleaks/<version>/. Each run verifies a private copy and
+# extracts a fresh executable. The repository's own .gitleaks.toml is honored.
 #
-#   a finding            the commit is refused; the rule, file and line are
-#                        printed, never the secret
-#   offline, no binary   a warning, and the commit is allowed: a hook must not
-#                        block work on a train. CI and push protection still run
-#   a hash mismatch      refused: a download that is not the pinned release is
-#                        never run
+# A finding blocks the commit. --redact suppresses matched values and the
+# hook omits matched lines. It prints RuleID, File and Line with ASCII control
+# characters stripped. Keep secrets out of filenames and custom rule IDs.
+# An unsafe cache or a hash mismatch blocks the commit. If the archive is
+# absent and the download fails, the hook warns and allows the commit.
+# CI and push protection still run.
 #
 # This file is copied, byte for byte, into every adopted repository by
 # scripts/new-repo.sh. Change it in git-your-ship-together, not in a copy.
@@ -23,56 +23,101 @@
 # Overrides (tests and unusual machines): GYST_CACHE_DIR, GYST_GITLEAKS_URL
 # (the directory holding the release tarball).
 set -euo pipefail
+umask 077
 
 GITLEAKS_VERSION="8.30.1"
 GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
 
 warn() { echo "pre-commit: $*" >&2; }
 
-cache="${GYST_CACHE_DIR:-$HOME/.cache/gyst}/gitleaks/$GITLEAKS_VERSION"
+cache_base="${GYST_CACHE_DIR:-$HOME/.cache/gyst}"
+# Keep paths valid after cd and check the base itself even with trailing slashes.
+[[ $cache_base == /* ]] || cache_base="$PWD/$cache_base"
+while [[ $cache_base != / && $cache_base == */ ]]; do
+  cache_base=${cache_base%/}
+done
+cache="$cache_base/gitleaks/$GITLEAKS_VERSION"
 tarball="$cache/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-bin="$cache/gitleaks"
 base="${GYST_GITLEAKS_URL:-https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION}"
 
-sha_ok() { echo "$GITLEAKS_SHA256  $1" | sha256sum -c - >/dev/null 2>&1; }
+sha_ok() {
+  local digest
+  digest=$(sha256sum < "$1") || return 1
+  [[ ${digest%% *} == "$GITLEAKS_SHA256" ]]
+}
+
+refuse_archive() {
+  warn "cannot verify the gitleaks archive against the pinned sha256. Commit refused."
+  exit 1
+}
+
+safe_permissions() {
+  local owner mode
+  owner=$(stat -c %u -- "$1") || return 1
+  mode=$(stat -c %a -- "$1") || return 1
+  [[ $owner == "$uid" ]] && (( (8#$mode & 022) == 0 ))
+}
+
+download=
+runtime=
+cleanup() {
+  if [[ -n $download ]]; then rm -rf -- "$download"; fi
+  if [[ -n $runtime ]]; then rm -rf -- "$runtime"; fi
+}
+trap cleanup EXIT
 
 if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
   warn "no pinned gitleaks for $(uname -s) $(uname -m); secret scan skipped. CI and push protection still run."
   exit 0
 fi
 
-# The cached tarball is checked against the pin every time; the binary is
-# only ever extracted from a tarball that passed.
-if ! { [ -f "$tarball" ] && sha_ok "$tarball"; }; then
-  rm -f "$tarball" "$bin"
-  mkdir -p "$cache"
-  part=$(mktemp "$cache/download.XXXXXX")
+# Check each level before creating anything below it.
+uid=$(id -u)
+for dir in "$cache_base" "$cache_base/gitleaks" "$cache"; do
+  if [[ ! -e $dir && ! -L $dir ]]; then
+    mkdir -m 0700 -p -- "$dir"
+  fi
+  if [[ -L $dir || ! -d $dir ]] || ! safe_permissions "$dir"; then
+    warn "unsafe gitleaks cache directory. Commit refused."
+    exit 1
+  fi
+done
+
+if [[ ! -e $tarball && ! -L $tarball ]]; then
+  download=$(mktemp -d "$cache/download.XXXXXX")
+  part="$download/archive.tar.gz"
   if ! curl -sSfL --max-time 120 -o "$part" "$base/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" 2>/dev/null; then
-    rm -f "$part"
     warn "gitleaks $GITLEAKS_VERSION is not cached and could not be downloaded (offline?)."
     warn "the staged changes were NOT scanned. CI and push protection still run."
     exit 0
   fi
-  if ! sha_ok "$part"; then
-    rm -f "$part"
-    echo "pre-commit: the gitleaks download does not match the pinned sha256; refusing to run it." >&2
-    echo "pre-commit: commit with --no-verify only if you have checked why." >&2
-    exit 1
-  fi
-  mv "$part" "$tarball"
+  sha_ok "$part" || refuse_archive
+  mv -f -T -- "$part" "$tarball"
+else
+  [[ ! -L $tarball && -f $tarball ]] || refuse_archive
+  safe_permissions "$tarball" || refuse_archive
+  sha_ok "$tarball" || refuse_archive
 fi
-if [ ! -x "$bin" ]; then
-  tar -xzf "$tarball" -C "$cache" gitleaks
-  chmod 0755 "$bin"
+
+# Verify exactly the bytes we extract. Ignore any old cached executable.
+runtime=$(mktemp -d "$cache/run.XXXXXX")
+archive="$runtime/archive.tar.gz"
+bin="$runtime/gitleaks"
+report="$runtime/report"
+cp -- "$tarball" "$archive" || refuse_archive
+sha_ok "$archive" || refuse_archive
+tar -xzf "$archive" -C "$runtime" gitleaks
+if [[ -L $bin || ! -f $bin ]]; then
+  warn "invalid gitleaks executable. Commit refused."
+  exit 1
 fi
+chmod 0700 "$bin"
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 args=(git --pre-commit --staged --redact --no-banner --no-color -v)
 [ -f .gitleaks.toml ] && args+=(--config "$root/.gitleaks.toml")
 
-report=$(mktemp)
-trap 'rm -f "$report"' EXIT
 status=0
 "$bin" "${args[@]}" >"$report" 2>&1 || status=$?
 
@@ -90,8 +135,12 @@ case $status in
       exit 1
     fi
     echo "pre-commit: gitleaks found what looks like a secret in the staged changes. Commit refused." >&2
-    # Only these fields: the finding's own text and secret lines are never shown.
-    grep -E '^(RuleID|File|Line):' "$report" | sed -E 's/: +/=/' | paste -d' ' - - - | sed 's/^/  /' >&2 || true
+    # --redact suppresses matched values. Omit matched lines and strip ASCII
+    # controls from RuleID, File and Line, keeping newlines as field separators.
+    # Avoid secrets in filenames and custom rule IDs.
+    grep -aE '^(RuleID|File|Line):' "$report" |
+      LC_ALL=C tr -d '\000-\011\013-\037\177' |
+      sed -E 's/: +/=/' | paste -d' ' - - - | sed 's/^/  /' >&2 || true
     echo "pre-commit: unstage or remove it. A false positive goes in .gitleaks.toml (allowlist) or on the line as gitleaks:allow." >&2
     exit 1
     ;;

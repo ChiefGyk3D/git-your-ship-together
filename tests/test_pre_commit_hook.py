@@ -3,19 +3,22 @@
 `.githooks/pre-commit` is copied byte for byte into adopted repositories by
 scripts/new-repo.sh, so it cannot read security.yml at run time; these tests
 hold its version and sha256 equal to the `gitleaks-version` and
-`gitleaks-sha256` defaults there instead. The behaviour tests run the hook in
+`gitleaks-sha256` defaults there instead. The behavior tests run the hook in
 a scratch git repository with a planted AWS-shaped key. The ones that need the
 pinned binary download it through the hook itself into a temporary cache and
-are skipped when that download is impossible (offline); the offline-and-absent
-case needs no network and always runs.
+are skipped when that download is impossible. Cache and report tests use a
+local archive and a temporary copy of the hook pinned to that archive.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
 import subprocess
+import tarfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -55,6 +58,14 @@ def test_the_hook_is_executable_and_never_prints_the_finding():
     assert "'^(RuleID|File|Line):'" in text, "only the rule, file and line may be printed"
 
 
+def test_header_explains_the_limits_of_redaction():
+    header = HOOK.read_text().split("set -euo pipefail", 1)[0].lower()
+    assert "--redact" in header
+    assert re.search(r"file ?names?", header)
+    assert re.search(r"custom rule ?ids?", header)
+    assert "never the secret" not in header
+
+
 def git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
@@ -69,9 +80,9 @@ def scratch(tmp_path: Path) -> Path:
     return repo
 
 
-def run_hook(repo: Path, cache: Path, **env: str) -> subprocess.CompletedProcess[str]:
+def run_hook(repo: Path, cache: Path, *, hook: Path = HOOK, **env: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [str(HOOK)],
+        [str(hook)],
         cwd=repo,
         capture_output=True,
         text=True,
@@ -99,6 +110,123 @@ def test_a_download_that_is_not_the_pinned_release_is_refused(scratch, tmp_path)
     assert "pinned sha256" in result.stderr
     binaries = [p for p in (tmp_path / "cache").rglob("gitleaks") if p.is_file()]
     assert not binaries, "an unverified download must not leave a binary"
+
+
+@dataclass
+class OfflineHook:
+    repo: Path
+    hook: Path
+    cache: Path
+    archive: Path
+
+    def run(self):
+        return run_hook(self.repo, self.cache, hook=self.hook, GYST_GITLEAKS_URL="file:///nonexistent")
+
+    def entry(self, component):
+        return {
+            "base": self.cache,
+            "parent": self.archive.parent.parent,
+            "version": self.archive.parent,
+            "archive": self.archive,
+            "dangling": self.archive,
+        }[component]
+
+    def assert_refused_before_scan(self, component):
+        result = self.run()
+        assert result.returncode == 1, result.stderr
+        message = "pinned sha256" if component in ("archive", "dangling") else "unsafe gitleaks cache directory"
+        assert message in result.stderr
+        assert not (self.repo / "scanned").exists()
+
+
+@pytest.fixture
+def offline(scratch, tmp_path):
+    version = hook_constant("GITLEAKS_VERSION")
+    cache = tmp_path / "cache"
+    directory = cache / "gitleaks" / version
+    for path in (cache, directory.parent, directory):
+        path.mkdir(mode=0o700)
+    archive = directory / f"gitleaks_{version}_linux_x64.tar.gz"
+    scanner = tmp_path / "scanner"
+    scanner.write_text(
+        r"""#!/bin/sh
+touch scanned
+if [ -f finding ]; then
+    printf 'Finding: private-content\nRuleID: custom\033-rule\nFile: settings\007\000\t.env\nLine: 42\177\n'
+    exit 1
+fi
+"""
+    )
+    scanner.chmod(0o700)
+    with tarfile.open(archive, "w:gz") as release:
+        release.add(scanner, arcname="gitleaks")
+    archive.chmod(0o600)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    hook = tmp_path / "pre-commit"
+    hook.write_text(HOOK.read_text().replace(hook_constant("GITLEAKS_SHA256"), digest))
+    hook.chmod(0o700)
+    return OfflineHook(scratch, hook, cache, archive)
+
+
+def test_download_caches_only_a_private_archive_and_scans_again_offline(offline):
+    served = offline.cache.rename(offline.cache.parent / "served")
+    source = served / offline.archive.relative_to(offline.cache)
+    result = run_hook(offline.repo, offline.cache, hook=offline.hook, GYST_GITLEAKS_URL=source.parent.as_uri())
+    assert result.returncode == 0, result.stderr
+    assert offline.archive.read_bytes() == source.read_bytes()
+    for path in (offline.cache, offline.archive.parent.parent, offline.archive.parent, offline.archive):
+        assert path.stat().st_mode & 0o077 == 0
+    assert list(offline.archive.parent.iterdir()) == [offline.archive]
+    (offline.repo / "scanned").unlink()
+    result = offline.run()
+    assert result.returncode == 0, result.stderr
+    assert (offline.repo / "scanned").exists()
+    assert list(offline.archive.parent.iterdir()) == [offline.archive]
+
+
+def test_offline_bad_cached_hash_is_refused(offline):
+    offline.archive.write_bytes(b"wrong release")
+    offline.assert_refused_before_scan("archive")
+
+
+@pytest.mark.parametrize("component", ["base", "parent", "version", "archive", "dangling"])
+def test_cache_symlinks_are_refused(offline, component):
+    path = offline.entry(component)
+    target = path.rename(path.with_suffix(".original"))
+    path.symlink_to(path.with_suffix(".missing") if component == "dangling" else target)
+    offline.assert_refused_before_scan(component)
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o777])
+@pytest.mark.parametrize("component", ["base", "parent", "version", "archive"])
+def test_shared_writable_cache_entries_are_refused(offline, component, mode):
+    path = offline.entry(component)
+    path.chmod(mode & 0o666 if component == "archive" else mode)
+    offline.assert_refused_before_scan(component)
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_only_the_verified_archive_supplies_the_executable(offline, symlink):
+    cached = offline.archive.parent / "gitleaks"
+    canary = offline.cache.parent / "canary" if symlink else cached
+    canary.write_text("#!/bin/sh\ntouch ran-canary\n")
+    canary.chmod(0o700)
+    if symlink:
+        cached.symlink_to(canary)
+    result = offline.run()
+    assert result.returncode == 0, result.stderr
+    assert not (offline.repo / "ran-canary").exists()
+    assert (offline.repo / "scanned").exists()
+
+
+def test_report_preserves_metadata_without_ascii_controls(offline):
+    (offline.repo / "finding").touch()
+    result = offline.run()
+    assert result.returncode == 1
+    assert "RuleID=custom-rule File=settings.env Line=42" in result.stderr
+    output = result.stdout + result.stderr
+    assert "private-content" not in output
+    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f]", output)
 
 
 @pytest.fixture(scope="module")
