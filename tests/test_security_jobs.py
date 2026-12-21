@@ -286,13 +286,20 @@ def test_drop_suppressed_semgrep_step_position_and_contract():
     scan = names.index("Scan (Semgrep)")
     drop = names.index("Drop suppressed Semgrep findings")
     report = names.index("Report Semgrep findings")
-    assert scan < drop < report
+    upload = names.index("Upload Semgrep results")
+    assert scan < drop < report < upload
 
     step = steps[drop]
+    assert step["id"] == "filter-semgrep-sarif"
     assert step["if"] == "always() && hashFiles('semgrep.sarif') != ''"
     assert step["timeout-minutes"] == 2
     assert step["shell"] == "bash"
     assert "python3 -I" in step["run"]
+    assert step["run"].rstrip().endswith('echo "filtered=true" >> "$GITHUB_OUTPUT"')
+    assert step["run"].index("\nPY\n") < step["run"].index('echo "filtered=true" >> "$GITHUB_OUTPUT"')
+
+    upload_step = steps[upload]
+    assert "steps.filter-semgrep-sarif.outputs.filtered == 'true'" in upload_step["if"]
 
 
 @pytest.mark.parametrize(
@@ -300,9 +307,11 @@ def test_drop_suppressed_semgrep_step_position_and_contract():
     [
         ({"ruleId": "r1", "suppressions": [{"kind": "inSource"}]}, True),
         ({"ruleId": "r2", "suppressions": [{"kind": "inSource", "status": "accepted"}]}, True),
+        ({"ruleId": "r2b", "suppressions": [{"kind": "inSource", "status": None}]}, False),
         ({"ruleId": "r3", "suppressions": [{"kind": "inSource", "status": "rejected"}]}, False),
         ({"ruleId": "r4", "suppressions": [{"kind": "inSource", "status": "underReview"}]}, False),
         ({"ruleId": "r5", "suppressions": [{"kind": "external", "status": "accepted"}]}, True),
+        ({"ruleId": "r5b", "suppressions": [{"kind": "external", "status": None}]}, False),
         ({"ruleId": "r6", "suppressions": [{"kind": "external", "status": "rejected"}]}, False),
         ({"ruleId": "r7", "suppressions": [{"kind": "external", "status": "underReview"}]}, False),
         ({"ruleId": "r8", "suppressions": [{"kind": "external"}]}, False),
@@ -344,6 +353,7 @@ def test_drop_suppressed_semgrep_findings_validates_sarif_suppressions(tmp_path,
 def test_drop_suppressed_semgrep_findings_preserves_unsuppressed_in_mixed_sarif(tmp_path):
     kept_plain = {"ruleId": "keep.plain"}
     kept_rejected = {"ruleId": "keep.rejected", "suppressions": [{"kind": "inSource", "status": "rejected"}]}
+    kept_null = {"ruleId": "keep.null", "suppressions": [{"kind": "inSource", "status": None}]}
     kept_review = {"ruleId": "keep.review", "suppressions": [{"kind": "external", "status": "underReview"}]}
     kept_ext_no_status = {"ruleId": "keep.ext_no_status", "suppressions": [{"kind": "external"}]}
     kept_non_list = {"ruleId": "keep.non_list", "suppressions": "yes"}
@@ -358,6 +368,7 @@ def test_drop_suppressed_semgrep_findings_preserves_unsuppressed_in_mixed_sarif(
                     kept_plain,
                     dropped_in_source,
                     kept_rejected,
+                    kept_null,
                     dropped_ext,
                     kept_review,
                     kept_ext_no_status,
@@ -378,6 +389,7 @@ def test_drop_suppressed_semgrep_findings_preserves_unsuppressed_in_mixed_sarif(
     assert filtered["runs"][0]["results"] == [
         kept_plain,
         kept_rejected,
+        kept_null,
         kept_review,
         kept_ext_no_status,
         kept_non_list,
@@ -386,18 +398,27 @@ def test_drop_suppressed_semgrep_findings_preserves_unsuppressed_in_mixed_sarif(
     assert filtered["runs"][2] == {"tool": {"driver": {"name": "semgrep"}}}
 
 
-def test_drop_suppressed_semgrep_findings_handles_malformed_runs_and_results_shapes(tmp_path):
+@pytest.mark.parametrize(
+    "payload",
+    [
+        ["not-a-sarif-object"],
+        {"version": "2.1.0"},
+        {"version": "2.1.0", "runs": None},
+        {"version": "2.1.0", "runs": "not-a-list"},
+        {"version": "2.1.0", "runs": ["not-a-dict"]},
+        {"version": "2.1.0", "runs": [{"results": None}]},
+        {"version": "2.1.0", "runs": [{"results": "not-a-list"}]},
+        {"version": "2.1.0", "runs": [{"results": ["not-a-dict"]}]},
+    ],
+)
+def test_drop_suppressed_semgrep_findings_fails_closed_on_malformed_containers(tmp_path, payload):
     sarif = tmp_path / "semgrep.sarif"
-    payload = {"version": "2.1.0", "runs": ["not-a-dict", {"results": "not-a-list"}, {"results": ["not-a-dict"]}]}
-    sarif.write_text(json.dumps(payload), encoding="utf-8")
+    raw = json.dumps(payload, indent=2)
+    sarif.write_text(raw, encoding="utf-8")
 
     done = _run_drop_suppressed(sarif)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert json.loads(sarif.read_text(encoding="utf-8")) == payload
-
-    sarif.write_text(json.dumps(["not-a-sarif-object"]), encoding="utf-8")
-    bad = _run_drop_suppressed(sarif)
-    assert bad.returncode != 0
+    assert done.returncode != 0
+    assert sarif.read_text(encoding="utf-8") == raw
 
 
 def test_drop_suppressed_semgrep_findings_refuses_symlink(tmp_path):
@@ -415,7 +436,9 @@ def test_drop_suppressed_semgrep_findings_refuses_symlink(tmp_path):
     assert target.read_text(encoding="utf-8") == original
 
 
-def test_drop_suppressed_semgrep_step_shell_runs_end_to_end(tmp_path):
+def test_drop_suppressed_semgrep_step_shell_emits_filtered_output_only_on_success(tmp_path):
+    gh_output = tmp_path / "github-output"
+    gh_output.write_text("", encoding="utf-8")
     sarif = tmp_path / "semgrep.sarif"
     sarif.write_text(
         json.dumps(
@@ -433,18 +456,37 @@ def test_drop_suppressed_semgrep_step_shell_runs_end_to_end(tmp_path):
         ),
         encoding="utf-8",
     )
+    env = {**os.environ, "GITHUB_OUTPUT": str(gh_output)}
     done = subprocess.run(
         ["bash", "-c", _drop_suppressed_step()["run"]],
         cwd=tmp_path,
+        env=env,
         capture_output=True,
         text=True,
         timeout=20,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+    assert "filtered=true" in gh_output.read_text(encoding="utf-8").splitlines()
     filtered = json.loads(sarif.read_text(encoding="utf-8"))
     assert filtered["runs"][0]["results"] == [
         {"ruleId": "keep", "suppressions": [{"kind": "inSource", "status": "rejected"}]}
     ]
+
+    # On failure (malformed SARIF), filtered=true must NOT be emitted and the file must stay untouched.
+    gh_output.write_text("", encoding="utf-8")
+    bad_raw = json.dumps({"version": "2.1.0", "runs": ["not-a-dict"]})
+    sarif.write_text(bad_raw, encoding="utf-8")
+    failed = subprocess.run(
+        ["bash", "-c", _drop_suppressed_step()["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert failed.returncode != 0
+    assert gh_output.read_text(encoding="utf-8") == ""
+    assert sarif.read_text(encoding="utf-8") == bad_raw
 
 
 def test_there_is_no_gate_job_for_semgrep_to_join():

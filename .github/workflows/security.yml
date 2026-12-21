@@ -1745,6 +1745,7 @@ jobs:
       # in place). Drop only active SARIF 2.1.0 suppressions here, before
       # anything reads the file.
       - name: Drop suppressed Semgrep findings
+        id: filter-semgrep-sarif
         if: always() && hashFiles('semgrep.sarif') != ''
         timeout-minutes: 2
         shell: bash
@@ -1760,9 +1761,7 @@ jobs:
           from pathlib import Path
 
 
-          def is_suppressed(result: object) -> bool:
-              if not isinstance(result, dict):
-                  return False
+          def is_suppressed(result: dict[str, object]) -> bool:
               suppressions = result.get("suppressions")
               if not isinstance(suppressions, list):
                   return False
@@ -1770,10 +1769,9 @@ jobs:
                   if not isinstance(entry, dict):
                       continue
                   kind = entry.get("kind")
-                  status = entry.get("status")
-                  if kind == "inSource" and status in (None, "accepted"):
+                  if kind == "inSource" and ("status" not in entry or entry["status"] == "accepted"):
                       return True
-                  if kind == "external" and status == "accepted":
+                  if kind == "external" and entry.get("status") == "accepted":
                       return True
               return False
 
@@ -1789,15 +1787,23 @@ jobs:
               report = json.load(handle)
           if not isinstance(report, dict):
               raise SystemExit("expected a SARIF JSON object")
-          runs = report.get("runs")
-          if isinstance(runs, list):
-              for run in runs:
-                  if not isinstance(run, dict):
-                      continue
-                  results = run.get("results")
-                  if not isinstance(results, list):
-                      continue
-                  run["results"] = [r for r in results if not is_suppressed(r)]
+          if "runs" not in report or not isinstance(report["runs"], list):
+              raise SystemExit("expected SARIF runs list")
+          for run in report["runs"]:
+              if not isinstance(run, dict):
+                  raise SystemExit("expected SARIF run object")
+              if "results" not in run:
+                  continue
+              results = run["results"]
+              if not isinstance(results, list):
+                  raise SystemExit("expected SARIF results list")
+              filtered = []
+              for result in results:
+                  if not isinstance(result, dict):
+                      raise SystemExit("expected SARIF result object")
+                  if not is_suppressed(result):
+                      filtered.append(result)
+              run["results"] = filtered
           tmp_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".semgrep-sarif-")
           try:
               with os.fdopen(tmp_fd, "w", encoding="utf-8") as out:
@@ -1809,6 +1815,7 @@ jobs:
               os.unlink(tmp_name)
               raise
           PY
+          echo "filtered=true" >> "$GITHUB_OUTPUT"
 
       # Read only rule id, file, start line and severity from SARIF. Never
       # print the message or snippet. json.dumps escapes controls so a finding
@@ -1922,7 +1929,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
       - name: Upload Semgrep results
-        if: always() && inputs.advanced-security != 'false' && hashFiles('semgrep.sarif') != ''
+        if: always() && inputs.advanced-security != 'false' && steps.filter-semgrep-sarif.outputs.filtered == 'true' && hashFiles('semgrep.sarif') != ''
         uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: semgrep.sarif
