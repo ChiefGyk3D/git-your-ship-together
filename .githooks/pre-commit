@@ -58,9 +58,54 @@ safe_permissions() {
   [[ $owner == "$uid" ]] && (( (8#$mode & 022) == 0 ))
 }
 
+refuse_cache() {
+  warn "unsafe gitleaks cache directory. Commit refused."
+  exit 1
+}
+
+check_directory() {
+  local dir=$1 kind=$2 metadata owner mode
+  if [[ ! -e $dir && ! -L $dir ]]; then
+    mkdir -m 0700 -- "$dir" || refuse_cache
+    kind=created
+  fi
+  [[ ! -L $dir && -d $dir ]] || refuse_cache
+  metadata=$(stat -c '%u %a' -- "$dir") || refuse_cache
+  read -r owner mode <<< "$metadata"
+  case $kind in
+    created) [[ $owner == "$uid" && $mode == 700 ]] || refuse_cache ;;
+    ancestor)
+      # Each following component also gets an owner check, including under /tmp.
+      [[ $owner == "$uid" || $owner == 0 ]] || refuse_cache
+      (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || refuse_cache
+      ;;
+    cache)
+      [[ $owner == "$uid" ]] || refuse_cache
+      (( (8#$mode & 022) == 0 )) || refuse_cache
+      ;;
+  esac
+}
+
+check_private() {
+  [[ ! -L $1 && -d $1 ]] || refuse_cache
+  safe_permissions "$1" || refuse_cache
+}
+
+check_fd() {
+  local metadata
+  [[ -d $1 ]] || refuse_cache
+  metadata=$(stat -L -c '%u %a' -- "$1") || refuse_cache
+  [[ $metadata == "$uid 700" ]] || refuse_cache
+}
+
+download_fd=
+run_fd=
 download=
 runtime=
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
+  if [[ -n $download_fd ]]; then exec {download_fd}<&-; fi
+  if [[ -n $run_fd ]]; then exec {run_fd}<&-; fi
   if [[ -n $download ]]; then rm -rf -- "$download"; fi
   if [[ -n $runtime ]]; then rm -rf -- "$runtime"; fi
 }
@@ -73,19 +118,25 @@ fi
 
 # Check each level before creating anything below it.
 uid=$(id -u)
+ancestor=/
+remaining=${cache_base#/}
+while [[ $remaining == */* ]]; do
+  check_directory "$ancestor" ancestor
+  ancestor="${ancestor%/}/${remaining%%/*}"
+  remaining=${remaining#*/}
+done
+check_directory "$ancestor" ancestor
 for dir in "$cache_base" "$cache_base/gitleaks" "$cache"; do
-  if [[ ! -e $dir && ! -L $dir ]]; then
-    mkdir -m 0700 -p -- "$dir"
-  fi
-  if [[ -L $dir || ! -d $dir ]] || ! safe_permissions "$dir"; then
-    warn "unsafe gitleaks cache directory. Commit refused."
-    exit 1
-  fi
+  check_directory "$dir" cache
 done
 
 if [[ ! -e $tarball && ! -L $tarball ]]; then
   download=$(mktemp -d "$cache/download.XXXXXX")
-  part="$download/archive.tar.gz"
+  check_private "$download"
+  exec {download_fd}<"$download" || refuse_cache
+  download_dir="/proc/self/fd/$download_fd"
+  check_fd "$download_dir"
+  part="$download_dir/archive.tar.gz"
   if ! curl -sSfL --max-time 120 -o "$part" "$base/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" 2>/dev/null; then
     warn "gitleaks $GITLEAKS_VERSION is not cached and could not be downloaded (offline?)."
     warn "the staged changes were NOT scanned. CI and push protection still run."
@@ -101,12 +152,16 @@ fi
 
 # Verify exactly the bytes we extract. Ignore any old cached executable.
 runtime=$(mktemp -d "$cache/run.XXXXXX")
-archive="$runtime/archive.tar.gz"
-bin="$runtime/gitleaks"
-report="$runtime/report"
+check_private "$runtime"
+exec {run_fd}<"$runtime" || refuse_cache
+run_dir="/proc/self/fd/$run_fd"
+check_fd "$run_dir"
+archive="$run_dir/archive.tar.gz"
+bin="$run_dir/gitleaks"
+report="$run_dir/report"
 cp -- "$tarball" "$archive" || refuse_archive
 sha_ok "$archive" || refuse_archive
-tar -xzf "$archive" -C "$runtime" gitleaks
+tar -xzf "$archive" -C "$run_dir" gitleaks
 if [[ -L $bin || ! -f $bin ]]; then
   warn "invalid gitleaks executable. Commit refused."
   exit 1

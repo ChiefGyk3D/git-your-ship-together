@@ -150,7 +150,7 @@ def offline(scratch, tmp_path):
     scanner = tmp_path / "scanner"
     scanner.write_text(
         r"""#!/bin/sh
-touch scanned
+printf "%s" "$0" > scanned
 if [ -f finding ]; then
     printf 'Finding: private-content\nRuleID: custom\033-rule\nFile: settings\007\000\t.env\nLine: 42\177\n'
     exit 1
@@ -177,6 +177,7 @@ def test_download_caches_only_a_private_archive_and_scans_again_offline(offline)
     for path in (offline.cache, offline.archive.parent.parent, offline.archive.parent, offline.archive):
         assert path.stat().st_mode & 0o077 == 0
     assert list(offline.archive.parent.iterdir()) == [offline.archive]
+    assert re.fullmatch(r"/proc/self/fd/[0-9]+/gitleaks", (offline.repo / "scanned").read_text())
     (offline.repo / "scanned").unlink()
     result = offline.run()
     assert result.returncode == 0, result.stderr
@@ -203,6 +204,42 @@ def test_shared_writable_cache_entries_are_refused(offline, component, mode):
     path = offline.entry(component)
     path.chmod(mode & 0o666 if component == "archive" else mode)
     offline.assert_refused_before_scan(component)
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o777])
+def test_nonsticky_writable_ancestor_is_refused(offline, mode):
+    parent = offline.cache.parent / "shared"
+    parent.mkdir()
+    offline.cache = offline.cache.rename(parent / "cache")
+    parent.chmod(mode)
+    offline.assert_refused_before_scan("ancestor")
+
+
+def test_symlinked_ancestor_is_refused(offline):
+    link = offline.cache.parent / "link"
+    link.symlink_to(offline.cache.parent, target_is_directory=True)
+    offline.cache = link / "cache"
+    offline.assert_refused_before_scan("ancestor")
+
+
+def test_sticky_writable_ancestor_allows_private_cache(offline):
+    parent = offline.cache.parent / "shared"
+    parent.mkdir()
+    offline.cache = offline.cache.rename(parent / "cache")
+    parent.chmod(0o1777)
+    result = offline.run()
+    assert result.returncode == 0, result.stderr
+    assert (offline.repo / "scanned").exists()
+
+
+def test_missing_ancestors_are_created_privately(offline):
+    parent = offline.cache.parent / "new" / "nested"
+    result = run_hook(offline.repo, parent / "cache", hook=offline.hook, GYST_GITLEAKS_URL="file:///nonexistent")
+    assert result.returncode == 0, result.stderr
+    assert "NOT scanned" in result.stderr
+    for path in (parent.parent, parent, parent / "cache"):
+        assert path.stat().st_uid == os.getuid()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
 
 
 @pytest.mark.parametrize("symlink", [False, True])
