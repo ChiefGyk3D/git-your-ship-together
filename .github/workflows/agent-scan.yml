@@ -883,7 +883,12 @@ jobs:
                   return set(re.split("[^a-z0-9]+", re.sub("([a-z])([A-Z])", r"\1_\2", name).lower()))
 
               privileged = bool(words(tool["name"]) & sensitive)
-              if "*" in tool["name"] or (privileged and (not props or schema.get("additionalProperties") is True)):
+              if "*" in tool["name"]:
+                  return True
+              # Property bounds only constrain object inputs. Allow omission of additionalProperties.
+              if privileged and (
+                  schema.get("type") != "object" or not props or schema.get("additionalProperties", False) is not False
+              ):
                   return True
               for name, spec in props.items():
                   if not isinstance(spec, dict):
@@ -1888,7 +1893,12 @@ jobs:
                   return set(re.split("[^a-z0-9]+", re.sub("([a-z])([A-Z])", r"\1_\2", name).lower()))
 
               privileged = bool(words(tool["name"]) & sensitive)
-              if "*" in tool["name"] or (privileged and (not props or schema.get("additionalProperties") is True)):
+              if "*" in tool["name"]:
+                  return True
+              # Property bounds only constrain object inputs. Allow omission of additionalProperties.
+              if privileged and (
+                  schema.get("type") != "object" or not props or schema.get("additionalProperties", False) is not False
+              ):
                   return True
               for name, spec in props.items():
                   if not isinstance(spec, dict):

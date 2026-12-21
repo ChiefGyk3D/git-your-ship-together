@@ -280,6 +280,37 @@ def test_a_double_star_glob_reaches_nested_models(tmp_path):
     assert out.returncode == 0 and "1 file(s)" in out.stdout
 
 
+def test_model_glob_directory_depth_limit(tmp_path):
+    deepest = tmp_path.joinpath(*(["d"] * 32))
+    deepest.mkdir(parents=True)
+    (deepest / "model.json").write_text(json.dumps(good_model()))
+    assert run(tmp_path, MODEL_GLOB="**/*.json").returncode == 0
+    (deepest / "extra").mkdir()
+    out = run(tmp_path, MODEL_GLOB="**/*.json", REQUIRE_MODEL="false")
+    assert out.returncode == 1 and "model-glob exceeds directory depth limit (32)" in out.stdout
+
+
+@pytest.mark.parametrize(
+    ("constant", "pattern", "limit"),
+    [
+        ("MAX_MODEL_ENTRIES = 10_000", "*.json *.txt", "visited entry"),
+        ("MAX_MODEL_STATES = 20_000", "**/model.json", "pending state"),
+    ],
+)
+def test_model_glob_traversal_limits(tmp_path, monkeypatch, constant, pattern, limit):
+    # Keep the fixture small while checking the production defaults and both sides of each limit.
+    (tmp_path / ".ignored").touch()
+    original = SCRIPT
+    for budget in (2, 1):
+        script = original.replace(constant, f"{constant.split()[0]} = {budget}")
+        monkeypatch.setattr(sys.modules[__name__], "SCRIPT", script)
+        out = run(tmp_path, MODEL_GLOB=pattern, REQUIRE_MODEL="false")
+        if budget == 2:
+            assert out.returncode == 0
+        else:
+            assert out.returncode == 1 and f"model-glob exceeds {limit} limit (1)" in out.stdout
+
+
 def test_model_size_limit_is_inclusive(repo):
     path = repo / "docs/threat-model/app.threat-dragon.json"
     path.write_bytes(path.read_bytes().ljust(5 * 1024 * 1024))

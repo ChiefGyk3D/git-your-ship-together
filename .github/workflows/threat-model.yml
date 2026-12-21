@@ -169,6 +169,9 @@ jobs:
 
           STATUSES = {"Open", "Mitigated", "NotApplicable"}
           MODEL_LIMIT = 5 * 1024 * 1024
+          MAX_MODEL_DEPTH = 32
+          MAX_MODEL_ENTRIES = 10_000
+          MAX_MODEL_STATES = 20_000
           STRIDE = {"spoofing", "tampering", "repudiation", "information disclosure",
                     "denial of service", "elevation of privilege"}
           SEVERITIES = {"TBD": 0, "Low": 1, "Medium": 2, "High": 3, "Critical": 4}
@@ -215,37 +218,57 @@ jobs:
               return any(rx(p).match(path) for p in patterns)
 
 
-          def model_files(pattern):
-              """Match one component at a time so even ** cannot follow a directory symlink."""
+          def model_files(patterns):
+              """Share traversal limits across all patterns, including repeated scans by **."""
               root = Path.cwd().resolve()
-              relative = Path(pattern)
-              if relative.is_absolute() or ".." in relative.parts:
-                  fail(None, f"model-glob must stay inside the repository: {pattern!r}")
-                  return
-              pending = [(root, relative.parts)]
+              pending = []
               visited = set()
+              states = entries = 0
+
+              def enqueue(directory, parts):
+                  nonlocal states
+                  if not parts:
+                      return
+                  if len(directory.relative_to(root).parts) > MAX_MODEL_DEPTH:
+                      raise RuntimeError(f"model-glob exceeds directory depth limit ({MAX_MODEL_DEPTH})")
+                  states += 1
+                  if states > MAX_MODEL_STATES:
+                      raise RuntimeError(f"model-glob exceeds pending state limit ({MAX_MODEL_STATES})")
+                  pending.append((directory, parts))
+
+              for pattern in patterns:
+                  relative = Path(pattern)
+                  if relative.is_absolute() or ".." in relative.parts:
+                      fail(None, f"model-glob must stay inside the repository: {pattern!r}")
+                      continue
+                  enqueue(root, relative.parts)
               while pending:
                   directory, parts = pending.pop()
-                  if not parts or (directory, parts) in visited:
+                  if (directory, parts) in visited:
                       continue
                   visited.add((directory, parts))
                   part, rest = parts[0], parts[1:]
                   if part == "**" and rest:
-                      pending.append((directory, rest))
-                  for entry in directory.iterdir():
-                      if entry.name.startswith(".") and not part.startswith("."):
-                          continue
-                      if not fnmatchcase(entry.name, part):
-                          continue
-                      name = entry.relative_to(root)
-                      if entry.is_symlink() or not entry.resolve().is_relative_to(root):
-                          fail(name, "model paths must stay inside the repository without symlinks")
-                      elif entry.is_dir():
-                          pending.append((entry, parts if part == "**" else rest))
-                      elif not entry.is_file():
-                          fail(name, "model paths require regular files or directories")
-                      elif not rest:
-                          yield name
+                      enqueue(directory, rest)
+                  with os.scandir(directory) as scan:
+                      for item in scan:
+                          entries += 1
+                          if entries > MAX_MODEL_ENTRIES:
+                              raise RuntimeError(f"model-glob exceeds visited entry limit ({MAX_MODEL_ENTRIES})")
+                          if item.name.startswith(".") and not part.startswith("."):
+                              continue
+                          if not fnmatchcase(item.name, part):
+                              continue
+                          entry = Path(item.path)
+                          name = entry.relative_to(root)
+                          if entry.is_symlink() or not entry.resolve().is_relative_to(root):
+                              fail(name, "model paths must stay inside the repository without symlinks")
+                          elif entry.is_dir():
+                              enqueue(entry, parts if part == "**" else rest)
+                          elif not entry.is_file():
+                              fail(name, "model paths require regular files or directories")
+                          elif not rest:
+                              yield name
 
 
           def unique_keys(pairs):
@@ -371,7 +394,7 @@ jobs:
 
           patterns = os.environ["MODEL_GLOB"].split()
           try:
-              files = sorted({f for p in patterns for f in model_files(p)})
+              files = sorted(set(model_files(patterns)))
           except (OSError, RuntimeError) as exc:
               fail(None, f"cannot discover model files: {exc}")
               files = []

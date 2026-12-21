@@ -663,6 +663,27 @@ def test_mcp_schema_findings_share_the_threshold_and_sarif(bench, name, props, b
         assert sarif["runs"][0]["results"][0]["ruleId"] == "mcp-scanner/excessive-agency"
 
 
+@pytest.mark.parametrize(
+    "schema,broad",
+    [
+        ({}, True),
+        ({"type": "array"}, True),
+        ({"type": ["object", "array"]}, True),
+        ({"type": "object", "additionalProperties": True}, True),
+        ({"type": "object", "additionalProperties": {}}, True),
+        ({"type": "object", "additionalProperties": False}, False),
+    ],
+)
+def test_privileged_tool_requires_object_schema_for_property_bounds(bench, schema, broad):
+    props = {"path": {"const": "report"}, "content": {"type": "string", "maxLength": 300}}
+    tools_file(bench / "work", tools=[{"name": "write_file", "inputSchema": {**schema, "properties": props}}])
+    result, out, sarif, _ = run_script(bench, "mcp-scan", "mcp/tools.json", fail_on="high", mode="safe")
+    assert result.returncode == int(broad), result.stdout
+    assert out["findings"] == str(int(broad))
+    if broad:
+        assert sarif["runs"][0]["results"][0]["ruleId"] == "mcp-scanner/excessive-agency"
+
+
 @pytest.mark.parametrize("job", SCAN_JOBS)
 def test_finding_tables_label_untrusted_data_and_limit_cell_characters(bench, job):
     name = "sample[one](two)<tag>&|@user`*"
