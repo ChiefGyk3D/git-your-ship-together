@@ -82,7 +82,8 @@ The local `excessive-agency` check reports one HIGH finding per matching tool. I
 
 - Give command and operation fields a specific `const` or a nonempty `enum`. Wildcards in allowed values,
   tool names or field names and catch-all patterns such as `^.*$` raise a finding.
-- For privileged tools, declare properties and avoid explicitly allowing additional properties. Restrict
+- For privileged tools, set `type: object`, declare at least one property and set `additionalProperties: false`.
+  Omitting `additionalProperties` allows extra inputs and triggers a HIGH finding. Restrict
   destinations such as `path` with fixed choices or an anchored pattern. Bound other inputs with fixed choices,
   `maxLength` for text, `maxItems` for arrays or both `minimum` and `maximum` for numbers. Boolean fields have a finite domain.
 - Ordinary lookup fields such as a city name need no length limit. These checks are heuristics. They do

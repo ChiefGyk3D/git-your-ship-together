@@ -654,7 +654,8 @@ def test_mcp_definition_files_cannot_be_symlinks(bench, external):
     ],
 )
 def test_mcp_schema_findings_share_the_threshold_and_sarif(bench, name, props, broad):
-    tools_file(bench / "work", tools=[{"name": name, "inputSchema": {"type": "object", "properties": props}}])
+    schema = {"type": "object", "properties": props, "additionalProperties": False}
+    tools_file(bench / "work", tools=[{"name": name, "inputSchema": schema}])
     result, out, sarif, _ = run_script(bench, "mcp-scan", "mcp/tools.json", fail_on="high", mode="safe")
     assert result.returncode == int(broad), result.stdout
     assert out["findings"] == str(int(broad))
@@ -663,12 +664,23 @@ def test_mcp_schema_findings_share_the_threshold_and_sarif(bench, name, props, b
         assert sarif["runs"][0]["results"][0]["ruleId"] == "mcp-scanner/excessive-agency"
 
 
+def test_write_file_requires_explicit_additional_properties_false(bench):
+    props = {"path": {"const": "report"}, "content": {"type": "string", "maxLength": 300}}
+    schema = {"type": "object", "properties": props}
+    tools_file(bench / "work", tools=[{"name": "write_file", "inputSchema": schema}])
+    result, out, sarif, _ = run_script(bench, "mcp-scan", "mcp/tools.json", fail_on="high", mode="safe")
+    assert result.returncode == 1, result.stdout
+    assert out["findings"] == "1"
+    assert out["max-severity"] == "high"
+    assert sarif["runs"][0]["results"][0]["ruleId"] == "mcp-scanner/excessive-agency"
+
+
 @pytest.mark.parametrize(
     "schema,broad",
     [
-        ({}, True),
-        ({"type": "array"}, True),
-        ({"type": ["object", "array"]}, True),
+        ({"additionalProperties": False}, True),
+        ({"type": "array", "additionalProperties": False}, True),
+        ({"type": ["object", "array"], "additionalProperties": False}, True),
         ({"type": "object", "additionalProperties": True}, True),
         ({"type": "object", "additionalProperties": {}}, True),
         ({"type": "object", "additionalProperties": False}, False),

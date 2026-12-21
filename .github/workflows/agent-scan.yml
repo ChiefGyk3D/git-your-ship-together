@@ -885,9 +885,9 @@ jobs:
               privileged = bool(words(tool["name"]) & sensitive)
               if "*" in tool["name"]:
                   return True
-              # Property bounds only constrain object inputs. Allow omission of additionalProperties.
+              # JSON Schema allows extra properties by default.
               if privileged and (
-                  schema.get("type") != "object" or not props or schema.get("additionalProperties", False) is not False
+                  schema.get("type") != "object" or not props or schema.get("additionalProperties") is not False
               ):
                   return True
               for name, spec in props.items():
@@ -974,7 +974,10 @@ jobs:
                   if entry["tool_name"] in broad:
                       findings.append(("schema", {
                           "severity": "HIGH", "threat_names": ["EXCESSIVE AGENCY"],
-                          "threat_summary": "Review operation scope, allowed values and input bounds",
+                          "threat_summary": (
+                              "Review operation scope, allowed values and input bounds. "
+                              "Privileged tools require additionalProperties: false to prevent extra inputs."
+                          ),
                       }))
                   found = False
                   for position, (analyzer, finding) in enumerate(findings):
@@ -1895,9 +1898,9 @@ jobs:
               privileged = bool(words(tool["name"]) & sensitive)
               if "*" in tool["name"]:
                   return True
-              # Property bounds only constrain object inputs. Allow omission of additionalProperties.
+              # JSON Schema allows extra properties by default.
               if privileged and (
-                  schema.get("type") != "object" or not props or schema.get("additionalProperties", False) is not False
+                  schema.get("type") != "object" or not props or schema.get("additionalProperties") is not False
               ):
                   return True
               for name, spec in props.items():
@@ -1984,7 +1987,10 @@ jobs:
                   if entry["tool_name"] in broad:
                       findings.append(("schema", {
                           "severity": "HIGH", "threat_names": ["EXCESSIVE AGENCY"],
-                          "threat_summary": "Review operation scope, allowed values and input bounds",
+                          "threat_summary": (
+                              "Review operation scope, allowed values and input bounds. "
+                              "Privileged tools require additionalProperties: false to prevent extra inputs."
+                          ),
                       }))
                   found = False
                   for position, (analyzer, finding) in enumerate(findings):
