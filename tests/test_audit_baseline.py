@@ -100,6 +100,8 @@ def good_answers() -> dict[str, tuple[int, dict | list]]:
             },
         ),
         f"{r}/private-vulnerability-reporting": (200, {"enabled": True}),
+        "/graphql": (200, branch_page()),
+        f"{r}/actions/secrets": (200, {"total_count": 0, "secrets": []}),
         f"{r}/actions/permissions/workflow": (
             200,
             {"default_workflow_permissions": "read", "can_approve_pull_request_reviews": False},
@@ -117,6 +119,8 @@ def good_answers() -> dict[str, tuple[int, dict | list]]:
                 "patterns_allowed": ["step-security/harden-runner@*", "dopplerhq/secrets-fetch-action@*"],
             },
         ),
+        f"{r}/git/trees/main?recursive=1": (200, {"tree": [], "truncated": False}),
+        f"{r}/contents/.trivyignore": (404, {}),
         f"{r}/contents/.github/workflows": (200, [{"name": "ci.yml"}, {"name": "README.md"}]),
         f"{r}/contents/.github/workflows/ci.yml": (200, encoded(CALLER)),
         f"{r}/contents/.github/dependabot.yml": (
@@ -149,6 +153,75 @@ def good_answers() -> dict[str, tuple[int, dict | list]]:
     }
 
 
+def branch_page(count=0, allows=False, cursor=None):
+    rule = {"pattern": "main", "allowsForcePushes": allows, "bypassForcePushAllowances": {"totalCount": count}}
+    page = {"nodes": [rule], "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}}
+    return {"data": {"repository": {"branchProtectionRules": page}}}
+
+
+@pytest.mark.parametrize(("count", "allows"), [(1, False), (101, False), (0, True)])
+def test_force_push_grants_fail_even_with_clean_rest_protection(count, allows):
+    answers = good_answers()
+    answers["/graphql"] = (200, branch_page(count, allows))
+    results = by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))
+    assert results["history-protected"][0] == audit.PASS
+    assert results["force-push-bypasses"][0] == audit.FAIL
+    assert "main" in results["force-push-bypasses"][1]
+
+
+@pytest.mark.parametrize(
+    ("second", "expected"),
+    [(branch_page(), audit.PASS), (branch_page(101), audit.FAIL), (branch_page(cursor="next"), audit.UNKNOWN)],
+)
+def test_branch_rule_pages_use_post_and_the_previous_cursor(monkeypatch, second, expected):
+    requests = []
+
+    def opened(req, timeout):
+        requests.append(req)
+        page = branch_page(cursor="next") if len(requests) == 1 else second
+        return _Resp(json.dumps(page).encode())
+
+    monkeypatch.setattr(audit._OPENER, "open", opened)
+    result = audit.check_force_push_bypasses(REPO_NAME, audit.github_fetcher("test"))
+    assert len(requests) == 2
+    for req, cursor in zip(requests, (None, "next"), strict=True):
+        assert req.get_method() == "POST" and req.full_url == audit.API + "/graphql"
+        assert req.get_header("Content-type") == "application/json"
+        payload = json.loads(req.data)
+        assert payload["variables"] == {"owner": OWNER, "name": "example", "after": cursor}
+        assert "bypassForcePushAllowances(first: 100) { totalCount }" in payload["query"]
+    assert result.status == expected
+
+
+@pytest.mark.parametrize(
+    ("code", "body"),
+    [
+        (403, {}),
+        (200, {"data": {"repository": None}}),
+        (200, {**branch_page(), "errors": [{"message": "incomplete"}]}),
+        (200, branch_page(False)),
+        (200, branch_page(-1)),
+        (200, branch_page(None)),
+        (200, branch_page(cursor="")),
+    ],
+)
+def test_incomplete_branch_rules_are_unknown(code, body):
+    result = audit.check_force_push_bypasses(REPO_NAME, fetcher({"/graphql": (code, body)}))
+    assert result.status == audit.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("code", "count", "expected"),
+    [(200, 101, audit.FAIL), (200, False, audit.UNKNOWN), (200, -1, audit.UNKNOWN), (403, 0, audit.UNKNOWN)],
+)
+def test_repository_secrets_report_counts_only(code, count, expected):
+    answers = good_answers()
+    answers[f"/repos/{REPO_NAME}/actions/secrets"] = (code, {"total_count": count, "secrets": [{"name": "PRIVATE"}]})
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["repository-secrets"]
+    assert status == expected
+    assert "PRIVATE" not in detail
+
+
 def completed(path: str, body):
     """A file answer the way the Contents API sends it: fixtures that give only `content` get type, path and size.
 
@@ -169,7 +242,7 @@ def completed(path: str, body):
 
 
 def fetcher(answers: dict) -> audit.Fetcher:
-    def fetch(path: str):
+    def fetch(path: str, payload=None):
         if path not in answers:
             raise AssertionError(f"unexpected API call {path}")
         code, body = answers[path]
@@ -180,7 +253,7 @@ def fetcher(answers: dict) -> audit.Fetcher:
 
 def raw_fetcher(answers: dict) -> audit.Fetcher:
     """Answers exactly as given, for a fixture that must stay hostile (a missing key stays missing)."""
-    return lambda path: answers[path]
+    return lambda path, payload=None: answers[path]
 
 
 def by_check(results: list) -> dict[str, tuple[str, str]]:
@@ -196,6 +269,8 @@ def test_a_compliant_repository_passes_every_check():
         "required-check",
         "pull-request-required",
         "history-protected",
+        "force-push-bypasses",
+        "repository-secrets",
         "secret-scanning",
         "push-protection",
         "dependabot-security-updates",
@@ -205,6 +280,8 @@ def test_a_compliant_repository_passes_every_check():
         "actions-allowlist",
         "workflows-pinned",
         "uses-shared-workflows",
+        "caller-opt-outs",
+        "trivyignore",
         "risk-exceptions",
         "dependabot-config",
         "dependabot-ecosystem",
@@ -998,9 +1075,9 @@ def test_main_reads_each_owner_with_its_own_token_and_audits_the_org_once(monkey
     def github_fetcher(token):
         inner = fetcher(answers)
 
-        def fetch(path):
+        def fetch(path, payload=None):
             seen[token].append(path)
-            return inner(path)
+            return inner(path, payload)
 
         return fetch
 
@@ -1846,11 +1923,11 @@ def test_the_audit_deadline_makes_the_remaining_repositories_unknown(monkeypatch
     inner = fetcher(good_answers())
 
     def slow_fetcher(token):
-        def fetch(path):
+        def fetch(path, payload=None):
             if "second" in path:
                 raise AssertionError("the second repository must not be asked about")
             clock.now += 7200  # two hours pass during the first repository
-            return inner(path)
+            return inner(path, payload)
 
         return fetch
 
@@ -2056,10 +2133,10 @@ def test_a_repository_that_raises_is_unknown_and_the_next_one_is_still_audited(m
     inner = fetcher(good_answers())
 
     def make(token):
-        def fetch(path):
+        def fetch(path, payload=None):
             if path.startswith(f"/repos/{other}"):
                 raise exc("secret-text-from-the-exception")
-            return inner(path)
+            return inner(path, payload)
 
         return fetch
 
@@ -2330,3 +2407,107 @@ def test_main_clears_the_limits_when_rendering_fails(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         audit.main([REPO_NAME])
     assert audit._limits == {"repo": None, "audit": None}
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "egress-policy: audit",
+        "egress-policy-secretless: 'audit'",
+        "continue-on-error: true",
+        'pip-audit-continue-on-error: "true"',
+        "require-non-root: false",
+        "trivy-exit-code: 0",
+        'trivy-exit-code: "0"',
+        "allow-unsigned-publish: true",
+        "doppler-trusted-refs-only: false",
+        "skip-secret-scan-in-site-packages: true",
+    ],
+)
+def test_caller_opt_out_identifies_the_job_and_input(setting):
+    answers = good_answers()
+    answers[f"/repos/{REPO_NAME}/contents/.github/workflows/ci.yml"] = (200, encoded(CALLER + f"      {setting}\n"))
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["caller-opt-outs"]
+    assert status == audit.FAIL
+    assert "ci.yml" in detail and "jobs.ci.with." + setting.split(":")[0] in detail
+
+
+def test_caller_opt_out_checks_only_reusable_workflow_inputs():
+    text = CALLER + (
+        "      trivy-exit-code: '1'\n      require-non-root: true\n      # allow-unsigned-publish: true\n"
+        "  build:\n    steps:\n      - uses: ./example\n        with: {egress-policy: audit}\n"
+    )
+    assert audit.caller_opt_outs("ci.yml", text) == []
+
+
+@pytest.mark.parametrize("text", ["jobs: [", "jobs: []", "jobs: {}\n#" + "x" * 262144])
+def test_unreadable_caller_inputs_are_unknown(text):
+    answers = good_answers()
+    answers[f"/repos/{REPO_NAME}/contents/.github/workflows/ci.yml"] = (200, encoded(text))
+    assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["caller-opt-outs"][0] == audit.UNKNOWN
+
+
+def test_trivyignore_requires_registration_for_each_id():
+    answers = good_answers()
+    path = f"/repos/{REPO_NAME}/contents/.trivyignore"
+    entry = {**REGISTER[0], "where": ["trivy"], "review_by": audit.dt.date.max}
+    text = "# Advisory list\n\nPYSEC-2026-3740 exp:2099-01-01\n"
+    answers[path] = (200, encoded(text))
+    assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers), [entry]))["trivyignore"][0] == audit.PASS
+    answers[path] = (200, encoded(text + "CVE-2026-12345\n"))
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers), [entry]))["trivyignore"]
+    assert status == audit.FAIL and "CVE-2026-12345" in detail
+
+
+@pytest.mark.parametrize(
+    "change", [{"where": ["pip-audit"]}, {"repos": ["owner/other"]}, {"review_by": audit.dt.date.min}]
+)
+def test_trivyignore_requires_active_trivy_entry_for_this_repo(change):
+    answers = good_answers()
+    answers[f"/repos/{REPO_NAME}/contents/.trivyignore"] = (200, encoded("GHSA-8mgp-746c-j5xp\n"))
+    entry = {**REGISTER[0], "where": ["trivy"], "review_by": audit.dt.date.max, **change}
+    assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers), [entry]))["trivyignore"][0] == audit.FAIL
+
+
+@pytest.mark.parametrize("answer", [(403, {}), (200, {})])
+def test_unreadable_trivyignore_is_unknown(answer):
+    answers = good_answers()
+    answers[f"/repos/{REPO_NAME}/contents/.trivyignore"] = answer
+    assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["trivyignore"][0] == audit.UNKNOWN
+
+
+def test_unregistered_nested_trivyignore_fails():
+    answers = good_answers()
+    path = "image/.trivyignore"
+    answers[f"/repos/{REPO_NAME}/git/trees/main?recursive=1"] = (200, {"tree": [{"path": path}], "truncated": False})
+    answers[f"/repos/{REPO_NAME}/contents/{path}"] = (200, encoded("CVE-2026-12345\n"))
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers), []))["trivyignore"]
+    assert status == audit.FAIL and path in detail and "CVE-2026-12345" in detail
+
+
+@pytest.mark.parametrize("answer", [(403, {}), (200, {"tree": [], "truncated": True}), (200, {})])
+def test_incomplete_trivyignore_listing_is_unknown(answer):
+    answers = good_answers()
+    answers[f"/repos/{REPO_NAME}/git/trees/main?recursive=1"] = answer
+    assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["trivyignore"][0] == audit.UNKNOWN
+
+
+def test_trivyignore_skips_directories_and_bounds_reported_ids():
+    answers = good_answers()
+    tree = [{"path": ".trivyignore", "type": "tree"}, {"path": "other/.trivyignore", "type": "blob"}]
+    answers[f"/repos/{REPO_NAME}/git/trees/main?recursive=1"] = (200, {"tree": tree, "truncated": False})
+    answers[f"/repos/{REPO_NAME}/contents/other/.trivyignore"] = (200, encoded("A" * 200))
+    del answers[f"/repos/{REPO_NAME}/contents/.trivyignore"]
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["trivyignore"]
+    assert status == audit.FAIL and audit.COMPLEX in detail and "A" * 200 not in detail
+
+
+@pytest.mark.parametrize("order", [("extra.yaml", "ci.yml"), ("ci.yml", "extra.yaml")])
+def test_unreadable_workflow_preserves_caller_findings(order):
+    answers = good_answers()
+    path = f"/repos/{REPO_NAME}/contents/.github/workflows"
+    answers[path] = (200, [{"name": name} for name in order])
+    answers[f"{path}/extra.yaml"] = (403, {})
+    assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["caller-opt-outs"][0] == audit.UNKNOWN
+    answers[f"{path}/ci.yml"] = (200, encoded(CALLER + "      egress-policy: audit\n"))
+    assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["caller-opt-outs"][0] == audit.FAIL

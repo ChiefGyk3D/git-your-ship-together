@@ -23,7 +23,7 @@
 #      one account can only be installed on another, here the organization,
 #      with that setting), and ONLY these permissions, all read-only:
 #        Repository:   Administration: read, Contents: read, Metadata: read,
-#                      Variables: read
+#                      Variables: read, Secrets: read (repository secret count)
 #        Organization: Administration: read, Members: read
 #      Generate a private key (a .pem) and note the App's Client ID.
 #   2. GitHub: install the App on the user account ChiefGyk3D (repository

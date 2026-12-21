@@ -2,7 +2,9 @@
   "github_owned_allowed": true,
   "verified_allowed": false,
   "patterns_allowed": [
-    "ChiefGyk3D/*",
+    "ChiefGyk3D/git-your-ship-together/*",
+    "ChiefGyk3D/scrum-around-and-find-out/*",
+    "ChiefGyk3D/scrum-around-and-find-out@*",
     "step-security/harden-runner@*",
     "dopplerhq/secrets-fetch-action@*",
     "docker/build-push-action@*",
