@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -11,7 +12,8 @@ from pathlib import Path
 
 import yaml
 
-SCHEDULE = Path(__file__).resolve().parents[1] / "baseline" / "credential-schedule.yaml"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCHEDULE = REPO_ROOT / "baseline" / "credential-schedule.yaml"
 MAX_BYTES = 64 * 1024
 ISSUE_LIMIT = 1000
 MAX_REMINDERS = 10
@@ -44,8 +46,18 @@ def _check_nodes(node: yaml.Node, depth: int = 0) -> None:
         raise ValueError("expected YYYY-MM-DD")
 
 
-def _load(path: Path) -> list[dict]:
-    if path.is_symlink() or path.parent.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
+def _load(path: Path, root: Path | None = None) -> list[dict]:
+    if root is None and path == SCHEDULE:
+        root = REPO_ROOT
+    if root is not None:
+        path = root / path
+    path = path.absolute()
+    # Check each component before resolution erases evidence of symlinks.
+    if any(part.is_symlink() for part in (*reversed(path.parents), path)):
+        raise ValueError("schedule path contains a symlink")
+    if root is not None and not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError("schedule outside expected root")
+    if not path.is_file() or path.stat().st_size > MAX_BYTES:
         raise ValueError("expected a small regular schedule file")
     with path.open("rb") as stream:
         raw = stream.read(MAX_BYTES + 1)
@@ -82,10 +94,10 @@ def _date(value: object) -> date:
     raise ValueError("expected YYYY-MM-DD")
 
 
-def _due(path: Path, today: date) -> dict[str, str]:
+def _due(path: Path, today: date, root: Path | None = None) -> dict[str, str]:
     reminders = {}
     seen = set()
-    for index, entry in enumerate(_load(path), 1):
+    for index, entry in enumerate(_load(path, root), 1):
         if not isinstance(entry, dict) or set(entry) != FIELDS:
             raise ValueError(f"credential {index}: unexpected or missing fields")
         for key in TEXT_FIELDS:
@@ -99,12 +111,12 @@ def _due(path: Path, today: date) -> dict[str, str]:
         if type(entry["cadence_days"]) is not int or entry["cadence_days"] <= 0:
             raise ValueError(f"credential {index}: expected positive cadence_days")
         deadline = _date(entry["rotation_by"])
-        if deadline < _date(entry["rotated_on"]):
-            raise ValueError(f"credential {index}: rotation_by precedes rotated_on")
+        if not 0 <= (deadline - _date(entry["rotated_on"])).days <= entry["cadence_days"]:
+            raise ValueError(f"credential {index}: rotation_by outside allowed cadence")
         days = (deadline - today).days
         if days <= WARN_DAYS:
             status = "overdue" if days < 0 else "expiring soon"
-            reminders[f"Credential rotation: {slug} "] = f"{status} {deadline}"
+            reminders[slug] = f"{status} {deadline}"
     if len(reminders) > MAX_REMINDERS:
         raise ValueError("too many due reminders for one run")
     return reminders
@@ -120,7 +132,9 @@ def _gh(action: str, *args: str) -> str:
 
 def _open_issues() -> list[dict]:
     try:
-        issues = json.loads(_gh("list", "--state", "open", "--limit", str(ISSUE_LIMIT), "--json", "number,title"))
+        issues = json.loads(
+            _gh("list", "--state", "open", "--limit", str(ISSUE_LIMIT), "--json", "number,title,body,author")
+        )
     except (ValueError, RecursionError):
         raise RuntimeError("invalid gh issue list output") from None
     if not isinstance(issues, list) or len(issues) >= ISSUE_LIMIT:
@@ -136,19 +150,32 @@ def _open_issues() -> list[dict]:
     return issues
 
 
-def check(path: Path, today: date) -> None:
-    reminders = _due(path, today)
+def check(path: Path, today: date, root: Path | None = None) -> None:
+    reminders = _due(path, today, root)
     if not reminders:
         print(f"No credential rotations due within {WARN_DAYS} days.")
         return
     issues = _open_issues()
-    for prefix, suffix in reminders.items():
+    owner = os.environ.get("GH_REPO", "").partition("/")[0] or "ChiefGyk3D"
+    trusted = (owner, "github-actions[bot]", "app/github-actions")
+    for slug, suffix in reminders.items():
+        prefix = f"Credential rotation: {slug} "
+        marker = f"<!-- gyst-credential-schedule: {slug} -->"
         title = prefix + suffix
-        matches = [issue for issue in issues if issue["title"].startswith(prefix)]
+        matches = [
+            issue
+            for issue in issues
+            if issue["title"].startswith(prefix)
+            and isinstance(issue.get("author"), dict)
+            and issue["author"].get("login") in trusted
+            and isinstance(issue.get("body"), str)
+            and marker in issue["body"].splitlines()
+        ]
         if len(matches) > 1:
             raise RuntimeError("multiple open issues track the same credential")
         if not matches:
             body = (
+                f"{marker}\n\n"
                 "Rotate this credential and update rotated_on and rotation_by in baseline/credential-schedule.yaml. "
                 "Keep all credential values out of the repository and issue. Close this reminder after rotation."
             )
