@@ -12,6 +12,7 @@ def test_audit_every_marker_branch_even_after_a_finding():
         lock = Path(directory) / "branches.txt"
         digest = "    --hash=sha256:" + "a" * 64
         lock.write_text(
+            "# comment ending in backslash \\\n"
             f"pkg-a==1.0.0 ; python_full_version < '3.12' \\\n{digest} \\\n{digest}\n"
             f"pkg-a==2.0.0 ; python_full_version >= '3.12' \\\n{digest}\n"
             "Pkg_.A[extra]==3.0.0\n"
@@ -23,7 +24,22 @@ def test_audit_every_marker_branch_even_after_a_finding():
 
 
 @pytest.mark.parametrize(
-    "content", [None, "", "# only comments\n", "ok==1\nbroken", "pkg>=1", "pkg==1.*", "pkg==1 ; bad"]
+    "content",
+    [
+        None,
+        "",
+        "# only comments\n",
+        "ok==1\nbroken",
+        "pkg>=1",
+        "pkg==1.*",
+        "pkg==1 ; bad",
+        "safe==1.0 \\\nunsafe==2.0\n",
+        "safe==1.0 \\\n",
+        "safe==1.0 \\\n\n",
+        "safe==1.0 --hash=sha256:nothex\n",
+        "    --hash=sha256:" + "a" * 64 + "\n",
+        "ok==1\n    --hash=sha256:" + "a" * 64 + "\n",
+    ],
 )
 def test_invalid_lock_fails_and_later_locks_still_run(content):
     with TemporaryDirectory() as directory:

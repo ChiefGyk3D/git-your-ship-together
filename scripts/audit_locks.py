@@ -9,15 +9,39 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
+_TRAILING_HASHES = re.compile(r"(?:\s+--hash=sha256:[0-9a-fA-F]{64})+$")
+
+
+def _logical_lines(lock: Path) -> list[tuple[int, str]]:
+    """Join pip line continuations while skipping standalone blanks and comments."""
+    lines: list[tuple[int, str]] = []
+    parts: list[str] = []
+    start = 0
+    for number, raw in enumerate(lock.read_text(encoding="utf-8").splitlines(), 1):
+        if not parts:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            start = number
+        elif not raw.strip():
+            raise ValueError(f"line {start}: incomplete line continuation")
+        if raw.endswith("\\"):
+            parts.append(raw[:-1])
+            continue
+        parts.append(raw)
+        lines.append((start, "".join(parts).strip()))
+        parts.clear()
+    if parts:
+        raise ValueError(f"line {start}: incomplete line continuation")
+    return lines
+
 
 def batches(lock: Path) -> list[list[str]]:
     """Put the nth distinct version of each project in batch n."""
     versions: dict[str, set[str]] = {}
     groups: list[list[str]] = []
-    for number, raw in enumerate(lock.read_text(encoding="utf-8").splitlines(), 1):
-        line = raw.strip().removesuffix("\\").rstrip()
-        if not raw.strip() or line.startswith("#") or re.fullmatch(r"--hash=sha256:[0-9a-fA-F]{64}", line):
-            continue
+    for number, logical in _logical_lines(lock):
+        line = _TRAILING_HASHES.sub("", logical)
         try:
             requirement = Requirement(line)
         except ValueError as exc:
