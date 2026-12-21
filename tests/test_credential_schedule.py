@@ -1,14 +1,23 @@
 """Validate rotation metadata before making any calls to GitHub."""
 
+import importlib.util
 import json
 import subprocess
+import sys
 from datetime import date
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 import yaml
 
-from scripts import credential_schedule as schedule
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "scripts" / "credential_schedule.py"
+
+spec = importlib.util.spec_from_file_location("credential_schedule", SCRIPT)
+schedule = importlib.util.module_from_spec(spec)
+sys.modules["credential_schedule"] = schedule
+spec.loader.exec_module(schedule)
 
 ENTRY = {
     "id": "reporting",
