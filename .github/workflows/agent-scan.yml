@@ -1,7 +1,7 @@
-# Reusable, optional scans of agent content: skills and MCP tool definitions.
+# Reusable, optional scans of agent content: skills and MCP definitions.
 #
 #   skill-scan   cisco-ai-skill-scanner over the skill directories or entry files you name.
-#   mcp-scan     cisco-ai-mcp-scanner, `static` mode, over the MCP `tools/list` JSON files you name.
+#   mcp-scan     cisco-ai-mcp-scanner, `static` mode, over the MCP definition JSON files you name.
 #
 # Off unless you pass paths, and advisory unless you pass `fail-on-severity`: findings go to the job summary and
 # to code scanning as SARIF, and the job stays green. Call it with:
@@ -41,17 +41,16 @@
 # Jobs. The scan jobs read the repository and hold `contents: read` only. The upload jobs hold the one write
 # (`security-events: write`), check nothing out and run nothing of the repository's: they carry one SARIF file
 # from the scan job to the Security tab, as dast.yml does. A scan that could not cover every target (a bad path,
-# a scanner that crashed, a file that is not a tools list) fails the job and uploads nothing, so an unreadable
+# a scanner that crashed, an invalid MCP file) fails the job and uploads nothing, so an unreadable
 # file never closes the alerts of the last good run.
 #
 # Skill targets. A directory is scanned as a skill (it needs a SKILL.md). A file is scanned as the entry file of
 # its directory, one scanner run per file, so `roles/*.md` works. A scanner run covers the whole directory of its
 # target, so findings in a sibling file can show up under a run of another; the report holds each one once.
 #
-# MCP targets. A JSON file of the form {"tools": [...]}, the output of a `tools/list` call. Prompts and
-# resources are not scanned. Each tool must have a unique name, and the scanner must return exactly one result per
-# tool; a duplicate, a missing or an unexpected result fails the job.
-#
+# MCP targets. Read tools, prompts and resources from local list responses. Scan prompt and resource text
+# as tool descriptions without fetching URIs. Require one result per definition and check tool input bounds.
+
 # Threshold. Neither scanner's exit code is used as a finding: the skill scanner must exit 0, and `fail-on-severity`
 # is applied by this workflow to the severities in the parsed reports. The MCP scanner reports at most HIGH, so
 # `critical` never fails there and `info` counts any finding.
@@ -69,7 +68,7 @@ on:
         type: string
         default: ""
       mcp-tool-files:
-        description: "MCP tool-definition JSON files to scan (the output of `tools/list`, `{\"tools\": [...]}`), relative to the repository root, whitespace- or newline-separated; globs work. Empty skips the MCP scan."
+        description: MCP JSON files with tools, prompts or resources. Use repository-relative globs separated by whitespace. Empty skips the MCP scan.
         type: string
         default: ""
       fail-on-severity:
@@ -608,6 +607,10 @@ jobs:
               return re.sub(r"[^A-Za-z0-9_./ :+,*-]", "?", str(value))[:limit]
 
 
+          def summary_cell(value, limit):
+              return re.sub(r"[^A-Za-z0-9 ./-]", "?", str(value)[:limit])
+
+
           def error(message):
               errors.append(message)
               print(f"::error title=Agent scan::{clean(message, 300)}")
@@ -712,6 +715,9 @@ jobs:
                   if not matches:
                       error(f"{clean(token)} matches nothing")
                   for match in matches:
+                      if KIND == "mcp" and (WORKSPACE / match).is_symlink():
+                          error(f"{clean(match)} is a symlink")
+                          continue
                       real = (WORKSPACE / match).resolve()
                       if WORKSPACE not in real.parents:
                           error(f"{clean(match)} leads outside the repository")
@@ -803,29 +809,126 @@ jobs:
           MCP_LEVEL = {"low": "note", "medium": "warning", "high": "error"}
 
 
+          def unique_object(pairs):
+              data = dict(pairs)
+              if len(data) != len(pairs):
+                  raise ValueError("duplicate JSON key")
+              return data
+
+
+          def strings(value):
+              if isinstance(value, str):
+                  yield value
+              elif isinstance(value, (dict, list)):
+                  for child in value.values() if isinstance(value, dict) else value:
+                      yield from strings(child)
+
+
+          def definitions(target):
+              if not target.is_file():
+                  raise ValueError("expected a regular file")
+              with target.open("rb") as handle:
+                  raw = handle.read(MAX_BYTES + 1)
+              if len(raw) > MAX_BYTES:
+                  raise ValueError("over 5 MiB")
+              data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+              kinds = ("tools", "prompts", "resources")
+              if isinstance(data, dict) and "result" in data:
+                  if any(key in data for key in kinds):
+                      raise ValueError("ambiguous list location")
+                  data = data["result"]
+              if not isinstance(data, dict):
+                  raise ValueError("expected an object")
+              tools, labels, broad = [], {}, set()
+              for kind in kinds:
+                  items = data.get(kind, [])
+                  if not isinstance(items, list) or len(tools) + len(items) > 1000:
+                      raise ValueError("expected lists totaling at most 1000 definitions")
+                  seen = set()
+                  for item in items:
+                      name = item.get("name") if isinstance(item, dict) else None
+                      if not isinstance(name, str) or not name.strip():
+                          raise ValueError(f"every {kind[:-1]} needs a name")
+                      identity = item.get("uri", name) if kind == "resources" else name
+                      if not isinstance(identity, str) or not identity.strip() or identity in seen:
+                          raise ValueError(f"invalid identity or more than one {kind[:-1]} named {clean(name)}")
+                      seen.add(identity)
+                      if kind == "tools":
+                          if not isinstance(item.get("inputSchema", {}), dict):
+                              raise ValueError("expected an inputSchema object")
+                          if excessive_agency(item):
+                              broad.add(name)
+                          tools.append(item)
+                      else:
+                          key = f"gyst_{kind}_{len(tools)}"
+                          while key in labels:
+                              key += "_"
+                          tools.append({"name": key, "description": "\n".join(strings(item)), "inputSchema": {"type": "object"}})
+                          name = key
+                      labels[name] = f"{kind[:-1].title()} {clean(item['name'], 60)}"
+              if not tools:
+                  raise ValueError("expected at least one definition")
+              return tools, labels, broad
+
+
+          def excessive_agency(tool):
+              """Heuristic for direct input properties, independent of the static text scan."""
+              schema = tool.get("inputSchema", {})
+              props = schema.get("properties", {})
+              if not isinstance(props, dict):
+                  raise ValueError("expected a properties object")
+              sensitive = {"shell", "exec", "execute", "command", "cmd", "script", "write", "delete", "overwrite"}
+
+              def words(name):
+                  return set(re.split("[^a-z0-9]+", re.sub("([a-z])([A-Z])", r"\1_\2", name).lower()))
+
+              privileged = bool(words(tool["name"]) & sensitive)
+              if "*" in tool["name"] or (privileged and (not props or schema.get("additionalProperties") is True)):
+                  return True
+              for name, spec in props.items():
+                  if not isinstance(spec, dict):
+                      spec = {}
+                  choices = spec.get("enum")
+                  if "const" in spec:
+                      choices = [spec["const"]]
+                  pattern = spec.get("pattern")
+                  if "*" in name or any("*" in value for value in strings(choices)) or pattern in (".*", "^.*$", ".+", "^.+$"):
+                      return True
+                  if isinstance(choices, list) and choices:
+                      continue
+                  fields = words(name)
+                  if fields & sensitive:
+                      return True
+                  if privileged:
+                      if fields & {"file", "path", "target", "destination", "uri"}:
+                          if not isinstance(pattern, str) or not pattern.startswith("^") or not pattern.endswith("$"):
+                              return True
+                      elif spec.get("type") in ("integer", "number"):
+                          if any(type(spec.get(k)) not in (int, float) for k in ("minimum", "maximum")):
+                              return True
+                      elif spec.get("type") != "boolean":
+                          if spec.get("type") not in ("string", "array"):
+                              return True
+                          bound = spec.get("maxItems" if spec["type"] == "array" else "maxLength")
+                          if type(bound) is not int or bound < 0:
+                              return True
+              return False
+
+
           def scan_mcp(target, home, index):
               label = clean(relative(target))
               try:
-                  if not target.is_file() or target.stat().st_size > MAX_BYTES:
-                      raise ValueError("not a file, or over 5 MiB")
-                  tools = json.loads(target.read_text(encoding="utf-8"))["tools"]
-                  if not isinstance(tools, list) or not tools or not all(isinstance(t, dict) for t in tools):
-                      raise ValueError("tools must be a non-empty list of objects")
-                  names = [t.get("name") for t in tools]
-                  if not all(isinstance(n, str) and n for n in names):
-                      raise ValueError("every tool needs a name")
-              except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
-                  error(f"{label}: not an MCP tools list ({clean(exc)})")
+                  tools, labels, broad = definitions(target)
+                  source = Path(home) / f"definitions-{index}.json"
+                  source.write_text(json.dumps({"tools": tools}), encoding="utf-8")
+              except (OSError, ValueError, RecursionError) as exc:
+                  error(f"{label}: not an MCP tools list or prompt/resource list ({clean(exc)})")
                   return [], [], False
-              for name in sorted({n for n in names if names.count(n) > 1}):
-                  error(f"{label}: more than one tool named {clean(name, 60)}; results could not be matched to tools")
-              if len(set(names)) != len(names):
-                  return [], [], False
-              done = run(["mcp-scanner", "--analyzers", "yara", "--raw", "static", "--tools", str(target)], home)
+              done = run(["mcp-scanner", "--analyzers", "yara", "--raw", "static", "--tools", str(source)], home)
               if done is None:
                   return [], [], False
               try:
-                  scanned = json.loads(done.stdout)
+                  scanned = json.loads(done.stdout, object_pairs_hook=unique_object)
                   if done.returncode != 0 or not isinstance(scanned, list) or not all(isinstance(e, dict) for e in scanned):
                       raise ValueError("exit status or shape")
               except ValueError:
@@ -854,12 +957,22 @@ jobs:
                   return [], [], False
               results, rules, tripped = [], {}, False
               for entry in scanned:
-                  tool = clean(entry.get("tool_name", "?"), 60)
+                  tool = labels[entry["tool_name"]]
                   if entry.get("status") != "completed" or not isinstance(entry.get("is_safe"), bool):
                       error(f"{label}: tool {tool} was not scanned")
                       continue
+                  report = entry.get("findings") or {}
+                  if not isinstance(report, dict):
+                      error(f"{label}: missing analyzer report for {tool}")
+                      continue
+                  findings = list(report.items())
+                  if entry["tool_name"] in broad:
+                      findings.append(("schema", {
+                          "severity": "HIGH", "threat_names": ["EXCESSIVE AGENCY"],
+                          "threat_summary": "Review operation scope, allowed values and input bounds",
+                      }))
                   found = False
-                  for analyzer, finding in (entry.get("findings") or {}).items():
+                  for position, (analyzer, finding) in enumerate(findings):
                       if not isinstance(finding, dict):
                           error(f"{label}: tool {tool}: unreadable finding from {clean(analyzer, 40)}")
                           continue
@@ -871,7 +984,7 @@ jobs:
                           error(f"{label}: tool {tool}: unknown severity {clean(raw, 20)} from {clean(analyzer, 40)}")
                           continue
                       for threat in finding.get("threat_names") or ["UNSPECIFIED"]:
-                          found = True
+                          found |= position < len(report)
                           rule = "mcp-scanner/" + re.sub(r"[^a-z0-9]+", "-", str(threat).lower()).strip("-")[:60]
                           rules.setdefault(
                               rule,
@@ -881,12 +994,12 @@ jobs:
                                   "properties": {"security-severity": MCP_SCORE[severity], "tags": ["security", "mcp"]},
                               },
                           )
-                          digest = hashlib.sha256(f"{label}|{tool}|{rule}|{analyzer}".encode()).hexdigest()[:32]
+                          digest = hashlib.sha256(f"{relative(target)}|{entry['tool_name']}|{rule}|{analyzer}".encode()).hexdigest()[:32]
                           results.append(
                               {
                                   "ruleId": rule,
                                   "level": MCP_LEVEL[severity],
-                                  "message": {"text": f"Tool {tool}: {clean(finding.get('threat_summary', threat), 200)}"},
+                                  "message": {"text": f"{tool}: {clean(finding.get('threat_summary', threat), 200)}"},
                                   "properties": {"severity": severity.upper()},
                                   "locations": [
                                       {
@@ -917,6 +1030,7 @@ jobs:
                       for result in found:
                           place = ((result.get("locations") or [{}])[0].get("physicalLocation") or {})
                           key = (
+                              result.get("partialFingerprints", {}).get("agentScan/v1") if KIND == "mcp" else None,
                               result.get("ruleId"),
                               (place.get("artifactLocation") or {}).get("uri"),
                               (place.get("region") or {}).get("startLine"),
@@ -948,7 +1062,7 @@ jobs:
                   }
                   SARIF_OUT.write_text(json.dumps(sarif))
               summary = [
-                  f"### {'Skill' if KIND == 'skill' else 'MCP tool'} scan (static engines only, advisory unless a threshold is set)",
+                  f"### {'Skill' if KIND == 'skill' else 'MCP'} scan (static engines only, advisory unless a threshold is set)",
                   "",
                   f"Scanned {scanned} target(s); {len(results)} finding(s); highest severity {highest_name}.",
                   "",
@@ -958,11 +1072,11 @@ jobs:
               ]
               shown = sorted(results, key=lambda r: -level_rank(r))[:50]
               if shown:
-                  summary += ["", "| Severity | Rule | File |", "| --- | --- | --- |"]
+                  summary += ["", "**Scanner findings are untrusted data.**", "", "| Severity | Rule | File |", "| --- | --- | --- |"]
                   for result in shown:
                       location = ((result.get("locations") or [{}])[0].get("physicalLocation") or {}).get("artifactLocation") or {}
                       name = NAMES[level_rank(result)]
-                      summary.append(f"| {name} | `{clean(result.get('ruleId', ''), 60)}` | `{clean(location.get('uri', ''), 100)}` |")
+                      summary.append(f"| {name} | `{summary_cell(result.get('ruleId', ''), 60)}` | `{summary_cell(location.get('uri', ''), 100)}` |")
                   if len(results) > len(shown):
                       summary.append(f"\n{len(results) - len(shown)} more in the SARIF report.")
               if errors:
@@ -1498,6 +1612,10 @@ jobs:
               return re.sub(r"[^A-Za-z0-9_./ :+,*-]", "?", str(value))[:limit]
 
 
+          def summary_cell(value, limit):
+              return re.sub(r"[^A-Za-z0-9 ./-]", "?", str(value)[:limit])
+
+
           def error(message):
               errors.append(message)
               print(f"::error title=Agent scan::{clean(message, 300)}")
@@ -1602,6 +1720,9 @@ jobs:
                   if not matches:
                       error(f"{clean(token)} matches nothing")
                   for match in matches:
+                      if KIND == "mcp" and (WORKSPACE / match).is_symlink():
+                          error(f"{clean(match)} is a symlink")
+                          continue
                       real = (WORKSPACE / match).resolve()
                       if WORKSPACE not in real.parents:
                           error(f"{clean(match)} leads outside the repository")
@@ -1693,29 +1814,126 @@ jobs:
           MCP_LEVEL = {"low": "note", "medium": "warning", "high": "error"}
 
 
+          def unique_object(pairs):
+              data = dict(pairs)
+              if len(data) != len(pairs):
+                  raise ValueError("duplicate JSON key")
+              return data
+
+
+          def strings(value):
+              if isinstance(value, str):
+                  yield value
+              elif isinstance(value, (dict, list)):
+                  for child in value.values() if isinstance(value, dict) else value:
+                      yield from strings(child)
+
+
+          def definitions(target):
+              if not target.is_file():
+                  raise ValueError("expected a regular file")
+              with target.open("rb") as handle:
+                  raw = handle.read(MAX_BYTES + 1)
+              if len(raw) > MAX_BYTES:
+                  raise ValueError("over 5 MiB")
+              data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+              kinds = ("tools", "prompts", "resources")
+              if isinstance(data, dict) and "result" in data:
+                  if any(key in data for key in kinds):
+                      raise ValueError("ambiguous list location")
+                  data = data["result"]
+              if not isinstance(data, dict):
+                  raise ValueError("expected an object")
+              tools, labels, broad = [], {}, set()
+              for kind in kinds:
+                  items = data.get(kind, [])
+                  if not isinstance(items, list) or len(tools) + len(items) > 1000:
+                      raise ValueError("expected lists totaling at most 1000 definitions")
+                  seen = set()
+                  for item in items:
+                      name = item.get("name") if isinstance(item, dict) else None
+                      if not isinstance(name, str) or not name.strip():
+                          raise ValueError(f"every {kind[:-1]} needs a name")
+                      identity = item.get("uri", name) if kind == "resources" else name
+                      if not isinstance(identity, str) or not identity.strip() or identity in seen:
+                          raise ValueError(f"invalid identity or more than one {kind[:-1]} named {clean(name)}")
+                      seen.add(identity)
+                      if kind == "tools":
+                          if not isinstance(item.get("inputSchema", {}), dict):
+                              raise ValueError("expected an inputSchema object")
+                          if excessive_agency(item):
+                              broad.add(name)
+                          tools.append(item)
+                      else:
+                          key = f"gyst_{kind}_{len(tools)}"
+                          while key in labels:
+                              key += "_"
+                          tools.append({"name": key, "description": "\n".join(strings(item)), "inputSchema": {"type": "object"}})
+                          name = key
+                      labels[name] = f"{kind[:-1].title()} {clean(item['name'], 60)}"
+              if not tools:
+                  raise ValueError("expected at least one definition")
+              return tools, labels, broad
+
+
+          def excessive_agency(tool):
+              """Heuristic for direct input properties, independent of the static text scan."""
+              schema = tool.get("inputSchema", {})
+              props = schema.get("properties", {})
+              if not isinstance(props, dict):
+                  raise ValueError("expected a properties object")
+              sensitive = {"shell", "exec", "execute", "command", "cmd", "script", "write", "delete", "overwrite"}
+
+              def words(name):
+                  return set(re.split("[^a-z0-9]+", re.sub("([a-z])([A-Z])", r"\1_\2", name).lower()))
+
+              privileged = bool(words(tool["name"]) & sensitive)
+              if "*" in tool["name"] or (privileged and (not props or schema.get("additionalProperties") is True)):
+                  return True
+              for name, spec in props.items():
+                  if not isinstance(spec, dict):
+                      spec = {}
+                  choices = spec.get("enum")
+                  if "const" in spec:
+                      choices = [spec["const"]]
+                  pattern = spec.get("pattern")
+                  if "*" in name or any("*" in value for value in strings(choices)) or pattern in (".*", "^.*$", ".+", "^.+$"):
+                      return True
+                  if isinstance(choices, list) and choices:
+                      continue
+                  fields = words(name)
+                  if fields & sensitive:
+                      return True
+                  if privileged:
+                      if fields & {"file", "path", "target", "destination", "uri"}:
+                          if not isinstance(pattern, str) or not pattern.startswith("^") or not pattern.endswith("$"):
+                              return True
+                      elif spec.get("type") in ("integer", "number"):
+                          if any(type(spec.get(k)) not in (int, float) for k in ("minimum", "maximum")):
+                              return True
+                      elif spec.get("type") != "boolean":
+                          if spec.get("type") not in ("string", "array"):
+                              return True
+                          bound = spec.get("maxItems" if spec["type"] == "array" else "maxLength")
+                          if type(bound) is not int or bound < 0:
+                              return True
+              return False
+
+
           def scan_mcp(target, home, index):
               label = clean(relative(target))
               try:
-                  if not target.is_file() or target.stat().st_size > MAX_BYTES:
-                      raise ValueError("not a file, or over 5 MiB")
-                  tools = json.loads(target.read_text(encoding="utf-8"))["tools"]
-                  if not isinstance(tools, list) or not tools or not all(isinstance(t, dict) for t in tools):
-                      raise ValueError("tools must be a non-empty list of objects")
-                  names = [t.get("name") for t in tools]
-                  if not all(isinstance(n, str) and n for n in names):
-                      raise ValueError("every tool needs a name")
-              except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
-                  error(f"{label}: not an MCP tools list ({clean(exc)})")
+                  tools, labels, broad = definitions(target)
+                  source = Path(home) / f"definitions-{index}.json"
+                  source.write_text(json.dumps({"tools": tools}), encoding="utf-8")
+              except (OSError, ValueError, RecursionError) as exc:
+                  error(f"{label}: not an MCP tools list or prompt/resource list ({clean(exc)})")
                   return [], [], False
-              for name in sorted({n for n in names if names.count(n) > 1}):
-                  error(f"{label}: more than one tool named {clean(name, 60)}; results could not be matched to tools")
-              if len(set(names)) != len(names):
-                  return [], [], False
-              done = run(["mcp-scanner", "--analyzers", "yara", "--raw", "static", "--tools", str(target)], home)
+              done = run(["mcp-scanner", "--analyzers", "yara", "--raw", "static", "--tools", str(source)], home)
               if done is None:
                   return [], [], False
               try:
-                  scanned = json.loads(done.stdout)
+                  scanned = json.loads(done.stdout, object_pairs_hook=unique_object)
                   if done.returncode != 0 or not isinstance(scanned, list) or not all(isinstance(e, dict) for e in scanned):
                       raise ValueError("exit status or shape")
               except ValueError:
@@ -1744,12 +1962,22 @@ jobs:
                   return [], [], False
               results, rules, tripped = [], {}, False
               for entry in scanned:
-                  tool = clean(entry.get("tool_name", "?"), 60)
+                  tool = labels[entry["tool_name"]]
                   if entry.get("status") != "completed" or not isinstance(entry.get("is_safe"), bool):
                       error(f"{label}: tool {tool} was not scanned")
                       continue
+                  report = entry.get("findings") or {}
+                  if not isinstance(report, dict):
+                      error(f"{label}: missing analyzer report for {tool}")
+                      continue
+                  findings = list(report.items())
+                  if entry["tool_name"] in broad:
+                      findings.append(("schema", {
+                          "severity": "HIGH", "threat_names": ["EXCESSIVE AGENCY"],
+                          "threat_summary": "Review operation scope, allowed values and input bounds",
+                      }))
                   found = False
-                  for analyzer, finding in (entry.get("findings") or {}).items():
+                  for position, (analyzer, finding) in enumerate(findings):
                       if not isinstance(finding, dict):
                           error(f"{label}: tool {tool}: unreadable finding from {clean(analyzer, 40)}")
                           continue
@@ -1761,7 +1989,7 @@ jobs:
                           error(f"{label}: tool {tool}: unknown severity {clean(raw, 20)} from {clean(analyzer, 40)}")
                           continue
                       for threat in finding.get("threat_names") or ["UNSPECIFIED"]:
-                          found = True
+                          found |= position < len(report)
                           rule = "mcp-scanner/" + re.sub(r"[^a-z0-9]+", "-", str(threat).lower()).strip("-")[:60]
                           rules.setdefault(
                               rule,
@@ -1771,12 +1999,12 @@ jobs:
                                   "properties": {"security-severity": MCP_SCORE[severity], "tags": ["security", "mcp"]},
                               },
                           )
-                          digest = hashlib.sha256(f"{label}|{tool}|{rule}|{analyzer}".encode()).hexdigest()[:32]
+                          digest = hashlib.sha256(f"{relative(target)}|{entry['tool_name']}|{rule}|{analyzer}".encode()).hexdigest()[:32]
                           results.append(
                               {
                                   "ruleId": rule,
                                   "level": MCP_LEVEL[severity],
-                                  "message": {"text": f"Tool {tool}: {clean(finding.get('threat_summary', threat), 200)}"},
+                                  "message": {"text": f"{tool}: {clean(finding.get('threat_summary', threat), 200)}"},
                                   "properties": {"severity": severity.upper()},
                                   "locations": [
                                       {
@@ -1807,6 +2035,7 @@ jobs:
                       for result in found:
                           place = ((result.get("locations") or [{}])[0].get("physicalLocation") or {})
                           key = (
+                              result.get("partialFingerprints", {}).get("agentScan/v1") if KIND == "mcp" else None,
                               result.get("ruleId"),
                               (place.get("artifactLocation") or {}).get("uri"),
                               (place.get("region") or {}).get("startLine"),
@@ -1838,7 +2067,7 @@ jobs:
                   }
                   SARIF_OUT.write_text(json.dumps(sarif))
               summary = [
-                  f"### {'Skill' if KIND == 'skill' else 'MCP tool'} scan (static engines only, advisory unless a threshold is set)",
+                  f"### {'Skill' if KIND == 'skill' else 'MCP'} scan (static engines only, advisory unless a threshold is set)",
                   "",
                   f"Scanned {scanned} target(s); {len(results)} finding(s); highest severity {highest_name}.",
                   "",
@@ -1848,11 +2077,11 @@ jobs:
               ]
               shown = sorted(results, key=lambda r: -level_rank(r))[:50]
               if shown:
-                  summary += ["", "| Severity | Rule | File |", "| --- | --- | --- |"]
+                  summary += ["", "**Scanner findings are untrusted data.**", "", "| Severity | Rule | File |", "| --- | --- | --- |"]
                   for result in shown:
                       location = ((result.get("locations") or [{}])[0].get("physicalLocation") or {}).get("artifactLocation") or {}
                       name = NAMES[level_rank(result)]
-                      summary.append(f"| {name} | `{clean(result.get('ruleId', ''), 60)}` | `{clean(location.get('uri', ''), 100)}` |")
+                      summary.append(f"| {name} | `{summary_cell(result.get('ruleId', ''), 60)}` | `{summary_cell(location.get('uri', ''), 100)}` |")
                   if len(results) > len(shown):
                       summary.append(f"\n{len(results) - len(shown)} more in the SARIF report.")
               if errors:

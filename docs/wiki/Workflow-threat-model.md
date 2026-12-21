@@ -38,6 +38,28 @@ jobs:
 Author the model in Threat Dragon (the desktop app or the web app), save it as `docs/threat-model/<name>.threat-dragon.json`, and
 commit it. The first run tells you what the file still lacks.
 
+## Model paths and coverage
+
+Keep each model at or below 5 MiB. The validator rejects duplicate JSON keys at any depth. Use repository-relative
+patterns without `..`. Each matching path component must be a regular file or directory. A symlink encountered
+during expansion fails the check, even when `require-model` is false.
+
+`required-topics` checks each phrase within a single threat field, ignoring case. Both topic and taxonomy checks
+count an `Open` or `Mitigated` threat. A `NotApplicable` threat only counts when its `mitigation` contains a written reason.
+
+Set `require-taxonomy: STRIDE, ATLAS, LLM` to check all three, or select a subset. Separate names with commas or
+newlines. Names and tags are case-insensitive. Different threats across the selected files can provide coverage.
+The default leaves taxonomy checks off.
+
+| Name | What counts |
+|---|---|
+| `STRIDE` | A threat type of Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, or Elevation of Privilege |
+| `ATLAS` | A MITRE ATLAS technique or subtechnique tag such as `AML.T0051` or `AML.T0051.001` |
+| `LLM` | An OWASP LLM tag from `LLM01` through `LLM10` |
+
+The validator checks ATLAS and LLM tag syntax in the title, type, description, or mitigation. Reviewers verify that
+the tags describe the threat and that each justification fits the system.
+
 <!-- inputs -->
 
 ## What it refuses to do

@@ -251,6 +251,8 @@ if mode == "crash":
 out = []
 for t in tools:
     sev = {"high": "HIGH", "medium": "MEDIUM", "safe": "SAFE", "weird": "WEIRD"}.get(mode, "SAFE")
+    if mode == "fields" and "sample " in t.get("description", ""):
+        sev = "HIGH"
     finding = {"severity": sev, "threat_names": ["PROMPT INJECTION"] if sev != "SAFE" else [], "threat_summary": "s"}
     out.append({"status": "error" if mode == "error" else "completed", "is_safe": sev == "SAFE",
                 "findings": {"yara_analyzer": finding}, "tool_name": t["name"], "item_type": "tool"})
@@ -577,3 +579,100 @@ def test_a_file_that_is_not_a_tools_list_is_an_error_and_the_scanner_never_sees_
     result, _, _, log = run_script(bench, "mcp-scan", "bad.json")
     assert result.returncode == 1 and log == []
     assert "not an MCP tools list" in result.stdout
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_mcp_lists_cover_all_definitions_and_keep_the_source_location(bench, wrapped):
+    lists = {
+        "tools": [{"name": "lookup"}],
+        "prompts": [{"name": "lookup", "arguments": [{"description": "sample prompt field"}]}],
+        "resources": [{"name": "lookup", "uri": "memo:one", "description": "sample resource field"}],
+    }
+    (bench / "work" / "all.json").write_text(json.dumps({"result": lists} if wrapped else lists))
+    result, out, sarif, _ = run_script(bench, "mcp-scan", "all.json", mode="fields", fail_on="high")
+    assert result.returncode == 1, result.stdout
+    assert out["findings"] == "2" and out["max-severity"] == "high"
+    findings = sarif["runs"][0]["results"]
+    assert {r["message"]["text"].split()[0] for r in findings} == {"Prompt", "Resource"}
+    for finding in findings:
+        assert finding["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "all.json"
+
+
+@pytest.mark.parametrize("kind", ["resources", "prompts"])
+@pytest.mark.parametrize("mode", ["safe", "short"])
+def test_each_mcp_list_can_stand_alone_and_requires_complete_coverage(bench, kind, mode):
+    (bench / "work" / "list.json").write_text(json.dumps({kind: [{"name": "one", "description": "example"}]}))
+    result, out, sarif, _ = run_script(bench, "mcp-scan", "list.json", mode=mode)
+    assert result.returncode == int(mode == "short")
+    assert (sarif is None) == (mode == "short")
+    assert out["sarif"] == str(mode == "safe").lower()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"prompts":[{"name":"first","name":"second"}]}',
+        '{"resources":[],"resources":[{"name":"a"}]}',
+        '{"tools":[{"name":"a"}],"prompts":false}',
+        '{"tools":[{"name":"a"}],"result":{"resources":[{"name":"a"}]}}',
+        '{"resources":[{"name":"a"},null]}',
+        json.dumps({"prompts": [{"name": str(i)} for i in range(1001)]}),
+        '{"resources":[{"name":"a"}]}' + " " * (5 * 1024 * 1024),
+    ],
+    ids=["nested-key", "root-key", "shape", "ambiguous", "resource", "count", "size"],
+)
+def test_mcp_invalid_or_excessive_input_withholds_the_report(bench, body):
+    (bench / "work" / "list.json").write_text(body)
+    result, out, sarif, log = run_script(bench, "mcp-scan", "list.json")
+    assert result.returncode == 1 and out["sarif"] == "false"
+    assert not log and sarif is None
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_mcp_definition_files_cannot_be_symlinks(bench, external):
+    source = (bench if external else bench / "work") / "source.json"
+    source.write_text('{"resources":[{"name":"one"}]}')
+    (bench / "work" / "link.json").symlink_to(source)
+    result, out, sarif, log = run_script(bench, "mcp-scan", "link.json")
+    assert result.returncode == 1 and out["sarif"] == "false"
+    assert not log and sarif is None
+
+
+@pytest.mark.parametrize(
+    "name,props,broad",
+    [
+        ("shell", {}, True),
+        ("runExec", {"command": {"type": "string", "maxLength": 50}}, True),
+        ("lookup", {"cmd": {"type": "string"}}, True),
+        ("write_file", {"path": {"type": "string"}}, True),
+        ("write_file", {"path": {"enum": ["report"]}, "content": {"type": "string"}}, True),
+        ("read", {"scope": {"enum": ["*"]}}, True),
+        ("read", {"scope": {"pattern": "^.*$"}}, True),
+        ("exec", {"command": {"enum": ["status"]}}, False),
+        ("write_file", {"path": {"const": "report"}, "content": {"type": "string", "maxLength": 300}}, False),
+        ("get_weather", {"city": {"type": "string"}}, False),
+    ],
+)
+def test_mcp_schema_findings_share_the_threshold_and_sarif(bench, name, props, broad):
+    tools_file(bench / "work", tools=[{"name": name, "inputSchema": {"type": "object", "properties": props}}])
+    result, out, sarif, _ = run_script(bench, "mcp-scan", "mcp/tools.json", fail_on="high", mode="safe")
+    assert result.returncode == int(broad), result.stdout
+    assert out["findings"] == str(int(broad))
+    if broad:
+        assert out["max-severity"] == "high"
+        assert sarif["runs"][0]["results"][0]["ruleId"] == "mcp-scanner/excessive-agency"
+
+
+@pytest.mark.parametrize("job", SCAN_JOBS)
+def test_finding_tables_label_untrusted_data_and_limit_cell_characters(bench, job):
+    name = "sample[one](two)<tag>&|@user`*"
+    if job == "mcp-scan":
+        tools_file(bench / "work", rel=name)
+    else:
+        make_skill(bench / "work", name)
+    result, _, _, _ = run_script(bench, job, "*")
+    assert result.returncode == 0
+    text = (bench / "summary.md").read_text()
+    assert "untrusted data" in text
+    rows = [line for line in text.splitlines() if "sample" in line]
+    assert rows and all(re.fullmatch(r"\| \w+ \| `[A-Za-z0-9 ./?-]+` \| `[A-Za-z0-9 ./?-]+` \|", row) for row in rows)
