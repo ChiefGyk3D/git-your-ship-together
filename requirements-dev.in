@@ -11,6 +11,6 @@ atheris==3.1.0
 cyclonedx-python-lib[json-validation]==11.14.0
 pytest==9.2.0
 # Runs the suite in parallel on the CI runner (ci.yml "Run the tests": pytest -n auto); the tests share no port or path.
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 PyYAML==6.0.4
 ruff==0.17.7
