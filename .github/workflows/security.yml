@@ -1742,22 +1742,72 @@ jobs:
       # inline nosemgrep comment never closes the alert no matter how many scans
       # run after it is added (measured: ChiefGyk3D/typo-sniper#20-22 and this
       # repo's own #75/#82 sat open for months with a correct, matching comment
-      # in place). Drop suppressed results here, before anything reads the file.
+      # in place). Drop only active SARIF 2.1.0 suppressions here, before
+      # anything reads the file.
       - name: Drop suppressed Semgrep findings
         if: always() && hashFiles('semgrep.sarif') != ''
+        timeout-minutes: 2
+        shell: bash
+        working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
           python3 -I - semgrep.sarif <<'PY'
           import json
+          import os
+          import stat
           import sys
+          import tempfile
           from pathlib import Path
 
+
+          def is_suppressed(result: object) -> bool:
+              if not isinstance(result, dict):
+                  return False
+              suppressions = result.get("suppressions")
+              if not isinstance(suppressions, list):
+                  return False
+              for entry in suppressions:
+                  if not isinstance(entry, dict):
+                      continue
+                  kind = entry.get("kind")
+                  status = entry.get("status")
+                  if kind == "inSource" and status in (None, "accepted"):
+                      return True
+                  if kind == "external" and status == "accepted":
+                      return True
+              return False
+
+
           path = Path(sys.argv[1])
-          report = json.loads(path.read_text(encoding="utf-8"))
-          for run in report.get("runs", []):
-              results = run.get("results", [])
-              run["results"] = [r for r in results if not r.get("suppressions")]
-          path.write_text(json.dumps(report), encoding="utf-8")
+          if path.is_symlink():
+              raise SystemExit("refusing symlink semgrep.sarif")
+          flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+          fd = os.open(path, flags)
+          with os.fdopen(fd, "r", encoding="utf-8") as handle:
+              if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                  raise SystemExit("refusing non-regular semgrep.sarif")
+              report = json.load(handle)
+          if not isinstance(report, dict):
+              raise SystemExit("expected a SARIF JSON object")
+          runs = report.get("runs")
+          if isinstance(runs, list):
+              for run in runs:
+                  if not isinstance(run, dict):
+                      continue
+                  results = run.get("results")
+                  if not isinstance(results, list):
+                      continue
+                  run["results"] = [r for r in results if not is_suppressed(r)]
+          tmp_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".semgrep-sarif-")
+          try:
+              with os.fdopen(tmp_fd, "w", encoding="utf-8") as out:
+                  json.dump(report, out)
+              if path.is_symlink():
+                  raise SystemExit("refusing symlink semgrep.sarif")
+              os.replace(tmp_name, path)
+          except BaseException:
+              os.unlink(tmp_name)
+              raise
           PY
 
       # Read only rule id, file, start line and severity from SARIF. Never
