@@ -156,6 +156,48 @@ def test_the_job_holds_nothing_beyond_read_only_and_no_sudo():
     }
 
 
+@pytest.mark.parametrize(
+    "runner,allow_self_hosted,event,head_repo,this_repo,expected_rc",
+    [
+        ("github-hosted", "false", "pull_request", "other/repo", "owner/repo", 0),
+        ("self-hosted", "false", "push", "", "owner/repo", 1),
+        ("self-hosted", "true", "push", "", "owner/repo", 0),
+        ("self-hosted", "true", "schedule", "", "owner/repo", 0),
+        ("self-hosted", "true", "workflow_dispatch", "", "owner/repo", 0),
+        ("self-hosted", "true", "release", "", "owner/repo", 0),
+        ("self-hosted", "true", "pull_request", "owner/repo", "owner/repo", 0),
+        ("self-hosted", "true", "pull_request", "Owner/Repo", "owner/REPO", 0),
+        ("self-hosted", "true", "pull_request", "other/repo", "owner/repo", 1),
+        ("self-hosted", "true", "pull_request", "", "owner/repo", 1),
+        ("self-hosted", "true", "pull_request", "owner/repo", "", 1),
+        ("self-hosted", "true", "pull_request", "", "", 1),
+        ("self-hosted", "true", "pull_request_target", "owner/repo", "owner/repo", 1),
+        ("unknown", "false", "push", "", "owner/repo", 1),
+        ("", "false", "push", "", "owner/repo", 1),
+    ],
+)
+def test_runner_guard_enforces_trust_rules(
+    tmp_path, runner, allow_self_hosted, event, head_repo, this_repo, expected_rc
+):
+    guard = step_named("Refuse an untrusted self-hosted runner")
+    done = subprocess.run(
+        ["bash", "-c", guard["run"]],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "RUNNER_ENV": runner,
+            "ALLOW_SELF_HOSTED": allow_self_hosted,
+            "EVENT_NAME": event,
+            "HEAD_REPO": head_repo,
+            "THIS_REPO": this_repo,
+        },
+    )
+    assert done.returncode == expected_rc, done.stdout + done.stderr
+
+
 def test_caller_values_never_reach_the_shell_by_template_expansion():
     for step in steps_of(fuzz_job()):
         assert "${{" not in str(step.get("run", "")), f"step {step.get('name')!r} expands a template into the script"

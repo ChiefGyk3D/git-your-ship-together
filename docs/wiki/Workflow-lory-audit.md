@@ -5,9 +5,8 @@ pipeline scan API, and reports the result in the job summary. It makes one HTTPS
 `contents: read`.
 
 **When to use it.** For scheduled and on-demand deep dives only: a monthly run of the highest-priority targets, plus a manual
-run before a release or after a big change. It is not a per-pull-request gate and it must not become a required check unless the
-repository owner decides so. A deep audit is slow and the vendor's rate limits are unknown, so a trigger on every push or pull request is the wrong
-shape.
+run before a release or after a big change. It is not a per-pull-request gate. The workflow accepts only `schedule` and
+`workflow_dispatch` on the default branch.
 
 ## What is known and what is not
 
@@ -90,15 +89,16 @@ and curl does not follow redirects, so the token cannot be sent to another host.
 
 ## How it is tested
 
-This repository cannot call the workflow on its own pull requests: it needs a vendor token and would call a third party on every
-run. `tests/test_lory_audit.py` instead extracts the two shell scripts from the YAML and runs them as shipped against a stub
+`tests/test_lory_audit.py` runs the event and ref check from the YAML under Bash. It also tests the call and judging scripts with a stub
 `curl`: a valid pass, a valid nonzero result in advisory and blocking mode, an HTTP error, a timeout, a non-JSON body, a missing,
 string, float, boolean or duplicated `exit_code`, and an oversize body. It also holds the structure: one trigger, `contents: read`,
 the token in one step, no `${{ }}` in any script.
 
 ## What it refuses to do
 
-It never passes on a call that failed, timed out, came back too large or returned something it cannot read. It does not run on
-pull requests unless a caller wires it to them, and it is not a required check. It does not upload, print or keep the response, check out the repository, write
+The workflow always refuses `pull_request`, `pull_request_target` and every other event except `schedule` and
+`workflow_dispatch`. It also refuses tags and branches other than the default branch, even for manual runs.
+It never passes on a call that failed, timed out, came back too large or returned something it cannot read.
+It does not upload, print or keep the response, check out the repository, write
 anything back, open issues, or follow anything the response says. It cannot tell whether a finding is real, and it does not
 read `.lory/config.yml`.

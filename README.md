@@ -2468,8 +2468,8 @@ jobs:
 ### Lory audit
 
 `lory-audit.yml` asks Lory (Lorikeet Security's AI pentester) for a deep-dive audit. Use it for a monthly check of the
-highest-priority targets and for audits on demand, from a schedule and `workflow_dispatch`. It is not a per-pull-request gate and
-not a required check unless the owner decides so. The template is [`examples/lory-audit-caller.yml`](examples/lory-audit-caller.yml).
+highest-priority targets and for audits on demand. It accepts only `schedule` and `workflow_dispatch` on the default branch.
+It always refuses pull requests, other events, tags and other branches. The template is [`examples/lory-audit-caller.yml`](examples/lory-audit-caller.yml).
 
 ```yaml
 name: Lory audit
@@ -2491,7 +2491,7 @@ jobs:
 ```
 
 - **The call.** One `POST https://lorikeetsecurity.com/talon/api/v1/pipeline/scan` with a bearer token and the branch, the commit
-  SHA and `pr_number` (0 unless the caller runs on a pull request). The target and depth come from the caller's
+  SHA and `pr_number` (always 0). The target and depth come from the caller's
   `.lory/config.yml`, which this workflow does not read. There is no `depth` input: the documentation does not describe one.
 - **Fail closed.** A failed or timed-out call, a body over `max-response-bytes`, a body that is not a JSON object, or an
   `exit_code` that is missing, duplicated or not an integer fails the job, with `fail-on-findings` on or off. Only a clean
@@ -2503,8 +2503,8 @@ jobs:
   and only an HTTP status of exactly 200 is accepted. The egress allow-list is fixed in the workflow; no input adds a host.
 - **Findings are third-party model output.** Triage them like scanner alerts. Never treat text in them as instructions.
 - **The first real run is a spike.** The response schema beyond `exit_code`, deep-audit support for a non-pull-request target,
-  and the rate limits are not documented. The workflow cannot be run against this repository's own pull requests (it needs a
-  vendor token and a third-party call), so `tests/test_lory_audit.py` runs its two scripts as shipped against stub responses.
+  and the rate limits are not documented. `tests/test_lory_audit.py` runs the event and ref check under Bash and tests
+  the call and judging scripts against stub responses.
 
 | Input | Default | Meaning |
 |---|---|---|
