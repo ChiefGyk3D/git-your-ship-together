@@ -30,6 +30,8 @@ REPO_NAME = f"{OWNER}/example"
 
 PIN = "d5d9556afeeb06f78419b91ecb5d146e789c6d51"
 SHARED = "ChiefGyk3D/git-your-ship-together/.github/workflows/"
+LOCAL_WORKFLOWS = f"/repos/{REPO_NAME}/contents/.github/workflows"
+GYST_WORKFLOWS = "/repos/ChiefGyk3D/git-your-ship-together/contents/.github/workflows"
 CALLER_UNSET = (
     "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  ci:\n"
     f"    uses: {SHARED}python-ci.yml@{PIN} # v1.0.0\n"
@@ -68,6 +70,10 @@ def wrapped(text: str) -> dict:
     content = base64.encodebytes(text.encode()).decode()
     assert "\n" in content.rstrip("\n"), "the fixture must be long enough to wrap, or it proves nothing"
     return {"content": content, "encoding": "base64"}
+
+
+def contract(policy="egress-policy", default="audit"):
+    return f"on:\n  workflow_call:\n    inputs:\n      {policy}: {{type: string, default: {default}}}\njobs: {{}}\n"
 
 
 def good_answers() -> dict[str, tuple[int, dict | list]]:
@@ -124,6 +130,10 @@ def good_answers() -> dict[str, tuple[int, dict | list]]:
         f"{r}/git/trees/main?recursive=1": (200, {"tree": [], "truncated": False}),
         f"{r}/contents/.trivyignore": (404, {}),
         f"{r}/contents/.github/workflows": (200, [{"name": "ci.yml"}, {"name": "README.md"}]),
+        **{
+            f"{GYST_WORKFLOWS}/{name}?ref={PIN}": (200, encoded(contract()))
+            for name in ("python-ci.yml", "bash-ci.yml", "security.yml", "python-docker-release.yml")
+        },
         f"{r}/contents/.github/workflows/ci.yml": (200, encoded(CALLER)),
         f"{r}/contents/.github/dependabot.yml": (
             200,
@@ -239,7 +249,7 @@ def completed(path: str, body):
             size = len(base64.b64decode(body["content"].replace("\n", ""), validate=True))
         except ValueError:
             return body
-        return {**body, "type": "file", "path": path.split("/contents/", 1)[1], "size": size}
+        return {**body, "type": "file", "path": path.split("/contents/", 1)[1].partition("?")[0], "size": size}
     return body
 
 
@@ -2437,28 +2447,137 @@ def test_caller_opt_out_identifies_the_job_and_input(setting):
     assert "ci.yml" in detail and "jobs.ci.with." + setting.split(":")[0] in detail
 
 
+def caller_result(text, answers, names=("ci.yml",)):
+    responses = {
+        LOCAL_WORKFLOWS: (200, [{"name": name} for name in names]),
+        **answers,
+        f"{LOCAL_WORKFLOWS}/ci.yml": (200, encoded(text)),
+    }
+    calls = []
+    read = fetcher(responses)
+
+    def fetch(path, payload=None):
+        calls.append(path)
+        if isinstance(responses.get(path), Exception):
+            raise responses[path]
+        return read(path, payload)
+
+    results = audit.check_workflows(REPO_NAME, fetch)[0]
+    return (*by_check(results)["caller-opt-outs"], calls)
+
+
+@pytest.mark.parametrize("name", ["example.yml", "example.yaml", "custom.yaml"])
+def test_r2_1_local_omitted_audit_default(tmp_path, monkeypatch, name):
+    # Keep a matching checkout so the .yml control isolates the original extension bug.
+    monkeypatch.setattr(audit, "WORKFLOWS", tmp_path, raising=False)
+    (tmp_path / name).write_text(contract(default="block" if name == "custom.yaml" else "audit"))
+    text = f"jobs:\n  ci:\n    uses: ./.github/workflows/{name}\n"
+    endpoint = f"{LOCAL_WORKFLOWS}/{name}"
+    status, detail, calls = caller_result(text, {endpoint: (200, encoded(contract()))}, ("ci.yml", name))
+    assert status == audit.FAIL and "jobs.ci.with.egress-policy" in detail
+    assert calls.count(endpoint) == 1
+
+
+@pytest.mark.parametrize("extra", ["", "    with: {egress-policy: block}\n"])
+def test_r2_1_missing_local_contract_is_unknown(extra):
+    text = "jobs:\n  ci:\n    uses: ./.github/workflows/missing.yaml\n" + extra
+    status, _, _ = caller_result(text, {f"{LOCAL_WORKFLOWS}/missing.yaml": (404, {})})
+    assert status == audit.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "answer, extra, expected",
+    [
+        ((200, encoded(contract())), "", audit.FAIL),
+        ((404, {}), "", audit.UNKNOWN),
+        ((404, {}), "    with: {egress-policy: block}\n", audit.UNKNOWN),
+    ],
+)
+def test_r2_2_remote_uses_pinned_contract(answer, extra, expected):
+    text = f"jobs:\n  ci:\n    uses: {SHARED}old-ci.yml@{PIN} # v1.0.0\n" + extra
+    endpoint = f"{GYST_WORKFLOWS}/old-ci.yml?ref={PIN}"
+    status, detail, calls = caller_result(text, {endpoint: answer})
+    assert status == expected, detail
+    assert calls.count(endpoint) == 1
+    if expected == audit.FAIL:
+        assert "jobs.ci.with.egress-policy" in detail
+
+
 @pytest.mark.parametrize("policy", ["egress-policy", "egress-policy-secretless"])
 @pytest.mark.parametrize("default", ["audit", "block"])
-def test_caller_omitted_egress_defaults(tmp_path, monkeypatch, policy, default):
-    monkeypatch.setattr(audit, "WORKFLOWS", tmp_path, raising=False)
-    (tmp_path / "example.yml").write_text(
-        f"'on':\n  workflow_call:\n    inputs:\n      {policy}: {{type: string, default: {default}}}\n"
-    )
-    for target in (
-        f"{SHARED}example.yml@{PIN}",
-        f"{SHARED.lower()}example.yml@main",
-        "./.github/workflows/example.yml",
+def test_caller_omitted_egress_defaults(policy, default):
+    for target, endpoint, names in (
+        (f"{SHARED}example.yml@{PIN}", f"{GYST_WORKFLOWS}/example.yml?ref={PIN}", ("ci.yml",)),
+        (f"{SHARED.lower()}example.yaml@main", f"{GYST_WORKFLOWS}/example.yaml?ref=main", ("ci.yml",)),
+        ("./.github/workflows/example.yml", f"{LOCAL_WORKFLOWS}/example.yml", ("example.yml", "ci.yml")),
     ):
         text = f"jobs:\n  ci:\n    uses: {target}\n"
-        findings = audit.caller_opt_outs("ci.yml", text)
+        answers = {endpoint: (200, encoded(contract(policy, default)))}
+        status, detail, calls = caller_result(text, answers, names)
+        assert calls.count(endpoint) == 1
         if default == "audit":
-            assert len(findings) == 1 and f"jobs.ci.with.{policy}" in findings[0]
+            assert status == audit.FAIL and f"jobs.ci.with.{policy}" in detail
         else:
-            assert findings == []
-        assert audit.caller_opt_outs("ci.yml", text + f"    with: {{{policy}: block}}\n") == []
+            assert status == audit.PASS, detail
+        assert caller_result(text + f"    with: {{{policy}: block}}\n", answers, names)[0] == audit.PASS
 
 
-@pytest.mark.parametrize("path", sorted((REPO / ".github/workflows").glob("*.yml")), ids=lambda path: path.name)
+def test_contract_cache_distinguishes_revisions_and_reuses_identical_calls():
+    other = "a" * 40
+    text = (
+        f"jobs:\n  first:\n    uses: {SHARED}old-ci.yml@{PIN}\n"
+        f"  second:\n    uses: {SHARED}old-ci.yml@{other}\n"
+        f"  third:\n    uses: {SHARED}old-ci.yml@{other}\n"
+    )
+    answers = {
+        f"{GYST_WORKFLOWS}/old-ci.yml?ref={PIN}": (200, encoded(contract(default="block"))),
+        f"{GYST_WORKFLOWS}/old-ci.yml?ref={other}": (200, encoded(contract())),
+    }
+    status, detail, calls = caller_result(text, answers)
+    assert status == audit.FAIL and "jobs.first." not in detail
+    assert "jobs.second.with.egress-policy" in detail and "jobs.third.with.egress-policy" in detail
+    assert all(calls.count(endpoint) == 1 for endpoint in answers)
+
+
+def test_failed_contract_request_is_cached_and_later_jobs_still_checked():
+    text = (
+        f"jobs:\n  first:\n    uses: {SHARED}old-ci.yml@{PIN}\n"
+        f"  second:\n    uses: {SHARED}old-ci.yml@{PIN}\n"
+        f"  third:\n    uses: {SHARED}other.yml@{PIN}\n"
+    )
+    endpoint = f"{GYST_WORKFLOWS}/old-ci.yml?ref={PIN}"
+    answers = {endpoint: OSError("private-text"), f"{GYST_WORKFLOWS}/other.yml?ref={PIN}": (200, encoded(contract()))}
+    status, detail, calls = caller_result(text, answers)
+    assert calls.count(endpoint) == 1
+    assert detail.count("Contents request failed") == 2 and "private-text" not in detail
+    assert status == audit.FAIL and "jobs.third.with.egress-policy" in detail
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "on: [push]\njobs: {}",
+        "on: {workflow_call: {inputs: []}}",
+        "on: {workflow_call: {inputs: {egress-policy: []}}}",
+        contract(default="[audit]"),
+        contract().replace("type: string", "type: boolean"),
+        "on: {workflow_call: {inputs: {egress-policy: {default: audit, default: block}}}}",
+        "on: [",
+        contract() + "#" + "x" * 262144,
+    ],
+    ids=["not-reusable", "inputs-list", "policy-list", "default-list", "wrong-type", "duplicate", "syntax", "oversize"],
+)
+def test_invalid_pinned_contract_is_unknown_even_with_block(invalid):
+    answers = {f"{GYST_WORKFLOWS}/python-ci.yml?ref={PIN}": (200, encoded(invalid))}
+    assert caller_result(CALLER, answers)[0] == audit.UNKNOWN
+    assert caller_result(CALLER_UNSET + "      egress-policy: audit\n", answers)[0] == audit.FAIL
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted(path for path in (REPO / ".github/workflows").iterdir() if path.suffix in {".yml", ".yaml"}),
+    ids=lambda path: path.name,
+)
 def test_caller_workflow_egress_defaults(path):
     import yaml
 
@@ -2469,8 +2588,13 @@ def test_caller_workflow_egress_defaults(path):
         key for key in ("egress-policy", "egress-policy-secretless") if inputs.get(key, {}).get("default") == "audit"
     }
     text = f"jobs:\n  ci:\n    uses: {SHARED}{path.name}@{PIN}\n"
-    findings = audit.caller_opt_outs("ci.yml", text)
-    assert {item.split("jobs.ci.with.")[1].split()[0] for item in findings} == expected
+    answers = {f"{GYST_WORKFLOWS}/{path.name}?ref={PIN}": (200, encoded(path.read_text()))}
+    status, detail, _ = caller_result(text, answers)
+    if not isinstance(events, dict) or "workflow_call" not in events:
+        assert status == audit.UNKNOWN, detail
+        return
+    assert status == (audit.FAIL if expected else audit.PASS), detail
+    assert {item.split()[0] for item in detail.split("jobs.ci.with.")[1:]} == expected
 
 
 def test_caller_duplicate_egress_is_unknown():
@@ -2485,7 +2609,7 @@ def test_caller_opt_out_checks_only_reusable_workflow_inputs():
         "      trivy-exit-code: '1'\n      require-non-root: true\n      # allow-unsigned-publish: true\n"
         "  build:\n    steps:\n      - uses: ./example\n        with: {egress-policy: audit}\n"
     )
-    assert audit.caller_opt_outs("ci.yml", text) == []
+    assert caller_result(text, good_answers())[0] == audit.PASS
 
 
 @pytest.mark.parametrize("text", ["jobs: [", "jobs: []", "jobs: {}\n#" + "x" * 262144])

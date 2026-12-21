@@ -48,7 +48,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from typing import Protocol
 
@@ -710,67 +710,117 @@ OPT_OUT_VALUES = {
 }
 
 
-WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+EGRESS_KEYS = ("egress-policy", "egress-policy-secretless")
+Contract = tuple[dict[str, object], str]
 
 
-@lru_cache(maxsize=128)
-def _audit_defaults(path: Path) -> tuple[str, ...]:
-    """Use the local contract as the baseline, independent of the caller's pinned revision."""
-    import yaml
-
-    if not path.is_file():
-        return ()
-    workflow = yaml.load(path.read_text(), Loader=_safe_loader())  # noqa: S506 - a SafeLoader subclass
-    # PyYAML treats unquoted on as the boolean True.
-    events = workflow.get("on", workflow.get(True))
-    call = events.get("workflow_call") if isinstance(events, dict) else None
-    inputs = call.get("inputs", {}) if isinstance(call, dict) else {}
-    return tuple(
-        key for key in ("egress-policy", "egress-policy-secretless") if inputs.get(key, {}).get("default") == "audit"
-    )
-
-
-def _caller_defaults(uses: str) -> tuple[str, ...]:
-    target, _, ref = uses.partition("@")
-    if ref and target.lower().startswith(REUSABLE_PREFIX.lower()):
-        target = "./" + target[len(REUSABLE_PREFIX) :]
-    elif ref:
-        return ()
-    match = re.fullmatch(r"\./\.github/workflows/([A-Za-z0-9_.-]+\.yml)", target)
-    return _audit_defaults(WORKFLOWS / match[1]) if match else ()
-
-
-def caller_opt_outs(name: str, text: str) -> list[str]:
-    """Inspect only reusable workflow calls, excluding action steps and input declarations."""
+def _workflow_yaml(text: str) -> dict:
     import yaml
 
     if len(text.encode()) > MAX_WORKFLOW_BYTES:
         raise UnsafeYaml("too large")
     workflow = yaml.load(text, Loader=_safe_loader())  # noqa: S506 - a SafeLoader subclass
-    if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
+    if not isinstance(workflow, dict):
+        raise UnsafeYaml("workflow")
+    return workflow
+
+
+def _egress_defaults(text: str) -> dict[str, object]:
+    workflow = _workflow_yaml(text)
+    # PyYAML treats unquoted on as the boolean True.
+    if "on" in workflow and True in workflow:
+        raise UnsafeYaml("ambiguous on")
+    events = workflow.get("on", workflow.get(True))
+    if events == "workflow_call" or (isinstance(events, list) and "workflow_call" in events):
+        return {}
+    if not isinstance(events, dict) or "workflow_call" not in events:
+        raise UnsafeYaml("workflow_call")
+    call = events["workflow_call"]
+    if call is None:
+        return {}
+    if not isinstance(call, dict) or not isinstance(inputs := call.get("inputs", {}), dict):
+        raise UnsafeYaml("workflow_call inputs")
+    defaults = {}
+    for key, spec in inputs.items():
+        if not isinstance(key, str) or not isinstance(spec, dict) or key.lower() in defaults:
+            raise UnsafeYaml("input declaration")
+        if key.lower() in EGRESS_KEYS:
+            if spec.get("type", "string") != "string" or ("default" in spec and not isinstance(spec["default"], str)):
+                raise UnsafeYaml("egress input declaration")
+            defaults[key.lower()] = spec.get("default")
+    return defaults
+
+
+def _callee(uses: object, repo: str) -> tuple[str, str, str] | None:
+    """Only resolve local calls and GYST calls. Never use a caller-supplied remote repository."""
+    if not isinstance(uses, str):
+        raise UnsafeYaml("uses")
+    if uses.startswith("./"):
+        path, ref = uses[2:], ""
+    elif uses.lower().startswith(REUSABLE_PREFIX.lower()):
+        repo = SHARED_REPO
+        path, _, ref = uses[len(REUSABLE_PREFIX) :].partition("@")
+        if not ref:
+            raise UnsafeYaml("missing ref")
+    else:
+        return None
+    if not re.fullmatch(r"\.github/workflows/[^/\\@]+\.ya?ml", path):
+        raise UnsafeYaml("callee path")
+    return repo, path, ref
+
+
+def caller_opt_outs(
+    name: str,
+    text: str,
+    repo: str,
+    contract: Callable[[str, str, str], Contract],
+    findings: list[str],
+    unread: list[str],
+) -> None:
+    """Inspect only reusable workflow calls, excluding action steps and input declarations."""
+    workflow = _workflow_yaml(text)
+    if not isinstance(workflow.get("jobs"), dict):
         raise UnsafeYaml("jobs")
-    findings = []
     for job_id, job in workflow["jobs"].items():
+        where = f"{shown(name)}: jobs.{shown(job_id)}"
         if not isinstance(job, dict):
-            raise UnsafeYaml("job")
+            unread.append(f"{where}: invalid job")
+            continue
         if "uses" not in job:
             continue
         inputs = job.get("with", {})
         if not isinstance(inputs, dict):
-            raise UnsafeYaml("inputs")
+            unread.append(f"{where}: invalid inputs")
+            continue
         supplied = set()
         for key, value in inputs.items():
             if not isinstance(key, str) or isinstance(value, (dict, list)):
-                raise UnsafeYaml("input")
+                unread.append(f"{where}: invalid input")
+                continue
             field = key.lower()
             supplied.add(field)
             forbidden = "true" if field.endswith("-continue-on-error") else OPT_OUT_VALUES.get(field)
             if forbidden == str(value).strip().lower():
-                findings.append(f"{shown(name)}: jobs.{shown(job_id)}.with.{shown(key)}")
-        for key in _caller_defaults(job["uses"]):
-            if key not in supplied:
-                findings.append(f"{shown(name)}: jobs.{shown(job_id)}.with.{key} (defaults to audit)")
-    return findings
+                findings.append(f"{where}.with.{shown(key)}")
+            elif field in EGRESS_KEYS and value != "block":
+                unread.append(f"{where}.with.{shown(key)}: unknown egress policy")
+        try:
+            target = _callee(job["uses"], repo)
+        except UnsafeYaml:
+            unread.append(f"{where}: invalid callee path or ref")
+            continue
+        if target is None:
+            continue
+        defaults, reason = contract(*target)
+        if reason:
+            unread.append(f"{where}: could not establish callee workflow_call contract ({reason})")
+        for key, default in defaults.items():
+            if key in supplied:
+                continue
+            if default == "audit":
+                findings.append(f"{where}.with.{key} (defaults to audit)")
+            elif default != "block":
+                unread.append(f"{where}.with.{key}: unknown callee egress default")
 
 
 def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[str], set[str]]:
@@ -788,6 +838,36 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
             Result(repo, "caller-opt-outs", UNKNOWN, detail),
         ]
         return results, False, set(), set()
+
+    def read_workflow(owner_repo: str, path: str, ref: str) -> tuple[str | None, str]:
+        url = f"/repos/{owner_repo}/contents/{urllib.parse.quote(path)}"
+        if ref:
+            url += "?ref=" + urllib.parse.quote(ref, safe="")
+        try:
+            code, file = fetch(url)
+        except Exception:  # Cache transport failures too, without exposing request details.
+            return None, "Contents request failed"
+        if code != 200:
+            return None, f"HTTP {code}"
+        text = contents_text(file, path)
+        return text, "" if text is not None else "the contents answer is not a plain base64 UTF-8 file"
+
+    # Share reads between listing entries and local calls in either order. For remote
+    # calls retain only the contract, scoped to this audit and its owner's token.
+    @cache
+    def local_workflow(path: str) -> tuple[str | None, str]:
+        return read_workflow(repo, path, "")
+
+    @cache
+    def contract(owner_repo: str, path: str, ref: str) -> Contract:
+        text, reason = read_workflow(owner_repo, path, ref) if ref else local_workflow(path)
+        if text is None:
+            return {}, reason
+        try:
+            return _egress_defaults(text), ""
+        except Exception as err:  # Never echo YAML snippets or parser messages.
+            return {}, f"invalid workflow or inputs, {type(err).__name__}"
+
     missing: list[str] = []
     findings: list[str] = []
     opt_outs: list[str] = []
@@ -800,10 +880,8 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         name = entry.get("name", "") if isinstance(entry, dict) else ""
         if type(name) is not str or not name.endswith((".yml", ".yaml")):
             continue
-        code, file = fetch(f"/repos/{repo}/contents/.github/workflows/{urllib.parse.quote(name)}")
-        text = contents_text(file, f".github/workflows/{name}") if code == 200 else None
+        text, detail = local_workflow(f".github/workflows/{name}")
         if text is None:
-            detail = unreadable(code, file) if code != 200 else "the contents answer is not a plain base64 UTF-8 file"
             missing.append(f"{shown(name)}: {detail}")
             continue
         if REUSABLE_PREFIX in text:
@@ -816,7 +894,7 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         exceptions |= exceptions_in(text)
         findings.extend(workflow_findings(name, text))
         try:
-            opt_outs.extend(caller_opt_outs(name, text))
+            caller_opt_outs(name, text, repo, contract, opt_outs, unread)
         except Exception as err:  # Keep parser messages and workflow contents out of the report.
             unread.append(f"{shown(name)}: could not read caller inputs ({type(err).__name__})")
     results = []
