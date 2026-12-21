@@ -13,8 +13,10 @@ fix - a check that cannot fail is decoration.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -960,36 +962,60 @@ def _security_self_locks():
     ]
 
 
-def _run_security_self_audit(fail_lock=""):
-    command = jobs(load(WORKFLOWS / "security-self.yml"))["security"]["with"]["audit-command"]
+def run_lock_audit(command, fail_pin=""):
     with TemporaryDirectory() as directory:
         stub = Path(directory) / "pip-audit"
-        stub.write_text('#!/bin/sh\nprintf "call %s\\n" "$*"\n[ "$2" != "$FAIL_LOCK" ]\n')
+        stub.write_text(
+            """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+path = Path(sys.argv[2])
+pins = path.read_text().splitlines()
+print(json.dumps([sys.argv[1:], path.stat().st_mode & 0o777, pins]))
+sys.exit(os.environ["FAIL_PIN"] in pins)
+"""
+        )
         stub.chmod(0o700)
-        return subprocess.run(
-            ["/bin/bash", "-eo", "pipefail", "-c", command],
+        result = subprocess.run(
+            command,
             cwd=REPO,
-            env={"PATH": directory, "FAIL_LOCK": fail_lock},
+            env={
+                "PATH": f"{directory}:{Path(sys.executable).parent}",
+                "FAIL_PIN": fail_pin,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
             capture_output=True,
             text=True,
             timeout=10,
         )
+        calls = {}
+        for line in result.stdout.splitlines():
+            if line.startswith("Auditing "):
+                lock = line.removeprefix("Auditing ")
+                calls[lock] = []
+            else:
+                args, mode, pins = json.loads(line)
+                assert args == ["--requirement", args[1], "--strict", "--no-deps", "--disable-pip"]
+                assert mode == 0o600
+                assert not Path(args[1]).parent.exists(), "temporary audit directory leaked"
+                assert pins
+                names = [re.sub(r"[-_.]+", "-", pin.split("==")[0].lower()) for pin in pins]
+                assert len(names) == len(set(names))
+                calls[lock].append(pins)
+        return result, calls
 
 
-def test_security_self_audits_fixture_and_every_tool_lock():
-    result = _run_security_self_audit()
-    assert result.returncode == 0, result.stderr
-    calls = [line for line in result.stdout.splitlines() if line.startswith("call ")]
-    assert calls == [f"call --requirement {lock} --strict --no-deps --disable-pip" for lock in _security_self_locks()]
-
-
-def test_security_self_audit_reports_all_locks_and_fails_on_findings():
-    locks = _security_self_locks()
-    result = _run_security_self_audit(fail_lock=locks[1])
-    assert result.returncode != 0
-    lines = result.stdout.splitlines()
-    assert [line for line in lines if line.startswith("Auditing ")] == [f"Auditing {lock}" for lock in locks]
-    assert [line.split()[2] for line in lines if line.startswith("call ")] == locks
+@pytest.mark.parametrize("fail_pin", ["", "numpy==2.4.6"])
+def test_security_self_audits_fixture_and_every_tool_lock(fail_pin):
+    command = jobs(load(WORKFLOWS / "security-self.yml"))["security"]["with"]["audit-command"]
+    result, calls = run_lock_audit(["/bin/bash", "-eo", "pipefail", "-c", command], fail_pin)
+    assert result.returncode == int(bool(fail_pin)), result.stderr
+    assert list(calls) == _security_self_locks()
+    for lock, batches in calls.items():
+        # Read the generated pins independently, including every Python and platform branch.
+        expected = re.findall(r"^([\w.-]+)(?:\[[^\]]+\])?==([^\s;]+)", (REPO / lock).read_text(), re.M)
+        assert sorted(pin for batch in batches for pin in batch) == sorted(f"{n}=={v}" for n, v in expected), lock
 
 
 def test_security_audit_command_runs_through_environment():

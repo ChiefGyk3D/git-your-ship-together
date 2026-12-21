@@ -1,9 +1,8 @@
 # This repository runs its own reusable security workflow. CodeQL scans
 # Python in `scripts/` (python) and the workflows (actions). Semgrep scans
 # the fixture Python and workflows, and gitleaks scans the history.
-# pip-audit checks the test dependencies. The `audit-command` loop audits
-# `fixture/requirements.txt` and every `.github/requirements/*.txt` tool lock
-# separately because the tools can pin different versions of the same package.
+# pip-audit checks the dev lock. The helper audits every version in the
+# fixture and tool locks, including pins for other Python versions and platforms.
 name: Security
 
 on:
@@ -42,11 +41,5 @@ jobs:
       # Semgrep is LGPL-2.1-or-later and its lock is a manifest the review reads; it is a CLI this
       # repository runs, not code it links or ships.
       dependency-review-allow-dependencies-licenses: pkg:pypi/semgrep
-      audit-command: |
-        status=0
-        for lock in fixture/requirements.txt .github/requirements/*.txt; do
-          printf 'Auditing %s\n' "$lock"
-          pip-audit --requirement "$lock" --strict --no-deps --disable-pip || status=1
-        done
-        exit "$status"
+      audit-command: python3 scripts/audit_locks.py fixture/requirements.txt .github/requirements/*.txt
       scorecard: true
