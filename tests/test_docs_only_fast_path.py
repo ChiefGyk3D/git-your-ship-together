@@ -524,7 +524,16 @@ def test_xdist_is_off_by_default_with_a_pinned_version():
 def test_xdist_reaches_pytest_through_the_environment_not_the_callers_command():
     job = python_ci()["jobs"]["test"]
     run = step_named(job, "Run tests")
-    assert run["run"] == 'bash -eo pipefail -c "$COMMAND"', "the caller's command must run exactly as written"
+    expected_run = (
+        'if [ "$IS_COVERAGE_LEG" = true ] && [ -n "$COVERAGE_TEST_COMMAND" ]; then\n'
+        "  COMMAND=$COVERAGE_TEST_COMMAND\n"
+        "fi\n"
+        'bash -eo pipefail -c "$COMMAND"'
+    )
+    assert run["run"].strip() == expected_run, "the caller's command must run exactly as written"
+    assert run["env"]["COMMAND"] == "${{ inputs.test-command }}"
+    assert run["env"]["COVERAGE_TEST_COMMAND"] == "${{ inputs.coverage-test-command }}"
+    assert "PYTEST_ADDOPTS" not in run["run"] and "xdist" not in run["run"]
     expr = run["env"]["PYTEST_ADDOPTS"]
     assert "inputs.xdist" in expr and "format('-n {0}', inputs.xdist-workers)" in expr and expr.endswith("|| '' }}")
     install = step_named(job, "Install pytest-xdist")
