@@ -99,3 +99,43 @@ def test_run_step_preserves_pipefail_and_pytest_addopts_on_both_branches():
         is_coverage_leg="true",
     )
     assert failed.returncode != 0, "pipefail must remain active for coverage-test-command"
+
+
+def threshold_step() -> dict:
+    return next(s for s in steps_of(jobs(DOC)["test"]) if s.get("name") == "Check the coverage threshold")
+
+
+def exec_threshold_step(tmp_path, *, xml_body: str, threshold: str) -> subprocess.CompletedProcess[str]:
+    cov_file = tmp_path / "coverage.xml"
+    cov_file.write_text(xml_body, encoding="utf-8")
+    step = threshold_step()
+    env = {
+        "PATH": os.environ["PATH"],
+        "THRESHOLD": threshold,
+        "COVERAGE_FILE_PATH": str(cov_file),
+    }
+    return subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("bad_rate", ["NaN", "nan", "inf", "-inf", "-0.1", "1.5", "not-a-number"])
+def test_coverage_threshold_rejects_non_finite_and_out_of_range_line_rates(tmp_path, bad_rate):
+    done = exec_threshold_step(tmp_path, xml_body=f'<coverage line-rate="{bad_rate}"/>', threshold="80")
+    assert done.returncode != 0, f"expected non-zero exit for line-rate={bad_rate!r}, got stdout={done.stdout!r}"
+    assert "::error::" in done.stdout
+
+
+@pytest.mark.parametrize("bad_threshold", ["NaN", "inf", "-inf", "-1", "101", "not-a-number"])
+def test_coverage_threshold_rejects_invalid_thresholds(tmp_path, bad_threshold):
+    done = exec_threshold_step(tmp_path, xml_body='<coverage line-rate="0.95"/>', threshold=bad_threshold)
+    assert done.returncode != 0, f"expected non-zero exit for threshold={bad_threshold!r}, got stdout={done.stdout!r}"
+    assert "::error::" in done.stdout
+
+
+def test_coverage_threshold_accepts_passing_and_fails_below_threshold(tmp_path):
+    ok = exec_threshold_step(tmp_path, xml_body='<coverage line-rate="0.85"/>', threshold="80")
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert "total line coverage 85.00% (threshold 80%)" in ok.stdout
+
+    low = exec_threshold_step(tmp_path, xml_body='<coverage line-rate="0.75"/>', threshold="80")
+    assert low.returncode != 0
+    assert "::error::coverage 75.00% is below the threshold 80%" in low.stdout

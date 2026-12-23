@@ -1127,20 +1127,37 @@ jobs:
         run: |
           set -euo pipefail
           python - <<'PY'
+          import math
           import os
           import sys
           import xml.etree.ElementTree as ET
 
           path = os.environ["COVERAGE_FILE_PATH"]
-          threshold = float(os.environ["THRESHOLD"])
+          raw_threshold = os.environ["THRESHOLD"]
+          try:
+              threshold = float(raw_threshold)
+          except ValueError:
+              print(f"::error::coverage-threshold must be a finite number in [0, 100], got {raw_threshold!r}")
+              sys.exit(1)
+          if not math.isfinite(threshold) or not (0.0 <= threshold <= 100.0):
+              print(f"::error::coverage-threshold must be a finite number in [0, 100], got {raw_threshold!r}")
+              sys.exit(1)
           if not os.path.isfile(path):
               print(f"::error::coverage-threshold is set but {path} was not written; the test command must produce it")
               sys.exit(1)
-          rate = ET.parse(path).getroot().get("line-rate")
-          if rate is None:
+          raw_rate = ET.parse(path).getroot().get("line-rate")
+          if raw_rate is None:
               print(f"::error::{path} has no line-rate attribute; it must be Cobertura XML")
               sys.exit(1)
-          total = float(rate) * 100
+          try:
+              rate = float(raw_rate)
+          except ValueError:
+              print(f"::error::{path} has a non-numeric line-rate {raw_rate!r}")
+              sys.exit(1)
+          if not math.isfinite(rate) or not (0.0 <= rate <= 1.0):
+              print(f"::error::{path} has an invalid line-rate {raw_rate!r}; expected a finite number in [0, 1]")
+              sys.exit(1)
+          total = rate * 100
           print(f"total line coverage {total:.2f}% (threshold {threshold:g}%)")
           if total < threshold:
               print(f"::error::coverage {total:.2f}% is below the threshold {threshold:g}%")
