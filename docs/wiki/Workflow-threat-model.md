@@ -13,7 +13,7 @@ there is none) before AI-facing work is built; this workflow is the half that ch
 
 | Check | When | Fails on |
 |---|---|---|
-| The model | Every run | Not a v2 model, duplicate ids, a flow to a cell that does not exist, no trust boundary, no flow, no threat, a bad or `TBD` severity, a bad status, `Mitigated` with no mitigation text, a stale `threatTop`; a `required-topics` entry no threat covers; an `Open` threat at or above `fail-on-open-severity` |
+| The model | Every run | Invalid v2 model, duplicate IDs, a flow to a missing cell, no trust boundary, no flow, no threat, invalid severity or status, `TBD` severity on an `Open` or `Mitigated` threat, missing mitigation text on a `Mitigated` threat, a stale `threatTop`, missing required topics or taxonomy tags, or an `Open` threat at or above `fail-on-open-severity` |
 | The change | Pull requests, when `ai-paths` is set | A changed file matches `ai-paths`, no changed file matches `model-glob`, and the description has no `threat-model: n/a - <reason>` line |
 
 ## A minimal caller
@@ -37,6 +37,38 @@ jobs:
 
 Author the model in Threat Dragon (the desktop app or the web app), save it as `docs/threat-model/<name>.threat-dragon.json`, and
 commit it. The first run tells you what the file still lacks.
+
+## Model paths and coverage
+
+Keep each model at or below 5 MiB. The validator rejects duplicate JSON keys at any depth. Use repository-relative
+patterns without `..`. Each matching path component must be a regular file or directory. A symlink encountered
+during expansion fails the check, even when `require-model` is false.
+
+All `model-glob` patterns share the same limits. The validator searches up to 32 directories deep below the
+repository root, examines up to 10,000 directory entries and queues up to 20,000 pairs of directory and
+remaining pattern in total. Repeated scans and skipped entries count toward the entry limit. Exceeding any
+limit fails the check even when `require-model` is false. Narrow broad patterns such as `**/*.json` to the
+directory that holds your models.
+
+Only `Mitigated` threats require nonblank `mitigation` text to pass model validation. An `Open` threat can leave
+it blank and still count toward topic and taxonomy coverage. A `NotApplicable` threat can use `TBD` severity
+and leave `mitigation` blank, but it counts toward coverage only with a written reason in `mitigation`.
+
+`required-topics` looks for each comma-separated phrase within a single threat's title, type, description or
+mitigation, ignoring case.
+
+Set `require-taxonomy: STRIDE, ATLAS, LLM` to check all three, or select a subset. Separate names with commas or
+newlines. Names and tags are case-insensitive. Different threats across the selected files can provide coverage.
+The default leaves taxonomy checks off.
+
+| Name | What counts |
+|---|---|
+| `STRIDE` | A threat type of Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, or Elevation of Privilege |
+| `ATLAS` | A MITRE ATLAS technique or subtechnique tag such as `AML.T0051` or `AML.T0051.001` |
+| `LLM` | An OWASP LLM tag from `LLM01` through `LLM10` |
+
+The validator checks ATLAS and LLM tag syntax in the title, type, description, or mitigation. Reviewers verify that
+the tags describe the threat and that each justification fits the system.
 
 <!-- inputs -->
 
