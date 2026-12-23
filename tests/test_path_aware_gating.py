@@ -105,6 +105,19 @@ def test_a_job_that_keeps_the_fork_condition_keeps_it_with_the_rule_anded():
         assert f"({FORK_RULE}) && {SKIP_RULE}" in condition, name
 
 
+def test_gyst_model_changes_run_the_read_only_check_even_on_forks():
+    job = JOBS["gyst-threat-model"]
+    assert job["uses"] == "./.github/workflows/threat-model.yml"
+    assert job["if"] == SKIP_RULE
+    assert job["permissions"] == {"contents": "read"}
+    inputs = job["with"]
+    assert inputs["model-glob"] == "docs/threat-model/gyst.threat-dragon.json"
+    assert not skips_live(inputs["model-glob"])
+    assert inputs.get("require-model", True) is True
+    assert inputs["require-taxonomy"] == "STRIDE,ATLAS,LLM"
+    assert inputs["required-topics"] == "prompt injection, data leakage, tool abuse"
+
+
 def test_the_ci_gate_fixture_judges_a_green_changes_job_too():
     gate = JOBS["fixture-gate"]
     assert "always()" in gate["if"] and SKIP_RULE in gate["if"]

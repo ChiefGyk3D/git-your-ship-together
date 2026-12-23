@@ -1736,6 +1736,87 @@ jobs:
           if [ "$CONTINUE" != "true" ]; then args+=(--error); fi
           semgrep scan --metrics=off --sarif --output semgrep.sarif "${args[@]}" .
 
+      # Semgrep's SARIF writer keeps a nosemgrep-suppressed finding in `results`
+      # and marks it suppressions: [{kind: inSource}] instead of dropping it.
+      # GitHub's code-scanning SARIF ingestion does not read that field, so an
+      # inline nosemgrep comment never closes the alert no matter how many scans
+      # run after it is added (measured: ChiefGyk3D/typo-sniper#20-22 and this
+      # repo's own #75/#82 sat open for months with a correct, matching comment
+      # in place). Drop only active SARIF 2.1.0 suppressions here, before
+      # anything reads the file.
+      - name: Drop suppressed Semgrep findings
+        id: filter-semgrep-sarif
+        if: always() && hashFiles('semgrep.sarif') != ''
+        timeout-minutes: 2
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          python3 -I - semgrep.sarif <<'PY'
+          import json
+          import os
+          import stat
+          import sys
+          import tempfile
+          from pathlib import Path
+
+
+          def is_suppressed(result: dict[str, object]) -> bool:
+              suppressions = result.get("suppressions")
+              if not isinstance(suppressions, list):
+                  return False
+              for entry in suppressions:
+                  if not isinstance(entry, dict):
+                      continue
+                  kind = entry.get("kind")
+                  if kind == "inSource" and ("status" not in entry or entry["status"] == "accepted"):
+                      return True
+                  if kind == "external" and entry.get("status") == "accepted":
+                      return True
+              return False
+
+
+          path = Path(sys.argv[1])
+          if path.is_symlink():
+              raise SystemExit("refusing symlink semgrep.sarif")
+          flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+          fd = os.open(path, flags)
+          with os.fdopen(fd, "r", encoding="utf-8") as handle:
+              if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                  raise SystemExit("refusing non-regular semgrep.sarif")
+              report = json.load(handle)
+          if not isinstance(report, dict):
+              raise SystemExit("expected a SARIF JSON object")
+          if "runs" not in report or not isinstance(report["runs"], list):
+              raise SystemExit("expected SARIF runs list")
+          for run in report["runs"]:
+              if not isinstance(run, dict):
+                  raise SystemExit("expected SARIF run object")
+              if "results" not in run:
+                  continue
+              results = run["results"]
+              if not isinstance(results, list):
+                  raise SystemExit("expected SARIF results list")
+              filtered = []
+              for result in results:
+                  if not isinstance(result, dict):
+                      raise SystemExit("expected SARIF result object")
+                  if not is_suppressed(result):
+                      filtered.append(result)
+              run["results"] = filtered
+          tmp_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".semgrep-sarif-")
+          try:
+              with os.fdopen(tmp_fd, "w", encoding="utf-8") as out:
+                  json.dump(report, out)
+              if path.is_symlink():
+                  raise SystemExit("refusing symlink semgrep.sarif")
+              os.replace(tmp_name, path)
+          except BaseException:
+              os.unlink(tmp_name)
+              raise
+          PY
+          echo "filtered=true" >> "$GITHUB_OUTPUT"
+
       # Read only rule id, file, start line and severity from SARIF. Never
       # print the message or snippet. json.dumps escapes controls so a finding
       # stays on one log line. Keep this block byte-identical to
@@ -1848,7 +1929,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
       - name: Upload Semgrep results
-        if: always() && inputs.advanced-security != 'false' && hashFiles('semgrep.sarif') != ''
+        if: always() && inputs.advanced-security != 'false' && steps.filter-semgrep-sarif.outputs.filtered == 'true' && hashFiles('semgrep.sarif') != ''
         uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: semgrep.sarif
