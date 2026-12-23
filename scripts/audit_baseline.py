@@ -810,6 +810,7 @@ def caller_opt_outs(
             unread.append(f"{where}: invalid callee path or ref")
             continue
         if target is None:
+            unread.append(f"{where}: unsupported remote reusable workflow")
             continue
         defaults, reason = contract(*target)
         if reason:

@@ -2612,6 +2612,22 @@ def test_caller_opt_out_checks_only_reusable_workflow_inputs():
     assert caller_result(text, good_answers())[0] == audit.PASS
 
 
+THIRD_PARTY = "jobs:\n  ci:\n    uses: Other/Repo/.github/workflows/ci.yml@" + "a" * 40 + "\n"
+
+
+def test_third_party_remote_workflow_without_egress_is_unknown_not_pass():
+    status, detail, _ = caller_result(THIRD_PARTY, good_answers())
+    assert status == audit.UNKNOWN
+    assert "jobs.ci: unsupported remote reusable workflow" in detail
+
+
+def test_third_party_remote_workflow_with_forbidden_opt_out_still_fails():
+    text = THIRD_PARTY + "    with:\n      egress-policy: audit\n"
+    status, detail, _ = caller_result(text, good_answers())
+    assert status == audit.FAIL
+    assert "jobs.ci.with.egress-policy" in detail
+
+
 @pytest.mark.parametrize("text", ["jobs: [", "jobs: []", "jobs: {}\n#" + "x" * 262144])
 def test_unreadable_caller_inputs_are_unknown(text):
     answers = good_answers()
