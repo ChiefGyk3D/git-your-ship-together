@@ -13,8 +13,10 @@ local archive and a temporary copy of the hook pinned to that archive.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -55,7 +57,12 @@ def test_the_hook_is_executable_and_never_prints_the_finding():
     assert HOOK.stat().st_mode & stat.S_IXUSR
     text = HOOK.read_text()
     assert "--redact" in text and "--pre-commit --staged" in text
-    assert "'^(RuleID|File|Line):'" in text, "only the rule, file and line may be printed"
+    assert "--report-format json --report-path" in text
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    for field in ("RuleID", "File", "StartLine"):
+        assert field in code, f"{field} must be extracted from the JSON report"
+    for forbidden in ("Secret", "Match", "Description"):
+        assert forbidden not in code, f"{forbidden} must never be read or printed"
 
 
 def test_header_explains_the_limits_of_redaction():
@@ -119,8 +126,8 @@ class OfflineHook:
     cache: Path
     archive: Path
 
-    def run(self):
-        return run_hook(self.repo, self.cache, hook=self.hook, GYST_GITLEAKS_URL="file:///nonexistent")
+    def run(self, **env: str):
+        return run_hook(self.repo, self.cache, hook=self.hook, GYST_GITLEAKS_URL="file:///nonexistent", **env)
 
     def entry(self, component):
         return {
@@ -151,8 +158,24 @@ def offline(scratch, tmp_path):
     scanner.write_text(
         r"""#!/bin/sh
 printf "%s" "$0" > scanned
+report_path=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--report-path" ] && [ "$#" -ge 2 ]; then
+        report_path="$2"
+        shift 2
+        continue
+    fi
+    shift
+done
+if [ -f finding.json ]; then
+    cp -- finding.json "$report_path"
+    exit 1
+fi
 if [ -f finding ]; then
-    printf 'Finding: private-content\nRuleID: custom\033-rule\nFile: settings\007\000\t.env\nLine: 42\177\n'
+    cat <<'JSON' > "$report_path"
+[{"RuleID":"custom\u001b-rule","File":"settings\u0007\u0000\t.env",
+"StartLine":42,"Secret":"private-content","Match":"private-match"}]
+JSON
     exit 1
 fi
 """
@@ -263,7 +286,106 @@ def test_report_preserves_metadata_without_ascii_controls(offline):
     assert "RuleID=custom-rule File=settings.env Line=42" in result.stderr
     output = result.stdout + result.stderr
     assert "private-content" not in output
-    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f]", output)
+    assert "private-match" not in output
+    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]", output)
+
+
+def _write_newline_spoof_report(repo: Path) -> None:
+    payload = [
+        {
+            "RuleID": "custom\nRuleID: spoofed-rule\r\nFile: evil.env\nLine: 99",
+            "File": "settings.env\nRuleID: spoofed-file\nFile: other.env\nLine: 7\u2028RuleID=fake",
+            "StartLine": 42,
+            "Secret": "private-content",
+            "Match": "private-match",
+        }
+    ]
+    (repo / "finding.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_embedded_newlines_in_rule_or_filename_cannot_spoof_findings(offline):
+    _write_newline_spoof_report(offline.repo)
+    result = offline.run()
+    assert result.returncode == 1
+    finding_lines = [line for line in result.stderr.splitlines() if line.startswith("  RuleID=")]
+    assert len(finding_lines) == 1, result.stderr
+    assert finding_lines[0].startswith("  RuleID=custom") and finding_lines[0].endswith(" Line=42")
+    assert not any(line.lstrip().startswith("RuleID: spoofed") for line in result.stderr.splitlines())
+    output = result.stdout + result.stderr
+    assert "private-content" not in output
+    assert "private-match" not in output
+    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]", output)
+
+
+def test_malformed_json_report_fails_closed_without_leaking_body(offline):
+    (offline.repo / "finding.json").write_text("{not-json private-content", encoding="utf-8")
+    result = offline.run()
+    assert result.returncode == 1
+    assert "unreadable JSON report" in result.stderr
+    assert "private-content" not in result.stdout + result.stderr
+
+
+def test_empty_json_report_on_exit_one_reports_scan_failure(offline):
+    (offline.repo / "finding.json").write_text("[]", encoding="utf-8")
+    result = offline.run()
+    assert result.returncode == 1
+    assert "not scanned" in result.stderr
+
+
+def _minimal_bin_dir(tmp_path: Path, name: str, *, include_jq: bool) -> Path:
+    bin_dir = tmp_path / name
+    bin_dir.mkdir()
+    tools = [
+        "bash",
+        "cat",
+        "chmod",
+        "cp",
+        "git",
+        "grep",
+        "gzip",
+        "id",
+        "mkdir",
+        "mktemp",
+        "rm",
+        "sed",
+        "sh",
+        "sha256sum",
+        "stat",
+        "tar",
+        "tr",
+        "uname",
+    ]
+    if include_jq:
+        tools.append("jq")
+    for tool in tools:
+        found = shutil.which(tool)
+        assert found is not None, f"required tool missing: {tool}"
+        (bin_dir / tool).symlink_to(found)
+    return bin_dir
+
+
+def test_jq_fallback_blocks_newline_spoofing_without_python3(offline, tmp_path):
+    if shutil.which("jq") is None:
+        pytest.skip("jq is not installed")
+    bin_dir = _minimal_bin_dir(tmp_path, "jq-only-bin", include_jq=True)
+    _write_newline_spoof_report(offline.repo)
+    result = offline.run(PATH=str(bin_dir))
+    assert result.returncode == 1
+    finding_lines = [line for line in result.stderr.splitlines() if line.startswith("  RuleID=")]
+    assert len(finding_lines) == 1, result.stderr
+    assert finding_lines[0].startswith("  RuleID=custom") and finding_lines[0].endswith(" Line=42")
+    assert "private-content" not in result.stdout + result.stderr
+    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]", result.stdout + result.stderr)
+
+
+def test_missing_json_parsers_still_refuse_commit_without_leaking(offline, tmp_path):
+    bin_dir = _minimal_bin_dir(tmp_path, "no-parser-bin", include_jq=False)
+    _write_newline_spoof_report(offline.repo)
+    result = offline.run(PATH=str(bin_dir))
+    assert result.returncode == 1
+    assert "Commit refused." in result.stderr
+    assert "install python3 or jq" in result.stderr
+    assert "private-content" not in result.stdout + result.stderr
 
 
 @pytest.fixture(scope="module")
