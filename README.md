@@ -85,8 +85,8 @@ Twenty-four reusable workflows and five composite actions:
 | `.github/workflows/python-package-release.yml` | Build the sdist and wheel, `twine check`, refuse a tag that disagrees with the packaged version, smoke-test from the wheel, then publish to the GitHub release with SHA256SUMS and build provenance; PyPI is published from a job in the caller's own workflow with a download step and the pypa publish action as direct steps (Trusted Publishing cannot use a reusable workflow). No secret anywhere |
 | `.github/workflows/artifact-release.yml` | For a file rather than an image (a `.deb`, a firmware binary, a bundle): build it with a command, then publish it to the GitHub release with SHA256SUMS, a keyless cosign signature bundle per file and build provenance. No secret anywhere |
 | `.github/workflows/docs-pages.yml` | Build a static documentation site with a command you supply (MkDocs strict by default) on every pull request; upload it and deploy it to GitHub Pages from the default branch only. The two Pages writes sit on the deploy job alone |
-| `.github/workflows/threat-model.yml` | Validate an OWASP Threat Dragon v2 model (shape, ids, flows, trust boundary, a status, severity and mitigation on every threat, required AI topics, an optional bar on Open threats), and on a pull request fail when the AI surface changes with no model change and no recorded `threat-model: n/a - <reason>`. Reads only; holds `contents: read` |
-| `.github/workflows/agent-scan.yml` | Optional, advisory scans of agent content with two Cisco AI Defense scanners, static engines only: `cisco-ai-skill-scanner` over the skill directories or entry files you name, `cisco-ai-mcp-scanner` (`static` mode) over MCP `tools/list` JSON files. Off unless you pass paths, advisory unless you pass `fail-on-severity`; SARIF to code scanning and a job summary. No LLM engine, no cloud engine, no key. The scan jobs hold `contents: read`; two upload jobs hold the one write |
+| `.github/workflows/threat-model.yml` | Validate an OWASP Threat Dragon v2 model (shape, IDs, flows, trust boundary, status and severity on every threat). Only `Mitigated` threats require mitigation text to pass validation. `NotApplicable` counts toward optional topic and taxonomy checks only with a reason in `mitigation`. An optional severity threshold applies to `Open` threats. A pull request that changes the AI surface must update the model or record `threat-model: n/a - <reason>`. Requires only `contents: read` |
+| `.github/workflows/agent-scan.yml` | Optional, advisory scans of agent content with two Cisco AI Defense scanners, static engines only: `cisco-ai-skill-scanner` over the skill directories or entry files you name, `cisco-ai-mcp-scanner` (`static` mode) over MCP tool, prompt and resource definitions. Off unless you pass paths, advisory unless you pass `fail-on-severity`; SARIF to code scanning and a job summary. No LLM engine, no cloud engine, no key. The scan jobs hold `contents: read`; two upload jobs hold the one write |
 | `.github/workflows/lory-audit.yml` | A scheduled or on-demand deep-dive audit by Lory (Lorikeet Security's AI pentester) through its pipeline scan API. Advisory by default, `fail-on-findings` to block; a failed, oversize or malformed call always fails the job. Findings are not copied into GitHub. Not a per-pull-request gate. Holds `contents: read` and one secret, `LORY_PIPELINE_TOKEN`, in one step. See [Lory audit](#lory-audit) |
 | `.github/workflows/wiki-publish.yml` | Run a command that generates a wiki tree, then replace the repository's GitHub wiki with it, as `github-actions[bot]`, only when something changed, from the default branch only. The write token sits on a job that runs none of your code |
 | `.github/workflows/project-sync.yml` | Keeps a GitHub Projects v2 board current: adds an issue or pull request when it opens, moves it to Done with a date when it closes or merges, and a weekly reconcile repairs what an event missed. The token comes from Doppler over OIDC; nothing from a pull request is checked out. See [Keeping a project current](#keeping-a-project-current) |
@@ -2324,7 +2324,8 @@ jobs:
 ```
 
 - **The model.** Every file matching `model-glob` is read as a Threat Dragon v2
-  model. It fails on: a file that is not a v2 model, a missing title, diagram or
+  model. Paths must stay inside the repository without symlinks or `..`. Files
+  over 5 MiB and duplicate JSON keys fail validation. Other failures include a file that is not a v2 model, a missing title, diagram or
   cells, duplicate cell or threat ids, a flow whose source or target is not a
   cell, no trust boundary, no flow, no threat, a status other than `Open`,
   `Mitigated` or `NotApplicable`, a severity outside `TBD`, `Low`, `Medium`,
@@ -2333,9 +2334,13 @@ jobs:
   highest number. Each failure is an annotation on the file naming the cell or
   threat.
 - **The topics.** `required-topics` fails unless each topic appears in the
-  title, type, description or mitigation of some threat. It is how a model of an
-  AI system is held to containing the threats an AI system has, instead of
-  passing as a tidy diagram of nothing.
+  title, type, description or mitigation of some threat. A `NotApplicable` threat
+  counts toward topics or taxonomy only with a nonblank explanation in `mitigation`.
+- **Taxonomy coverage.** Set `require-taxonomy: STRIDE,ATLAS,LLM` to require a
+  STRIDE threat type, a MITRE ATLAS technique such as `AML.T0051` and an OWASP
+  tag from `LLM01` through `LLM10`. Different threats can cover each requirement.
+  CI checks all three in [GYST's own model](docs/threat-model/gyst.threat-dragon.json)
+  independently of the minimal fixture. The result feeds `CI green`.
 - **The change.** On a pull request, when a changed file matches `ai-paths` the
   pull request must also change a file matching `model-glob`, or carry a line of
   its own in its description, `threat-model: n/a - <reason>` (at least a short
@@ -2359,6 +2364,7 @@ jobs:
 | `require-model` | `true` | Fail when no file matches. `false` only while a repository has no AI surface yet |
 | `ai-paths` | empty | Globs, space- or newline-separated, of the AI surface. Empty turns the pull request rule off |
 | `required-topics` | empty | Comma-separated topics each of which must appear in some threat |
+| `require-taxonomy` | empty | Comma- or newline-separated names from `STRIDE`, `ATLAS`, `LLM`, case-insensitive |
 | `fail-on-open-severity` | `none` | Fail on an `Open` threat at or above `High`, `Medium` or `Low` |
 | `egress-policy` | `audit` | harden-runner on the job |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
@@ -2372,8 +2378,8 @@ The reference model's shape comes from Clouds Against Humanity's
 ### Agent scan
 
 `agent-scan.yml` runs two scanners from Cisco AI Defense over agent content: `cisco-ai-skill-scanner` over skills (a directory
-with a `SKILL.md`, or an entry file such as `roles/implementer.md`) and `cisco-ai-mcp-scanner` in `static` mode over MCP tool
-definitions (`tools/list` JSON files). It is optional and advisory. Nothing runs until you name paths, and a finding is a lead,
+with a `SKILL.md`, or an entry file such as `roles/implementer.md`) and `cisco-ai-mcp-scanner` in `static` mode over MCP
+tool, prompt and resource definitions. It is optional and advisory. Nothing runs until you name paths, and a finding is a lead,
 not a verdict: the job stays green and the findings go to the job summary and to code scanning. The template is
 [`examples/agent-scan-caller.yml`](examples/agent-scan-caller.yml).
 
@@ -2412,19 +2418,27 @@ jobs:
   behind is discarded). The MCP scanner reports at most `HIGH`: `critical` never fails an MCP scan, and `info` counts any finding.
 - **Findings are not the only way to go red.** A scan that could not cover every target fails the job and uploads no report:
   a path outside the repository (`..`, an absolute path, a symlink that leaves it, `.git`), a pattern that matches nothing,
-  a file that is not a non-empty `{"tools": [...]}` list, two tools with the same name, a scanner that crashed, or an MCP
+  a malformed or empty definition set, duplicate tool names, a scanner that crashed, or an MCP
   result set that is not exactly one result per requested tool (a duplicate, a missing or an unrequested result), a severity
   the script does not know. A report from a partial scan would close the alerts of the last good run. If a check must
   never turn the gate red, leave its check out of branch protection; do not add `continue-on-error`.
+- **MCP targets.** Put any combination of `tools`, `prompts` and `resources` arrays at the JSON root or under `result`.
+  Each definition needs a name. Each file can contain up to 1,000 definitions and 5 MiB of UTF-8 JSON. Duplicate
+  keys and symlinks are rejected. The workflow joins each prompt or resource's string values into a synthetic
+  tool description for YARA. It never fetches resource URIs.
+- **Excessive agency.** A separate local check reports high-severity findings for broad tool definitions,
+  including wildcards and unconstrained shell, execution or write inputs. Use explicit choices (`enum` or `const`)
+  for privileged operations and bound their parameters. See the [schema checks](docs/wiki/Workflow-agent-scan.md)
+  for the rules and limits. The same advisory default and severity threshold apply.
 - **Skill targets.** A directory is scanned as a skill. A file is scanned as the entry file of its directory
   (`--skill-file`), one scanner run per file. A run covers the whole directory, so a finding in a sibling file can appear
   under another file's run; the report holds each finding once. Globs work; paths with spaces do not. Up to 200 targets.
   Patterns are expanded by walking the checkout without entering symlinked directories, and the walk is bounded (entries,
   depth and bytes of matched files).
 - **Where the reports go.** Each scan uploads one SARIF file with the category `agent-scan-skill` or `agent-scan-mcp`
-  (`sarif-category` changes the prefix) and writes a job summary with the counts and up to 50 findings. Text from the
+  (`sarif-category` changes the prefix). The summary marks up to 50 findings as untrusted data. Text from the
   repository and from the scanners is reduced to a safe character set before it reaches the summary or the log. The MCP
-  scanner writes no SARIF; the workflow builds it from the scanner's JSON, one result per threat name and tool.
+  scanner writes no SARIF; the workflow builds it from scanner results and schema findings.
   Pull requests from forks never upload. Turn `upload-sarif` off on a private repository without GitHub Advanced Security.
 - **Jobs and tokens.** `skill-scan` and `mcp-scan` read the repository and hold `contents: read`. `skill-upload` and
   `mcp-upload` hold `security-events: write`, check nothing out and run nothing of the repository's. A caller grants
@@ -2448,7 +2462,7 @@ jobs:
 | Input | Default | Meaning |
 |---|---|---|
 | `skill-paths` | empty | Skill directories or entry files, whitespace- or newline-separated, globs allowed. Empty skips the skill scan |
-| `mcp-tool-files` | empty | MCP `tools/list` JSON files, same format. Empty skips the MCP scan |
+| `mcp-tool-files` | empty | MCP JSON files containing tools, prompts or resources, same path format. Empty skips the MCP scan |
 | `fail-on-severity` | empty | `critical`, `high`, `medium`, `low` or `info`. Empty is advisory |
 | `upload-sarif` | `true` | Upload the SARIF reports to code scanning |
 | `sarif-category` | `agent-scan` | Category and artifact name prefix; `-skill` and `-mcp` are appended |
