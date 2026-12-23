@@ -129,6 +129,10 @@ on:
         description: Shell that runs the test suite.
         type: string
         default: pytest
+      coverage-test-command:
+        description: Shell that runs the test suite on the coverage leg only (`coverage-python-version`, first runner) instead of `test-command`, for example `pytest --cov=src --cov-report=xml`, so the other legs skip coverage overhead. Empty, the default, runs `test-command` on every leg.
+        type: string
+        default: ""
       xdist:
         description: Run the test job's pytest in parallel with pytest-xdist. Installs `pytest-xdist` (the one version locked with hashes in this workflow, with `execnet`; no input changes it) after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step, so it reaches every `pytest` in the command and nothing else, whatever else the command chains (scripts, checks) and however pytest is spelled (`pytest`, `python -m pytest`, `python -I -m pytest`). Only the test job; the distro job runs the command as written. Off by default, so a caller that sets nothing is unchanged. Tests must not share state (a fixed port, one file path) to run under it.
         type: boolean
@@ -1099,11 +1103,18 @@ jobs:
       - name: Run tests
         env:
           COMMAND: ${{ inputs.test-command }}
+          # Used instead of COMMAND on the coverage leg only, when non-empty.
+          COVERAGE_TEST_COMMAND: ${{ inputs.coverage-test-command }}
+          IS_COVERAGE_LEG: ${{ matrix.python-version == inputs.coverage-python-version && matrix.runner == fromJSON(inputs.runners)[0] && 'true' || 'false' }}
           # pytest reads this itself, so `-n` reaches each pytest in the command
           # and no other program; empty when xdist is off.
           PYTEST_ADDOPTS: ${{ inputs.xdist && format('-n {0}', inputs.xdist-workers) || '' }}
         shell: bash
-        run: bash -eo pipefail -c "$COMMAND"
+        run: |
+          if [ "$IS_COVERAGE_LEG" = true ] && [ -n "$COVERAGE_TEST_COMMAND" ]; then
+            COMMAND=$COVERAGE_TEST_COMMAND
+          fi
+          bash -eo pipefail -c "$COMMAND"
 
       # Read from the report the tests just wrote, so the threshold and the
       # upload judge the same numbers. Only the leg that uploads it checks.

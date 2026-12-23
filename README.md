@@ -305,6 +305,7 @@ Inputs of `python-ci.yml`:
 | `coverage-python-version` | `3.13` | The matrix leg that uploads coverage |
 | `install-command` | upgrade pip, `pip install -r requirements.txt` | Run before tests on every leg |
 | `test-command` | `pytest` | The test suite |
+| `coverage-test-command` | `""` (off) | Run instead of `test-command` on the coverage leg only (`coverage-python-version`, first runner), so other legs skip coverage overhead. Empty runs `test-command` on every leg, so a caller that sets nothing sees no change. Reaches the shell through `env:`, never interpolated |
 | `xdist` | `false` | Run the `test` job's pytest in parallel: installs `pytest-xdist` after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step only. The command runs as written, so a command that chains scripts before `pytest` is unchanged and every `pytest` in it is parallel. The `distro` job does not use it. Tests must not share state (a port, a file) to run under it, and test ids must be the same on every worker (no memory addresses in a parametrize id). See [Docs-only fast path and parallel CI](docs/wiki/Docs-only-fast-path.md) |
 | `xdist-workers` | `auto` | With `xdist`: `auto`, `logical` or a whole number of workers; anything else fails the job |
 | `coverage-file` | `coverage.xml` | Uploaded as an artifact when present |
