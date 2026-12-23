@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+
+import pytest
 from test_workflows import WORKFLOWS, jobs, load, steps_of, triggers
 
 DOC = load(WORKFLOWS / "python-ci.yml")
@@ -10,6 +14,24 @@ INPUT = triggers(DOC)["workflow_call"]["inputs"].get("coverage-test-command")
 
 def run_step() -> dict:
     return next(s for s in steps_of(jobs(DOC)["test"]) if s.get("name") == "Run tests")
+
+
+def exec_run_step(
+    *,
+    command: str,
+    coverage_command: str,
+    is_coverage_leg: str,
+    pytest_addopts: str = "",
+) -> subprocess.CompletedProcess[str]:
+    step = run_step()
+    env = {
+        "PATH": os.environ["PATH"],
+        "COMMAND": command,
+        "COVERAGE_TEST_COMMAND": coverage_command,
+        "IS_COVERAGE_LEG": is_coverage_leg,
+        "PYTEST_ADDOPTS": pytest_addopts,
+    }
+    return subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=60)
 
 
 def test_the_input_exists_and_defaults_to_empty():
@@ -30,7 +52,50 @@ def test_it_selects_the_coverage_leg_only():
     leg = step["env"]["IS_COVERAGE_LEG"]
     assert "matrix.python-version == inputs.coverage-python-version" in leg
     assert "matrix.runner == fromJSON(inputs.runners)[0]" in leg
+    assert leg.endswith("&& 'true' || 'false' }}")
     assert step["env"]["COMMAND"] == "${{ inputs.test-command }}"
     assert '"$IS_COVERAGE_LEG" = true' in step["run"]
     assert '-n "$COVERAGE_TEST_COMMAND"' in step["run"]
     assert "COMMAND=$COVERAGE_TEST_COMMAND" in step["run"]
+
+
+@pytest.mark.parametrize(
+    ("is_coverage_leg", "coverage_command", "expected"),
+    [
+        ("true", "echo coverage", "coverage"),
+        ("true", "", "plain"),
+        ("false", "echo coverage", "plain"),
+        ("false", "", "plain"),
+    ],
+)
+def test_run_step_executes_the_right_command_for_each_branch(is_coverage_leg, coverage_command, expected):
+    done = exec_run_step(
+        command="echo plain",
+        coverage_command=coverage_command,
+        is_coverage_leg=is_coverage_leg,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == expected
+
+
+def test_run_step_preserves_pipefail_and_pytest_addopts_on_both_branches():
+    for is_coverage_leg, coverage_command in [
+        ("true", 'printf "%s\\n" "cov:$PYTEST_ADDOPTS"'),
+        ("false", 'printf "%s\\n" "cov:$PYTEST_ADDOPTS"'),
+    ]:
+        done = exec_run_step(
+            command='printf "%s\\n" "plain:$PYTEST_ADDOPTS"',
+            coverage_command=coverage_command,
+            is_coverage_leg=is_coverage_leg,
+            pytest_addopts="-n auto",
+        )
+        assert done.returncode == 0, done.stderr
+        prefix = "cov" if is_coverage_leg == "true" else "plain"
+        assert done.stdout.strip() == f"{prefix}:-n auto"
+
+    failed = exec_run_step(
+        command="true",
+        coverage_command="false | true",
+        is_coverage_leg="true",
+    )
+    assert failed.returncode != 0, "pipefail must remain active for coverage-test-command"
