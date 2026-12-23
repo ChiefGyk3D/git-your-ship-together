@@ -2717,3 +2717,162 @@ def test_fixture_trivyignore_matches_risk_register():
     answers[f"/repos/{repo}/contents/{path}"] = (200, encoded(text + "\nCVE-2026-12345\n"))
     result = audit.check_trivyignore(repo, fetcher(answers), "main", entries)
     assert result.status == audit.FAIL and "CVE-2026-12345" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("key", "decl_type", "bad_default", "safe_default", "safe_override"),
+    [
+        ("require-non-root", "boolean", "false", "true", "true"),
+        ("doppler-trusted-refs-only", "boolean", "false", "true", "true"),
+        ("trivy-exit-code", "string", '"0"', '"1"', '"1"'),
+        ("trivy-exit-code", "number", "0", "1", "1"),
+        ("foo-continue-on-error", "boolean", "true", "false", "false"),
+        ("continue-on-error", "boolean", "true", "false", "false"),
+        ("allow-unsigned-publish", "boolean", "true", "false", "false"),
+        ("skip-secret-scan-in-site-packages", "boolean", "true", "false", "false"),
+    ],
+)
+def test_caller_omitted_protected_non_egress_defaults(key, decl_type, bad_default, safe_default, safe_override):
+    endpoint = f"{GYST_WORKFLOWS}/example.yml?ref={PIN}"
+    caller = f"jobs:\n  ci:\n    uses: {SHARED}example.yml@{PIN}\n"
+
+    bad_callee = (
+        f"on:\n  workflow_call:\n    inputs:\n      {key}: {{type: {decl_type}, default: {bad_default}}}\njobs: {{}}\n"
+    )
+    status, detail, _ = caller_result(caller, {endpoint: (200, encoded(bad_callee))})
+    assert status == audit.FAIL and f"jobs.ci.with.{key}" in detail
+
+    override_caller = caller + f"    with:\n      {key}: {safe_override}\n"
+    status, detail, _ = caller_result(override_caller, {endpoint: (200, encoded(bad_callee))})
+    assert status == audit.PASS, detail
+
+    safe_callee = (
+        f"on:\n  workflow_call:\n    inputs:\n      {key}: {{type: {decl_type}, default: {safe_default}}}\njobs: {{}}\n"
+    )
+    status, detail, _ = caller_result(caller, {endpoint: (200, encoded(safe_callee))})
+    assert status == audit.PASS, detail
+
+
+@pytest.mark.parametrize(
+    "callee",
+    [
+        "on:\n  workflow_call:\n    inputs:\n      require-non-root: {type: boolean}\njobs: {}\n",
+        (
+            "on:\n  workflow_call:\n    inputs:\n"
+            '      trivy-exit-code: {type: string, default: "${{ vars.EXIT }}"}\njobs: {}\n'
+        ),
+        'on:\n  workflow_call:\n    inputs:\n      trivy-exit-code: {type: string, default: "2"}\njobs: {}\n',
+        'on:\n  workflow_call:\n    inputs:\n      require-non-root: {type: string, default: "false"}\njobs: {}\n',
+        'on:\n  workflow_call:\n    inputs:\n      foo-continue-on-error: {type: boolean, default: "true"}\njobs: {}\n',
+    ],
+    ids=["missing-default", "expr-default", "unexpected-exit-code", "wrong-bool-type", "non-bool-default"],
+)
+def test_caller_omitted_unexpected_or_invalid_protected_default_is_unknown(callee):
+    endpoint = f"{GYST_WORKFLOWS}/example.yml?ref={PIN}"
+    caller = f"jobs:\n  ci:\n    uses: {SHARED}example.yml@{PIN}\n"
+    status, _, _ = caller_result(caller, {endpoint: (200, encoded(callee))})
+    assert status == audit.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "require-non-root: ${{ inputs.require-non-root }}",
+        "require-non-root: null",
+        "require-non-root: 1",
+        "doppler-trusted-refs-only: ${{ vars.TRUSTED }}",
+        "doppler-trusted-refs-only: null",
+        "trivy-exit-code: ${{ inputs.trivy-exit-code }}",
+        "trivy-exit-code: null",
+        "trivy-exit-code: true",
+        'trivy-exit-code: "256"',
+        "pip-audit-continue-on-error: ${{ inputs.coe }}",
+        "pip-audit-continue-on-error: null",
+        "continue-on-error: null",
+        "allow-unsigned-publish: ${{ inputs.allow }}",
+        'skip-secret-scan-in-site-packages: "no"',
+    ],
+)
+def test_caller_non_literal_or_null_monitored_input_is_unknown(setting):
+    status, detail, _ = caller_result(CALLER + f"      {setting}\n", good_answers())
+    assert status == audit.UNKNOWN, detail
+    assert "jobs.ci.with." + setting.split(":")[0] in detail
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "require-non-root: true",
+        'require-non-root: "true"',
+        "doppler-trusted-refs-only: true",
+        'trivy-exit-code: "1"',
+        "trivy-exit-code: 1",
+        "continue-on-error: false",
+        "pip-audit-continue-on-error: false",
+        'pip-audit-continue-on-error: "false"',
+        "allow-unsigned-publish: false",
+        "skip-secret-scan-in-site-packages: false",
+    ],
+)
+def test_caller_safe_literal_monitored_inputs_pass(setting):
+    status, detail, _ = caller_result(CALLER + f"      {setting}\n", good_answers())
+    assert status == audit.PASS, detail
+
+
+def test_risk_exceptions_enforces_where_tool_context():
+    trivy_only = [
+        {
+            "id": "GHSA-8mgp-746c-j5xp",
+            "aliases": ["PYSEC-2026-3740"],
+            "repos": [REPO_NAME],
+            "where": ["trivy"],
+            "review_by": audit.dt.date.max,
+        },
+        {
+            "id": "GHSA-aaaa-bbbb-cccc",
+            "repos": [REPO_NAME],
+            "where": ["trivy"],
+            "review_by": audit.dt.date.max,
+        },
+    ]
+    answers = good_answers()
+    answers[f"/repos/{REPO_NAME}/contents/.github/workflows"] = (
+        200,
+        [{"name": "ci.yml"}, {"name": "security.yml"}],
+    )
+    answers[f"/repos/{REPO_NAME}/contents/.github/workflows/security.yml"] = (200, encoded(SECURITY_CALLER))
+
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers), register=trivy_only))["risk-exceptions"]
+    assert status == audit.FAIL, detail
+    assert "not for pip-audit" in detail and "not for dependency-review" in detail
+
+    matching = [
+        {**trivy_only[0], "where": ["pip-audit", "dependency-review"]},
+        {**trivy_only[1], "where": ["dependency-review"]},
+    ]
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers), register=matching))["risk-exceptions"]
+    assert status == audit.PASS, detail
+
+    rescan_caller = (
+        "name: Verify\non: [schedule]\npermissions:\n  contents: read\njobs:\n  verify:\n"
+        f"    uses: {SHARED}verify-published.yml@{PIN} # v1.0.0\n"
+        "    with:\n"
+        "      rescan-ignore-advisories: GHSA-8mgp-746c-j5xp\n"
+    )
+    answers[f"{GYST_WORKFLOWS}/verify-published.yml?ref={PIN}"] = (200, encoded(contract(default="block")))
+    answers[f"/repos/{REPO_NAME}/contents/.github/workflows/security.yml"] = (200, encoded(rescan_caller))
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers), register=trivy_only))["risk-exceptions"]
+    assert status == audit.PASS, detail
+
+    pip_only = [{**trivy_only[0], "where": ["pip-audit"]}]
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers), register=pip_only))["risk-exceptions"]
+    assert status == audit.FAIL and "not for trivy" in detail
+
+
+@pytest.mark.parametrize("where", [None, [], "pip-audit", [123]])
+def test_risk_exceptions_rejects_missing_or_malformed_where(where):
+    entry = {"id": "PYSEC-2026-3740", "repos": [REPO_NAME], "review_by": audit.dt.date.max}
+    if where is not None:
+        entry["where"] = where
+    result = audit.check_risk_exceptions(REPO_NAME, {("pip-audit", "PYSEC-2026-3740")}, [entry], today=TODAY)
+    assert result.status == audit.FAIL and "not for pip-audit" in result.detail

@@ -725,7 +725,48 @@ def _workflow_yaml(text: str) -> dict:
     return workflow
 
 
-def _egress_defaults(text: str) -> dict[str, object]:
+def _protected_forbidden(field: str) -> str | None:
+    """Forbidden value for a monitored workflow_call input, or None when unmonitored."""
+    if field.endswith("-continue-on-error"):
+        return "true"
+    return OPT_OUT_VALUES.get(field)
+
+
+def _classify_protected_value(field: str, value: object) -> str | None:
+    """Classify a monitored input literal as PASS, FAIL, or UNKNOWN (None if unmonitored)."""
+    forbidden = _protected_forbidden(field)
+    if forbidden is None:
+        return None
+    if field in EGRESS_KEYS:
+        if type(value) is str:
+            if value.strip().lower() == "audit":
+                return FAIL
+            if value == "block":
+                return PASS
+        return UNKNOWN
+    if field == "trivy-exit-code":
+        if type(value) is int:
+            return FAIL if value == 0 else PASS if value == 1 else UNKNOWN
+        if type(value) is str:
+            if re.fullmatch(r"[+-]?0+", value.strip()):
+                return FAIL
+            if value == "1":
+                return PASS
+        return UNKNOWN
+    # Boolean security controls: forbidden is "true" or "false".
+    forbidden_bool = forbidden == "true"
+    safe_str = "false" if forbidden_bool else "true"
+    if type(value) is bool:
+        return FAIL if value is forbidden_bool else PASS
+    if type(value) is str:
+        if value.strip().lower() == forbidden:
+            return FAIL
+        if value == safe_str:
+            return PASS
+    return UNKNOWN
+
+
+def _protected_defaults(text: str) -> dict[str, object]:
     workflow = _workflow_yaml(text)
     # PyYAML treats unquoted on as the boolean True.
     if "on" in workflow and True in workflow:
@@ -740,14 +781,36 @@ def _egress_defaults(text: str) -> dict[str, object]:
         return {}
     if not isinstance(call, dict) or not isinstance(inputs := call.get("inputs", {}), dict):
         raise UnsafeYaml("workflow_call inputs")
-    defaults = {}
+    seen: set[str] = set()
+    defaults: dict[str, object] = {}
     for key, spec in inputs.items():
-        if not isinstance(key, str) or not isinstance(spec, dict) or key.lower() in defaults:
+        if not isinstance(key, str) or not isinstance(spec, dict):
             raise UnsafeYaml("input declaration")
-        if key.lower() in EGRESS_KEYS:
-            if spec.get("type", "string") != "string" or ("default" in spec and not isinstance(spec["default"], str)):
+        field = key.lower()
+        if field in seen:
+            raise UnsafeYaml("input declaration")
+        seen.add(field)
+        if _protected_forbidden(field) is None:
+            continue
+        input_type = spec.get("type", "string")
+        has_default = "default" in spec
+        default = spec.get("default")
+        if field in EGRESS_KEYS:
+            if input_type != "string" or (has_default and not isinstance(default, str)):
                 raise UnsafeYaml("egress input declaration")
-            defaults[key.lower()] = spec.get("default")
+        elif field == "trivy-exit-code":
+            if input_type == "string":
+                if has_default and not isinstance(default, str):
+                    raise UnsafeYaml("trivy-exit-code input declaration")
+            elif input_type == "number":
+                if has_default and type(default) is not int:
+                    raise UnsafeYaml("trivy-exit-code input declaration")
+            else:
+                raise UnsafeYaml("trivy-exit-code input declaration")
+        else:
+            if input_type != "boolean" or (has_default and not isinstance(default, bool)):
+                raise UnsafeYaml("boolean input declaration")
+        defaults[field] = default
     return defaults
 
 
@@ -799,11 +862,11 @@ def caller_opt_outs(
                 continue
             field = key.lower()
             supplied.add(field)
-            forbidden = "true" if field.endswith("-continue-on-error") else OPT_OUT_VALUES.get(field)
-            if forbidden == str(value).strip().lower():
+            verdict = _classify_protected_value(field, value)
+            if verdict == FAIL:
                 findings.append(f"{where}.with.{shown(key)}")
-            elif field in EGRESS_KEYS and value != "block":
-                unread.append(f"{where}.with.{shown(key)}: unknown egress policy")
+            elif verdict == UNKNOWN:
+                unread.append(f"{where}.with.{shown(key)}: non-literal or unexpected value")
         try:
             target = _callee(job["uses"], repo)
         except UnsafeYaml:
@@ -818,13 +881,14 @@ def caller_opt_outs(
         for key, default in defaults.items():
             if key in supplied:
                 continue
-            if default == "audit":
-                findings.append(f"{where}.with.{key} (defaults to audit)")
-            elif default != "block":
-                unread.append(f"{where}.with.{key}: unknown callee egress default")
+            verdict = _classify_protected_value(key, default)
+            if verdict == FAIL:
+                findings.append(f"{where}.with.{shown(key)} (defaults to {_protected_forbidden(key)})")
+            elif verdict != PASS:
+                unread.append(f"{where}.with.{shown(key)}: unknown callee default")
 
 
-def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[str], set[str]]:
+def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[tuple[str, str]], set[str]]:
     """The workflow checks, whether any workflow reads DOPPLER_IDENTITY_ID, the advisories ignored, and the gates.
 
     The second value decides whether the identity variable is required: a
@@ -865,7 +929,7 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         if text is None:
             return {}, reason
         try:
-            return _egress_defaults(text), ""
+            return _protected_defaults(text), ""
         except Exception as err:  # Never echo YAML snippets or parser messages.
             return {}, f"invalid workflow or inputs, {type(err).__name__}"
 
@@ -875,7 +939,7 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
     unread: list[str] = []
     callers = 0
     reads_doppler = False
-    exceptions: set[str] = set()
+    exceptions: set[tuple[str, str]] = set()
     gates: set[str] = set()
     for entry in listing:
         name = entry.get("name", "") if isinstance(entry, dict) else ""
@@ -892,7 +956,7 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         # AUDIT_DOPPLER_IDENTITY_ID, which must not count.
         if re.search(r"(?<![A-Z_])DOPPLER_IDENTITY_ID", text):
             reads_doppler = True
-        exceptions |= exceptions_in(text)
+        exceptions |= exceptions_by_tool(text)
         findings.extend(workflow_findings(name, text))
         try:
             caller_opt_outs(name, text, repo, contract, opt_outs, unread)
@@ -921,25 +985,32 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
     return results, reads_doppler, exceptions, gates
 
 
-def exceptions_in(text: str) -> set[str]:
-    """Every advisory ID a workflow tells a scanner to ignore.
+def exceptions_by_tool(text: str) -> set[tuple[str, str]]:
+    """Every (tool, advisory ID) pair a workflow tells a scanner to ignore.
 
-    Three shapes: `--ignore-vuln ID` inside pip-audit-extra-args, and the
-    comma-separated `dependency-review-allow-ghsas:` and `rescan-ignore-advisories:` inputs. Comment lines are
-    skipped so that a reason written beside the line is not read as a second
-    exception, and so are `description:` lines: the shared workflow documents
-    both inputs with example IDs, which are prose, not exceptions.
+    Three shapes: `--ignore-vuln ID` inside pip-audit-extra-args (`pip-audit`),
+    and the comma-separated `dependency-review-allow-ghsas:` (`dependency-review`)
+    and `rescan-ignore-advisories:` (`trivy`) inputs. Comment lines are skipped
+    so that a reason written beside the line is not read as a second exception,
+    and so are `description:` lines: the shared workflow documents those inputs
+    with example IDs, which are prose, not exceptions.
     """
     live = "\n".join(
         line
         for line in text.splitlines()
         if not line.lstrip().startswith("#") and not line.lstrip().startswith("description:")
     )
-    found = set(IGNORE_VULN.findall(live))
-    for match in [*ALLOW_GHSAS.finditer(live), *RESCAN_IGNORE.finditer(live)]:
-        value = match.group(1).strip().strip("'\"")
-        found |= {part.strip() for part in value.split(",") if part.strip()}
+    found: set[tuple[str, str]] = {("pip-audit", advisory) for advisory in IGNORE_VULN.findall(live)}
+    for tool, pattern in (("dependency-review", ALLOW_GHSAS), ("trivy", RESCAN_IGNORE)):
+        for match in pattern.finditer(live):
+            value = match.group(1).strip().strip("'\"")
+            found |= {(tool, part.strip()) for part in value.split(",") if part.strip()}
     return found
+
+
+def exceptions_in(text: str) -> set[str]:
+    """Every advisory ID a workflow tells a scanner to ignore."""
+    return {advisory for _, advisory in exceptions_by_tool(text)}
 
 
 def load_register(path: Path = REGISTER) -> list[dict]:
@@ -953,31 +1024,46 @@ def load_register(path: Path = REGISTER) -> list[dict]:
 
 
 def check_risk_exceptions(
-    repo: str, exceptions: set[str], register: list[dict], today: dt.date | None = None
+    repo: str,
+    exceptions: set[str] | set[tuple[str, str]],
+    register: list[dict],
+    today: dt.date | None = None,
 ) -> Result:
-    """Every advisory a repository ignores is in the register, for that repository, and not expired."""
+    """Every advisory a repository ignores is in the register, for that repo and tool, and not expired."""
     today = today or dt.date.today()
     if not exceptions:
         return Result(repo, "risk-exceptions", PASS, "no advisory is ignored")
+    items = sorted(
+        (item if isinstance(item, tuple) else (None, item) for item in exceptions),
+        key=lambda pair: (pair[1], pair[0] or ""),
+    )
     problems = []
-    for advisory in sorted(exceptions):
+    for tool, advisory in items:
         entries = [e for e in register if advisory in {e.get("id"), *(e.get("aliases") or [])}]
         if not entries:
             problems.append(f"{shown(advisory)} is ignored but not in baseline/risk-register.yaml")
             continue
-        entry = entries[0]
-        repos = [str(r).lower() for r in (entry.get("repos") or [])]
-        if repo.lower() not in repos:
+        repo_entries = [e for e in entries if repo.lower() in [str(r).lower() for r in (e.get("repos") or [])]]
+        if not repo_entries:
             problems.append(f"{shown(advisory)} is registered, but not for {repo}")
             continue
-        review_by = entry.get("review_by")
-        if not isinstance(review_by, dt.date):
+        if tool is not None:
+            tool_entries = [e for e in repo_entries if _list_of_str(e.get("where")) and tool in e["where"]]
+            if not tool_entries:
+                problems.append(f"{shown(advisory)} is registered, but not for {shown(tool)}")
+                continue
+        else:
+            tool_entries = repo_entries
+        if any(type(e.get("review_by")) is dt.date and e["review_by"] >= today for e in tool_entries):
+            continue
+        review_by = tool_entries[0].get("review_by")
+        if type(review_by) is not dt.date:
             problems.append(f"{shown(advisory)}: review_by is not a date")
         elif review_by < today:
             problems.append(f"{shown(advisory)}: review_by {review_by} has passed; renew or remove the exception")
     if problems:
         return Result(repo, "risk-exceptions", FAIL, "; ".join(problems))
-    return Result(repo, "risk-exceptions", PASS, f"{len(exceptions)} registered exception(s), none expired")
+    return Result(repo, "risk-exceptions", PASS, f"{len(items)} registered exception(s), none expired")
 
 
 def check_trivyignore(repo: str, fetch: Fetcher, branch: str, register: list[dict]) -> Result:
@@ -1000,7 +1086,6 @@ def check_trivyignore(repo: str, fetch: Fetcher, branch: str, register: list[dic
                 root_directory |= path == ".trivyignore"
             elif path.rsplit("/", 1)[-1] == ".trivyignore":
                 paths.add(path)
-    entries = [entry for entry in register if _list_of_str(entry.get("where")) and "trivy" in entry["where"]]
     problems = []
     for path in sorted(paths if root_directory else paths | {".trivyignore"}):
         code, file = fetch(f"/repos/{repo}/contents/{urllib.parse.quote(path)}")
@@ -1015,7 +1100,7 @@ def check_trivyignore(repo: str, fetch: Fetcher, branch: str, register: list[dic
         if not ids:
             problems.append(f"{shown(path)}: no registered advisory")
             continue
-        result = check_risk_exceptions(repo, ids, entries)
+        result = check_risk_exceptions(repo, {("trivy", advisory) for advisory in ids}, register)
         if result.status == FAIL:
             problems.append(f"{shown(path)}: {result.detail}")
     status = FAIL if problems else UNKNOWN if unread else PASS
