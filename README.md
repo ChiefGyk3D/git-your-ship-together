@@ -3142,15 +3142,16 @@ run fetches; a `push` or `workflow_dispatch` fetches on the default branch or a 
 `doppler-trusted-refs-only` value is `true` or `false` in any casing; anything else (empty, a typo) stops the
 job and never means off.
 
-**Tags, and the residual risk.** The step trusts a tag by its name (`vN.N.N`), and when the job has a checkout
-with the default branch's remote ref and a complete (not shallow) history, it also requires the tagged commit to be in that
-history; a tag that a clean ancestry check shows not to be is refused and flagged `untrusted-tag`. A job with no checkout, a
-shallow clone (for example the default `actions/checkout` depth) or no `origin/<default branch>` ref cannot show
-it, and then only the name is checked (a notice says so). The action holds no credential to ask GitHub whether a
-tag is protected, so anyone who can push a `vN.N.N` tag can still reach a fetch from a job that cannot verify
-it. Close that with a tag protection ruleset on `v*` in the repository, and check out with `fetch-depth: 0`
-before the step if releases are cut from the default branch. A release cut from another branch is refused when
-the history is available.
+**Tags, and failing closed.** A tag is trusted only when it is named `vN.N.N` and the job has a checkout with the
+default branch's remote ref and a complete (not shallow) history that shows the tagged commit in that history. Every
+other outcome is untrusted, gets no secret and is flagged `untrusted-tag`: a clean "not an ancestor" answer, and also
+no checkout, a shallow clone (for example the default `actions/checkout` depth), no `origin/<default branch>` ref,
+a git error or any unexpected result (a notice says the tag could not be verified). **Behavior change:** a job that
+cuts releases must check out with `fetch-depth: 0` before the step, or set `doppler-trusted-refs-only` to `false` and
+accept the risk; earlier versions kept the name rule when the tag could not be verified. In `container-release.yml`,
+the `plan` job checks out with `fetch-depth: 0` on tag publishes with Docker Hub enabled and passes the ancestry
+verdict (`in`, `out`, or `unknown`) to the checkout-free `merge` job. A tag protection ruleset on
+`v*` in the repository is still worth having.
 
  That is `doppler-trusted-refs-only`, on by
 default in every workflow; turning it off means a pull request's proposed code
@@ -3160,9 +3161,13 @@ for it, and the step refuses it. `pull_request_target` is different: it runs
 the base branch's workflow with secrets, the step does not detect a fork for
 it, and with the input `false` it fetches, so set it only in a workflow that
 never checks out or runs the pull request's code (see "Why pull_request_target"
-below). A tag counts only as `vMAJOR.MINOR.PATCH`; on any other tag a job that
-asked for Snyk, or for Docker Hub with `push: true`, fails with an error naming
-the ref instead of skipping, and a GHCR-only release is unaffected.
+below). A tag counts only when it is shaped `vMAJOR.MINOR.PATCH` and its
+default-branch ancestry is verified; on any refused tag (wrong shape, not on
+the default branch, or unverifiable ancestry) a job that asked for Snyk, or for
+Docker Hub with `push: true`, fails with an error naming the ref (`ref is not a
+trusted release tag (must be vMAJOR.MINOR.PATCH with verified default-branch
+ancestry): Doppler secrets are not fetched`) instead of skipping, and a
+GHCR-only release is unaffected.
 `tests/test_doppler_gate.py` runs that decision under bash for the event and
 ref shape.
 

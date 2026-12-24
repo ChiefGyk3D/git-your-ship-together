@@ -13,7 +13,7 @@ tested natively, so the arm64 image the test runs against is the arm64 image tha
 
 | Job | Holds | Notes |
 |---|---|---|
-| `plan` | `contents: read` | Works out the per-platform build matrix and the lower-cased GHCR image name |
+| `plan` | `contents: read` | Works out the per-platform build matrix, the lower-cased GHCR image name, and (on tag publishes with Docker Hub enabled) the tag ancestry verdict for `merge` |
 | `dockerfile-lint` | `contents: read` | hadolint, pinned version and per-architecture sha256, cached and hash-checked on disk |
 | `build` (per platform, publishing runs only) | `contents: read`, `packages: write`, `security-events: write` | Builds once on a native runner (`ubuntu-24.04-arm` for arm64), pushes under a temporary `<sha>-<run id>-<attempt>-<arch>` tag, pulls it back by digest and runs the non-root check, the optional read-only probe and the Trivy scan (SARIF) on that image; records its digest |
 | `build-local` (per platform, runs that do not publish) | `contents: read`, `security-events: write` | The same checks on one local build. No package write, no login, no push |
