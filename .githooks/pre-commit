@@ -6,16 +6,16 @@
 # Runs gitleaks at the version and sha256 that security.yml in
 # ChiefGyk3D/git-your-ship-together pins for CI (tests/test_pre_commit_hook.py
 # in that repository fails if the two disagree), so the keyboard and the
-# pipeline use the same rules. The release is downloaded once to
-# ~/.cache/gyst/gitleaks/<version>/, verified against the pinned hash on every
-# run, and reused. The repository's own .gitleaks.toml is honoured.
+# pipeline use the same rules. Only the archive is cached, by default in
+# ~/.cache/gyst/gitleaks/<version>/. Each run verifies a private copy and
+# extracts a fresh executable. The repository's own .gitleaks.toml is honored.
 #
-#   a finding            the commit is refused; the rule, file and line are
-#                        printed, never the secret
-#   offline, no binary   a warning, and the commit is allowed: a hook must not
-#                        block work on a train. CI and push protection still run
-#   a hash mismatch      refused: a download that is not the pinned release is
-#                        never run
+# A finding blocks the commit. --redact suppresses matched values and the
+# hook reads only RuleID, File and StartLine from the JSON report, with control
+# characters stripped. Keep secrets out of filenames and custom rule IDs.
+# An unsafe cache or a hash mismatch blocks the commit. If the archive is
+# absent and the download fails, the hook warns and allows the commit.
+# CI and push protection still run.
 #
 # This file is copied, byte for byte, into every adopted repository by
 # scripts/new-repo.sh. Change it in git-your-ship-together, not in a copy.
@@ -23,81 +23,282 @@
 # Overrides (tests and unusual machines): GYST_CACHE_DIR, GYST_GITLEAKS_URL
 # (the directory holding the release tarball).
 set -euo pipefail
+umask 077
 
 GITLEAKS_VERSION="8.30.1"
 GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
 
 warn() { echo "pre-commit: $*" >&2; }
 
-cache="${GYST_CACHE_DIR:-$HOME/.cache/gyst}/gitleaks/$GITLEAKS_VERSION"
+cache_base="${GYST_CACHE_DIR:-$HOME/.cache/gyst}"
+# Keep paths valid after cd and check the base itself even with trailing slashes.
+[[ $cache_base == /* ]] || cache_base="$PWD/$cache_base"
+while [[ $cache_base != / && $cache_base == */ ]]; do
+  cache_base=${cache_base%/}
+done
+cache="$cache_base/gitleaks/$GITLEAKS_VERSION"
 tarball="$cache/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-bin="$cache/gitleaks"
 base="${GYST_GITLEAKS_URL:-https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION}"
 
-sha_ok() { echo "$GITLEAKS_SHA256  $1" | sha256sum -c - >/dev/null 2>&1; }
+sha_ok() {
+  local digest
+  digest=$(sha256sum <"$1") || return 1
+  [[ ${digest%% *} == "$GITLEAKS_SHA256" ]]
+}
+
+refuse_archive() {
+  warn "cannot verify the gitleaks archive against the pinned sha256. Commit refused."
+  exit 1
+}
+
+safe_permissions() {
+  local owner mode
+  owner=$(stat -c %u -- "$1") || return 1
+  mode=$(stat -c %a -- "$1") || return 1
+  [[ $owner == "$uid" ]] && ((0 == (8#$mode & 022)))
+}
+
+refuse_cache() {
+  warn "unsafe gitleaks cache directory. Commit refused."
+  exit 1
+}
+
+check_directory() {
+  local dir=$1 kind=$2 metadata owner mode
+  if [[ ! -e $dir && ! -L $dir ]]; then
+    mkdir -m 0700 -- "$dir" || refuse_cache
+    kind=created
+  fi
+  [[ ! -L $dir && -d $dir ]] || refuse_cache
+  metadata=$(stat -c '%u %a' -- "$dir") || refuse_cache
+  read -r owner mode <<<"$metadata"
+  case $kind in
+    created) [[ $owner == "$uid" && $mode == 700 ]] || refuse_cache ;;
+    ancestor)
+      # Each following component also gets an owner check, including under /tmp.
+      [[ $owner == "$uid" || $owner == 0 ]] || refuse_cache
+      ((0 == (8#$mode & 022) || 0 != (8#$mode & 01000))) || refuse_cache
+      ;;
+    cache)
+      [[ $owner == "$uid" ]] || refuse_cache
+      ((0 == (8#$mode & 022))) || refuse_cache
+      ;;
+  esac
+}
+
+check_private() {
+  [[ ! -L $1 && -d $1 ]] || refuse_cache
+  safe_permissions "$1" || refuse_cache
+}
+
+check_fd() {
+  local metadata
+  [[ -d $1 ]] || refuse_cache
+  metadata=$(stat -L -c '%u %a' -- "$1") || refuse_cache
+  [[ $metadata == "$uid 700" ]] || refuse_cache
+}
+
+print_errors() {
+  local log_file=$1
+  grep -aE 'ERR|FTL' "$log_file" |
+    LC_ALL=C tr -d '\000-\011\013-\037\177' |
+    sed 's/^/  /' >&2 || true
+}
+
+format_findings() {
+  local report_file=$1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I - "$report_file" <<'PY'
+import json
+import re
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except (OSError, ValueError, RecursionError):
+    sys.exit(11)
+
+if not isinstance(data, list):
+    sys.exit(11)
+if not data:
+    sys.exit(10)
+
+clean = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+lines = []
+for item in data:
+    if not isinstance(item, dict):
+        sys.exit(11)
+    rule = item.get("RuleID")
+    file = item.get("File")
+    line = item.get("StartLine")
+    if (
+        not isinstance(rule, str)
+        or not rule
+        or not isinstance(file, str)
+        or isinstance(line, bool)
+        or not isinstance(line, (int, str))
+    ):
+        sys.exit(11)
+    lines.append(
+        "  RuleID={} File={} Line={}".format(
+            clean.sub("", rule),
+            clean.sub("", file),
+            clean.sub("", str(line)),
+        )
+    )
+
+sys.stdout.write("\n".join(lines) + "\n")
+PY
+  elif command -v jq >/dev/null 2>&1; then
+    jq -r -s '
+      def clean:
+        tostring
+        | explode
+        | map(select(. >= 32 and (. < 127 or . >= 160) and . != 8232 and . != 8233))
+        | implode;
+      if length != 1 then "" | halt_error(11)
+      else
+        .[0]
+        | if type != "array" then "" | halt_error(11)
+          elif length == 0 then "" | halt_error(10)
+          elif all(
+            .[];
+            type == "object"
+            and (.RuleID | type == "string" and length > 0)
+            and (.File | type == "string")
+            and (.StartLine | type == "number" or type == "string")
+          ) then
+            .[] | "  RuleID=\(.RuleID | clean) File=\(.File | clean) Line=\(.StartLine | clean)"
+          else
+            "" | halt_error(11)
+          end
+      end
+    ' "$report_file" 2>/dev/null
+  else
+    return 127
+  fi
+}
+
+download_fd=
+run_fd=
+download=
+runtime=
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
+cleanup() {
+  if [[ -n $download_fd ]]; then exec {download_fd}<&-; fi
+  if [[ -n $run_fd ]]; then exec {run_fd}<&-; fi
+  if [[ -n $download ]]; then rm -rf -- "$download"; fi
+  if [[ -n $runtime ]]; then rm -rf -- "$runtime"; fi
+}
+trap cleanup EXIT
 
 if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
   warn "no pinned gitleaks for $(uname -s) $(uname -m); secret scan skipped. CI and push protection still run."
   exit 0
 fi
 
-# The cached tarball is checked against the pin every time; the binary is
-# only ever extracted from a tarball that passed.
-if ! { [ -f "$tarball" ] && sha_ok "$tarball"; }; then
-  rm -f "$tarball" "$bin"
-  mkdir -p "$cache"
-  part=$(mktemp "$cache/download.XXXXXX")
+# Check each level before creating anything below it.
+uid=$(id -u)
+ancestor=/
+remaining=${cache_base#/}
+while [[ $remaining == */* ]]; do
+  check_directory "$ancestor" ancestor
+  ancestor="${ancestor%/}/${remaining%%/*}"
+  remaining=${remaining#*/}
+done
+check_directory "$ancestor" ancestor
+for dir in "$cache_base" "$cache_base/gitleaks" "$cache"; do
+  check_directory "$dir" cache
+done
+
+if [[ ! -e $tarball && ! -L $tarball ]]; then
+  download=$(mktemp -d "$cache/download.XXXXXX")
+  check_private "$download"
+  exec {download_fd}<"$download" || refuse_cache
+  download_dir="/proc/self/fd/$download_fd"
+  check_fd "$download_dir"
+  part="$download_dir/archive.tar.gz"
   if ! curl -sSfL --max-time 120 -o "$part" "$base/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" 2>/dev/null; then
-    rm -f "$part"
     warn "gitleaks $GITLEAKS_VERSION is not cached and could not be downloaded (offline?)."
     warn "the staged changes were NOT scanned. CI and push protection still run."
     exit 0
   fi
-  if ! sha_ok "$part"; then
-    rm -f "$part"
-    echo "pre-commit: the gitleaks download does not match the pinned sha256; refusing to run it." >&2
-    echo "pre-commit: commit with --no-verify only if you have checked why." >&2
-    exit 1
-  fi
-  mv "$part" "$tarball"
+  sha_ok "$part" || refuse_archive
+  mv -f -T -- "$part" "$tarball"
+else
+  [[ ! -L $tarball && -f $tarball ]] || refuse_archive
+  safe_permissions "$tarball" || refuse_archive
+  sha_ok "$tarball" || refuse_archive
 fi
-if [ ! -x "$bin" ]; then
-  tar -xzf "$tarball" -C "$cache" gitleaks
-  chmod 0755 "$bin"
+
+# Verify exactly the bytes we extract. Ignore any old cached executable.
+runtime=$(mktemp -d "$cache/run.XXXXXX")
+check_private "$runtime"
+exec {run_fd}<"$runtime" || refuse_cache
+run_dir="/proc/self/fd/$run_fd"
+check_fd "$run_dir"
+archive="$run_dir/archive.tar.gz"
+bin="$run_dir/gitleaks"
+report="$run_dir/report.json"
+log="$run_dir/gitleaks.log"
+formatted="$run_dir/findings"
+cp -- "$tarball" "$archive" || refuse_archive
+sha_ok "$archive" || refuse_archive
+tar -xzf "$archive" -C "$run_dir" gitleaks
+if [[ -L $bin || ! -f $bin ]]; then
+  warn "invalid gitleaks executable. Commit refused."
+  exit 1
 fi
+chmod 0700 "$bin"
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
-args=(git --pre-commit --staged --redact --no-banner --no-color -v)
+args=(git --pre-commit --staged --redact --no-banner --no-color --report-format json --report-path "$report")
 [ -f .gitleaks.toml ] && args+=(--config "$root/.gitleaks.toml")
 
-report=$(mktemp)
-trap 'rm -f "$report"' EXIT
 status=0
-"$bin" "${args[@]}" >"$report" 2>&1 || status=$?
-
-# gitleaks also exits 1 for a fatal error such as an unreadable config, so a
-# finding is exit 1 *and* a RuleID line.
-found=false
-grep -q '^RuleID:' "$report" && found=true
+"$bin" "${args[@]}" >"$log" 2>&1 || status=$?
 
 case $status in
   0) exit 0 ;;
   1)
-    if ! $found; then
+    # gitleaks also exits 1 for a fatal error such as an unreadable config,
+    # before writing a non-empty JSON findings report.
+    if [[ -L $report || ! -f $report || ! -s $report ]]; then
       echo "pre-commit: gitleaks failed, so the staged changes were not scanned. Commit refused." >&2
-      grep -E 'ERR|FTL' "$report" | sed 's/^/  /' >&2 || true
+      print_errors "$log"
       exit 1
     fi
-    echo "pre-commit: gitleaks found what looks like a secret in the staged changes. Commit refused." >&2
-    # Only these fields: the finding's own text and secret lines are never shown.
-    grep -E '^(RuleID|File|Line):' "$report" | sed -E 's/: +/=/' | paste -d' ' - - - | sed 's/^/  /' >&2 || true
-    echo "pre-commit: unstage or remove it. A false positive goes in .gitleaks.toml (allowlist) or on the line as gitleaks:allow." >&2
-    exit 1
+    parse_status=0
+    format_findings "$report" >"$formatted" || parse_status=$?
+    case $parse_status in
+      0)
+        echo "pre-commit: gitleaks found what looks like a secret in the staged changes. Commit refused." >&2
+        cat "$formatted" >&2
+        echo "pre-commit: unstage or remove it. A false positive goes in .gitleaks.toml (allowlist) or on the line as gitleaks:allow." >&2
+        exit 1
+        ;;
+      10)
+        echo "pre-commit: gitleaks failed, so the staged changes were not scanned. Commit refused." >&2
+        print_errors "$log"
+        exit 1
+        ;;
+      127)
+        echo "pre-commit: gitleaks found what looks like a secret in the staged changes. Commit refused." >&2
+        echo "pre-commit: install python3 or jq to list RuleID, File and Line details." >&2
+        echo "pre-commit: unstage or remove it. A false positive goes in .gitleaks.toml (allowlist) or on the line as gitleaks:allow." >&2
+        exit 1
+        ;;
+      *)
+        echo "pre-commit: gitleaks exited 1 with an unreadable JSON report. Commit refused." >&2
+        exit 1
+        ;;
+    esac
     ;;
   *)
     echo "pre-commit: gitleaks failed (exit $status), so the staged changes were not scanned. Commit refused." >&2
-    grep -E 'ERR|FTL' "$report" | sed 's/^/  /' >&2 || true
+    print_errors "$log"
     exit 1
     ;;
 esac

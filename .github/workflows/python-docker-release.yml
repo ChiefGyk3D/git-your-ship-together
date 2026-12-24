@@ -1,8 +1,10 @@
 # The old name of container-release.yml, kept so that a caller pinned to a
 # commit of this file keeps working. Everything is forwarded, nothing is
-# decided here: the inputs, their defaults and descriptions, the secret and
-# the outputs are those of container-release.yml at this same commit, which
-# tests/test_workflows.py holds identical. A `./` reference resolves to the
+# decided here: every input, description, secret and output matches
+# container-release.yml at this same commit, which tests/test_workflows.py
+# holds identical, except `egress-policy`. That input intentionally keeps its
+# `audit` default here, while container-release.yml defaults to `block`. A
+# `./` reference resolves to the
 # commit of the workflow that contains it, so a caller's pin still pins.
 #
 # New callers use container-release.yml directly; the README shows how.

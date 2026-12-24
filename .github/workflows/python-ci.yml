@@ -129,6 +129,10 @@ on:
         description: Shell that runs the test suite.
         type: string
         default: pytest
+      coverage-test-command:
+        description: Shell that runs the test suite on the coverage leg only (`coverage-python-version`, first runner) instead of `test-command`, for example `pytest --cov=src --cov-report=xml`, so the other legs skip coverage overhead. Empty, the default, runs `test-command` on every leg.
+        type: string
+        default: ""
       xdist:
         description: Run the test job's pytest in parallel with pytest-xdist. Installs `pytest-xdist` (the one version locked with hashes in this workflow, with `execnet`; no input changes it) after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step, so it reaches every `pytest` in the command and nothing else, whatever else the command chains (scripts, checks) and however pytest is spelled (`pytest`, `python -m pytest`, `python -I -m pytest`). Only the test job; the distro job runs the command as written. Off by default, so a caller that sets nothing is unchanged. Tests must not share state (a fixed port, one file path) to run under it.
         type: boolean
@@ -1099,11 +1103,18 @@ jobs:
       - name: Run tests
         env:
           COMMAND: ${{ inputs.test-command }}
+          # Used instead of COMMAND on the coverage leg only, when non-empty.
+          COVERAGE_TEST_COMMAND: ${{ inputs.coverage-test-command }}
+          IS_COVERAGE_LEG: ${{ matrix.python-version == inputs.coverage-python-version && matrix.runner == fromJSON(inputs.runners)[0] && 'true' || 'false' }}
           # pytest reads this itself, so `-n` reaches each pytest in the command
           # and no other program; empty when xdist is off.
           PYTEST_ADDOPTS: ${{ inputs.xdist && format('-n {0}', inputs.xdist-workers) || '' }}
         shell: bash
-        run: bash -eo pipefail -c "$COMMAND"
+        run: |
+          if [ "$IS_COVERAGE_LEG" = true ] && [ -n "$COVERAGE_TEST_COMMAND" ]; then
+            COMMAND=$COVERAGE_TEST_COMMAND
+          fi
+          bash -eo pipefail -c "$COMMAND"
 
       # Read from the report the tests just wrote, so the threshold and the
       # upload judge the same numbers. Only the leg that uploads it checks.
@@ -1116,20 +1127,37 @@ jobs:
         run: |
           set -euo pipefail
           python - <<'PY'
+          import math
           import os
           import sys
           import xml.etree.ElementTree as ET
 
           path = os.environ["COVERAGE_FILE_PATH"]
-          threshold = float(os.environ["THRESHOLD"])
+          raw_threshold = os.environ["THRESHOLD"]
+          try:
+              threshold = float(raw_threshold)
+          except ValueError:
+              print(f"::error::coverage-threshold must be a finite number in [0, 100], got {raw_threshold!r}")
+              sys.exit(1)
+          if not math.isfinite(threshold) or not (0.0 <= threshold <= 100.0):
+              print(f"::error::coverage-threshold must be a finite number in [0, 100], got {raw_threshold!r}")
+              sys.exit(1)
           if not os.path.isfile(path):
               print(f"::error::coverage-threshold is set but {path} was not written; the test command must produce it")
               sys.exit(1)
-          rate = ET.parse(path).getroot().get("line-rate")
-          if rate is None:
+          raw_rate = ET.parse(path).getroot().get("line-rate")
+          if raw_rate is None:
               print(f"::error::{path} has no line-rate attribute; it must be Cobertura XML")
               sys.exit(1)
-          total = float(rate) * 100
+          try:
+              rate = float(raw_rate)
+          except ValueError:
+              print(f"::error::{path} has a non-numeric line-rate {raw_rate!r}")
+              sys.exit(1)
+          if not math.isfinite(rate) or not (0.0 <= rate <= 1.0):
+              print(f"::error::{path} has an invalid line-rate {raw_rate!r}; expected a finite number in [0, 1]")
+              sys.exit(1)
+          total = rate * 100
           print(f"total line coverage {total:.2f}% (threshold {threshold:g}%)")
           if total < threshold:
               print(f"::error::coverage {total:.2f}% is below the threshold {threshold:g}%")

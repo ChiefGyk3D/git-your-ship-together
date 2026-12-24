@@ -10,7 +10,8 @@ a caller pinned to it sees no difference.
 
 ## Behaviour
 
-- A test holds the two sets of inputs **identical**, so a new input cannot be added to one and forgotten in the other.
+- The wrapper defaults to `egress-policy: audit` and forwards that value unless you override it.
+  `container-release.yml` defaults to `block`. A test requires every other input field to match.
 - Secrets do not cascade through nested workflows, so the thin caller forwards `DOPPLER_TOKEN` by name. The fixture reaches
   `container-release.yml` through it, so the nested reference is exercised on every pull request here.
 - The signing job's OIDC identity names the innermost workflow, so a `--certificate-identity` written out in full says

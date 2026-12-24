@@ -23,7 +23,7 @@
 #      one account can only be installed on another, here the organization,
 #      with that setting), and ONLY these permissions, all read-only:
 #        Repository:   Administration: read, Contents: read, Metadata: read,
-#                      Variables: read
+#                      Variables: read, Secrets: read (repository secret count)
 #        Organization: Administration: read, Members: read
 #      Generate a private key (a .pem) and note the App's Client ID.
 #   2. GitHub: install the App on the user account ChiefGyk3D (repository
@@ -44,9 +44,8 @@
 # or at the token step, which is the correct answer to "the audit could not
 # run".
 #
-# The second job holds no token of the audit's: it opens an issue in this
-# repository for each risk-register entry that expires soon, with the
-# workflow's own GITHUB_TOKEN.
+# The second job uses only the workflow's own GITHUB_TOKEN to open issues
+# in this repository for upcoming risk reviews and credential rotations.
 name: Audit
 
 on:
@@ -260,7 +259,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   register-issues:
-    name: Open issues for expiring risk-register entries
+    name: Open issues for risk reviews and credential rotations
     runs-on: ubuntu-24.04
     # normal: no fixture history
     timeout-minutes: 10
@@ -271,6 +270,7 @@ jobs:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: block
+          disable-sudo: true
           allowed-endpoints: api.github.com:443 files.pythonhosted.org:443 github.com:443 pypi.org:443 results-receiver.actions.githubusercontent.com:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -313,3 +313,9 @@ jobs:
             fi
             echo "Issue #$number already tracks $id."
           done < expiring.txt
+
+      - name: Open or update credential rotation reminders
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python scripts/credential_schedule.py

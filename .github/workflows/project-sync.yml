@@ -112,9 +112,9 @@ on:
       egress-policy:
         description: harden-runner egress policy - `audit` logs outbound connections, `block` allows only `allowed-endpoints`.
         type: string
-        default: audit
+        default: block
       allowed-endpoints:
-        description: harden-runner allow-list for `block`, space-separated host:port entries. Doppler and the GitHub API are all this job reaches.
+        description: harden-runner allow-list for `block`, space-separated host:port entries. The default covers Doppler, the GitHub API and PyPI.
         type: string
         default: "api.doppler.com:443 api.github.com:443 files.pythonhosted.org:443 pypi.org:443"
       extra-allowed-endpoints:
