@@ -34,7 +34,7 @@ the workflow's YAML so it cannot drift; the README is the authority.
 | A `# vX.Y.Z` pin comment that must match the pinned SHA (opt-in) | `pin-comments.yml` | [pin-comments](Workflow-pin-comments.md) |
 | A Dockerfile whose base image is pinned by digest and should be rechecked on a schedule (opt-in) | `base-image-digest.yml` | [base-image-digest](Workflow-base-image-digest.md) |
 | Pins of these workflows kept current by a pin-only pull request on a schedule (opt-in, needs a GitHub App) | `repin.yml` | [repin](Workflow-repin.md) |
-| Agent skills or MCP tool definitions (optional, advisory static scan) | `agent-scan.yml` | [agent-scan](Workflow-agent-scan.md) |
+| Agent skills or MCP tool, prompt and resource definitions (optional, advisory static scan) | `agent-scan.yml` | [agent-scan](Workflow-agent-scan.md) |
 
 Not a workflow, but a tool: to wait for a commit's CI and merge exactly that commit, use the `wait-ci` action or script ([wait-ci](Action-wait-ci.md)). To move a repository to the newest GYST release, use `scripts/repin.sh` ([repin](Script-repin.md)).
 
@@ -96,4 +96,6 @@ the README table):
 
 `python-docker-release.yml` is the old name of `container-release.yml`. It is a thin
 caller that forwards every input, the secret and the outputs, held identical by a
-test, so existing pins keep working. New callers use `container-release.yml`.
+test, so existing pins keep working. The one exception is `egress-policy`: it stays on
+`audit` on the legacy wrapper, while `container-release.yml` defaults to `block`. New
+callers use `container-release.yml`.

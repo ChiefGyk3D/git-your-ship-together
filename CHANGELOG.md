@@ -5,6 +5,10 @@ name what a caller sees after that.
 
 ## Unreleased
 
+### Added: opt-in SARIF severity limit (issue #496)
+
+- **`container-release.yml`.** `trivy-limit-severities-for-sarif` defaults to `false`; setting it to `true` limits SARIF to `trivy-severity`, so lower severities are not uploaded. The configured severity gate is unchanged. A failed scan diagnostic now explains when its counts show no findings at or above the gate severity.
+
 ### Documented: upstream sync planning behavior (issue #486)
 
 - Release listing reads 100 per page and fails if all 30 pages are full instead of choosing from a partial list. A pinned tag that moves to another SHA is recorded and held as a new revision.

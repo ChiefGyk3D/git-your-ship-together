@@ -257,6 +257,238 @@ def test_semgrep_findings_script_whitelists_sarif_fields_escapes_controls_and_ca
     }
 
 
+def _drop_suppressed_step() -> dict:
+    return next(s for s in steps_of(SEMGREP) if s.get("name") == "Drop suppressed Semgrep findings")
+
+
+def _drop_suppressed_python() -> str:
+    run = _drop_suppressed_step()["run"]
+    marker = "python3 -I - semgrep.sarif <<'PY'\n"
+    assert marker in run
+    body = run.split(marker, 1)[1].split("\nPY", 1)[0]
+    assert body.strip(), "extracted suppression filter script is empty"
+    return body
+
+
+def _run_drop_suppressed(sarif_path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", "-", str(sarif_path)],
+        input=_drop_suppressed_python(),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
+def test_drop_suppressed_semgrep_step_position_and_contract():
+    steps = steps_of(SEMGREP)
+    names = [step.get("name", "") for step in steps]
+    scan = names.index("Scan (Semgrep)")
+    drop = names.index("Drop suppressed Semgrep findings")
+    report = names.index("Report Semgrep findings")
+    upload = names.index("Upload Semgrep results")
+    assert scan < drop < report < upload
+
+    step = steps[drop]
+    assert step["id"] == "filter-semgrep-sarif"
+    assert step["if"] == "always() && hashFiles('semgrep.sarif') != ''"
+    assert step["timeout-minutes"] == 2
+    assert step["shell"] == "bash"
+    assert "python3 -I" in step["run"]
+    assert step["run"].rstrip().endswith('echo "filtered=true" >> "$GITHUB_OUTPUT"')
+    assert step["run"].index("\nPY\n") < step["run"].index('echo "filtered=true" >> "$GITHUB_OUTPUT"')
+
+    upload_step = steps[upload]
+    assert "steps.filter-semgrep-sarif.outputs.filtered == 'true'" in upload_step["if"]
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_dropped"),
+    [
+        ({"ruleId": "r1", "suppressions": [{"kind": "inSource"}]}, True),
+        ({"ruleId": "r2", "suppressions": [{"kind": "inSource", "status": "accepted"}]}, True),
+        ({"ruleId": "r2b", "suppressions": [{"kind": "inSource", "status": None}]}, False),
+        ({"ruleId": "r3", "suppressions": [{"kind": "inSource", "status": "rejected"}]}, False),
+        ({"ruleId": "r4", "suppressions": [{"kind": "inSource", "status": "underReview"}]}, False),
+        ({"ruleId": "r5", "suppressions": [{"kind": "external", "status": "accepted"}]}, True),
+        ({"ruleId": "r5b", "suppressions": [{"kind": "external", "status": None}]}, False),
+        ({"ruleId": "r6", "suppressions": [{"kind": "external", "status": "rejected"}]}, False),
+        ({"ruleId": "r7", "suppressions": [{"kind": "external", "status": "underReview"}]}, False),
+        ({"ruleId": "r8", "suppressions": [{"kind": "external"}]}, False),
+        ({"ruleId": "r9", "suppressions": []}, False),
+        ({"ruleId": "r10"}, False),
+        ({"ruleId": "r11", "suppressions": "yes"}, False),
+        ({"ruleId": "r12", "suppressions": True}, False),
+        ({"ruleId": "r13", "suppressions": {"kind": "inSource"}}, False),
+        ({"ruleId": "r14", "suppressions": ["inSource"]}, False),
+        ({"ruleId": "r15", "suppressions": [{"kind": "custom", "status": "accepted"}]}, False),
+        ({"ruleId": "r16", "suppressions": [{"kind": "inSource", "status": ""}]}, False),
+        (
+            {
+                "ruleId": "r17",
+                "suppressions": [
+                    {"kind": "inSource", "status": "rejected"},
+                    {"kind": "external", "status": "accepted"},
+                ],
+            },
+            True,
+        ),
+    ],
+)
+def test_drop_suppressed_semgrep_findings_validates_sarif_suppressions(tmp_path, result, expected_dropped):
+    sarif = tmp_path / "semgrep.sarif"
+    sarif.write_text(json.dumps({"version": "2.1.0", "runs": [{"results": [result]}]}), encoding="utf-8")
+
+    done = _run_drop_suppressed(sarif)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+    filtered = json.loads(sarif.read_text(encoding="utf-8"))
+    remaining = filtered["runs"][0]["results"]
+    if expected_dropped:
+        assert remaining == []
+    else:
+        assert remaining == [result]
+
+
+def test_drop_suppressed_semgrep_findings_preserves_unsuppressed_in_mixed_sarif(tmp_path):
+    kept_plain = {"ruleId": "keep.plain"}
+    kept_rejected = {"ruleId": "keep.rejected", "suppressions": [{"kind": "inSource", "status": "rejected"}]}
+    kept_null = {"ruleId": "keep.null", "suppressions": [{"kind": "inSource", "status": None}]}
+    kept_review = {"ruleId": "keep.review", "suppressions": [{"kind": "external", "status": "underReview"}]}
+    kept_ext_no_status = {"ruleId": "keep.ext_no_status", "suppressions": [{"kind": "external"}]}
+    kept_non_list = {"ruleId": "keep.non_list", "suppressions": "yes"}
+    dropped_in_source = {"ruleId": "drop.in_source", "suppressions": [{"kind": "inSource"}]}
+    dropped_ext = {"ruleId": "drop.external", "suppressions": [{"kind": "external", "status": "accepted"}]}
+
+    payload = {
+        "version": "2.1.0",
+        "runs": [
+            {
+                "results": [
+                    kept_plain,
+                    dropped_in_source,
+                    kept_rejected,
+                    kept_null,
+                    dropped_ext,
+                    kept_review,
+                    kept_ext_no_status,
+                    kept_non_list,
+                ]
+            },
+            {"results": [dropped_in_source]},
+            {"tool": {"driver": {"name": "semgrep"}}},
+        ],
+    }
+    sarif = tmp_path / "semgrep.sarif"
+    sarif.write_text(json.dumps(payload), encoding="utf-8")
+
+    done = _run_drop_suppressed(sarif)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+    filtered = json.loads(sarif.read_text(encoding="utf-8"))
+    assert filtered["runs"][0]["results"] == [
+        kept_plain,
+        kept_rejected,
+        kept_null,
+        kept_review,
+        kept_ext_no_status,
+        kept_non_list,
+    ]
+    assert filtered["runs"][1]["results"] == []
+    assert filtered["runs"][2] == {"tool": {"driver": {"name": "semgrep"}}}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        ["not-a-sarif-object"],
+        {"version": "2.1.0"},
+        {"version": "2.1.0", "runs": None},
+        {"version": "2.1.0", "runs": "not-a-list"},
+        {"version": "2.1.0", "runs": ["not-a-dict"]},
+        {"version": "2.1.0", "runs": [{"results": None}]},
+        {"version": "2.1.0", "runs": [{"results": "not-a-list"}]},
+        {"version": "2.1.0", "runs": [{"results": ["not-a-dict"]}]},
+    ],
+)
+def test_drop_suppressed_semgrep_findings_fails_closed_on_malformed_containers(tmp_path, payload):
+    sarif = tmp_path / "semgrep.sarif"
+    raw = json.dumps(payload, indent=2)
+    sarif.write_text(raw, encoding="utf-8")
+
+    done = _run_drop_suppressed(sarif)
+    assert done.returncode != 0
+    assert sarif.read_text(encoding="utf-8") == raw
+
+
+def test_drop_suppressed_semgrep_findings_refuses_symlink(tmp_path):
+    target = tmp_path / "outside.sarif"
+    original = json.dumps(
+        {"version": "2.1.0", "runs": [{"results": [{"ruleId": "r1", "suppressions": [{"kind": "inSource"}]}]}]}
+    )
+    target.write_text(original, encoding="utf-8")
+    link = tmp_path / "semgrep.sarif"
+    link.symlink_to(target)
+
+    done = _run_drop_suppressed(link)
+    assert done.returncode != 0
+    assert "symlink" in (done.stdout + done.stderr).lower()
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_drop_suppressed_semgrep_step_shell_emits_filtered_output_only_on_success(tmp_path):
+    gh_output = tmp_path / "github-output"
+    gh_output.write_text("", encoding="utf-8")
+    sarif = tmp_path / "semgrep.sarif"
+    sarif.write_text(
+        json.dumps(
+            {
+                "version": "2.1.0",
+                "runs": [
+                    {
+                        "results": [
+                            {"ruleId": "drop", "suppressions": [{"kind": "inSource"}]},
+                            {"ruleId": "keep", "suppressions": [{"kind": "inSource", "status": "rejected"}]},
+                        ]
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = {**os.environ, "GITHUB_OUTPUT": str(gh_output)}
+    done = subprocess.run(
+        ["bash", "-c", _drop_suppressed_step()["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "filtered=true" in gh_output.read_text(encoding="utf-8").splitlines()
+    filtered = json.loads(sarif.read_text(encoding="utf-8"))
+    assert filtered["runs"][0]["results"] == [
+        {"ruleId": "keep", "suppressions": [{"kind": "inSource", "status": "rejected"}]}
+    ]
+
+    # On failure (malformed SARIF), filtered=true must NOT be emitted and the file must stay untouched.
+    gh_output.write_text("", encoding="utf-8")
+    bad_raw = json.dumps({"version": "2.1.0", "runs": ["not-a-dict"]})
+    sarif.write_text(bad_raw, encoding="utf-8")
+    failed = subprocess.run(
+        ["bash", "-c", _drop_suppressed_step()["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert failed.returncode != 0
+    assert gh_output.read_text(encoding="utf-8") == ""
+    assert sarif.read_text(encoding="utf-8") == bad_raw
+
+
 def test_there_is_no_gate_job_for_semgrep_to_join():
     """security.yml has no summary job; callers require the called jobs' own checks. Revisit if one is added."""
     assert not [n for n, j in jobs(DOC).items() if "needs" in j]
@@ -290,6 +522,16 @@ def test_new_inputs_are_in_the_readme():
 
 GITLEAKS = jobs(DOC)["gitleaks"]
 GITLEAKS_SUMMARY = WORKFLOWS.parent.parent / "scripts" / "gitleaks_findings.py"
+
+
+def test_selected_actions_limits_chiefgyk3d_to_the_two_shared_repositories():
+    allowed = WORKFLOWS.parent.parent / "baseline" / "selected-actions.json"
+    patterns = json.loads(allowed.read_text())["patterns_allowed"]
+    assert {p for p in patterns if p.lower().startswith("chiefgyk3d/")} == {
+        "ChiefGyk3D/git-your-ship-together/*",
+        "ChiefGyk3D/scrum-around-and-find-out/*",
+        "ChiefGyk3D/scrum-around-and-find-out@*",
+    }
 
 
 def test_gitleaks_is_a_pinned_binary_not_a_licensed_action():
@@ -464,3 +706,100 @@ def test_gitleaks_pinned_release_catches_a_planted_key(tmp_path):
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "SCAN_ARGS": "--redact --no-banner --exit-code 1"}
     done = subprocess.run(["bash", "-c", canary["run"]], env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+# --- Snyk CLI pinned download (issue #508) ----------------------------------
+
+
+def test_snyk_cli_is_pinned_hash_checked_and_uses_no_sudo():
+    snyk = jobs(DOC)["snyk"]
+    assert not any("snyk/actions/setup" in str(s.get("uses", "")) for s in steps_of(snyk))
+    assert steps_of(snyk)[0]["with"].get("disable-sudo") is True
+    assert re.fullmatch(r"\d+\.\d+\.\d+", INPUTS["snyk-version"]["default"])
+    for key in ("snyk-sha256-amd64", "snyk-sha256-arm64"):
+        assert re.fullmatch(r"[0-9a-f]{64}", INPUTS[key]["default"]), key
+    install = next(s for s in steps_of(snyk) if s.get("name") == "Install Snyk CLI at the pinned version")
+    assert install["if"] == "steps.token.outputs.present == 'true'"
+    assert "sudo" not in install["run"]
+    assert "fetch_release" in install["run"]
+    assert install["env"]["SNYK_VERSION"] == "${{ inputs.snyk-version }}"
+    assert install["env"]["AMD64_SHA256"] == "${{ inputs.snyk-sha256-amd64 }}"
+    assert install["env"]["ARM64_SHA256"] == "${{ inputs.snyk-sha256-arm64 }}"
+
+
+def _run_snyk_cli_install(tmp_path, *, version, arch, payload=b"#!/bin/sh\necho snyk\n", override_hash=None):
+    import hashlib
+
+    snyk = jobs(DOC)["snyk"]
+    install = next(s for s in steps_of(snyk) if s.get("name") == "Install Snyk CLI at the pinned version")
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    gh_path = tmp_path / "github-path"
+    gh_path.write_text("")
+    url_log = tmp_path / "url.log"
+    payload_file = tmp_path / "payload"
+    payload_file.write_bytes(payload)
+    digest = override_hash if override_hash is not None else hashlib.sha256(payload).hexdigest()
+
+    fake_uname = fake_bin / "uname"
+    fake_uname.write_text(f"#!/usr/bin/env bash\necho {arch!r}\n")
+    fake_uname.chmod(0o755)
+
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text(
+        "#!/usr/bin/env bash\n"
+        'out=""; url=""\n'
+        "while [ $# -gt 0 ]; do\n"
+        "  case $1 in -o) out=$2; shift ;; https://*) url=$1 ;; esac\n"
+        "  shift\n"
+        "done\n"
+        'printf "%s\\n" "$url" >> "$URL_LOG"\n'
+        'cp "$PAYLOAD_FILE" "$out"\n'
+        "printf '200'\n"
+    )
+    fake_curl.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_PATH": str(gh_path),
+        "URL_LOG": str(url_log),
+        "PAYLOAD_FILE": str(payload_file),
+        "SNYK_VERSION": version,
+        "AMD64_SHA256": digest if arch in ("x86_64", "amd64") else "0" * 64,
+        "ARM64_SHA256": digest if arch in ("aarch64", "arm64") else "0" * 64,
+    }
+    res = subprocess.run(["bash", "-c", install["run"]], env=env, capture_output=True, text=True, timeout=30)
+    return res, runner_temp, gh_path, url_log
+
+
+@pytest.mark.parametrize(("arch", "asset"), [("x86_64", "snyk-linux"), ("aarch64", "snyk-linux-arm64")])
+def test_snyk_cli_install_selects_arch_verifies_hash_and_updates_path(tmp_path, arch, asset):
+    res, runner_temp, gh_path, url_log = _run_snyk_cli_install(tmp_path, version="1.1309.1", arch=arch)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert url_log.read_text().strip() == f"https://github.com/snyk/cli/releases/download/v1.1309.1/{asset}"
+    installed = runner_temp / "snyk-bin" / "snyk"
+    assert installed.is_file() and os.access(installed, os.X_OK)
+    assert str(runner_temp / "snyk-bin") in gh_path.read_text().splitlines()
+
+
+@pytest.mark.parametrize("bad_version", ["", "latest", "v1.1309.1", "1.2.3/../../evil", "1.2"])
+def test_snyk_cli_install_rejects_bad_version(tmp_path, bad_version):
+    res, _, _, url_log = _run_snyk_cli_install(tmp_path, version=bad_version, arch="x86_64")
+    assert res.returncode != 0
+    assert not url_log.exists(), "must fail before downloading"
+
+
+def test_snyk_cli_install_rejects_unsupported_arch(tmp_path):
+    res, _, _, url_log = _run_snyk_cli_install(tmp_path, version="1.1309.1", arch="s390x")
+    assert res.returncode != 0
+    assert not url_log.exists(), "must fail before downloading"
+
+
+def test_snyk_cli_install_rejects_hash_mismatch(tmp_path):
+    res, runner_temp, _, _ = _run_snyk_cli_install(tmp_path, version="1.1309.1", arch="x86_64", override_hash="f" * 64)
+    assert res.returncode != 0
+    assert not (runner_temp / "snyk-bin" / "snyk").exists()
