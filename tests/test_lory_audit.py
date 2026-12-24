@@ -114,7 +114,7 @@ def test_no_input_can_add_an_endpoint_or_change_where_the_job_may_connect():
     allowed = harden["with"]["allowed-endpoints"]
     assert "${{" not in allowed, "the allow-list is a literal"
     entries = allowed.split(" ")
-    assert entries == sorted(entries) and "lorikeetsecurity.com:443" in entries
+    assert entries == sorted(entries) and any(e == "lorikeetsecurity.com:443" for e in entries)
     assert all(re.fullmatch(r"[a-z0-9.-]+:\d+", e) for e in entries)
     assert set(entries) == {
         "api.github.com:443",

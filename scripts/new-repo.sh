@@ -557,7 +557,7 @@ write_release() {
         echo "        with:"
         echo "          name: dist"
         echo "          path: dist/"
-        echo "      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2"
+        echo "      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3"
         echo "        with:"
         echo "          attestations: true"
       fi

@@ -2,7 +2,7 @@
 # release workflow's build, check and scan steps run against something real.
 # The base is pinned by digest and pulled through mirror.gcr.io (same digest as Docker Hub), not Docker Hub, whose blob
 # redirect to a shared S3 host the block-mode egress list refuses (issue 482). Dependabot moves it.
-FROM mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+FROM mirror.gcr.io/library/python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 
 LABEL org.opencontainers.image.title="fixture-app"
 LABEL org.opencontainers.image.source="https://github.com/ChiefGyk3D/git-your-ship-together"
