@@ -35,6 +35,7 @@ jobs:
       pull-requests: write  # dependency-review summary comment
       id-token: write  # Scorecard publishing
     with:
+      egress-policy: block
       # normal: ~1 min (p50 1.2, p95 2.1; last ~30 green runs)
       timeout-minutes: 10
       codeql-languages: actions  # no Python package here; `python` would find nothing and fail

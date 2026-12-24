@@ -47,11 +47,10 @@ the weekly audit fails on one that is not there.
 
 ## The scan that reads agent content: agent-scan
 
-The checks above look at code and dependencies. A skill, a role file or an MCP tool description is neither: it is text an agent
-obeys. [agent-scan](Workflow-agent-scan.md) is an optional, advisory pass over that text with two static scanners from Cisco AI
-Defense. It catches the blunt cases (a planted injection phrase, `curl | bash`, a credential read, a hidden instruction in a tool
-description) and is blind to text that is harmful only in meaning. Off until you name paths; reports to code scanning under the
-categories `agent-scan-skill` and `agent-scan-mcp`.
+[agent-scan](Workflow-agent-scan.md) checks skills, role files and MCP tool, prompt and resource definitions with two
+static scanners from Cisco AI Defense. A local check also flags broad tool permissions. Review the untrusted findings
+in the job summary or in code scanning under `agent-scan-skill` and `agent-scan-mcp`. Scans run only on the paths you
+name and findings are advisory by default.
 
 ## The scan that runs the service: DAST
 

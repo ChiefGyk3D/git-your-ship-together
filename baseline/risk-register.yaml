@@ -1,17 +1,17 @@
 # The risk register: every advisory a pipeline is told to ignore, with the
 # reason, and a date by which somebody looks again.
 #
-# A caller may name an advisory in three places: `pip-audit-extra-args:
+# A caller may name an advisory in a .trivyignore file or in `pip-audit-extra-args:
 # --ignore-vuln <id>`, `dependency-review-allow-ghsas: <id>` and
 # verify-published.yml's `rescan-ignore-advisories: <id>`. The audit
 # (scripts/audit_baseline.py, check `risk-exceptions`) reads every caller's
-# security workflow and fails when an ID it finds is not entered here for that
+# security workflow and Trivy ignore files and fails when an ID is missing for that
 # repository, or when the entry's review_by date has passed. So an exception
 # cannot be added quietly and cannot be forgotten: it is either in this file
 # with a reason, or the audit is red.
 #
 # Fields (all required unless noted):
-#   id         the advisory ID as the tool reports it (GHSA-... or PYSEC-...)
+#   id         the advisory ID as the tool reports it (GHSA, PYSEC or CVE)
 #   aliases    other IDs for the same advisory (optional)
 #   package    the affected package, and `versions` the affected range
 #   repos      the repositories allowed to except it, owner/name
@@ -24,13 +24,25 @@
 #
 # tests/test_risk_register.py checks the shape and the dates.
 
-# An empty register is the goal state: no pipeline anywhere is being told to
-# ignore an advisory. The first exception taken adds an entry here, and the
-# audit's `risk-exceptions` check fails until it does.
+# An empty register is the goal. Remove each entry when its exception ends.
 #
 # Closed so far:
 #   GHSA-8mgp-746c-j5xp / PYSEC-2026-3740 (nltk, via safety in
 #   Boon-Tube-Daemon's runtime requirements). Closed 2026-09-21 by moving the
 #   scan tools into a dev lock, which took nltk out of the image entirely.
 
-entries: []
+entries:
+  - id: CVE-2026-103111
+    package: libpcre2-8-0
+    versions: Debian 13 builds before deb13u3
+    repos: [ChiefGyk3D/git-your-ship-together]
+    where: [trivy]
+    reason: >-
+      The fixture base image originally lacked Debian's deb13u3 fix.
+      Keep the exception pending a scan of the rebuilt fixture without the ignore.
+    mitigation: >-
+      The fixture upgrades Debian packages at build time and runs as a non-root user.
+      Remove the exception once the scan clears this advisory.
+    accepted: 2026-12-21
+    review_by: 2027-01-04
+    owner: ChiefGyk3D

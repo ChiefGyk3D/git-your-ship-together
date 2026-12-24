@@ -30,16 +30,17 @@ it can be read back. Each section closes one of those.
 | Section | Requirement | Why | Check ids |
 |---|---|---|---|
 | People | Only the owner can push (under an organization, the owners are its `role=admin` members, so only a direct or outside collaborator with write fails); everyone else contributes from a fork | A fork's run never receives a secret | `collaborators` |
-| Default branch | Pull request required, stale approvals dismissed, no force push or deletion, and the **`CI green` gate of every shared CI workflow the repository calls** required (`ci / CI green`, `shell / CI green`, ...) | One required name per language; a job added later is covered | `required-check`, `pull-request-required`, `history-protected` |
+| Default branch | Pull request required, stale approvals dismissed, no force push, bypass allowance or deletion, and the **`CI green` gate of every shared CI workflow the repository calls** required (`ci / CI green`, `shell / CI green`, ...) | One required name per language; a job added later is covered | `required-check`, `pull-request-required`, `history-protected`, `force-push-bypasses` |
 | Approval count | **Zero** | GitHub does not let an author approve their own pull request, so one required approval on a single-maintainer repository never produces a review; it only teaches overriding as administrator. Zero keeps the pull request and the green check required | part of `pull-request-required` |
 | Auto-merge | Allowed | A Dependabot bump has cleared cooldown, gate and pull request by the time it is mergeable; the click adds nothing | `auto-merge-enabled` |
 | Tags | `v*` tags immutable by ruleset | Callers pin SHAs, but Dependabot follows tags and zizmor compares a pin to the tag its comment names. A moved tag is the one way a pin and its comment disagree with no commit to show | `tag-ruleset` |
-| Secrets | Doppler is the only store; the identity is scoped; no `secrets: inherit`; no GitHub Actions secrets | See [Secrets](Secrets-Doppler-and-OIDC.md) | `doppler-identity`, `workflows-pinned` |
+| Secrets | Doppler is the only store; the identity is scoped; no `secrets: inherit`; no GitHub Actions secrets | See [Secrets](Secrets-Doppler-and-OIDC.md) | `doppler-identity`, `workflows-pinned`, `repository-secrets` |
 | Workflows | Every action pinned to a SHA with a version comment; every reference to these workflows names its tag; Dependabot configured with a cooldown of at least 7 days on every ecosystem (the value is read, not just the key), with the `uv` ecosystem for a universal uv lock | A new release is held a week in case it is compromised; the cooldown never delays a security update. A universal lock updated by `pip` drops marker-gated lines and then fails `--require-hashes` on part of the matrix. Start from [`examples/dependabot-template.yml`](../../examples/dependabot-template.yml) | `workflows-pinned`, `uses-shared-workflows`, `dependabot-config`, `dependabot-ecosystem` |
+| Caller inputs | Keep egress blocking, scan failures, non-root checks, signing and the Doppler gate enabled | [Workflow requirements](../../BASELINE.md#4-workflows) list the inputs the audit checks | `caller-opt-outs` |
 | Actions settings | `GITHUB_TOKEN` read-only and unable to approve pull requests; every outside contributor's run needs approval; only GitHub-owned actions plus the named list in `baseline/selected-actions.json` may run | The pins say which commit runs; this says which actions may run at all. A pull request adding one outside the list fails at workflow start | `workflow-token-read-only`, `fork-pr-approval`, `actions-allowlist` |
 | Scanning | Secret scanning, push protection, Dependabot security updates, private vulnerability reporting on; `.githooks/pre-commit` present and byte-identical to the shared gitleaks hook | Push protection stops a known credential shape at push time, before gitleaks sees it. The hook stops it earlier, at commit time, but only in a checkout that enabled it with `git config core.hooksPath .githooks`; push protection and the CI scan are the two that always run, which is why the hook is checked for presence and not relied on | `secret-scanning`, `push-protection`, `dependabot-security-updates`, `private-vulnerability-reporting`, `pre-commit-hook` |
 | Security policy | Every repository has a `SECURITY.md` copied from `baseline/SECURITY.template.md`, with its latest supported tag and project-specific scope | OpenSSF Scorecard's SecurityPolicy check looks for a security policy; the private reporting link must point to an enabled repository setting | |
-| Risk exceptions | Every ignored advisory is in the register, for that repository, unexpired | An exception cannot be taken quietly or forgotten | `risk-exceptions` |
+| Risk exceptions | Every ignored advisory is in the register, for that repository, unexpired | An exception cannot be taken quietly or forgotten | `risk-exceptions`, `trivyignore` |
 
 Copy the security template to the root of each calling repository, then fill
 in its owner and repository name, latest tagged release, and project-specific
@@ -77,9 +78,25 @@ an exception is three steps, in this order:
 3. **Run the audit.** `risk-exceptions` fails on an ignored advisory that is not
    registered, is registered for another repository, or whose review date has passed.
 
+The `trivyignore` check covers root and nested `.trivyignore` files.
+Each file must list at least one advisory. Every ID or alias needs an
+unexpired entry covering that repository and naming `trivy` in `where`.
+
 `tests/test_risk_register.py` checks the file's shape and fails the day an entry expires,
 and the audit's `register-issues` job opens one issue per entry within 21 days of its
 review date, reusing an open one so a renewal never opens a second.
+
+## The credential rotation schedule
+
+`baseline/credential-schedule.yaml` tracks non-secret rotation metadata for shared
+credentials (store, project, config, owner, last rotation date, due date, and cadence).
+No secret values or key prefixes are ever stored in the file.
+
+`scripts/credential_schedule.py` validates the schedule and is run by `audit.yml` to open
+or update one reminder issue per credential due within `warn_days_before` days (21 by
+default), reusing an existing trusted bot issue by marker so weekly runs never spam
+duplicates. `tests/test_credential_schedule.py` tests the schema, cadence checks,
+symlink-ancestor refusal, and issue-update behavior offline against a stub `gh`.
 
 ## How to read a red run
 
@@ -134,7 +151,7 @@ A repository under a user account has none of these rows. A field the token cann
 `UNKNOWN` and names the permission it needs.
 
 - **#89, the audit reads organization repositories.** A GitHub App (read-only: Repository
-  Administration, Contents, Variables, Metadata; Organization Administration, Members) replaces
+  Administration, Contents, Variables, Secrets, Metadata; Organization Administration, Members) replaces
   the personal token. `audit.yml` mints one token per owner with `actions/create-github-app-token`.
 - **#95, owners are not outsiders.** For an organization repository the collaborators check
   reads direct and outside collaborators and treats `role=admin` members as the owners.
