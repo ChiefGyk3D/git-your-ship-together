@@ -17,6 +17,7 @@ import json
 import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -576,6 +577,45 @@ def doppler_script(path: Path) -> list[str]:
     ]
 
 
+# `container-release.yml`'s `merge` job stays checkout-free (#458): `plan` runs the git ancestry check
+# with `fetch-depth: 0` and hands `TAG_ANCESTRY_VERDICT` to `merge`. This narrow exception covers ONLY
+# that single verdict-source block; every other line of `container-release.yml`'s decide script, and
+# every other workflow's decide script in full, must match `.github/actions/doppler-secrets/action.yml`
+# byte-for-byte.
+DOPPLER_GIT_VERDICT_BLOCK = (
+    "        verdict=unknown\n"
+    '        if [ -n "$DEFAULT_BRANCH" ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${GITHUB_SHA:-}" ] \\\n'
+    '          && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet'
+    ' "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" >/dev/null 2>&1 \\\n'
+    '          && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "$GITHUB_SHA^{commit}" >/dev/null 2>&1 \\\n'
+    '          && [ "$(git -C "$GITHUB_WORKSPACE" rev-parse --is-shallow-repository 2>/dev/null)" = "false" ]; then\n'
+    "          rc=0\n"
+    '          git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$GITHUB_SHA"'
+    ' "refs/remotes/origin/$DEFAULT_BRANCH" >/dev/null 2>&1 || rc=$?\n'
+    '          case "$rc" in\n'
+    "            0) verdict=in ;;\n"
+    "            1) verdict=out ;;\n"
+    "          esac\n"
+    "        fi"
+)
+
+CONTAINER_RELEASE_VERDICT_BLOCK = """\
+        verdict=unknown
+        case "${TAG_ANCESTRY_VERDICT:-}" in
+          in) verdict=in ;;
+          out) verdict=out ;;
+        esac"""
+
+
+def expected_doppler_script(workflow_name: str, composite_script: str) -> str:
+    if workflow_name == "container-release.yml":
+        assert composite_script.count(DOPPLER_GIT_VERDICT_BLOCK) == 1, (
+            "DOPPLER_GIT_VERDICT_BLOCK no longer matches .github/actions/doppler-secrets/action.yml"
+        )
+        return composite_script.replace(DOPPLER_GIT_VERDICT_BLOCK, CONTAINER_RELEASE_VERDICT_BLOCK, 1)
+    return composite_script
+
+
 def test_the_inlined_doppler_script_matches_the_composite_action():
     """Every body, one source: the composite action, and a copy that drifts from it is a bug."""
     composite = doppler_script(ACTIONS / "doppler-secrets" / "action.yml")
@@ -590,9 +630,24 @@ def test_the_inlined_doppler_script_matches_the_composite_action():
         "project-sync.yml",
         "repin.yml",
     }, "an inlined Doppler script was not found; the copy check must not shrink"
-    assert copies == {name: [composite[0]] for name in copies}, (
-        "an inlined Doppler script differs from .github/actions/doppler-secrets/action.yml"
+    expected = {name: [expected_doppler_script(name, composite[0])] for name in copies}
+    assert copies == expected, "an inlined Doppler script differs from .github/actions/doppler-secrets/action.yml"
+    # `container-release.yml`'s `plan` job computes the git verdict with the exact same block.
+    plan_steps = steps_of(jobs(load(WORKFLOWS / "container-release.yml"))["plan"])
+    verdict_steps = [s for s in plan_steps if s.get("id") == "tag-ancestry"]
+    assert len(verdict_steps) == 1
+    assert textwrap.dedent(DOPPLER_GIT_VERDICT_BLOCK) in verdict_steps[0]["run"], (
+        "container-release.yml plan tag-ancestry check drifted from .github/actions/doppler-secrets/action.yml"
     )
+
+
+def test_the_container_release_doppler_copy_guard_catches_drift():
+    """Negative control: any drift outside the single verdict-source block fails the comparison."""
+    composite = doppler_script(ACTIONS / "doppler-secrets" / "action.yml")[0]
+    expected = expected_doppler_script("container-release.yml", composite)
+    assert expected != composite
+    assert expected + "\n# drift" != expected
+    assert expected_doppler_script("security.yml", composite) == composite
 
 
 # Jobs where the caller's own command reads arbitrary credentials from Doppler through the job environment.

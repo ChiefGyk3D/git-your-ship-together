@@ -297,6 +297,7 @@ jobs:
       ghcr: ${{ steps.plan.outputs.ghcr }}
       serialize: ${{ steps.plan.outputs.serialize }}
       publish: ${{ steps.publish.outputs.publish }}
+      tag-ancestry-verdict: ${{ steps.tag-ancestry.outputs.verdict || 'unknown' }}
     steps:
       - name: Validate the egress policy inputs
         timeout-minutes: 1
@@ -559,6 +560,43 @@ jobs:
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "build matrix: $matrix"
+
+      # `merge` checks nothing out, so `plan` fetches full history here on
+      # tag-publishing Docker Hub runs and computes the tag ancestry verdict
+      # for `merge`'s Doppler gate (issue #458). No caller code runs in `plan`.
+      - name: Check out full history for tag ancestry check
+        if: steps.publish.outputs.publish == 'true' && inputs.dockerhub && startsWith(github.ref, 'refs/tags/')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute tag ancestry verdict
+        id: tag-ancestry
+        if: steps.publish.outputs.publish == 'true' && inputs.dockerhub && startsWith(github.ref, 'refs/tags/')
+        timeout-minutes: 1
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # Same fail-closed check as .github/actions/doppler-secrets/action.yml:
+          # `merge` checks nothing out, so `plan` computes the verdict here with
+          # full history and passes only `in`, `out` or `unknown`.
+          verdict=unknown
+          if [ -n "$DEFAULT_BRANCH" ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${GITHUB_SHA:-}" ] \
+            && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" >/dev/null 2>&1 \
+            && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "$GITHUB_SHA^{commit}" >/dev/null 2>&1 \
+            && [ "$(git -C "$GITHUB_WORKSPACE" rev-parse --is-shallow-repository 2>/dev/null)" = "false" ]; then
+            rc=0
+            git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" >/dev/null 2>&1 || rc=$?
+            case "$rc" in
+              0) verdict=in ;;
+              1) verdict=out ;;
+            esac
+          fi
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          echo "tag ancestry verdict: $verdict"
 
   # The Dockerfile lint runs in a job of its own, not inside `build`: it
   # restores a cache (the pinned hadolint binary), and a job that restores a
@@ -1678,6 +1716,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TAG_ANCESTRY_VERDICT: ${{ needs.plan.outputs.tag-ancestry-verdict }}
         run: |
           set -euo pipefail
           mode=none
@@ -1718,17 +1757,10 @@ jobs:
                 trusted=false
                 if [ "$TRUSTED_ONLY" = "true" ]; then
                   verdict=unknown
-                  if [ -n "$DEFAULT_BRANCH" ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${GITHUB_SHA:-}" ] \
-                    && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" >/dev/null 2>&1 \
-                    && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "$GITHUB_SHA^{commit}" >/dev/null 2>&1 \
-                    && [ "$(git -C "$GITHUB_WORKSPACE" rev-parse --is-shallow-repository 2>/dev/null)" = "false" ]; then
-                    rc=0
-                    git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" >/dev/null 2>&1 || rc=$?
-                    case "$rc" in
-                      0) verdict=in ;;
-                      1) verdict=out ;;
-                    esac
-                  fi
+                  case "${TAG_ANCESTRY_VERDICT:-}" in
+                    in) verdict=in ;;
+                    out) verdict=out ;;
+                  esac
                   case "$verdict" in
                     in) trusted=true ;;
                     out) trusted=false ;;

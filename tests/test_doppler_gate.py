@@ -579,3 +579,198 @@ def test_only_a_clean_exit_zero_trusts_a_tag(tmp_path, repo):
     )
     assert code == 0 and written["mode"] == "oidc" and written["untrusted-tag"] == "false", out
     assert "could not be verified" not in out, out
+
+
+# --- container-release.yml: plan computes tag ancestry for checkout-free merge (#458) -------------
+
+
+def container_release_doc() -> dict:
+    return yaml.safe_load((WORKFLOWS / "container-release.yml").read_text())
+
+
+def container_release_merge_decide(tmp_path: Path, **env: str | None) -> tuple[int, dict[str, str], str]:
+    """Run container-release.yml's merge Doppler decide step under bash."""
+    step = step_script("container-release.yml", "Decide how to authenticate to Doppler", job="merge")
+    output = tmp_path / "github_output"
+    output.write_text("")
+    base: dict[str, str] = {
+        "IDENTITY_ID": "00000000-0000-0000-0000-000000000000",
+        "TOKEN": "",
+        "PROJECT": "demo",
+        "CONFIG": "ci",
+        "REQUIRED": "false",
+        "TRUSTED_ONLY": "true",
+        "IS_FORK": "false",
+        "EVENT": "push",
+        "REF": "refs/tags/v1.2.3",
+        "DEFAULT_BRANCH": "main",
+        "GITHUB_OUTPUT": str(output),
+        "PATH": os.environ["PATH"],
+    }
+    for key, val in env.items():
+        if val is None:
+            base.pop(key, None)
+        else:
+            base[key] = val
+    proc = subprocess.run(["bash", "-c", step["run"]], env=base, capture_output=True, text=True)
+    written = dict(line.split("=", 1) for line in output.read_text().splitlines() if "=" in line)
+    return proc.returncode, written, proc.stdout + proc.stderr
+
+
+def container_release_plan_verdict(tmp_path: Path, **env: str) -> tuple[int, dict[str, str], str]:
+    """Run container-release.yml's plan tag-ancestry verdict step under bash."""
+    step = step_script("container-release.yml", "Compute tag ancestry verdict", job="plan")
+    return run_step(tmp_path, step, **env)
+
+
+def test_container_release_merge_stays_checkout_free():
+    doc = container_release_doc()
+    merge_steps = doc["jobs"]["merge"]["steps"]
+    assert not any(str(s.get("uses", "")).startswith("actions/checkout@") for s in merge_steps), (
+        "container-release.yml merge job must stay checkout-free (#458)"
+    )
+    decide_step = step_script("container-release.yml", "Decide how to authenticate to Doppler", job="merge")
+    assert "merge-base" not in decide_step["run"] and "git -C" not in decide_step["run"]
+    assert decide_step["env"]["TAG_ANCESTRY_VERDICT"] == "${{ needs.plan.outputs.tag-ancestry-verdict }}"
+
+
+def test_container_release_plan_wires_full_history_checkout_and_tag_ancestry_output():
+    doc = container_release_doc()
+    plan = doc["jobs"]["plan"]
+    assert plan["outputs"]["tag-ancestry-verdict"] == "${{ steps.tag-ancestry.outputs.verdict || 'unknown' }}"
+    cond = "steps.publish.outputs.publish == 'true' && inputs.dockerhub && startsWith(github.ref, 'refs/tags/')"
+    checkouts = [s for s in plan["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkouts) == 1
+    checkout = checkouts[0]
+    assert checkout.get("if") == cond
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+    verdict_step = step_script("container-release.yml", "Compute tag ancestry verdict", job="plan")
+    assert verdict_step["id"] == "tag-ancestry"
+    assert verdict_step.get("if") == cond
+    assert verdict_step["env"] == {"DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}"}
+    assert plan["steps"].index(checkout) < plan["steps"].index(verdict_step)
+
+
+def test_container_release_merge_trusts_release_tag_when_plan_verdict_is_in(tmp_path):
+    """Merge has no checkout; an exact `in` verdict from plan trusts a vN.N.N tag."""
+    code, written, out = container_release_merge_decide(
+        tmp_path,
+        TAG_ANCESTRY_VERDICT="in",
+        GITHUB_WORKSPACE=str(tmp_path / "no-checkout"),
+        GITHUB_SHA="a" * 40,
+    )
+    assert code == 0 and written["mode"] == "oidc" and written["untrusted-tag"] == "false", out
+    assert "could not be verified" not in out, out
+
+
+def test_container_release_merge_refuses_tag_when_plan_verdict_is_out(tmp_path):
+    code, written, out = container_release_merge_decide(tmp_path, TAG_ANCESTRY_VERDICT="out")
+    assert code == 0 and written["mode"] == "none" and written["untrusted-tag"] == "true", out
+    assert "trusted-refs-only" in out and "could not be verified" not in out, out
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    ["unknown", "", None, "in ", " in", "in\n", "IN", "In", "true", "0", "*", "in|out", "out "],
+)
+def test_container_release_merge_fails_closed_on_unknown_or_unexpected_verdict(tmp_path, verdict):
+    code, written, out = container_release_merge_decide(
+        tmp_path, TAG_ANCESTRY_VERDICT=verdict, BASHOPTS="nocasematch:nocaseglob"
+    )
+    assert_fails_closed(code, written, out)
+
+
+def test_container_release_merge_gate_off_still_ignores_verdict(tmp_path):
+    for verdict in ("out", "unknown", ""):
+        code, written, out = container_release_merge_decide(
+            tmp_path, TRUSTED_ONLY="false", TAG_ANCESTRY_VERDICT=verdict
+        )
+        assert code == 0 and written["mode"] == "oidc" and written["untrusted-tag"] == "false", out
+
+
+def test_container_release_plan_verdict_step_against_real_git_repo(tmp_path, repo):
+    work, main_sha, parent_sha, side_sha = repo
+    for sha in (main_sha, parent_sha):
+        code, written, out = container_release_plan_verdict(
+            tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=sha
+        )
+        assert code == 0 and written == {"verdict": "in"}, out
+
+    code, written, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=side_sha
+    )
+    assert code == 0 and written == {"verdict": "out"}, out
+
+    # Missing remote default-branch ref fails closed to unknown.
+    code, written, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="nonexistent", GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha
+    )
+    assert code == 0 and written == {"verdict": "unknown"}, out
+
+    # Missing checkout or empty inputs fail closed to unknown.
+    for env in (
+        {"DEFAULT_BRANCH": "main", "GITHUB_WORKSPACE": str(tmp_path / "missing"), "GITHUB_SHA": main_sha},
+        {"DEFAULT_BRANCH": "", "GITHUB_WORKSPACE": str(work), "GITHUB_SHA": main_sha},
+        {"DEFAULT_BRANCH": "main", "GITHUB_WORKSPACE": str(work), "GITHUB_SHA": ""},
+    ):
+        code, written, out = container_release_plan_verdict(tmp_path, **env)
+        assert code == 0 and written == {"verdict": "unknown"}, out
+
+    # Git error from merge-base fails closed to unknown.
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    real = subprocess.run(["which", "git"], capture_output=True, text=True, check=True).stdout.strip()
+    (shim / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = merge-base ] && exit 128; done\nexec {real} "$@"\n'
+    )
+    (shim / "git").chmod(0o755)
+    code, written, out = container_release_plan_verdict(
+        tmp_path,
+        DEFAULT_BRANCH="main",
+        GITHUB_WORKSPACE=str(work),
+        GITHUB_SHA=main_sha,
+        PATH=f"{shim}:{os.environ['PATH']}",
+    )
+    assert code == 0 and written == {"verdict": "unknown"}, out
+
+    # Shallow clone fails closed to unknown.
+    (work / ".git" / "shallow").write_text(main_sha + "\n")
+    code, written, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha
+    )
+    assert code == 0 and written == {"verdict": "unknown"}, out
+
+
+def test_container_release_plan_to_merge_end_to_end(tmp_path, repo):
+    """Verdict computed in plan feeds checkout-free merge end to end."""
+    work, main_sha, _, side_sha = repo
+    no_ws = str(tmp_path / "merge-has-no-checkout")
+
+    code, plan_out, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha
+    )
+    assert code == 0 and plan_out["verdict"] == "in", out
+    code, merge_out, out = container_release_merge_decide(
+        tmp_path, TAG_ANCESTRY_VERDICT=plan_out["verdict"], GITHUB_WORKSPACE=no_ws, GITHUB_SHA=main_sha
+    )
+    assert code == 0 and merge_out["mode"] == "oidc" and merge_out["untrusted-tag"] == "false", out
+
+    code, plan_out, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=side_sha
+    )
+    assert code == 0 and plan_out["verdict"] == "out", out
+    code, merge_out, out = container_release_merge_decide(
+        tmp_path, TAG_ANCESTRY_VERDICT=plan_out["verdict"], GITHUB_WORKSPACE=no_ws, GITHUB_SHA=side_sha
+    )
+    assert code == 0 and merge_out["mode"] == "none" and merge_out["untrusted-tag"] == "true", out
+
+    (work / ".git" / "shallow").write_text(main_sha + "\n")
+    code, plan_out, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha
+    )
+    assert code == 0 and plan_out["verdict"] == "unknown", out
+    code, merge_out, out = container_release_merge_decide(
+        tmp_path, TAG_ANCESTRY_VERDICT=plan_out["verdict"], GITHUB_WORKSPACE=no_ws, GITHUB_SHA=main_sha
+    )
+    assert_fails_closed(code, merge_out, out)

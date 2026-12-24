@@ -3148,7 +3148,9 @@ other outcome is untrusted, gets no secret and is flagged `untrusted-tag`: a cle
 no checkout, a shallow clone (for example the default `actions/checkout` depth), no `origin/<default branch>` ref,
 a git error or any unexpected result (a notice says the tag could not be verified). **Behavior change:** a job that
 cuts releases must check out with `fetch-depth: 0` before the step, or set `doppler-trusted-refs-only` to `false` and
-accept the risk; earlier versions kept the name rule when the tag could not be verified. A tag protection ruleset on
+accept the risk; earlier versions kept the name rule when the tag could not be verified. In `container-release.yml`,
+the `plan` job checks out with `fetch-depth: 0` on tag publishes with Docker Hub enabled and passes the ancestry
+verdict (`in`, `out`, or `unknown`) to the checkout-free `merge` job. A tag protection ruleset on
 `v*` in the repository is still worth having.
 
  That is `doppler-trusted-refs-only`, on by
