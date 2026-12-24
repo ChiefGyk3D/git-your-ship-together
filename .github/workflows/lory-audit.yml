@@ -15,8 +15,8 @@
 #         LORY_PIPELINE_TOKEN: ${{ secrets.LORY_PIPELINE_TOKEN }}
 #
 # What it does: one POST to https://lorikeetsecurity.com/talon/api/v1/pipeline/scan
-# with the branch, the commit SHA and pr_number (0 unless the caller runs on a
-# pull request). The target and depth come from the caller repository's
+# with the branch, the commit SHA and pr_number (pull requests are refused, so
+# pr_number is always 0). The target and depth come from the caller repository's
 # `.lory/config.yml`; this workflow does not read or override it. The response
 # must be JSON with an integer `exit_code`; 0 is a pass.
 #
