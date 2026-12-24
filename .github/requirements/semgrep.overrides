@@ -12,5 +12,6 @@ opentelemetry-instrumentation==0.66b2
 opentelemetry-instrumentation-requests==0.66b2
 opentelemetry-instrumentation-threading==0.66b2
 opentelemetry-util-http==0.66b2
-# wcmatch~=8.3 is semgrep's own pin; 8.5.2 and older through 11.1 have GHSA-53pm-wgxf-c6qf (issue #478).
-wcmatch==11.2
+# wcmatch~=8.3 is semgrep's own pin; 8.5.2 and older through 11.1 have GHSA-53pm-wgxf-c6qf (issue #478)
+# and versions before 13.0.0 have CVE-2026-141598 (issue #492).
+wcmatch==13.0

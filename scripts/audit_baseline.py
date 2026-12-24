@@ -44,10 +44,13 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
+from typing import Protocol
 
 API = "https://api.github.com"
 GATE = "CI green"  # the last job of every shared `*-ci.yml`; a caller's job `ci:` reports it as `ci / CI green`
@@ -76,8 +79,11 @@ PRE_COMMIT_HOOK = Path(__file__).resolve().parent.parent / ".githooks" / "pre-co
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 
-# A fetcher answers (status code, decoded JSON body or {}) for an API path.
-Fetcher = Callable[[str], tuple[int, dict | list]]
+
+class Fetcher(Protocol):
+    """Read an API path, optionally sending a GraphQL query as JSON."""
+
+    def __call__(self, path: str, payload: dict | None = None) -> tuple[int, dict | list]: ...
 
 
 @dataclass(frozen=True)
@@ -277,21 +283,24 @@ def _is_timeout(err: BaseException) -> bool:
 
 
 def github_fetcher(token: str) -> Fetcher:
-    def once(path: str, limit: float) -> tuple[int, dict | list, object]:
+    def once(path: str, limit: float, payload: dict | None) -> tuple[int, dict | list, object]:
         req = urllib.request.Request(
             API + path,
+            data=json.dumps(payload).encode() if payload is not None else None,
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
+        if payload is not None:
+            req.add_header("Content-Type", "application/json")
         with _alarm(limit - _clock()):
             with _OPENER.open(req, timeout=max(1.0, min(30.0, limit - _clock()))) as resp:
                 raw = _read_capped(resp, MAX_BODY, limit)
                 return resp.status, (json.loads(raw) if raw else {}), resp.headers
 
-    def fetch(path: str) -> tuple[int, dict | list]:
+    def fetch(path: str, payload: dict | None = None) -> tuple[int, dict | list]:
         for attempt in range(FETCH_ATTEMPTS):
             last = attempt == FETCH_ATTEMPTS - 1
             if _alarm_unavailable():
@@ -300,7 +309,7 @@ def github_fetcher(token: str) -> Fetcher:
             if _clock() >= min(v for v in (_limits["repo"], _limits["audit"], limit) if v is not None):
                 return 599, {"message": "transport error: deadline exceeded"}
             try:
-                code, body, _ = once(path, limit)
+                code, body, _ = once(path, limit, payload)
                 return code, body
             except urllib.error.HTTPError as err:
                 if 300 <= err.code < 400:  # a refused redirect: say so, never echo what the other side sent
@@ -479,6 +488,74 @@ def check_branch_protection(repo: str, fetch: Fetcher, default_branch: str, requ
     return results
 
 
+BRANCH_RULES = """
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    branchProtectionRules(first: 100, after: $after) {
+      nodes {
+        pattern
+        allowsForcePushes
+        bypassForcePushAllowances(first: 100) { totalCount }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+
+def check_force_push_bypasses(repo: str, fetch: Fetcher) -> Result:
+    """Read all rule pages. Each allowance total covers the entire connection."""
+    check = "force-push-bypasses"
+    unknown = Result(repo, check, UNKNOWN, "incomplete GraphQL branch protection rules")
+    owner, name = repo.split("/", 1)
+    after = None
+    seen: set[str] = set()
+    for _ in range(100):  # at most 10,000 rules, then report incomplete coverage
+        variables = {"owner": owner, "name": name, "after": after}
+        code, body = fetch("/graphql", {"query": BRANCH_RULES, "variables": variables})
+        if code != 200:
+            return Result(repo, check, UNKNOWN, f"GraphQL HTTP {code}, needs Administration read")
+        if not isinstance(body, dict) or body.get("errors", []) != []:
+            return unknown
+        try:
+            rules = body["data"]["repository"]["branchProtectionRules"]
+            nodes, page = rules["nodes"], rules["pageInfo"]
+            if not isinstance(nodes, list) or not isinstance(page, dict):
+                return unknown
+            for node in nodes:
+                pattern, allows = node["pattern"], node["allowsForcePushes"]
+                count = node["bypassForcePushAllowances"]["totalCount"]
+                if type(pattern) is not str or not pattern or type(allows) is not bool:
+                    return unknown
+                if type(count) is not int or count < 0:
+                    return unknown
+                if allows or count:
+                    detail = f"{shown(pattern)} allows force pushes: {allows}, bypass allowances: {count}"
+                    return Result(repo, check, FAIL, detail)
+        except (KeyError, TypeError):
+            return unknown
+        if page.get("hasNextPage") is False:
+            return Result(repo, check, PASS, "no branch rule allows force pushes or bypasses")
+        after = page.get("endCursor")
+        if page.get("hasNextPage") is not True or type(after) is not str or not after or after in seen:
+            return unknown
+        seen.add(after)
+    return unknown
+
+
+def check_repository_secrets(repo: str, fetch: Fetcher) -> Result:
+    code, body = fetch(f"/repos/{repo}/actions/secrets")
+    if code != 200:
+        return Result(repo, "repository-secrets", UNKNOWN, f"HTTP {code}, needs Secrets read")
+    count = body.get("total_count") if isinstance(body, dict) else None
+    if type(count) is not int or count < 0:
+        return Result(repo, "repository-secrets", UNKNOWN, "invalid repository Actions secret count")
+    if count:
+        return Result(repo, "repository-secrets", FAIL, f"{count} repository Actions secrets, move them to Doppler")
+    return Result(repo, "repository-secrets", PASS, "no repository Actions secrets")
+
+
 def check_security_features(repo: str, repo_body: dict) -> list[Result]:
     features = repo_body.get("security_and_analysis")
     wanted = {
@@ -620,7 +697,198 @@ def check_tag_ruleset(repo: str, fetch: Fetcher) -> Result:
     return Result(repo, "tag-ruleset", FAIL, "no active ruleset protects refs/tags/v*")
 
 
-def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[str], set[str]]:
+MAX_WORKFLOW_BYTES = 256 * 1024
+OPT_OUT_VALUES = {
+    "egress-policy": "audit",
+    "egress-policy-secretless": "audit",
+    "continue-on-error": "true",
+    "require-non-root": "false",
+    "trivy-exit-code": "0",
+    "allow-unsigned-publish": "true",
+    "doppler-trusted-refs-only": "false",
+    "skip-secret-scan-in-site-packages": "true",
+}
+
+
+EGRESS_KEYS = ("egress-policy", "egress-policy-secretless")
+Contract = tuple[dict[str, object], str]
+
+
+def _workflow_yaml(text: str) -> dict:
+    import yaml
+
+    if len(text.encode()) > MAX_WORKFLOW_BYTES:
+        raise UnsafeYaml("too large")
+    workflow = yaml.load(text, Loader=_safe_loader())  # noqa: S506 - a SafeLoader subclass
+    if not isinstance(workflow, dict):
+        raise UnsafeYaml("workflow")
+    return workflow
+
+
+def _protected_forbidden(field: str) -> str | None:
+    """Forbidden value for a monitored workflow_call input, or None when unmonitored."""
+    if field.endswith("-continue-on-error"):
+        return "true"
+    return OPT_OUT_VALUES.get(field)
+
+
+def _classify_protected_value(field: str, value: object) -> str | None:
+    """Classify a monitored input literal as PASS, FAIL, or UNKNOWN (None if unmonitored)."""
+    forbidden = _protected_forbidden(field)
+    if forbidden is None:
+        return None
+    if field in EGRESS_KEYS:
+        if type(value) is str:
+            if value.strip().lower() == "audit":
+                return FAIL
+            if value == "block":
+                return PASS
+        return UNKNOWN
+    if field == "trivy-exit-code":
+        if type(value) is int:
+            return FAIL if value == 0 else PASS if value == 1 else UNKNOWN
+        if type(value) is str:
+            if re.fullmatch(r"[+-]?0+", value.strip()):
+                return FAIL
+            if value == "1":
+                return PASS
+        return UNKNOWN
+    # Boolean security controls: forbidden is "true" or "false".
+    forbidden_bool = forbidden == "true"
+    safe_str = "false" if forbidden_bool else "true"
+    if type(value) is bool:
+        return FAIL if value is forbidden_bool else PASS
+    if type(value) is str:
+        if value.strip().lower() == forbidden:
+            return FAIL
+        if value == safe_str:
+            return PASS
+    return UNKNOWN
+
+
+def _protected_defaults(text: str) -> dict[str, object]:
+    workflow = _workflow_yaml(text)
+    # PyYAML treats unquoted on as the boolean True.
+    if "on" in workflow and True in workflow:
+        raise UnsafeYaml("ambiguous on")
+    events = workflow.get("on", workflow.get(True))
+    if events == "workflow_call" or (isinstance(events, list) and "workflow_call" in events):
+        return {}
+    if not isinstance(events, dict) or "workflow_call" not in events:
+        raise UnsafeYaml("workflow_call")
+    call = events["workflow_call"]
+    if call is None:
+        return {}
+    if not isinstance(call, dict) or not isinstance(inputs := call.get("inputs", {}), dict):
+        raise UnsafeYaml("workflow_call inputs")
+    seen: set[str] = set()
+    defaults: dict[str, object] = {}
+    for key, spec in inputs.items():
+        if not isinstance(key, str) or not isinstance(spec, dict):
+            raise UnsafeYaml("input declaration")
+        field = key.lower()
+        if field in seen:
+            raise UnsafeYaml("input declaration")
+        seen.add(field)
+        if _protected_forbidden(field) is None:
+            continue
+        input_type = spec.get("type", "string")
+        has_default = "default" in spec
+        default = spec.get("default")
+        if field in EGRESS_KEYS:
+            if input_type != "string" or (has_default and not isinstance(default, str)):
+                raise UnsafeYaml("egress input declaration")
+        elif field == "trivy-exit-code":
+            if input_type == "string":
+                if has_default and not isinstance(default, str):
+                    raise UnsafeYaml("trivy-exit-code input declaration")
+            elif input_type == "number":
+                if has_default and type(default) is not int:
+                    raise UnsafeYaml("trivy-exit-code input declaration")
+            else:
+                raise UnsafeYaml("trivy-exit-code input declaration")
+        else:
+            if input_type != "boolean" or (has_default and not isinstance(default, bool)):
+                raise UnsafeYaml("boolean input declaration")
+        defaults[field] = default
+    return defaults
+
+
+def _callee(uses: object, repo: str) -> tuple[str, str, str] | None:
+    """Only resolve local calls and GYST calls. Never use a caller-supplied remote repository."""
+    if not isinstance(uses, str):
+        raise UnsafeYaml("uses")
+    if uses.startswith("./"):
+        path, ref = uses[2:], ""
+    elif uses.lower().startswith(REUSABLE_PREFIX.lower()):
+        repo = SHARED_REPO
+        path, _, ref = uses[len(REUSABLE_PREFIX) :].partition("@")
+        if not ref:
+            raise UnsafeYaml("missing ref")
+    else:
+        return None
+    if not re.fullmatch(r"\.github/workflows/[^/\\@]+\.ya?ml", path):
+        raise UnsafeYaml("callee path")
+    return repo, path, ref
+
+
+def caller_opt_outs(
+    name: str,
+    text: str,
+    repo: str,
+    contract: Callable[[str, str, str], Contract],
+    findings: list[str],
+    unread: list[str],
+) -> None:
+    """Inspect only reusable workflow calls, excluding action steps and input declarations."""
+    workflow = _workflow_yaml(text)
+    if not isinstance(workflow.get("jobs"), dict):
+        raise UnsafeYaml("jobs")
+    for job_id, job in workflow["jobs"].items():
+        where = f"{shown(name)}: jobs.{shown(job_id)}"
+        if not isinstance(job, dict):
+            unread.append(f"{where}: invalid job")
+            continue
+        if "uses" not in job:
+            continue
+        inputs = job.get("with", {})
+        if not isinstance(inputs, dict):
+            unread.append(f"{where}: invalid inputs")
+            continue
+        supplied = set()
+        for key, value in inputs.items():
+            if not isinstance(key, str) or isinstance(value, (dict, list)):
+                unread.append(f"{where}: invalid input")
+                continue
+            field = key.lower()
+            supplied.add(field)
+            verdict = _classify_protected_value(field, value)
+            if verdict == FAIL:
+                findings.append(f"{where}.with.{shown(key)}")
+            elif verdict == UNKNOWN:
+                unread.append(f"{where}.with.{shown(key)}: non-literal or unexpected value")
+        try:
+            target = _callee(job["uses"], repo)
+        except UnsafeYaml:
+            unread.append(f"{where}: invalid callee path or ref")
+            continue
+        if target is None:
+            unread.append(f"{where}: unsupported remote reusable workflow")
+            continue
+        defaults, reason = contract(*target)
+        if reason:
+            unread.append(f"{where}: could not establish callee workflow_call contract ({reason})")
+        for key, default in defaults.items():
+            if key in supplied:
+                continue
+            verdict = _classify_protected_value(key, default)
+            if verdict == FAIL:
+                findings.append(f"{where}.with.{shown(key)} (defaults to {_protected_forbidden(key)})")
+            elif verdict != PASS:
+                unread.append(f"{where}.with.{shown(key)}: unknown callee default")
+
+
+def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[tuple[str, str]], set[str]]:
     """The workflow checks, whether any workflow reads DOPPLER_IDENTITY_ID, the advisories ignored, and the gates.
 
     The second value decides whether the identity variable is required: a
@@ -628,31 +896,59 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
     repository, or a caller that fetches nothing) has nothing to set.
     """
     code, listing = fetch(f"/repos/{repo}/contents/.github/workflows")
-    if code == 404:
-        return [Result(repo, "workflows-pinned", FAIL, "no .github/workflows directory")], False, set(), set()
     if code != 200 or not isinstance(listing, list):
-        return [Result(repo, "workflows-pinned", UNKNOWN, unreadable(code, listing))], False, set(), set()
+        detail = "no .github/workflows directory" if code == 404 else unreadable(code, listing)
+        results = [
+            Result(repo, "workflows-pinned", FAIL if code == 404 else UNKNOWN, detail),
+            Result(repo, "caller-opt-outs", UNKNOWN, detail),
+        ]
+        return results, False, set(), set()
+
+    def read_workflow(owner_repo: str, path: str, ref: str) -> tuple[str | None, str]:
+        url = f"/repos/{owner_repo}/contents/{urllib.parse.quote(path)}"
+        if ref:
+            url += "?ref=" + urllib.parse.quote(ref, safe="")
+        try:
+            code, file = fetch(url)
+        except Exception:  # Cache transport failures too, without exposing request details.
+            return None, "Contents request failed"
+        if code != 200:
+            return None, f"HTTP {code}"
+        text = contents_text(file, path)
+        return text, "" if text is not None else "the contents answer is not a plain base64 UTF-8 file"
+
+    # Share reads between listing entries and local calls in either order. For remote
+    # calls retain only the contract, scoped to this audit and its owner's token.
+    @cache
+    def local_workflow(path: str) -> tuple[str | None, str]:
+        return read_workflow(repo, path, "")
+
+    @cache
+    def contract(owner_repo: str, path: str, ref: str) -> Contract:
+        text, reason = read_workflow(owner_repo, path, ref) if ref else local_workflow(path)
+        if text is None:
+            return {}, reason
+        try:
+            return _protected_defaults(text), ""
+        except Exception as err:  # Never echo YAML snippets or parser messages.
+            return {}, f"invalid workflow or inputs, {type(err).__name__}"
+
+    missing: list[str] = []
     findings: list[str] = []
+    opt_outs: list[str] = []
+    unread: list[str] = []
     callers = 0
     reads_doppler = False
-    exceptions: set[str] = set()
+    exceptions: set[tuple[str, str]] = set()
     gates: set[str] = set()
     for entry in listing:
         name = entry.get("name", "") if isinstance(entry, dict) else ""
         if type(name) is not str or not name.endswith((".yml", ".yaml")):
             continue
-        code, file = fetch(f"/repos/{repo}/contents/.github/workflows/{name}")
-        if code != 200:
-            return (
-                [Result(repo, "workflows-pinned", UNKNOWN, f"{shown(name)}: {unreadable(code, file)}")],
-                False,
-                set(),
-                set(),
-            )
-        text = contents_text(file, f".github/workflows/{name}")
+        text, detail = local_workflow(f".github/workflows/{name}")
         if text is None:
-            detail = f"{shown(name)}: the contents answer is not a plain base64 UTF-8 file"
-            return [Result(repo, "workflows-pinned", UNKNOWN, detail)], False, set(), set()
+            missing.append(f"{shown(name)}: {detail}")
+            continue
         if REUSABLE_PREFIX in text:
             callers += 1
         gates |= expected_gates(text)
@@ -660,17 +956,28 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         # AUDIT_DOPPLER_IDENTITY_ID, which must not count.
         if re.search(r"(?<![A-Z_])DOPPLER_IDENTITY_ID", text):
             reads_doppler = True
-        exceptions |= exceptions_in(text)
+        exceptions |= exceptions_by_tool(text)
         findings.extend(workflow_findings(name, text))
+        try:
+            caller_opt_outs(name, text, repo, contract, opt_outs, unread)
+        except Exception as err:  # Keep parser messages and workflow contents out of the report.
+            unread.append(f"{shown(name)}: could not read caller inputs ({type(err).__name__})")
     results = []
+    unread.extend(missing)
+    status = FAIL if opt_outs else UNKNOWN if unread else PASS
+    results.append(Result(repo, "caller-opt-outs", status, "; ".join(opt_outs + unread) or "no caller opt-outs"))
     if findings:
-        results.append(Result(repo, "workflows-pinned", FAIL, "; ".join(findings)))
+        results.append(Result(repo, "workflows-pinned", FAIL, "; ".join(findings + missing)))
+    elif missing:
+        results.append(Result(repo, "workflows-pinned", UNKNOWN, "; ".join(missing)))
     else:
         results.append(Result(repo, "workflows-pinned", PASS, "every action SHA-pinned, no secrets: inherit"))
     if callers:
         results.append(
             Result(repo, "uses-shared-workflows", PASS, f"{callers} workflow(s) call git-your-ship-together")
         )
+    elif missing:
+        results.append(Result(repo, "uses-shared-workflows", UNKNOWN, "; ".join(missing)))
     elif repo.lower() == SHARED_REPO.lower():
         results.append(Result(repo, "uses-shared-workflows", PASS, "this is the shared repository"))
     else:
@@ -678,25 +985,32 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
     return results, reads_doppler, exceptions, gates
 
 
-def exceptions_in(text: str) -> set[str]:
-    """Every advisory ID a workflow tells a scanner to ignore.
+def exceptions_by_tool(text: str) -> set[tuple[str, str]]:
+    """Every (tool, advisory ID) pair a workflow tells a scanner to ignore.
 
-    Three shapes: `--ignore-vuln ID` inside pip-audit-extra-args, and the
-    comma-separated `dependency-review-allow-ghsas:` and `rescan-ignore-advisories:` inputs. Comment lines are
-    skipped so that a reason written beside the line is not read as a second
-    exception, and so are `description:` lines: the shared workflow documents
-    both inputs with example IDs, which are prose, not exceptions.
+    Three shapes: `--ignore-vuln ID` inside pip-audit-extra-args (`pip-audit`),
+    and the comma-separated `dependency-review-allow-ghsas:` (`dependency-review`)
+    and `rescan-ignore-advisories:` (`trivy`) inputs. Comment lines are skipped
+    so that a reason written beside the line is not read as a second exception,
+    and so are `description:` lines: the shared workflow documents those inputs
+    with example IDs, which are prose, not exceptions.
     """
     live = "\n".join(
         line
         for line in text.splitlines()
         if not line.lstrip().startswith("#") and not line.lstrip().startswith("description:")
     )
-    found = set(IGNORE_VULN.findall(live))
-    for match in [*ALLOW_GHSAS.finditer(live), *RESCAN_IGNORE.finditer(live)]:
-        value = match.group(1).strip().strip("'\"")
-        found |= {part.strip() for part in value.split(",") if part.strip()}
+    found: set[tuple[str, str]] = {("pip-audit", advisory) for advisory in IGNORE_VULN.findall(live)}
+    for tool, pattern in (("dependency-review", ALLOW_GHSAS), ("trivy", RESCAN_IGNORE)):
+        for match in pattern.finditer(live):
+            value = match.group(1).strip().strip("'\"")
+            found |= {(tool, part.strip()) for part in value.split(",") if part.strip()}
     return found
+
+
+def exceptions_in(text: str) -> set[str]:
+    """Every advisory ID a workflow tells a scanner to ignore."""
+    return {advisory for _, advisory in exceptions_by_tool(text)}
 
 
 def load_register(path: Path = REGISTER) -> list[dict]:
@@ -710,31 +1024,87 @@ def load_register(path: Path = REGISTER) -> list[dict]:
 
 
 def check_risk_exceptions(
-    repo: str, exceptions: set[str], register: list[dict], today: dt.date | None = None
+    repo: str,
+    exceptions: set[str] | set[tuple[str, str]],
+    register: list[dict],
+    today: dt.date | None = None,
 ) -> Result:
-    """Every advisory a repository ignores is in the register, for that repository, and not expired."""
+    """Every advisory a repository ignores is in the register, for that repo and tool, and not expired."""
     today = today or dt.date.today()
     if not exceptions:
         return Result(repo, "risk-exceptions", PASS, "no advisory is ignored")
+    items = sorted(
+        (item if isinstance(item, tuple) else (None, item) for item in exceptions),
+        key=lambda pair: (pair[1], pair[0] or ""),
+    )
     problems = []
-    for advisory in sorted(exceptions):
+    for tool, advisory in items:
         entries = [e for e in register if advisory in {e.get("id"), *(e.get("aliases") or [])}]
         if not entries:
-            problems.append(f"{advisory} is ignored but not in baseline/risk-register.yaml")
+            problems.append(f"{shown(advisory)} is ignored but not in baseline/risk-register.yaml")
             continue
-        entry = entries[0]
-        repos = [str(r).lower() for r in (entry.get("repos") or [])]
-        if repo.lower() not in repos:
-            problems.append(f"{advisory} is registered, but not for {repo}")
+        repo_entries = [e for e in entries if repo.lower() in [str(r).lower() for r in (e.get("repos") or [])]]
+        if not repo_entries:
+            problems.append(f"{shown(advisory)} is registered, but not for {repo}")
             continue
-        review_by = entry.get("review_by")
-        if not isinstance(review_by, dt.date):
-            problems.append(f"{advisory}: review_by is not a date")
+        if tool is not None:
+            tool_entries = [e for e in repo_entries if _list_of_str(e.get("where")) and tool in e["where"]]
+            if not tool_entries:
+                problems.append(f"{shown(advisory)} is registered, but not for {shown(tool)}")
+                continue
+        else:
+            tool_entries = repo_entries
+        if any(type(e.get("review_by")) is dt.date and e["review_by"] >= today for e in tool_entries):
+            continue
+        review_by = tool_entries[0].get("review_by")
+        if type(review_by) is not dt.date:
+            problems.append(f"{shown(advisory)}: review_by is not a date")
         elif review_by < today:
-            problems.append(f"{advisory}: review_by {review_by} has passed; renew or remove the exception")
+            problems.append(f"{shown(advisory)}: review_by {review_by} has passed; renew or remove the exception")
     if problems:
         return Result(repo, "risk-exceptions", FAIL, "; ".join(problems))
-    return Result(repo, "risk-exceptions", PASS, f"{len(exceptions)} registered exception(s), none expired")
+    return Result(repo, "risk-exceptions", PASS, f"{len(items)} registered exception(s), none expired")
+
+
+def check_trivyignore(repo: str, fetch: Fetcher, branch: str, register: list[dict]) -> Result:
+    """Check root and nested .trivyignore files against Trivy-specific register entries."""
+    code, body = fetch(f"/repos/{repo}/git/trees/{urllib.parse.quote(branch, safe='')}?recursive=1")
+    paths = set()
+    root_directory = False
+    unread = []
+    if code != 200 or not isinstance(body, dict) or not isinstance(body.get("tree"), list):
+        unread.append(f"could not read repository tree (HTTP {code})")
+    else:
+        if body.get("truncated") is not False:
+            unread.append("repository tree may be incomplete")
+        for item in body["tree"]:
+            path = item.get("path") if isinstance(item, dict) else None
+            if not isinstance(path, str) or any(part in {"", ".", ".."} for part in path.split("/")):
+                unread.append("invalid repository tree entry")
+                continue
+            if item.get("type") == "tree":
+                root_directory |= path == ".trivyignore"
+            elif path.rsplit("/", 1)[-1] == ".trivyignore":
+                paths.add(path)
+    problems = []
+    for path in sorted(paths if root_directory else paths | {".trivyignore"}):
+        code, file = fetch(f"/repos/{repo}/contents/{urllib.parse.quote(path)}")
+        if code == 404 and path not in paths:
+            continue
+        text = contents_text(file, path) if code == 200 else None
+        if text is None:
+            unread.append(f"{shown(path)}: could not read file (HTTP {code})")
+            continue
+        # The first field is the ID. A line may also include an expiry or a comment.
+        ids = {line.split()[0] for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")}
+        if not ids:
+            problems.append(f"{shown(path)}: no registered advisory")
+            continue
+        result = check_risk_exceptions(repo, {("trivy", advisory) for advisory in ids}, register)
+        if result.status == FAIL:
+            problems.append(f"{shown(path)}: {result.detail}")
+    status = FAIL if problems else UNKNOWN if unread else PASS
+    return Result(repo, "trivyignore", status, "; ".join(problems + unread) or "no unregistered Trivy exceptions")
 
 
 def expiring_entries(register: list[dict], days: int, today: dt.date) -> list[dict]:
@@ -798,7 +1168,7 @@ COMPLEX = "<complex>"
 
 
 class UnsafeYaml(Exception):
-    """A dependabot.yml that is refused rather than parsed: an alias, anchor, duplicate key, merge key or depth."""
+    """A YAML document that is refused rather than parsed: an alias, anchor, duplicate key, merge key or depth."""
 
 
 def _safe_loader():
@@ -1283,6 +1653,8 @@ def _audit_repo(
     )
     results += _guarded(repo, "security-features", lambda: check_security_features(repo, body))
     for name, call in (
+        ("force-push-bypasses", lambda: check_force_push_bypasses(repo, fetch)),
+        ("repository-secrets", lambda: check_repository_secrets(repo, fetch)),
         ("private-vulnerability-reporting", lambda: check_private_vulnerability_reporting(repo, fetch)),
         ("workflow-token-read-only", lambda: check_workflow_token(repo, fetch)),
         ("fork-pr-approval", lambda: check_fork_pr_approval(repo, fetch)),
@@ -1292,6 +1664,11 @@ def _audit_repo(
     ):
         results += _guarded(repo, name, call)
     results += workflow_results
+    results += _guarded(
+        repo,
+        "trivyignore",
+        lambda: check_trivyignore(repo, fetch, default_branch, register if register is not None else load_register()),
+    )
     results += _guarded(
         repo,
         "risk-exceptions",
