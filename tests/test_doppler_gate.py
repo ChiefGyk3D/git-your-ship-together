@@ -231,7 +231,11 @@ def test_every_other_case_is_not_flagged(tmp_path, env):
 # --- the consumers: a requested secret-backed feature fails closed on a refused tag ---------------
 
 WORKFLOWS = REPO / ".github" / "workflows"
-REFUSED = "ref is not a vMAJOR.MINOR.PATCH release tag: Doppler secrets are not fetched"
+REFUSED = (
+    "ref is not a trusted release tag "
+    "(must be vMAJOR.MINOR.PATCH with verified default-branch ancestry): "
+    "Doppler secrets are not fetched"
+)
 
 
 def step_script(workflow: str, name: str, job: str | None = None) -> dict:
@@ -275,9 +279,10 @@ def test_the_consumers_are_wired_to_the_decide_outputs():
         assert env["REF"] == "${{ github.ref }}"
 
 
-def test_snyk_requested_on_a_refused_tag_fails_naming_the_ref(tmp_path):
-    code, written, out = run_step(tmp_path, snyk_check(), UNTRUSTED_TAG="true", REF="refs/tags/v1.2.3-rc.1")
-    assert code == 1 and "::error" in out and "refs/tags/v1.2.3-rc.1" in out and REFUSED in out, out
+@pytest.mark.parametrize("ref", ["refs/tags/v1.2.3-rc.1", "refs/tags/v1.2.3"])
+def test_snyk_requested_on_a_refused_tag_fails_naming_the_ref(tmp_path, ref):
+    code, written, out = run_step(tmp_path, snyk_check(), UNTRUSTED_TAG="true", REF=ref)
+    assert code == 1 and "::error" in out and ref in out and REFUSED in out, out
     assert written.get("present") != "true"
 
 
@@ -300,10 +305,11 @@ NAMES_ENV = {
 }
 
 
-def test_docker_hub_requested_on_a_refused_tag_fails_naming_the_ref(tmp_path):
-    env = {**NAMES_ENV, "PUSH": "true", "DOCKERHUB": "true", "UNTRUSTED_TAG": "true"}
+@pytest.mark.parametrize("ref", ["refs/tags/v1.2.3-rc.1", "refs/tags/v1.2.3"])
+def test_docker_hub_requested_on_a_refused_tag_fails_naming_the_ref(tmp_path, ref):
+    env = {**NAMES_ENV, "REF": ref, "PUSH": "true", "DOCKERHUB": "true", "UNTRUSTED_TAG": "true"}
     code, written, out = run_step(tmp_path, names_step(), **env)
-    assert code == 1 and "::error" in out and "refs/tags/v1.2.3-rc.1" in out and REFUSED in out, out
+    assert code == 1 and "::error" in out and ref in out and REFUSED in out, out
     assert "dockerhub" not in written
 
 
@@ -774,3 +780,25 @@ def test_container_release_plan_to_merge_end_to_end(tmp_path, repo):
         tmp_path, TAG_ANCESTRY_VERDICT=plan_out["verdict"], GITHUB_WORKSPACE=no_ws, GITHUB_SHA=main_sha
     )
     assert_fails_closed(code, merge_out, out)
+
+
+# --- workflows with inlined Doppler tag checks fetch full history before deciding (#458) ---------
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job"),
+    [
+        ("security.yml", "snyk"),
+        ("tofu-ci.yml", "plan"),
+    ],
+)
+def test_doppler_jobs_check_out_full_history_before_decide_step(workflow, job):
+    doc = yaml.safe_load((WORKFLOWS / workflow).read_text())
+    steps = doc["jobs"][job]["steps"]
+    checkouts = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkouts) == 1
+    checkout = checkouts[0]
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+    decide_step = step_script(workflow, "Decide how to authenticate to Doppler", job=job)
+    assert steps.index(checkout) < steps.index(decide_step)

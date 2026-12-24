@@ -3161,9 +3161,13 @@ for it, and the step refuses it. `pull_request_target` is different: it runs
 the base branch's workflow with secrets, the step does not detect a fork for
 it, and with the input `false` it fetches, so set it only in a workflow that
 never checks out or runs the pull request's code (see "Why pull_request_target"
-below). A tag counts only as `vMAJOR.MINOR.PATCH`; on any other tag a job that
-asked for Snyk, or for Docker Hub with `push: true`, fails with an error naming
-the ref instead of skipping, and a GHCR-only release is unaffected.
+below). A tag counts only when it is shaped `vMAJOR.MINOR.PATCH` and its
+default-branch ancestry is verified; on any refused tag (wrong shape, not on
+the default branch, or unverifiable ancestry) a job that asked for Snyk, or for
+Docker Hub with `push: true`, fails with an error naming the ref (`ref is not a
+trusted release tag (must be vMAJOR.MINOR.PATCH with verified default-branch
+ancestry): Doppler secrets are not fetched`) instead of skipping, and a
+GHCR-only release is unaffected.
 `tests/test_doppler_gate.py` runs that decision under bash for the event and
 ref shape.
 

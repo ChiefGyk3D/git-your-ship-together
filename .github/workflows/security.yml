@@ -2024,6 +2024,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       # --- Doppler (same steps as .github/actions/doppler-secrets) ---------
@@ -2170,7 +2171,7 @@ jobs:
         run: |
           if [ "${UNTRUSTED_TAG:-}" = "true" ]; then
             # Asked for, and refused on this ref: fail rather than report a scan that never ran.
-            echo "::error title=Snyk::snyk is enabled but $REF: ref is not a vMAJOR.MINOR.PATCH release tag: Doppler secrets are not fetched"
+            echo "::error title=Snyk::snyk is enabled but $REF: ref is not a trusted release tag (must be vMAJOR.MINOR.PATCH with verified default-branch ancestry): Doppler secrets are not fetched"
             exit 1
           fi
           if [ -z "${SNYK_TOKEN:-}" ]; then

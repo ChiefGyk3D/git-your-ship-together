@@ -1845,7 +1845,7 @@ jobs:
           set -euo pipefail
           if [ "$PUSH" = "true" ] && [ "$DOCKERHUB" = "true" ] && [ "${UNTRUSTED_TAG:-}" = "true" ]; then
             # Asked for, and refused on this ref: fail rather than publish to GHCR alone and stay green.
-            echo "::error title=Docker Hub::dockerhub is true but $REF: ref is not a vMAJOR.MINOR.PATCH release tag: Doppler secrets are not fetched"
+            echo "::error title=Docker Hub::dockerhub is true but $REF: ref is not a trusted release tag (must be vMAJOR.MINOR.PATCH with verified default-branch ancestry): Doppler secrets are not fetched"
             exit 1
           fi
           repo_name="${REPOSITORY#*/}"

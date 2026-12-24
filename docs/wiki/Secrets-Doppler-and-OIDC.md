@@ -101,8 +101,9 @@ or on a release tag.
 **A refused tag fails a job that asked for a secret.** When the gate refuses a tag (an invalid shape, not an
 ancestor of the default branch, or ancestry that cannot be verified), the decide step fetches nothing and reports
 `untrusted-tag=true`. A job that was asked for a secret-backed feature then fails
-with an error naming the ref (`ref is not a vMAJOR.MINOR.PATCH release tag:
-Doppler secrets are not fetched`) instead of skipping it and staying green:
+with an error naming the ref (`ref is not a trusted release tag (must be
+vMAJOR.MINOR.PATCH with verified default-branch ancestry): Doppler secrets are
+not fetched`) instead of skipping it and staying green:
 `security.yml` with `snyk: true`, and `container-release.yml` with `push: true`
 and `dockerhub: true`. In `container-release.yml` the guard sits in the `merge` job, after the `build` job has already pushed the
 per-architecture images to GHCR: the run fails after per-architecture images were pushed to GHCR, and no
