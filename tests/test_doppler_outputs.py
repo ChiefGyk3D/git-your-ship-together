@@ -211,7 +211,7 @@ def test_the_default_env_path_still_uses_the_same_pinned_fetch_action_and_inject
     fetches = [s for s in STEPS if str(s.get("uses", "")).startswith("dopplerhq/secrets-fetch-action@")]
     assert len(fetches) == 2
     for step in fetches:
-        assert step["uses"] == "dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534"
+        assert step["uses"] == "dopplerhq/secrets-fetch-action@b2b4eeeab4991d60546bcba16f46a189eda9e764"
         assert step["with"]["inject-env-vars"] is True
         assert "inputs.export == 'env'" in step["if"] and "steps.validate.outputs.names == ''" in step["if"]
     modes = sorted(s["if"] for s in fetches)
