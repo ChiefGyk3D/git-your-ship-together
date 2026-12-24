@@ -15,10 +15,12 @@ from __future__ import annotations
 import json
 import os
 import select
+import shlex
 import stat
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import yaml
@@ -694,8 +696,16 @@ def test_the_oidc_path_exchanges_the_job_token_and_masks_both_tokens(tmp_path):
     h2 = Harness(tmp_path)
     proc = h2.fetch("outputs", "PROD_TOKEN", MODE="oidc", IDENTITY_ID="00000000-0000-0000-0000-000000000000", TOKEN="")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    log = h2.log.read_text()
-    assert "githubusercontent.com" in log and "auth/oidc" in log and "config/secrets" in log
+    urls = [
+        urlsplit(shlex.split(ln.removeprefix("ARGS:"))[-1])
+        for ln in h2.log.read_text().splitlines()
+        if ln.startswith("ARGS:")
+    ]
+    assert [(u.hostname, u.path) for u in urls] == [
+        ("pipelines.actions.githubusercontent.com", "/abc/oidc"),
+        ("api.doppler.com", "/v3/auth/oidc"),
+        ("api.doppler.com", "/v3/configs/config/secrets"),
+    ]
     masks = proc.stdout.splitlines()
     assert "::add-mask::fake.jwt.token" in masks and "::add-mask::dp.sa.fakeexchange" in masks
     assert json.loads(h2.outputs()["secrets"]) == {"PROD_TOKEN": "prod-synthetic-value-111"}
