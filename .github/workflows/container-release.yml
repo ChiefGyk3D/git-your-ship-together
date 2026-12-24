@@ -297,6 +297,7 @@ jobs:
       ghcr: ${{ steps.plan.outputs.ghcr }}
       serialize: ${{ steps.plan.outputs.serialize }}
       publish: ${{ steps.publish.outputs.publish }}
+      tag-ancestry-verdict: ${{ steps.tag-ancestry.outputs.verdict || 'unknown' }}
     steps:
       - name: Validate the egress policy inputs
         timeout-minutes: 1
@@ -559,6 +560,43 @@ jobs:
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "build matrix: $matrix"
+
+      # `merge` checks nothing out, so `plan` fetches full history here on
+      # tag-publishing Docker Hub runs and computes the tag ancestry verdict
+      # for `merge`'s Doppler gate (issue #458). No caller code runs in `plan`.
+      - name: Check out full history for tag ancestry check
+        if: steps.publish.outputs.publish == 'true' && inputs.dockerhub && startsWith(github.ref, 'refs/tags/')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute tag ancestry verdict
+        id: tag-ancestry
+        if: steps.publish.outputs.publish == 'true' && inputs.dockerhub && startsWith(github.ref, 'refs/tags/')
+        timeout-minutes: 1
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # Same fail-closed check as .github/actions/doppler-secrets/action.yml:
+          # `merge` checks nothing out, so `plan` computes the verdict here with
+          # full history and passes only `in`, `out` or `unknown`.
+          verdict=unknown
+          if [ -n "$DEFAULT_BRANCH" ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${GITHUB_SHA:-}" ] \
+            && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" >/dev/null 2>&1 \
+            && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "$GITHUB_SHA^{commit}" >/dev/null 2>&1 \
+            && [ "$(git -C "$GITHUB_WORKSPACE" rev-parse --is-shallow-repository 2>/dev/null)" = "false" ]; then
+            rc=0
+            git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" >/dev/null 2>&1 || rc=$?
+            case "$rc" in
+              0) verdict=in ;;
+              1) verdict=out ;;
+            esac
+          fi
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          echo "tag ancestry verdict: $verdict"
 
   # The Dockerfile lint runs in a job of its own, not inside `build`: it
   # restores a cache (the pinned hadolint binary), and a job that restores a
@@ -1678,6 +1716,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TAG_ANCESTRY_VERDICT: ${{ needs.plan.outputs.tag-ancestry-verdict }}
         run: |
           set -euo pipefail
           mode=none
@@ -1709,28 +1748,28 @@ jobs:
               if [ -n "$DEFAULT_BRANCH" ] && [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
                 trusted=true
               elif [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                trusted=true
-                # Best effort: refuse a tag only on a clean "not an ancestor" answer from a
-                # complete history. No checkout, a shallow clone, a missing remote ref or any
-                # git error cannot show where the tag points, so the name rule stands and a
-                # notice says the tag was not verified.
+                # Fail closed: a version tag is trusted only on one verdict, an exact "in" (a
+                # complete history that shows the tagged commit in the default branch). Every
+                # other outcome is untrusted: not an ancestor, no checkout, a shallow clone, a
+                # missing remote ref, any git error or exit status, or an empty or unexpected
+                # verdict. A notice says why an unverifiable tag got no secrets. With the gate
+                # off nothing is checked and the ref is not gated.
+                trusted=false
                 if [ "$TRUSTED_ONLY" = "true" ]; then
                   verdict=unknown
-                  if [ -n "$DEFAULT_BRANCH" ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${GITHUB_SHA:-}" ] \
-                    && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" >/dev/null 2>&1 \
-                    && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "$GITHUB_SHA^{commit}" >/dev/null 2>&1 \
-                    && [ "$(git -C "$GITHUB_WORKSPACE" rev-parse --is-shallow-repository 2>/dev/null)" = "false" ]; then
-                    rc=0
-                    git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" >/dev/null 2>&1 || rc=$?
-                    case "$rc" in
-                      0) verdict=in ;;
-                      1) verdict=out ;;
-                    esac
-                  fi
-                  case "$verdict" in
-                    out) trusted=false ;;
-                    unknown) echo "::notice title=Doppler::tag $REF not verified against the default branch history (no checkout, incomplete history or git error); only its name was checked" ;;
+                  case "${TAG_ANCESTRY_VERDICT:-}" in
+                    in) verdict=in ;;
+                    out) verdict=out ;;
                   esac
+                  case "$verdict" in
+                    in) trusted=true ;;
+                    out) trusted=false ;;
+                    *)
+                      trusted=false
+                      echo "::notice title=Doppler::tag $REF could not be verified against the default branch history (no checkout, incomplete history or git error), so it is untrusted and gets no secrets; fetch full history (fetch-depth: 0) or set trusted-refs-only to false" ;;
+                  esac
+                else
+                  trusted=true
                 fi
               fi ;;
             *) trusted=false ;;
@@ -1806,7 +1845,7 @@ jobs:
           set -euo pipefail
           if [ "$PUSH" = "true" ] && [ "$DOCKERHUB" = "true" ] && [ "${UNTRUSTED_TAG:-}" = "true" ]; then
             # Asked for, and refused on this ref: fail rather than publish to GHCR alone and stay green.
-            echo "::error title=Docker Hub::dockerhub is true but $REF: ref is not a vMAJOR.MINOR.PATCH release tag: Doppler secrets are not fetched"
+            echo "::error title=Docker Hub::dockerhub is true but $REF: ref is not a trusted release tag (must be vMAJOR.MINOR.PATCH with verified default-branch ancestry): Doppler secrets are not fetched"
             exit 1
           fi
           repo_name="${REPOSITORY#*/}"
