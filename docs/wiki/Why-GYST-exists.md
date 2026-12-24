@@ -105,9 +105,9 @@ cannot undo, because the signature is then valid.
 
 **Problem.** A compromised step that phones home looks like any other step.
 
-**Became.** harden-runner starts every job. It defaults to `audit` (log every
-outbound connection) and every calling repository runs `block` with the
-measured allow-list each workflow carries. A new dependency announces itself as
+**Became.** harden-runner starts every job. Each workflow defaults to
+`audit` to log outbound connections or `block` to enforce its allow-list.
+A new dependency announces itself as
 `domain not allowed: <host>`. Lesson kept: the allow-list is one
 space-separated line; a YAML literal block keeps its newlines and the agent then
 matches nothing, including PyPI.

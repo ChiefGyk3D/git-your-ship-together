@@ -119,10 +119,10 @@ Each item below that adds a workflow also has to pay these, and the plan for
 each should say how.
 
 - **A measured egress list.** shellcheck is preinstalled on the runner;
-  shfmt, bats, tflint, tofu, Trivy and arduino-cli are all downloaded. A new
-  workflow ships with `egress-policy: audit` as its default, runs against its
-  fixture, and gets `block` with the measured list as the default in the
-  release after, the same way the Python ones did.
+  shfmt, bats, tflint, tofu, Trivy and arduino-cli are all downloaded. Use
+  `audit` to measure the hosts a new workflow reaches against its fixture.
+  Once the list is verified, default to `block`. Workflows that depend on
+  caller-specific hosts may still default to `audit`.
 - **Actions allow-list entries.** Any new action goes into
   `baseline/selected-actions.json` and is applied to every repository before
   a caller can use it, or the caller's run fails at workflow start.

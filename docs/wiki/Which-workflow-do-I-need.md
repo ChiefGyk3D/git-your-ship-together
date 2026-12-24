@@ -96,4 +96,6 @@ the README table):
 
 `python-docker-release.yml` is the old name of `container-release.yml`. It is a thin
 caller that forwards every input, the secret and the outputs, held identical by a
-test, so existing pins keep working. New callers use `container-release.yml`.
+test, so existing pins keep working. The one exception is `egress-policy`: it stays on
+`audit` on the legacy wrapper, while `container-release.yml` defaults to `block`. New
+callers use `container-release.yml`.

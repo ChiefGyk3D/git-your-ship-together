@@ -11,12 +11,15 @@ compromised step, dependency or action can send data. Full reference:
 check (below): it runs before harden-runner, touches no network, and fails the job if a policy value is
 not exactly `audit` or `block`.
 
-| Mode | Behaviour | Used for |
+| Mode | Behavior | Used for |
 |---|---|---|
-| `audit` | Logs every outbound connection to the job summary; blocks nothing | The default of `egress-policy`, and how a list is *measured* |
-| `block` | Refuses any host not in `allowed-endpoints` | Every adopted repository; the default of `egress-policy-secretless` |
+| `audit` | Logs outbound connections without blocking them | Measuring hosts and supporting caller-specific builds |
+| `block` | Refuses hosts outside the allow-list | Enforcing measured lists and the default for `egress-policy-secretless` |
 
-Turning it on in a caller is one line:
+The `egress-policy` default varies by workflow. For example, `container-release.yml`,
+`python-package-release.yml`, `project-sync.yml` and `security.yml` default to
+`block`, while `artifact-release.yml` defaults to `audit`. A caller can require
+blocking explicitly.
 
 ```yaml
 with:
