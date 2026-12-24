@@ -205,8 +205,8 @@ the one that retires the most copied code.
    block, and `trivyignores` for a caller's own `.trivyignore`. A caller with
    a fixable high or critical goes red until its base image or dependency
    moves. The fixture carries `fixture/.trivyignore` for CVE-2026-103111
-   (fixed in Debian `deb13u3`, not yet in any `python:3.13-slim`), review
-   2026-11-01. Still per-caller work: `read_only: true` and
+   pending a scan without the ignore. See [the risk register](../baseline/risk-register.yaml)
+   for the review deadline. Still per-caller work: `read_only: true` and
    `cap_drop: [ALL]` in the compose files, and the smaller base image.
 13. **`disable-sudo: true` in harden-runner** on jobs that never need it, which
    is most of them. One input per job in the shared workflows.
