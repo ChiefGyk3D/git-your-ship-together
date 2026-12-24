@@ -81,6 +81,18 @@ an exception is three steps, in this order:
 and the audit's `register-issues` job opens one issue per entry within 21 days of its
 review date, reusing an open one so a renewal never opens a second.
 
+## The credential rotation schedule
+
+`baseline/credential-schedule.yaml` tracks non-secret rotation metadata for shared
+credentials (store, project, config, owner, last rotation date, due date, and cadence).
+No secret values or key prefixes are ever stored in the file.
+
+`scripts/credential_schedule.py` validates the schedule and is run by `audit.yml` to open
+or update one reminder issue per credential due within `warn_days_before` days (21 by
+default), reusing an existing trusted bot issue by marker so weekly runs never spam
+duplicates. `tests/test_credential_schedule.py` tests the schema, cadence checks,
+symlink-ancestor refusal, and issue-update behavior offline against a stub `gh`.
+
 ## How to read a red run
 
 Open the job summary. Each repository lists its checks as `PASS`, `FAIL` or `UNKNOWN` with
