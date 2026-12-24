@@ -1063,7 +1063,12 @@ def test_the_index_is_created_from_digests_and_creation_causes_the_verified_stat
     assert [c["digest"] for c in state["hosts"]["ghcr.io"][digest]["manifests"]] == [DIGEST_A, DIGEST_B]
     assert state["hosts"]["docker.io"] == {}, "Docker Hub off: nothing touches it"
     order = (tmp_path / "docker.log").read_text().splitlines()
-    assert not any(tok.split("=")[-1].split("/", 1)[0] == "docker.io" for c in order for tok in c.split())
+    assert not any(
+        tok.split("=")[-1].split("/", 1)[0].partition(":")[0]
+        in {"docker.io", "index.docker.io", "registry-1.docker.io"}
+        for c in order
+        for tok in c.split()
+    )
     # the staged tag is read only after it was created
     first_inspect = next(i for i, c in enumerate(order) if "inspect" in c and STAGE in c)
     assert order.index(stage_create) < first_inspect
