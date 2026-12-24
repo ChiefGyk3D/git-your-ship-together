@@ -58,3 +58,14 @@ updates:
     cooldown:
       default-days: 7
     labels: [dependencies, docker]
+
+  # The BuildKit image setup-buildx pulls (container-release.yml, python-ci.yml), tracked through a Dockerfile
+  # because Dependabot cannot edit `driver-opts`. See .github/buildkit/Dockerfile and the CHANGELOG for the owner.
+  - package-ecosystem: docker
+    directory: /.github/buildkit
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    labels: [dependencies, docker]

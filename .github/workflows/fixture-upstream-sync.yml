@@ -1,0 +1,41 @@
+# Runs upstream-sync.yml at this ref as a dry run over this repository's own releases: the inputs are validated, the
+# pin file read, the `upstream-seen` branch looked for, the newest `v1.` release resolved to a commit and the plan
+# printed. Nothing is written: no record, no branch, no pull request.
+#
+# Not a reusable workflow and not part of `CI green`: the called workflow declares write scopes, so this caller must
+# grant them, and a pull request can edit a local workflow. It therefore runs only on events that execute reviewed
+# code, a push to the default branch or a manual start, never on a pull request (tests/test_upstream_sync.py holds
+# that). Pull requests are covered by the unit tests, actionlint and zizmor. The called workflow is also gated on
+# the event, so a push makes it plan only.
+
+name: Fixture upstream sync
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/upstream-sync.yml
+      - .github/workflows/fixture-upstream-sync.yml
+      - scripts/upstream_sync.py
+      - fixture/upstream-sync/**
+
+permissions:
+  contents: read
+
+jobs:
+  fixture-upstream-sync:
+    name: fixture upstream sync
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/upstream-sync.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: write  # what the called job declares; a dry run writes nothing
+      pull-requests: write  # likewise
+    with:
+      # normal: not measured yet (a new job)
+      timeout-minutes: 5
+      upstream-repo: ChiefGyk3D/git-your-ship-together
+      pin-file: fixture/upstream-sync/upstream.json
+      tag-filter: '^v1\.'
+      build-command: echo build
+      dry-run: true

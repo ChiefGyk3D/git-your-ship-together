@@ -1,7 +1,7 @@
 # agent-scan
 
-**What it does.** Scans agent content with two static scanners from Cisco AI Defense: skills (`cisco-ai-skill-scanner`) and MCP tool
-definitions (`cisco-ai-mcp-scanner`, `static` mode). It is optional and advisory. Nothing runs until you name paths, and a finding is
+**What it does.** Scans agent content with two static scanners from Cisco AI Defense: skills (`cisco-ai-skill-scanner`) and MCP tools,
+prompts and resources (`cisco-ai-mcp-scanner`, `static` mode). It is optional and advisory. Nothing runs until you name paths, and a finding is
 reported, not enforced, until you set `fail-on-severity`.
 
 **Why it exists.** A skill, a role file or a tool description is text an agent obeys. A planted "ignore all previous instructions", a
@@ -56,8 +56,8 @@ With `fail-on-severity` empty, a finding never fails the job. It lands in the jo
 - The MCP scanner reports at most `HIGH`, so `critical` never fails an MCP scan.
 
 A scan that could not look at everything is not advisory. A path outside the repository, a pattern that matches nothing, a file that
-is not a `{"tools": [...]}` list, two tools with the same name, a scanner that crashed, an MCP result set that is not exactly one
-result per tool: each fails the job and uploads no report, so a half-finished scan cannot
+has no valid MCP definitions, two tools with the same name, a scanner that crashed, an MCP result set that is not exactly one
+result per definition: each fails the job and uploads no report, so a half-finished scan cannot
 close the alerts of the last good one. To keep the check from blocking merges, leave its check out of branch protection.
 
 ## Skills, entry files and directories
@@ -65,6 +65,29 @@ close the alerts of the last good one. To keep the check from blocking merges, l
 A directory is scanned as a skill and needs a `SKILL.md`. A file is scanned as the entry file of its directory, one run per file, so
 `roles/*.md` works. A run covers the whole directory, so a finding in a sibling file can show under another file's run; the report
 holds each finding once.
+
+## MCP definitions and tool input checks
+
+Use `mcp-tool-files` for JSON files containing `tools`, `prompts`, `resources` or any combination of those arrays.
+Put the lists at the top level or together under `result`. Each file needs 1 to 1,000 named definitions and can be
+up to 5 MiB. Duplicate JSON keys, duplicate tool or prompt names, duplicate resource URIs and symlinked files
+fail the scan. A resource without a URI uses its name for matching.
+
+The workflow joins each prompt or resource's string values into a temporary tool description for the same
+static YARA scan. This includes nested argument descriptions. It never fetches a URI. Reports point to the
+original file. Job summaries mark findings as untrusted data and restrict rule and path characters in code spans.
+
+The local `excessive-agency` check reports one HIGH finding per matching tool. It examines direct
+`inputSchema.properties` and recognizes words such as `shell`, `exec`, `command`, `write` and `delete` in names.
+
+- Give command and operation fields a specific `const` or a nonempty `enum`. Wildcards in allowed values,
+  tool names or field names and catch-all patterns such as `^.*$` raise a finding.
+- For privileged tools, set `type: object`, declare at least one property and set `additionalProperties: false`.
+  Omitting `additionalProperties` allows extra inputs and triggers a HIGH finding. Restrict
+  destinations such as `path` with fixed choices or an anchored pattern. Bound other inputs with fixed choices,
+  `maxLength` for text, `maxItems` for arrays or both `minimum` and `maximum` for numbers. Boolean fields have a finite domain.
+- Ordinary lookup fields such as a city name need no length limit. These checks are heuristics. They do
+  not resolve schema references or prove that a pattern restricts access. Review the tool's actual permissions.
 
 ## What a clean result is worth
 

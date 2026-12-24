@@ -68,8 +68,10 @@ publish).
 | `parallel-ci.yml` | [CI](Workflow-parallel-ci.md) | One build, checks as parallel jobs sharing it, path rules that fail closed, `CI green` |
 | `ci-gate.yml` | [CI](Workflow-ci-gate.md) | `CI green` over the jobs a caller hands it |
 | `token-drift.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a vendored file no longer matches its pin, or (opt-in) the pin no longer matches the source repository's file |
+| `node-typecheck.yml` | [Automation](Which-workflow-do-I-need.md) | `npm ci` with scripts off, then `tsc -p .` from one directory; fixed commands, fixed egress list |
 | `pr-title-lint.yml` | [Automation](Workflow-pr-title-lint.md) | Fail a pull request whose title breaks the configured pattern or length limit |
 | `vendored-drift.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a vendored file or its generated output no longer matches its lock |
+| `upstream-sync.yml` | [Automation](Workflow-upstream-sync.md) | Scheduled: pin an upstream release by commit SHA, hold it N days from when this job first saw it (record on the `upstream-seen` branch), build, open a pull request |
 | `repin.yml` | [Automation](Which-workflow-do-I-need.md) | Scheduled: open one pin-only pull request when a caller's GYST pins are behind the latest release ([repin](Workflow-repin.md)) |
 | `pin-comments.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a `# vX.Y.Z` comment on a SHA-pinned `uses:` does not name the pinned commit |
 | `base-image-digest.yml` | [Release](Which-workflow-do-I-need.md) | Scheduled: fail when a pinned base-image digest has a fixable finding its tag's current digest fixes |
@@ -83,7 +85,7 @@ publish).
 | `wiki-publish.yml` | [Automation](Which-workflow-do-I-need.md) | Replace a repository's wiki from a generated tree |
 | `threat-model.yml` | [threat-model](Workflow-threat-model.md) | Validate an OWASP Threat Dragon model; on a pull request, require it to move with the AI surface |
 | `lory-audit.yml` | [lory-audit](Workflow-lory-audit.md) | Scheduled or on-demand Lory deep-dive audit through its pipeline scan API; advisory by default, fails closed on a bad call |
-| `agent-scan.yml` | [agent-scan](Workflow-agent-scan.md) | Optional, advisory static scans of agent skills and MCP tool definitions (Cisco AI Defense scanners); SARIF under `agent-scan-skill` and `agent-scan-mcp` |
+| `agent-scan.yml` | [agent-scan](Workflow-agent-scan.md) | Optional, advisory static scans of agent skills and MCP tool, prompt and resource definitions (Cisco AI Defense scanners); SARIF under `agent-scan-skill` and `agent-scan-mcp` |
 
 ### This repository's own pipeline (not reusable)
 
@@ -93,7 +95,7 @@ publish).
 | `security-self.yml` | `security.yml` run on this repository |
 | `fixture-image.yml` | Publishes `ghcr.io/chiefgyk3d/gyst-fixture` (from `fixture/gyst-fixture/`) through `container-release.yml` on a manual run or a push to `main`; `fixture verify` and `fixture rescan` check it, pinned by digest |
 | `dependabot-auto-merge-self.yml` | `dependabot-auto-merge.yml` run on this repository's own bumps |
-| `audit.yml` | The weekly [baseline audit](Baseline-and-the-weekly-audit.md) and risk-register issues |
+| `audit.yml` | The weekly [baseline audit](Baseline-and-the-weekly-audit.md), risk-register issues, and credential rotation reminders |
 | `fleet-status.yml` | Weekly and on demand: `scripts/fleet_status.py` writes one table to the job summary and a JSON artifact (pins behind, open alert counts by severity, default-branch protection and required checks, newest push result). Counts only, `contents: read`, no secret; what the job token cannot read is `n/a` |
 | `wiki.yml` | Publishes this wiki from `main`; see [Maintaining this wiki](Maintaining-this-wiki.md) |
 | `main-verify.yml` | After a push to `main`, every six hours and by hand: start `ci.yml` by `workflow_dispatch` when the head has no required check, fail when one is red or missing ([Verify main](Verify-main.md)) |
@@ -114,13 +116,17 @@ publish).
 | `baseline/repos.txt` | Which repositories the baseline covers |
 | `baseline/selected-actions.json` | The Actions allow-list every repository sets |
 | `baseline/risk-register.yaml` | Every advisory a pipeline ignores, with reason and expiry |
+| `baseline/credential-schedule.yaml` | Non-secret rotation metadata for tracked credentials (store, project, owner, cadence, and due date) |
 | `scripts/audit_baseline.py` | Reads repository settings from the API: PASS / FAIL / UNKNOWN |
+| `scripts/audit_locks.py` | Audits every version in the fixture and tool locks, including pins for other Python versions and platforms |
+| `scripts/credential_schedule.py` | Validates `baseline/credential-schedule.yaml` and opens or updates reminder issues for credentials due within the lookahead window |
 | `scripts/fleet_status.py` | The fleet report `fleet-status.yml` runs: REST only, standard library only, counts only; also runnable locally with your own token |
 | `.githooks/pre-commit` | The gitleaks hook on staged changes, same pin as `security.yml`; copied byte for byte by `new-repo.sh` |
 | `.githooks/pre-commit` | The gitleaks hook on staged changes, same pin as `security.yml`; copied byte for byte by `new-repo.sh` |
 | `scripts/new-repo.sh` | Adopt or start a repository: writes callers, opens the PR, applies settings |
 | `scripts/repin.sh` | Re-pins a repository's GYST references to a release, pin-only, optionally as a pull request ([repin](Script-repin.md)) |
-| `examples/dependabot-gyst.yml` | Dependabot template for a caller: a group for GYST references and a short cooldown ([repin](Script-repin.md)) |
+| `examples/dependabot-gyst.yml` | Dependabot template for a caller: a group for GYST references and the 7-day cooldown ([repin](Script-repin.md)) |
+| `examples/dependabot-template.yml` | Dependabot template for any new repository: Actions, pip, docker, npm and gomod, each with a 7-day cooldown that the weekly audit reads ([baseline](Baseline-and-the-weekly-audit.md)) |
 | `scripts/wait-ci.sh` | The CI watcher: pinned head SHA, exit codes 0 to 6, optional pinned squash merge ([wait-ci](Action-wait-ci.md)) |
 | `scripts/parallel_ci_plan.py` | The input validation and path rules `parallel-ci.yml` inlines byte for byte; also runnable locally |
 | `scripts/parallel_ci_gate.py` | The gate rule `parallel-ci.yml` and `ci-gate.yml` inline byte for byte |
@@ -129,6 +135,7 @@ publish).
 | `scripts/check_token_drift.py` | The pin-and-source drift check `token-drift.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pr_title.py` | The bounded pull request title check `pr-title-lint.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_vendored_drift.py` | The drift check `vendored-drift.yml` inlines byte for byte; also runnable locally |
+| `scripts/upstream_sync.py` | The release watcher, first-seen record and pin writer `upstream-sync.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pin_comments.py` | The pin-comment check `pin-comments.yml` inlines byte for byte; also runnable locally |
 | `scripts/base_image_digest.py` | The pin reader and report comparison `base-image-digest.yml` inlines byte for byte |
 | `scripts/fetch-release.sh` | `fetch_release URL OUT SHA256`: the one release-asset download `bash-ci`, `tofu-ci`, `arduino-ci`, `security`, `container-release`, `python-package-release`, `base-image-digest` and `verify-published` inline byte for byte: at most 5 tries with backoff and jitter inside 170 s, the pinned SHA-256 mandatory and fatal, the job token sent to github.com only where a job already holds one |

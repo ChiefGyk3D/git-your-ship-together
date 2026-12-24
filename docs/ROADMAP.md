@@ -43,9 +43,10 @@ Status as of 2026-09-21.
    Docker Hub and Snyk token still works for anyone who kept a copy. Revoke
    them at the provider, which leaves exactly one live token per provider and
    makes Doppler's log the whole history of who fetched it.
-   The Snyk token in `ci` is a personal access token that expires about
-   2026-12-20; Doppler has no reminder, so the date lives here. Renew it
-   with `scripts/doppler-ci-set.sh SNYK_TOKEN ci` before then.
+   The weekly audit reads the [credential schedule](../baseline/credential-schedule.yaml)
+   to remind us when the Snyk personal access token in `ci` is due for
+   rotation. Renew it with `scripts/doppler-ci-set.sh SNYK_TOKEN ci` and
+   update both dates in the schedule.
 
 ## Beyond Python: one pattern for every kind of project
 
@@ -118,10 +119,10 @@ Each item below that adds a workflow also has to pay these, and the plan for
 each should say how.
 
 - **A measured egress list.** shellcheck is preinstalled on the runner;
-  shfmt, bats, tflint, tofu, Trivy and arduino-cli are all downloaded. A new
-  workflow ships with `egress-policy: audit` as its default, runs against its
-  fixture, and gets `block` with the measured list as the default in the
-  release after, the same way the Python ones did.
+  shfmt, bats, tflint, tofu, Trivy and arduino-cli are all downloaded. Use
+  `audit` to measure the hosts a new workflow reaches against its fixture.
+  Once the list is verified, default to `block`. Workflows that depend on
+  caller-specific hosts may still default to `audit`.
 - **Actions allow-list entries.** Any new action goes into
   `baseline/selected-actions.json` and is applied to every repository before
   a caller can use it, or the caller's run fails at workflow start.
@@ -204,8 +205,8 @@ the one that retires the most copied code.
    block, and `trivyignores` for a caller's own `.trivyignore`. A caller with
    a fixable high or critical goes red until its base image or dependency
    moves. The fixture carries `fixture/.trivyignore` for CVE-2026-103111
-   (fixed in Debian `deb13u3`, not yet in any `python:3.13-slim`), review
-   2026-11-01. Still per-caller work: `read_only: true` and
+   pending a scan without the ignore. See [the risk register](../baseline/risk-register.yaml)
+   for the review deadline. Still per-caller work: `read_only: true` and
    `cap_drop: [ALL]` in the compose files, and the smaller base image.
 13. **`disable-sudo: true` in harden-runner** on jobs that never need it, which
    is most of them. One input per job in the shared workflows.

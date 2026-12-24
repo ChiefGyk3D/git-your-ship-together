@@ -1,0 +1,713 @@
+{
+  "version": "2.6.2",
+  "summary": {
+    "title": "Git Your Ship Together (GYST)",
+    "owner": "GYST maintainers",
+    "description": "Reusable GitHub Actions workflows, credential boundaries, static agent checks and the merge decision. AI risks refer to agent content in caller repositories."
+  },
+  "detail": {
+    "contributors": [],
+    "reviewer": "",
+    "diagramTop": 1,
+    "threatTop": 11,
+    "diagrams": [
+      {
+        "id": 0,
+        "title": "From proposed change to merge decision",
+        "diagramType": "STRIDE",
+        "version": "2.6.2",
+        "thumbnail": "",
+        "cells": [
+          {
+            "id": "jobs",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 310,
+              "y": 40
+            },
+            "size": {
+              "width": 770,
+              "height": 700
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "GitHub Actions jobs"
+              }
+            },
+            "data": {
+              "type": "tm.BoundaryBox",
+              "name": "GitHub Actions jobs",
+              "description": "Each job runs with its own token and egress policy. Secret-bearing jobs are separate from the read-only checks.",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false
+            }
+          },
+          {
+            "id": "dev",
+            "shape": "actor",
+            "position": {
+              "x": 40,
+              "y": 110
+            },
+            "size": {
+              "width": 170,
+              "height": 70
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "Contributor"
+              }
+            },
+            "data": {
+              "type": "tm.Actor",
+              "name": "Contributor",
+              "description": "Developer workstation running the optional .githooks/pre-commit hook.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": false,
+              "threats": [
+                {
+                  "id": "risk-1",
+                  "number": 1,
+                  "modelType": "STRIDE",
+                  "type": "Information Disclosure",
+                  "title": "Sensitive data in staged files",
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "description": "Changes can include credentials intended only for a CI configuration.",
+                  "mitigation": "The pre-commit hook checks staged changes with a checksum-pinned Gitleaks release. CI repeats the scan independently, including when the local binary is unavailable."
+                }
+              ]
+            }
+          },
+          {
+            "id": "repo",
+            "shape": "store",
+            "position": {
+              "x": 40,
+              "y": 355
+            },
+            "size": {
+              "width": 170,
+              "height": 80
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "Caller repository"
+              }
+            },
+            "data": {
+              "type": "tm.Store",
+              "name": "Caller repository",
+              "description": "Caller YAML, agent definitions, Threat Dragon models and changes proposed for review.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "runner",
+            "shape": "process",
+            "position": {
+              "x": 365,
+              "y": 310
+            },
+            "size": {
+              "width": 170,
+              "height": 170
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "Reusable workflows"
+              }
+            },
+            "data": {
+              "type": "tm.Process",
+              "name": "Reusable workflows",
+              "description": "Caller jobs invoke pinned workflows and composite actions. GYST tests its own local workflow revisions in ci.yml.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": false,
+              "threats": [
+                {
+                  "id": "risk-2",
+                  "number": 2,
+                  "modelType": "STRIDE",
+                  "type": "Information Disclosure",
+                  "title": "Unnecessary outbound connections",
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "description": "Build and scanner dependencies may contact services outside the job's intended scope.",
+                  "mitigation": "Run harden-runner before checkout. Block egress outside the allow-list for agent scans and model validation. Review destinations for jobs using audit mode."
+                }
+              ]
+            }
+          },
+          {
+            "id": "secrets",
+            "shape": "process",
+            "position": {
+              "x": 365,
+              "y": 80
+            },
+            "size": {
+              "width": 170,
+              "height": 170
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "Doppler secrets"
+              }
+            },
+            "data": {
+              "type": "tm.Process",
+              "name": "Doppler secrets",
+              "description": "The doppler-secrets composite action uses OIDC or a configured service token in eligible jobs.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": false,
+              "threats": [
+                {
+                  "id": "risk-3",
+                  "number": 3,
+                  "modelType": "STRIDE",
+                  "type": "Spoofing",
+                  "title": "Unexpected workflow identity",
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "description": "Secret retrieval requires an authorized repository and ref.",
+                  "mitigation": "Keep the trusted-ref gate enabled and scope the Doppler identity to the expected job. Grant id-token write only for the jobs that exchange an OIDC token."
+                },
+                {
+                  "id": "risk-4",
+                  "number": 4,
+                  "modelType": "STRIDE",
+                  "type": "Information Disclosure",
+                  "title": "Data leakage across steps",
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "description": "Later steps may inherit secrets exported to the job environment.",
+                  "mitigation": "Use a CI-only config. Select named, masked outputs for sensitive credentials and pass each value only to the step that uses it."
+                }
+              ]
+            }
+          },
+          {
+            "id": "doppler",
+            "shape": "store",
+            "position": {
+              "x": 1170,
+              "y": 125
+            },
+            "size": {
+              "width": 170,
+              "height": 80
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "Doppler"
+              }
+            },
+            "data": {
+              "type": "tm.Store",
+              "name": "Doppler",
+              "description": "External secret configuration and identity policy.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "checks",
+            "shape": "process",
+            "position": {
+              "x": 635,
+              "y": 310
+            },
+            "size": {
+              "width": 170,
+              "height": 170
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "Agent scan"
+              }
+            },
+            "data": {
+              "type": "tm.Process",
+              "name": "Agent scan",
+              "description": "agent-scan.yml reads skills and MCP definitions with static scanners and reports findings through summaries and SARIF.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "risk-5",
+                  "number": 5,
+                  "modelType": "STRIDE",
+                  "type": "Tampering",
+                  "title": "Prompt injection in agent content",
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "description": "MITRE ATLAS AML.T0051 and OWASP LLM01 apply to instructions consumed by downstream agents.",
+                  "mitigation": "Scan content as data without invoking an LLM or contacting an MCP server. Mark findings as untrusted and escape summary fields. Require human review for semantic risks."
+                },
+                {
+                  "id": "risk-6",
+                  "number": 6,
+                  "modelType": "STRIDE",
+                  "type": "Elevation of Privilege",
+                  "title": "Tool abuse through excessive agency",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "description": "OWASP LLM06 covers tool permissions that exceed the needs of a downstream task.",
+                  "mitigation": "Review flagged tool schemas, constrain allowed inputs and enforce permissions in the tool service. Static checks cannot verify runtime authorization."
+                }
+              ]
+            }
+          },
+          {
+            "id": "model",
+            "shape": "process",
+            "position": {
+              "x": 635,
+              "y": 530
+            },
+            "size": {
+              "width": 170,
+              "height": 170
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "Model validator"
+              }
+            },
+            "data": {
+              "type": "tm.Process",
+              "name": "Model validator",
+              "description": "threat-model.yml checks repository models, threat status, required topics and taxonomy coverage.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": false,
+              "threats": [
+                {
+                  "id": "risk-7",
+                  "number": 7,
+                  "modelType": "STRIDE",
+                  "type": "Denial of Service",
+                  "title": "Oversized model input",
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "description": "Large model files can consume validation resources.",
+                  "mitigation": "Limit each file to 5 MiB and bound the job duration."
+                },
+                {
+                  "id": "risk-8",
+                  "number": 8,
+                  "modelType": "STRIDE",
+                  "type": "Tampering",
+                  "title": "Ambiguous model records",
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "description": "Topic coverage depends on reading a single consistent set of threat fields.",
+                  "mitigation": "Reject duplicate JSON keys and symlinks. Require mitigation text before counting a NotApplicable topic."
+                }
+              ]
+            }
+          },
+          {
+            "id": "locks",
+            "shape": "store",
+            "position": {
+              "x": 365,
+              "y": 575
+            },
+            "size": {
+              "width": 170,
+              "height": 80
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "Tool locks"
+              }
+            },
+            "data": {
+              "type": "tm.Store",
+              "name": "Tool locks",
+              "description": "scripts/tool_locks.py copies .github/requirements locks into workflows. tests/test_tool_locks.py checks their consistency.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": false,
+              "threats": [
+                {
+                  "id": "risk-9",
+                  "number": 9,
+                  "modelType": "STRIDE",
+                  "type": "Tampering",
+                  "title": "Scanner dependency drift",
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "description": "A workflow's embedded requirements can fall out of sync with reviewed versions.",
+                  "mitigation": "Check the embedded locks against the pinned inputs and lock files. Install wheels with --require-hashes and --no-deps."
+                }
+              ]
+            }
+          },
+          {
+            "id": "gate",
+            "shape": "process",
+            "position": {
+              "x": 875,
+              "y": 310
+            },
+            "size": {
+              "width": 170,
+              "height": 170
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "CI green"
+              }
+            },
+            "data": {
+              "type": "tm.Process",
+              "name": "CI green",
+              "description": "The ci-gate composite action aggregates job results. The classifier identifies allowed docs-only skips.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": false,
+              "threats": [
+                {
+                  "id": "risk-10",
+                  "number": 10,
+                  "modelType": "STRIDE",
+                  "type": "Repudiation",
+                  "title": "Missing check evidence",
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "description": "A merge decision needs a record of each required job and any allowed skips.",
+                  "mitigation": "Run the gate with always(), require named job results and restrict skip exceptions to the classifier verdict and designated fork jobs."
+                }
+              ]
+            }
+          },
+          {
+            "id": "watcher",
+            "shape": "process",
+            "position": {
+              "x": 1170,
+              "y": 310
+            },
+            "size": {
+              "width": 170,
+              "height": 170
+            },
+            "zIndex": 2,
+            "attrs": {
+              "label": {
+                "text": "wait-ci.sh"
+              }
+            },
+            "data": {
+              "type": "tm.Process",
+              "name": "wait-ci.sh",
+              "description": "scripts/wait-ci.sh watches check runs for one head commit and can merge that commit when requested.",
+              "isTrustBoundary": false,
+              "hasOpenThreats": false,
+              "threats": [
+                {
+                  "id": "risk-11",
+                  "number": 11,
+                  "modelType": "STRIDE",
+                  "type": "Tampering",
+                  "title": "Stale merge verdict",
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "description": "Check results must refer to the exact revision being approved.",
+                  "mitigation": "Pin the head SHA, verify the reporting app and require stable complete results including CI green. Match the expected head when merging."
+                }
+              ]
+            }
+          },
+          {
+            "id": "commit",
+            "shape": "flow",
+            "source": {
+              "cell": "dev"
+            },
+            "target": {
+              "cell": "repo"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Checked changes"
+            ],
+            "vertices": [],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Checked changes",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "call",
+            "shape": "flow",
+            "source": {
+              "cell": "repo"
+            },
+            "target": {
+              "cell": "runner"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Workflow call"
+            ],
+            "vertices": [],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Workflow call",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "trusted",
+            "shape": "flow",
+            "source": {
+              "cell": "runner"
+            },
+            "target": {
+              "cell": "secrets"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Trusted job"
+            ],
+            "vertices": [],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Trusted job",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "oidc",
+            "shape": "flow",
+            "source": {
+              "cell": "secrets"
+            },
+            "target": {
+              "cell": "doppler"
+            },
+            "zIndex": 1,
+            "labels": [
+              "OIDC token"
+            ],
+            "vertices": [
+              {
+                "x": 680,
+                "y": 95
+              },
+              {
+                "x": 1120,
+                "y": 95
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "OIDC token",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "values",
+            "shape": "flow",
+            "source": {
+              "cell": "doppler"
+            },
+            "target": {
+              "cell": "secrets"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Scoped secrets"
+            ],
+            "vertices": [
+              {
+                "x": 1120,
+                "y": 225
+              },
+              {
+                "x": 680,
+                "y": 225
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Scoped secrets",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "deps",
+            "shape": "flow",
+            "source": {
+              "cell": "locks"
+            },
+            "target": {
+              "cell": "runner"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Pins"
+            ],
+            "vertices": [],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Pins",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "content",
+            "shape": "flow",
+            "source": {
+              "cell": "runner"
+            },
+            "target": {
+              "cell": "checks"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Skills, MCP"
+            ],
+            "vertices": [],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Skills, MCP",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "validation",
+            "shape": "flow",
+            "source": {
+              "cell": "runner"
+            },
+            "target": {
+              "cell": "model"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Model JSON"
+            ],
+            "vertices": [
+              {
+                "x": 580,
+                "y": 490
+              },
+              {
+                "x": 580,
+                "y": 615
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Model JSON",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "result",
+            "shape": "flow",
+            "source": {
+              "cell": "checks"
+            },
+            "target": {
+              "cell": "gate"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Scan status"
+            ],
+            "vertices": [],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Scan status",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "validation-result",
+            "shape": "flow",
+            "source": {
+              "cell": "model"
+            },
+            "target": {
+              "cell": "gate"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Validation status"
+            ],
+            "vertices": [
+              {
+                "x": 960,
+                "y": 615
+              }
+            ],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Validation status",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "verdict",
+            "shape": "flow",
+            "source": {
+              "cell": "gate"
+            },
+            "target": {
+              "cell": "watcher"
+            },
+            "zIndex": 1,
+            "labels": [
+              "Check runs"
+            ],
+            "vertices": [],
+            "data": {
+              "type": "tm.Flow",
+              "name": "Check runs",
+              "hasOpenThreats": false,
+              "isTrustBoundary": false,
+              "threats": []
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

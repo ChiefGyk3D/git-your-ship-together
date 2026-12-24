@@ -43,9 +43,10 @@ jobs:
     outputs:
       docs-only: ${{ steps.c.outputs.docs-only }}
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -53,7 +54,7 @@ jobs:
       - id: c
         uses: ./.github/actions/classify-changes # zizmor: ignore[self-repository]
         with:
-          # No gated job reads docs/ or CHANGELOG.md, and the tests/ files it does read are on the never-skip list
+          # Only Markdown under docs/ qualifies. The GYST model is JSON. Gated tests are on the never-skip list
           # below; the suite reads all of tests/ and is never skipped. README.md is not here: tests/test_sbom.py
           # reads it. The list is by file type, because bash-ci takes every tracked file with a shell name or a shell
           # shebang repo-wide; shell names are also never-skip below. tests/test_path_aware_gating.py checks this list
@@ -84,9 +85,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -104,14 +106,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           version: 1.30.1
           persona: pedantic
@@ -128,7 +131,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -172,6 +175,7 @@ jobs:
     uses: ./.github/workflows/python-ci.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
+      pull-requests: read  # python-ci's skip-docs-only classify job lists the changed files
       id-token: write  # what a caller grants for Codecov and Doppler; python-ci keeps it off the test job
     with:
       # normal: ~1 min (p50 0.8, p95 2.8; last ~30 green runs)
@@ -223,6 +227,7 @@ jobs:
     uses: ./.github/workflows/bash-ci.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
+      pull-requests: read  # bash-ci's skip-docs-only classify job lists the changed files
     with:
       # normal: ~1 min (p50 0.5, p95 1.0; last ~30 green runs)
       timeout-minutes: 5
@@ -325,6 +330,7 @@ jobs:
     uses: ./.github/workflows/tofu-ci.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
+      pull-requests: read  # tofu-ci's skip-docs-only classify job lists the changed files
       id-token: write  # what a caller grants for the plan job's Doppler fetch; skipped here
     with:
       # normal: ~1 min (p50 0.4, p95 0.9; last ~30 green runs)
@@ -463,9 +469,10 @@ jobs:
       identity-regexp: ${{ steps.pin.outputs.identity-regexp }}
       test-command: ${{ steps.pin.outputs.test-command }}
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: fixture/gyst-fixture/DIGEST
@@ -602,6 +609,9 @@ jobs:
       # normal: ~1 min
       timeout-minutes: 5
       egress-policy-secretless: block
+      # Dependabot titles it generates from commit history (for example `build(deps-dev): bump ruff from 0.17.3 to
+      # 0.17.6`) never match the imperative default. Only this self-call allows them; the default stays strict.
+      allow-prefixes: "build(deps):,build(deps-dev):,docker:,ci(deps):,chore(deps):"
 
   # token-drift.yml at this ref, in block mode with the workflow's own default list (api.github.com and github.com
   # only, so the live fetch needs nothing else, or this job goes red). `fixture-token-drift` checks a pin with the input
@@ -665,6 +675,21 @@ jobs:
       check-live: true
       advisory: true
 
+  # node-typecheck.yml at this ref, in block mode with its fixed allow-list: `npm ci` of fixture/node-typecheck's lockfile
+  # (typescript only) from registry.npmjs.org, then `tsc -p .` over one clean file. A host the workflow needs but does
+  # not allow turns this job red.
+  fixture-node-typecheck:
+    name: fixture node type-check
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
+    uses: ./.github/workflows/node-typecheck.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+    with:
+      # normal: ~1 min
+      timeout-minutes: 5
+      working-directory: fixture/node-typecheck
+
   token-drift-control:
     name: token drift control
     if: needs.changes.outputs.docs-only != 'true'
@@ -674,9 +699,10 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - name: The check fired on the planted fixtures
         env:
           PIN: ${{ needs.fixture-token-drift-planted-pin.outputs.drifted }}
@@ -779,9 +805,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -842,9 +869,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -875,9 +903,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -898,11 +927,22 @@ jobs:
           pip install --require-hashes -r requirements-dev.txt
           pytest tests/test_sbom.py
 
-  # threat-model.yml at this ref over a one-model fixture: the model check in
-  # block mode with the workflow's own default list, and a required topic so
-  # the topic rule runs too. ai-paths stays empty, because this repository has
-  # no AI surface of its own; the pull request rule is run against real git
-  # repositories in tests/test_threat_model.py.
+  # The GYST model must pass independently of the teaching fixture, including on forks.
+  gyst-threat-model:
+    name: GYST threat model
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
+    uses: ./.github/workflows/threat-model.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+    with:
+      timeout-minutes: 5
+      model-glob: docs/threat-model/gyst.threat-dragon.json
+      required-topics: prompt injection, data leakage, tool abuse
+      require-taxonomy: STRIDE,ATLAS,LLM
+      egress-policy-secretless: block
+
+  # Keep the minimal fixture as a caller that leaves taxonomy checks off.
   fixture-threat-model:
     name: fixture threat model
     needs: changes
@@ -966,9 +1006,10 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - name: The scanners fired on the planted files
         env:
           SKILL_MAX: ${{ needs.fixture-agent-scan-planted.outputs.skill-max-severity }}
@@ -1006,9 +1047,10 @@ jobs:
     permissions:
       contents: read  # check out the repository so the local ci-gate action and its script can be loaded; nothing is written
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1042,9 +1084,10 @@ jobs:
       contents: read  # check out the repository so the local classify-changes action and its script can be loaded; nothing is written
       pull-requests: read  # classify-changes lists the pull request's changed files through the API; a fork's token has it too
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1073,16 +1116,17 @@ jobs:
   ci-green:
     name: CI green
     if: always()
-    needs: [changes, actionlint, zizmor, test, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-pin-comments, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
+    needs: [changes, actionlint, zizmor, test, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-node-typecheck, fixture-pin-comments, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, gyst-threat-model, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
     runs-on: ubuntu-latest
     # normal: ~1 min (p50 0.2, p95 0.4; last ~30 green runs)
     timeout-minutes: 5
     permissions:
       contents: read  # the gate action and script are read from the trusted checkout below
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+          disable-sudo: true
       # The code that judges a pull request must not come from the pull request: on a pull request this reads the gate
       # action and script from the base commit, otherwise from the commit that triggered the run. The verdict inputs
       # still come from `needs` and the changes job.
@@ -1103,8 +1147,8 @@ jobs:
         uses: ./.github/actions/ci-gate # zizmor: ignore[self-repository]
         with:
           needs: ${{ toJSON(needs) }}
-          required-jobs: changes actionlint zizmor test fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
-          skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
+          required-jobs: changes actionlint zizmor test fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
+          skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
           classifier-job: changes
           fork-skippable-jobs: fixture-package fixture-artifact fixture-pages fixture-wiki fixture-release fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
           fork-pull-request: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}

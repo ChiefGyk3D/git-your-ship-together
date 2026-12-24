@@ -353,6 +353,11 @@ def test_every_job_gets_the_policy_check_before_harden_runner(path, name, job, s
                 )
 
 
+# Jobs that hold a token and take no egress input at all: a literal `block` and a literal allow-list, so no caller can
+# widen where the token may go (tests/test_upstream_sync.py pins the list). Every one is also in KEPT_BLOCK.
+FIXED_BLOCK = {("upstream-sync.yml", "plan"), ("upstream-sync.yml", "publish")}
+
+
 def test_the_effective_policy_follows_the_right_inputs():
     """audit only when the input the job answers to equals `audit` (GitHub's `==` ignores case); distro and
     semgrep need either to say so. The exact-string control is the policy check, see the test that pins it."""
@@ -362,7 +367,9 @@ def test_the_effective_policy_follows_the_right_inputs():
             continue
         seen += 1
         used = set(re.findall(r"inputs\.([\w-]+)", steps[0]["with"]["egress-policy"])) - {"runner", "runs-on"}
-        if (path.name, name) in KEPT_BLOCK:
+        if (path.name, name) in FIXED_BLOCK:
+            assert steps[0]["with"]["egress-policy"] == "block" and used == set(), f"{path.name}:{name}"
+        elif (path.name, name) in KEPT_BLOCK:
             assert used == {"egress-policy"}, f"{path.name}:{name}"
         elif (path.name, name) in {("python-ci.yml", "distro"), ("bash-ci.yml", "distro")}:
             assert used == {"egress-policy-secretless", "distro-egress-policy"}
@@ -400,11 +407,17 @@ KEPT_BLOCK = {
     ("project-sync.yml", "sync"),  # id-token, Doppler, a GitHub App token
     ("repin.yml", "repin"),  # a GitHub App token that can push workflow files and open pull requests
     ("python-ci.yml", "coverage"),  # id-token, Doppler, the Codecov upload
+    ("python-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
+    ("tofu-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
+    ("bash-ci.yml", "classify"),  # likewise
     ("python-package-release.yml", "build"),  # builds the distribution that is published
     ("python-package-release.yml", "github-release"),  # contents: write, id-token, attestations
     ("security.yml", "snyk"),  # id-token, Doppler, SNYK_TOKEN
     ("security.yml", "scorecard"),  # id-token
     ("tofu-ci.yml", "plan"),  # id-token, Doppler
+    ("upstream-sync.yml", "plan"),  # the job token reads the API; its outputs choose what the later jobs do
+    ("upstream-sync.yml", "build"),  # runs the caller's commands; its artifact is applied by the privileged `publish`
+    ("upstream-sync.yml", "publish"),  # contents and pull-requests: write
     ("token-drift.yml", "drift"),  # the job token goes to api.github.com for the live check; read-only, no secret
     ("verify-published.yml", "verify"),  # packages: read; gh attestation verify with the job token
     ("verify-published.yml", "verify-release"),  # gh release download and attestation verify with the job token
@@ -433,6 +446,8 @@ MUST_STAY_BLOCK = {
     ("wiki-publish.yml", "publish"),  # contents: write
     ("project-sync.yml", "sync"),  # GitHub App token, Doppler
     ("repin.yml", "repin"),  # GitHub App token with contents, pull-requests and workflows write
+    ("upstream-sync.yml", "plan"),  # the job token reads the API
+    ("upstream-sync.yml", "publish"),  # contents and pull-requests: write
     ("verify-published.yml", "verify"),  # the job token goes to gh attestation verify
     ("verify-published.yml", "verify-release"),  # the job token goes to gh release download
 }
@@ -1047,24 +1062,26 @@ EGRESS_POLICY_BASELINE = {
     "base-image-digest.yml": "block",
     "bash-ci.yml": "audit",
     "ci-gate.yml": "block",
-    "container-release.yml": "audit",
+    "container-release.yml": "block",
     "dast.yml": "audit",
     "dependabot-auto-merge.yml": "audit",
     "docs-pages.yml": "audit",
-    "lory-audit.yml": "audit",
+    "lory-audit.yml": "block",
     "parallel-ci.yml": "block",
     "pin-comments.yml": "block",
+    "node-typecheck.yml": "block",
     "pr-title-lint.yml": "block",
-    "project-sync.yml": "audit",
+    "project-sync.yml": "block",
     "python-ci.yml": "audit",
     "python-docker-release.yml": "audit",
     "python-fuzz.yml": "audit",
-    "python-package-release.yml": "audit",
+    "python-package-release.yml": "block",
     "repin.yml": "block",
-    "security.yml": "audit",
+    "security.yml": "block",
     "threat-model.yml": "audit",
     "tofu-ci.yml": "audit",
     "token-drift.yml": "block",
+    "upstream-sync.yml": "block",
     "vendored-drift.yml": "block",
     "verify-published.yml": "block",
     "wiki-publish.yml": "audit",
@@ -1075,7 +1092,8 @@ EGRESS_POLICY_BASELINE = {
 # Callers pass the input, so dropping a declaration fails their validation, and a new one needs a reviewed decision.
 SECRETLESS_BASELINE = {
     "agent-scan.yml", "arduino-ci.yml", "base-image-digest.yml", "bash-ci.yml", "ci-gate.yml",
-    "container-release.yml", "dast.yml", "parallel-ci.yml", "pin-comments.yml", "pr-title-lint.yml",
+    "container-release.yml", "dast.yml", "node-typecheck.yml", "parallel-ci.yml", "pin-comments.yml",
+    "pr-title-lint.yml",
     "python-ci.yml", "python-docker-release.yml", "python-fuzz.yml", "python-package-release.yml",
     "security.yml", "threat-model.yml", "tofu-ci.yml", "token-drift.yml", "vendored-drift.yml",
     "verify-published.yml",
@@ -1108,6 +1126,13 @@ def policy_default_problems(defaults: dict[tuple[str, str], object]) -> list[str
         if k == "egress-policy-secretless" and v != "block"
     ]
     return problems
+
+
+def test_security_self_explicitly_blocks_egress_on_the_local_security_workflow():
+    caller = yaml.safe_load((REPO / ".github/workflows/security-self.yml").read_text())
+    job = caller["jobs"]["security"]
+    assert job["uses"] == "./.github/workflows/security.yml"
+    assert job["with"]["egress-policy"] == "block"
 
 
 def test_every_egress_policy_default_equals_its_reviewed_baseline():
@@ -1313,3 +1338,12 @@ def test_the_secretless_inventory_is_pinned_both_ways(tmp_path):
     repin.write_text(added)
     problems = policy_default_problems(policy_defaults(collect_workflows(tmp_path)))
     assert any(p.startswith("repin.yml: egress-policy-secretless is declared but has no baseline") for p in problems)
+
+
+def test_the_fixed_block_jobs_are_literal_block_with_a_literal_allow_list_and_are_kept_in_block():
+    assert FIXED_BLOCK <= KEPT_BLOCK
+    found = {(p.name, n): s[0]["with"] for p, n, _j, s in workflow_jobs() if (p.name, n) in FIXED_BLOCK}
+    assert set(found) == FIXED_BLOCK
+    for key, with_ in found.items():
+        assert with_["egress-policy"] == "block", key
+        assert "${{" not in with_["allowed-endpoints"] and "inputs." not in str(with_), key

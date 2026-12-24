@@ -23,7 +23,7 @@
 #      one account can only be installed on another, here the organization,
 #      with that setting), and ONLY these permissions, all read-only:
 #        Repository:   Administration: read, Contents: read, Metadata: read,
-#                      Variables: read
+#                      Variables: read, Secrets: read (repository secret count)
 #        Organization: Administration: read, Members: read
 #      Generate a private key (a .pem) and note the App's Client ID.
 #   2. GitHub: install the App on the user account ChiefGyk3D (repository
@@ -44,9 +44,8 @@
 # or at the token step, which is the correct answer to "the audit could not
 # run".
 #
-# The second job holds no token of the audit's: it opens an issue in this
-# repository for each risk-register entry that expires soon, with the
-# workflow's own GITHUB_TOKEN.
+# The second job uses only the workflow's own GITHUB_TOKEN to open issues
+# in this repository for upcoming risk reviews and credential rotations.
 name: Audit
 
 on:
@@ -73,10 +72,11 @@ jobs:
       contents: read
       id-token: write  # the Doppler fetch over OIDC
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: api.doppler.com:443 api.github.com:443 files.pythonhosted.org:443 github.com:443 pypi.org:443 results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -205,6 +205,7 @@ jobs:
           echo "untrusted-tag=$untrusted_tag" >> "$GITHUB_OUTPUT"
           echo "Doppler auth mode: $mode"
       - name: Fetch the audit token from Doppler (OIDC)
+        id: doppler-oidc
         if: steps.doppler.outputs.mode == 'oidc'
         uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
         with:
@@ -212,7 +213,8 @@ jobs:
           doppler-identity-id: ${{ vars.AUDIT_DOPPLER_IDENTITY_ID }}
           doppler-project: audit
           doppler-config: prd
-          inject-env-vars: true
+          # Step outputs (masked), not GITHUB_ENV: only the token-minting steps read the App key.
+          inject-env-vars: false
       # ---------------------------------------------------------------------
 
       # One installation token per owner: an installation belongs to one
@@ -229,17 +231,17 @@ jobs:
       # both tokens when the job ends.
       - name: Mint a one-hour installation token for the user account
         id: app-user
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.AUDIT_APP_CLIENT_ID }}
-          private-key: ${{ env.AUDIT_APP_PRIVATE_KEY }}
+          private-key: ${{ steps.doppler-oidc.outputs.AUDIT_APP_PRIVATE_KEY }}
           owner: ChiefGyk3D
       - name: Mint a one-hour installation token for the organization
         id: app-org
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.AUDIT_APP_CLIENT_ID }}
-          private-key: ${{ env.AUDIT_APP_PRIVATE_KEY }}
+          private-key: ${{ steps.doppler-oidc.outputs.AUDIT_APP_PRIVATE_KEY }}
           owner: Renegade-Penguin
 
       # An owner in baseline/repos.txt with no --owner-token below is UNKNOWN
@@ -267,7 +269,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   register-issues:
-    name: Open issues for expiring risk-register entries
+    name: Open issues for risk reviews and credential rotations
     runs-on: ubuntu-24.04
     # normal: no fixture history
     timeout-minutes: 10
@@ -275,9 +277,10 @@ jobs:
       contents: read
       issues: write  # one issue per expiring entry, in this repository only
     steps:
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: block
+          disable-sudo: true
           allowed-endpoints: api.github.com:443 files.pythonhosted.org:443 github.com:443 pypi.org:443 results-receiver.actions.githubusercontent.com:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -320,3 +323,9 @@ jobs:
             fi
             echo "Issue #$number already tracks $id."
           done < expiring.txt
+
+      - name: Open or update credential rotation reminders
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python scripts/credential_schedule.py

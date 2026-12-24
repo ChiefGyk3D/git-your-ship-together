@@ -74,6 +74,7 @@ def env_for(**over):
         "REQUIRE_MODEL": "true",
         "AI_PATHS": "",
         "REQUIRED_TOPICS": "",
+        "REQUIRE_TAXONOMY": "",
         "FAIL_ON_OPEN": "none",
         "EVENT_NAME": "push",
         "BASE_REF": "",
@@ -121,6 +122,8 @@ def test_defaults_are_a_working_call_with_no_inputs():
     assert INPUTS["require-model"]["default"] is True
     assert INPUTS["ai-paths"]["default"] == "", "a path rule is the caller's to name"
     assert INPUTS["required-topics"]["default"] == ""
+    assert INPUTS["require-taxonomy"]["default"] == ""
+    assert STEP["env"]["REQUIRE_TAXONOMY"] == "${{ inputs.require-taxonomy }}"
     assert INPUTS["fail-on-open-severity"]["default"] == "none"
     assert INPUTS["model-glob"]["default"].endswith(".threat-dragon.json")
 
@@ -277,6 +280,82 @@ def test_a_double_star_glob_reaches_nested_models(tmp_path):
     assert out.returncode == 0 and "1 file(s)" in out.stdout
 
 
+def test_model_glob_directory_depth_limit(tmp_path):
+    deepest = tmp_path.joinpath(*(["d"] * 32))
+    deepest.mkdir(parents=True)
+    (deepest / "model.json").write_text(json.dumps(good_model()))
+    assert run(tmp_path, MODEL_GLOB="**/*.json").returncode == 0
+    (deepest / "extra").mkdir()
+    out = run(tmp_path, MODEL_GLOB="**/*.json", REQUIRE_MODEL="false")
+    assert out.returncode == 1 and "model-glob exceeds directory depth limit (32)" in out.stdout
+
+
+@pytest.mark.parametrize(
+    ("constant", "pattern", "limit"),
+    [
+        ("MAX_MODEL_ENTRIES = 10_000", "*.json *.txt", "visited entry"),
+        ("MAX_MODEL_STATES = 20_000", "**/model.json", "pending state"),
+    ],
+)
+def test_model_glob_traversal_limits(tmp_path, monkeypatch, constant, pattern, limit):
+    # Keep the fixture small while checking the production defaults and both sides of each limit.
+    (tmp_path / ".ignored").touch()
+    original = SCRIPT
+    for budget in (2, 1):
+        script = original.replace(constant, f"{constant.split()[0]} = {budget}")
+        monkeypatch.setattr(sys.modules[__name__], "SCRIPT", script)
+        out = run(tmp_path, MODEL_GLOB=pattern, REQUIRE_MODEL="false")
+        if budget == 2:
+            assert out.returncode == 0
+        else:
+            assert out.returncode == 1 and f"model-glob exceeds {limit} limit (1)" in out.stdout
+
+
+def test_model_size_limit_is_inclusive(repo):
+    path = repo / "docs/threat-model/app.threat-dragon.json"
+    path.write_bytes(path.read_bytes().ljust(5 * 1024 * 1024))
+    assert run(repo).returncode == 0
+    with path.open("ab") as handle:
+        handle.write(b" ")
+    out = run(repo)
+    assert out.returncode == 1 and "exceeds 5 MiB" in out.stdout
+
+
+def test_nested_duplicate_keys_fail(repo):
+    path = repo / "docs/threat-model/app.threat-dragon.json"
+    path.write_text(path.read_text().replace('"title": "Assistant"', '"title": "Assistant", "title": "Assistant"'))
+    out = run(repo)
+    assert out.returncode == 1 and "duplicate JSON key" in out.stdout
+
+
+@pytest.mark.parametrize("pattern", ["/models/*.json", "docs/../docs/*.json"])
+def test_model_patterns_must_be_repository_relative(repo, pattern):
+    out = run(repo, MODEL_GLOB=pattern, REQUIRE_MODEL="false")
+    assert out.returncode == 1 and "inside the repository" in out.stdout
+
+
+@pytest.mark.parametrize("pattern", ["docs/current/*.json", "docs/*/*.json", "docs/**/*.json"])
+def test_directory_symlink_is_refused_before_expansion(tmp_path, pattern):
+    root = tmp_path / "repo"
+    write_model(root, good_model())
+    other = tmp_path / "other"
+    other.mkdir()
+    (root / "docs/current").symlink_to(other, target_is_directory=True)
+    out = run(root, MODEL_GLOB=pattern, REQUIRE_MODEL="false")
+    assert out.returncode == 1 and "without symlinks" in out.stdout
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_symlinked_model_is_refused_even_with_a_valid_model(tmp_path, inside):
+    root = tmp_path / "repo"
+    write_model(root, good_model())
+    target = (root if inside else tmp_path) / "model.json"
+    target.write_text(json.dumps(good_model()))
+    (root / "docs/threat-model/linked.threat-dragon.json").symlink_to(target)
+    out = run(root)
+    assert out.returncode == 1 and "without symlinks" in out.stdout
+
+
 def test_a_model_value_cannot_inject_a_workflow_command(repo):
     model = good_model()
     model["summary"]["title"] = ""
@@ -309,6 +388,42 @@ def test_required_topics_must_each_appear_in_some_threat(repo):
     assert run(repo, REQUIRED_TOPICS="prompt injection, tampering").returncode == 0
     out = run(repo, REQUIRED_TOPICS="prompt injection, data leakage")
     assert out.returncode == 1 and "'data leakage'" in out.stdout
+
+
+@pytest.mark.parametrize("mitigation", ["", "  ", None, {}, 1])
+def test_not_applicable_needs_a_written_reason_for_coverage(repo, mitigation):
+    model = good_model()
+    cells_of(model)[1]["data"]["threats"][0].update(status="NotApplicable", mitigation=mitigation)
+    write_model(repo, model)
+    out = run(repo, REQUIRED_TOPICS="prompt injection", REQUIRE_TAXONOMY="STRIDE")
+    assert out.returncode == 1 and "'prompt injection'" in out.stdout and "STRIDE" in out.stdout
+
+
+def test_not_applicable_with_reason_counts_for_coverage(repo):
+    model = good_model()
+    cells_of(model)[1]["data"]["threats"][0].update(status="NotApplicable", mitigation="No fetched pages.")
+    write_model(repo, model)
+    assert run(repo, REQUIRED_TOPICS="prompt injection").returncode == 0
+
+
+@pytest.mark.parametrize("tags", ["AML.T0051 LLM01", "aml.t0051.001 llm10"])
+def test_taxonomies_can_be_covered_by_different_threats(repo, tags):
+    model = good_model()
+    cells_of(model)[1]["data"]["threats"][0].update(type="Other", description=tags)
+    write_model(repo, model, "second.threat-dragon.json")
+    out = run(repo, REQUIRE_TAXONOMY="stride, ATLAS\nLLM")
+    assert out.returncode == 0, out.stdout
+
+
+@pytest.mark.parametrize("name", ["STRIDE", "ATLAS", "LLM", "UNKNOWN"])
+def test_each_requested_taxonomy_requires_valid_coverage(repo, name):
+    model = good_model()
+    cells_of(model)[1]["data"]["threats"][0].update(
+        type="Other", description="AML.T005 AML.T00510 AML.T0051.01 LLM00 LLM11 LLM010"
+    )
+    write_model(repo, model)
+    out = run(repo, REQUIRE_TAXONOMY=name)
+    assert out.returncode == 1 and name in out.stdout
 
 
 def test_topics_are_not_checked_when_there_is_no_model(tmp_path):
@@ -493,3 +608,17 @@ def test_an_unresolvable_base_fails_instead_of_passing(pr_repo):
 def test_the_fixture_model_passes_the_check():
     out = run(REPO / "fixture", MODEL_GLOB="threat-model/*.threat-dragon.json", REQUIRED_TOPICS="prompt injection")
     assert out.returncode == 0, out.stdout
+
+
+def test_gyst_model_passes_its_ci_check():
+    ci = yaml.safe_load(WORKFLOW.with_name("ci.yml").read_text())
+    inputs = ci["jobs"]["gyst-threat-model"]["with"]
+    out = run(
+        REPO,
+        MODEL_GLOB=inputs["model-glob"],
+        REQUIRED_TOPICS=inputs["required-topics"],
+        REQUIRE_TAXONOMY=inputs["require-taxonomy"],
+        FAIL_ON_OPEN=inputs.get("fail-on-open-severity", "none"),
+    )
+    assert out.returncode == 0, out.stdout
+    assert "threat model ok: 1 file(s)" in out.stdout

@@ -53,7 +53,12 @@ keeps the pull request and the green check required and lets a Dependabot bump
 merge on its own once `ci / CI green` passes. Any review that is given is
 still dismissed by a new push.
 
-Checked: `required-check`, `pull-request-required`, `history-protected`.
+The `force-push-bypasses` check reads branch protection rules through GraphQL.
+Each rule must disallow force pushes and have zero `bypassForcePushAllowances`. The REST
+setting alone does not establish that.
+
+Checked: `required-check`, `pull-request-required`, `history-protected`,
+`force-push-bypasses`.
 
 Set with:
 
@@ -120,16 +125,23 @@ created from mid-2026 and the plain form from older ones (the repository's
 in the repository variable `DOPPLER_IDENTITY_ID`; it is an identifier, not a
 secret.
 
-**Secrets are fetched only on a trusted ref.** The shared Doppler step (every
-copy of it) fetches only on the default branch, a version tag (vN.N.N), or a schedule.
-What the step does, exactly: a `schedule` run fetches; any other event that is not a pull request event (`pull_request`, `pull_request_target`) fetches when the ref is the default branch or a release-shaped tag, which includes a `push` and a `workflow_dispatch` on those refs and also `issues`, `issue_comment`, `workflow_run` and `repository_dispatch`. So the rule is a ref rule, not an event allow-list. A caller whose workflow runs on events that carry attacker-controlled data and holds fetched secrets must not process that data unsafely (no shell expansion, no checkout or execution of it). Narrowing the events is tracked in #219; `tests/test_doppler_gate.py` pins the current behavior as a documented residual.
-A tag counts only as `vMAJOR.MINOR.PATCH`. This narrows which refs receive
-secrets and does not remove the exposure: the tag ruleset above blocks deleting,
-moving and force-pushing a version tag, not creating one, and the identity's
-subject list is the control that holds. A pull request from anywhere and a push to any other branch get nothing, and
-the job says so in a notice. This is `doppler-trusted-refs-only`, on by
-default; a caller that turns it off is choosing to let a pull request's code
-run beside a secret.
+**The default Doppler gate allows three events** (#238). A `schedule` run
+qualifies without a ref check. A `push` or `workflow_dispatch` qualifies only
+on the default branch or a tag matching `vMAJOR.MINOR.PATCH` with three
+numeric components. The gate skips every other event, including
+`pull_request` and `pull_request_target`, and posts a notice.
+
+For version tags, the gate also checks whether the tagged commit belongs
+to the default branch's history. It rejects a tag proven outside that
+history. If the check cannot run or Git returns an error, the gate posts a
+notice and relies on the tag name alone. The tag ruleset above blocks
+deleting, moving and force-pushing a version tag but allows creation.
+The Doppler identity's subject list still applies.
+
+Setting `doppler-trusted-refs-only` to `false` disables the event and ref
+checks. The step still skips a `pull_request` from a fork. With the gate
+off, a `pull_request_target` run can fetch secrets, so it must never check
+out or run pull request code. `tests/test_doppler_gate.py` covers the gate.
 
 **No job that runs on a pull request holds an OIDC token, apart from one whose
 steps are pinned actions only** (the release job's pull-request
@@ -140,6 +152,10 @@ pull request. `tests/test_workflows.py` enforces this.
 
 **`secrets: inherit` is never used.** A caller passes `DOPPLER_TOKEN` by name,
 and it may be unset.
+
+The `repository-secrets` check requires zero GitHub Actions repository
+secrets. The audit App needs repository **Secrets: read** to check the count.
+The report excludes secret names and values.
 
 Checked: `doppler-identity` (the variable exists and is a UUID; a repository
 whose workflows never read `DOPPLER_IDENTITY_ID` has nothing to set and passes) and
@@ -162,6 +178,13 @@ reaches; the security workflow's list carries the Snyk hosts from Snyk's
 documentation, corrected by any `domain not allowed` line. Every job starts from
 `contents: read`, and widens per job with a reason recorded in
 `tests/test_workflows.py`'s `ALLOWED_WRITES`.
+
+The `caller-opt-outs` check reads literal inputs on jobs that call reusable
+workflows. Files over 256 KiB yield UNKNOWN. It rejects `audit` for `egress-policy` or
+`egress-policy-secretless`, `true` for `continue-on-error` or any
+`*-continue-on-error` input, and zero for `trivy-exit-code`. It also flags
+`require-non-root: false`, `allow-unsigned-publish: true`,
+`doppler-trusted-refs-only: false` and `skip-secret-scan-in-site-packages: true`.
 
 **Containers a job starts are outside harden-runner's view.** The `distro`
 job runs a distribution's official image as root in a throwaway container to
@@ -189,6 +212,66 @@ of the Python matrix. The `uv` ecosystem runs `uv pip compile` again and keeps
 header. A repository whose root `requirements.txt` or `requirements-dev.txt`
 carries that header, with a `pip` entry for `/` in `dependabot.yml` or no
 `dependabot.yml` at all, fails.
+
+**Dependabot holds a new release for seven days.** The owner rule is to pin
+every dependency and hold a new release at least 7 days before merging it, in
+case it was compromised, and the `cooldown` of `dependabot.yml` is how that is
+enforced. `dependabot-config` reads the value, not just the key: it fails when
+the file is missing, when an update entry for any ecosystem has no `cooldown`,
+when `default-days` is absent or under 7, or when a `semver-*-days` override
+is under 7. The cooldown applies to version updates only, so it never delays a
+Dependabot security update. The file must also say `version: 2`, and every
+update entry needs a `package-ecosystem` of the right shape (lower-case name,
+not checked against GitHub's list, which grows). The contents answer must be
+a whole regular file at that path, so a symlink, submodule or truncated read
+is UNKNOWN. A cooldown may not exempt anything: a non-empty `exclude` fails, and
+`include` must be absent or exactly `["*"]`. The same ecosystem and directory
+twice in one file fails, because GitHub rejects it. An ecosystem name outside
+the `KNOWN_ECOSYSTEMS` constant in `scripts/audit_baseline.py` (add a name there
+when GitHub adds one) is a note beside the PASS, never a failure, so a stale
+list cannot fail a good repository. Every update entry needs exactly one of `directory` (a non-empty path) or
+`directories` (a non-empty list of distinct, non-empty paths); neither, both,
+or a malformed value fails. An HTTP error body is read through a 64 KiB cap
+and any failure reading it is a fixed message naming only the exception class.
+`Retry-After` is read as ASCII seconds or an HTTP date, anything else uses the
+normal wait. Every file the audit reads through the Contents API (workflows, the
+shared hook, the requirements locks, `dependabot.yml`) goes through one strict
+decoder: a regular file at the requested path, base64, an integer `size` that
+equals the strictly decoded length, and UTF-8 text. Anything else is UNKNOWN,
+never an exception. An unexpected exception inside one check is UNKNOWN for
+that check alone (the report names only the exception class, never its text),
+and one inside a repository's audit is UNKNOWN for that repository, so the
+next repository is still audited; `KeyboardInterrupt` and `SystemExit` still
+stop the run. The ecosystem check reads `dependabot.yml` through the same
+strict loader as the cooldown check and looks at both `directory` and
+`directories`, so a flow list, a multiline list or a flow mapping cannot hide
+a `pip` entry for `/`; a file that cannot be parsed is UNKNOWN. An error body whose `message` is not a string reads as
+`malformed HTTP error`. Time is bounded by real wall clock, not only by the socket
+timeout: each request (connect, headers and body) runs under a POSIX interval
+timer (`SIGALRM`, as `scripts/check_pr_title.py` does for its regular
+expression) that interrupts a read even when a peer keeps dripping bytes. That
+needs Linux (or another POSIX system) and the main thread, which the audit
+uses. The timer is borrowed politely: the previous handler and the previous
+timer (its remaining time and interval) are put back, and an earlier deadline
+that is still ahead stays the one that fires, so a host's own `SIGALRM`
+deadline and nested uses survive. Off the main thread there is no safe way to
+interrupt a read, so `github_fetcher` refuses to start a request there and
+answers `request deadline unavailable off the main thread` (UNKNOWN), never an
+unbounded request. Where `SIGALRM` is missing altogether the per-chunk clock
+check is the only bound. `main()` clears the audit and repository limits in a
+`finally`, so an interrupted run leaves no stale deadline behind for the next
+library call.
+The limits: 60 seconds per request (body read included), 180 seconds per
+repository (retries and their waits included), and 45 minutes for the run
+(`--deadline-minutes` changes it; it must be a finite number from 1 to 720);
+past a deadline the remaining calls are not
+made and the checks report UNKNOWN. The contents answer must carry an integer
+`size` equal to the strictly decoded length. A transport failure (DNS, TLS,
+reset, timeout) is UNKNOWN, not a crash; timeouts, 429 and 500, 502, 503 and
+504 are tried up to three times with short waits and a `Retry-After` capped at
+ten seconds. The audit's API calls refuse every redirect, so the token never
+follows one to another host. `examples/dependabot-template.yml` is the starting
+point (GitHub Actions, pip, docker, npm and gomod).
 
 Checked: `workflows-pinned`, `uses-shared-workflows`, `dependabot-config`,
 `dependabot-ecosystem`. The
@@ -236,10 +319,13 @@ gh api -X PUT repos/OWNER/REPO/actions/permissions/selected-actions \
   --input baseline/selected-actions.json
 ```
 
-`baseline/selected-actions.json` is the list: every third-party action the
-three shared workflows use, plus `OWNER/*` so the shared workflows themselves
-resolve. A new third-party action in this repository is a change to that file
-and a PUT to every calling repository, which is the point.
+`baseline/selected-actions.json` lists the third-party actions and limits
+the ChiefGyk3D patterns to `ChiefGyk3D/git-your-ship-together/*` for shared
+workflows and `ChiefGyk3D/scrum-around-and-find-out/*` for project sync.
+The separate `ChiefGyk3D/scrum-around-and-find-out@*` entry covers the
+root action pinned in `project-sync.yml`.
+When a shared workflow needs a new action, update that file and apply it
+to every calling repository.
 
 ## 6. Scanning
 
@@ -285,7 +371,12 @@ most 90 days out, and an owner. An exception that is not in the register, is
 registered for another repository, or whose review date has passed, fails the
 audit. `tests/test_risk_register.py` checks the file's shape and dates.
 
-Checked: `risk-exceptions`.
+The `trivyignore` check reads every `.trivyignore` at the repository root
+and in subdirectories. Each ID or alias needs a current entry for that
+repository with `trivy` in `where`. A file without advisory IDs or an
+entry past its `review_by` date fails the check.
+
+Checked: `risk-exceptions`, `trivyignore`.
 
 ## 8. What is deliberately not required yet
 

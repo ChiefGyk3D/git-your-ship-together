@@ -9,9 +9,7 @@
 #       uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # vX.Y.Z
 #       permissions:
 #         contents: read
-#         id-token: write        # OIDC: the Codecov upload and the Doppler fetch
-#       secrets:
-#         DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional fallback
+#         id-token: write        # OIDC: the Codecov upload
 #       with:
 #         python-versions: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
 #         test-command: pytest --cov=my_pkg --cov-report=xml
@@ -21,13 +19,26 @@
 # job at the end is the one to name in branch protection: it fails when any job
 # it needs failed, so a job added here can never merge unchecked.
 #
+# Docs-only skip (`skip-docs-only`, issue #460): a pull request that changes only markdown can leave the `test` and
+# `distro` jobs out, with no edit in the caller beyond setting `skip-docs-only: true`. The feature is off by
+# default; a reusable workflow cannot read repository visibility, so every caller opts in explicitly. The
+# `classify` job reads the changed files from the API. Every caller grants both scopes, private or not,
+# because a reusable job cannot exceed the caller's grant:
+#
+#       permissions:
+#         contents: read
+#         pull-requests: read
+#
+# Without it the classifier fails closed and every job runs. Lint and the security scans never skip, `ci-green`
+# still fails on any failed job, and docs/wiki/Docs-only-fast-path.md has the rules.
+#
 # Commands a caller supplies (`lint-command`, `test-command`, ...) reach the
 # shell through an environment variable, never by template expansion into the
 # script, so a value can only ever be data.
 #
-# Secrets come from Doppler over the job's own OIDC identity; the steps are the
-# same as .github/actions/doppler-secrets, inlined so that a caller pinned to a
-# commit of this file gets exactly that commit's behaviour.
+# Codecov authenticates with the job's own OIDC identity; no Doppler secrets
+# are fetched by this workflow. The `doppler-*` inputs and `DOPPLER_TOKEN`
+# secret remain declared as deprecated no-ops so existing callers do not break.
 #
 # Runner (`runs-on`): every job reads the `runs-on` input, a JSON string, through
 # `fromJSON(inputs.runs-on)`, because `runs-on` itself takes a string, an array
@@ -80,6 +91,28 @@ on:
         description: JSON array of Python versions the `test` matrix runs on a pull request (for example `["3.11", "3.15"]`, the oldest and the newest). Empty, the default, runs `python-versions` on every event. Push, schedule and dispatch always run the full `python-versions`, so a caller wanting the full matrix weekly adds a `schedule` trigger. Every entry must be in `python-versions`; with `coverage-threshold` set, `coverage-python-version` must be an entry too.
         type: string
         default: ""
+      skip-docs-only:
+        description: >-
+          Leave the `test` and `distro` jobs out of a pull request that changes only documentation, with no per-repository edit beyond
+          setting this. Off by default: a workflow cannot read whether its repository is private (a policy test forbids it), so the
+          caller opts in. A new `classify` job reads the pull request's changed files from the API (never from the checkout) and says
+          docs-only only when every path matches `docs-only-patterns` and none is under `.github/` or `never-skip-patterns`; every doubt
+          runs the tests. Lint, workflow lint, type check and the security scans are never skipped, and `CI green` still fails on any
+          failed job. The job holds `contents: read` and `pull-requests: read`; every caller grants both,
+          since a reusable job cannot exceed the caller's grant. The second read lets it read the file list;
+          without it the classifier fails closed and every job runs.
+        type: boolean
+        default: false
+      docs-only-patterns:
+        description: Newline-separated globs, anchored at the repository root (`*` stops at `/`, `**` crosses it), for the paths that make the tests unnecessary. The default is markdown only. A pattern that matches every path is refused. Used with `skip-docs-only`.
+        type: string
+        default: |
+          *.md
+          docs/**/*.md
+      never-skip-patterns:
+        description: Newline-separated globs that always run every job, on top of `.github/**`. Use it for a markdown file your tests read. Used with `skip-docs-only`.
+        type: string
+        default: ""
       coverage-python-version:
         description: The matrix leg that uploads the coverage report.
         type: string
@@ -94,6 +127,10 @@ on:
         description: Shell that runs the test suite.
         type: string
         default: pytest
+      coverage-test-command:
+        description: Shell that runs the test suite on the coverage leg only (`coverage-python-version`, first runner) instead of `test-command`, for example `pytest --cov=src --cov-report=xml`, so the other legs skip coverage overhead. Empty, the default, runs `test-command` on every leg.
+        type: string
+        default: ""
       xdist:
         description: Run the test job's pytest in parallel with pytest-xdist. Installs `pytest-xdist` (the one version locked with hashes in this workflow, with `execnet`; no input changes it) after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step, so it reaches every `pytest` in the command and nothing else, whatever else the command chains (scripts, checks) and however pytest is spelled (`pytest`, `python -m pytest`, `python -I -m pytest`). Only the test job; the distro job runs the command as written. Off by default, so a caller that sets nothing is unchanged. Tests must not share state (a fixed port, one file path) to run under it.
         type: boolean
@@ -250,25 +287,25 @@ on:
       allowed-endpoints:
         description: harden-runner allow-list for `block`, space-separated host:port entries. The default is every endpoint this workflow's jobs reached in audit mode across the calling repositories; the runner's own infrastructure needs no entry. Wildcards are not supported and a newline-separated list matches nothing.
         type: string
-        default: "api.doppler.com:443 api.github.com:443 auth.docker.io:443 cli.codecov.io:443 deb.debian.org:80 files.pythonhosted.org:443 ghcr.io:443 github.com:443 ingest.codecov.io:443 keybase.io:443 pkg-containers.githubusercontent.com:443 production.cloudfront.docker.com:443 pypi.org:443 raw.githubusercontent.com:443 registry-1.docker.io:443 registry.npmjs.org:443 release-assets.githubusercontent.com:443 storage.googleapis.com:443"
+        default: "api.doppler.com:443 api.github.com:443 auth.docker.io:443 cli.codecov.io:443 deb.debian.org:80 files.pythonhosted.org:443 ghcr.io:443 github.com:443 ingest.codecov.io:443 keybase.io:443 mirror.gcr.io:443 pkg-containers.githubusercontent.com:443 production.cloudfront.docker.com:443 pypi.org:443 raw.githubusercontent.com:443 registry-1.docker.io:443 registry.npmjs.org:443 release-assets.githubusercontent.com:443 storage.googleapis.com:443"
       extra-allowed-endpoints:
         description: Appended to `allowed-endpoints`, for hosts only this repository reaches, such as an apt repository its Dockerfile adds. Same format.
         type: string
         default: ""
       doppler-project:
-        description: Doppler project slug.
+        description: Deprecated no-op kept for caller backwards compatibility; python-ci.yml no longer fetches Doppler secrets (Codecov uses OIDC).
         type: string
         default: ""
       doppler-config:
-        description: Doppler config slug holding CI secrets.
+        description: Deprecated no-op kept for caller backwards compatibility; python-ci.yml no longer fetches Doppler secrets (Codecov uses OIDC).
         type: string
         default: ""
       doppler-identity-id:
-        description: Doppler Service Account Identity UUID for OIDC.
+        description: Deprecated no-op kept for caller backwards compatibility; python-ci.yml no longer fetches Doppler secrets (Codecov uses OIDC).
         type: string
         default: ""
       doppler-trusted-refs-only:
-        description: Fetch CI secrets only on the default branch, a version tag (vN.N.N) or a schedule; never on a pull request or another branch. `false` restores fetching on every same-repository run.
+        description: Deprecated no-op kept for caller backwards compatibility; python-ci.yml no longer fetches Doppler secrets (Codecov uses OIDC).
         type: boolean
         default: true
       timeout-minutes:
@@ -285,13 +322,306 @@ on:
         default: false
     secrets:
       DOPPLER_TOKEN:
-        description: Doppler Service Token fallback when OIDC is not configured.
+        description: Deprecated no-op kept for caller backwards compatibility; python-ci.yml no longer fetches Doppler secrets.
         required: false
 
 permissions:
   contents: read
 
 jobs:
+  # The docs-only skip (issue #460). A reusable workflow cannot check out its own commit, so the classifier is
+  # inline: a byte-identical copy of scripts/classify_changes.py (tests/test_skip_docs_only.py holds the two
+  # together). It holds `contents: read` and `pull-requests: read`; every caller grants both, since a job may not
+  # ask for more than the caller granted. Without the second read the script
+  # prints why and answers docs-only=false (it fails closed, so every job runs).
+  classify:
+    name: Classify changes
+    if: github.event_name == 'pull_request' && inputs.skip-docs-only
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read  # the classifier reads the changed-file list through the pull requests API; read-only
+    outputs:
+      docs-only: ${{ steps.classify.outputs.docs-only }}
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_DISTRO_EGRESS_POLICY: ${{ inputs.distro-egress-policy }}
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
+          allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ (inputs.egress-policy == 'audit' && 'audit' || 'block') == 'block' }}
+
+
+      - name: Refuse an untrusted self-hosted runner
+        timeout-minutes: 1
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          ALLOW_SELF_HOSTED: ${{ inputs.allow-self-hosted }}
+        run: |
+          set -u
+          # Bash 3.2 compatible (macOS runners): lowercase through tr, keeping a trailing newline with a sentinel.
+          lower() {
+            LOWER=$(printf '%sx' "$1" | tr '[:upper:]' '[:lower:]')
+            LOWER=${LOWER%x}
+          }
+          lower "$RUNNER_ENV"
+          [ "$LOWER" = github-hosted ] && exit 0
+          # Allowlist: only events whose code the repository's own writers control.
+          lower "$EVENT_NAME"
+          case "$LOWER" in
+            push | schedule | workflow_dispatch | release) ;;
+            pull_request)
+              lower "$HEAD_REPO"
+              head_repo=$LOWER
+              lower "$THIS_REPO"
+              if [ -z "$HEAD_REPO" ] || [ -z "$THIS_REPO" ] || [ "$head_repo" != "$LOWER" ]; then
+                echo "::error title=self-hosted runner::a self-hosted runner never runs a pull request from a fork or from a repository it cannot name"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error title=self-hosted runner::a self-hosted runner runs only push, schedule, workflow_dispatch, release and same-repository pull_request events"
+              exit 1
+              ;;
+          esac
+          lower "$ALLOW_SELF_HOSTED"
+          if [ "$LOWER" != true ]; then
+            echo "::error title=self-hosted runner::a self-hosted runner needs allow-self-hosted: true, which attests that it is ephemeral, one job per VM, and isolated from secrets and the network"
+            exit 1
+          fi
+
+      - name: Classify the changed files
+        id: classify
+        timeout-minutes: 2
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CC_EVENT_NAME: ${{ github.event_name }}
+          CC_REPO: ${{ github.repository }}
+          CC_PR: ${{ github.event.pull_request.number }}
+          CC_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CC_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          CC_PATTERNS: ${{ inputs.docs-only-patterns }}
+          CC_NEVER_SKIP: ${{ inputs.never-skip-patterns }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          #!/usr/bin/env python3
+          """Decide whether a pull request changes only files a caller calls "docs only".
+
+          The answer feeds a deliberate skip: a caller leaves a job out of a docs-only
+          pull request, and `scripts/ci_gate.py` counts that skip as a pass. It must
+          therefore err one way only. Every doubt is `docs-only=false`, which runs the job.
+
+          Inputs reach the script through the environment, never through its text:
+
+            CC_EVENT_NAME      github.event_name; anything but `pull_request` is never docs only
+            CC_REPO            OWNER/REPO whose pull request it is
+            CC_PR              pull request number
+            CC_HEAD_SHA        the head commit the event was started for
+            CC_CHANGED_FILES   the event's own count of changed files
+            CC_PATTERNS        newline-separated globs; a path is docs only when it matches one
+            CC_NEVER_SKIP      newline-separated globs that always run the job, on top of `.github/**`
+            GH_TOKEN           a token that can read the pull request (pull-requests: read)
+            GITHUB_OUTPUT      where `docs-only`, `reason` and `changed` are written
+
+          Glob syntax (anchored at the repository root, matched against the whole path):
+          `*` any characters but `/`, `?` one such character, `**` anything including `/`,
+          `**/` zero or more directories. Nothing else is special. A pattern that would
+          match every path, starts with `/` or `!`, or contains `..` is a usage error.
+          """
+
+          from __future__ import annotations
+
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from collections.abc import Iterable
+
+          # The API lists at most this many files of a pull request; a list this long may be cut short.
+          API_FILE_LIMIT = 3000
+          # Never docs only, whatever the caller's patterns say: the workflows, actions and rule files that
+          # decide what runs. Changing them is changing the gate.
+          ALWAYS_RUN = (".github/**",)
+
+
+          class UsageError(Exception):
+              pass
+
+
+          def glob_to_regex(pattern: str) -> re.Pattern[str]:
+              out: list[str] = []
+              i = 0
+              while i < len(pattern):
+                  c = pattern[i]
+                  if pattern.startswith("**/", i):
+                      out.append("(?:[^/]+/)*")
+                      i += 3
+                  elif pattern.startswith("**", i):
+                      out.append(".*")
+                      i += 2
+                  elif c == "*":
+                      out.append("[^/]*")
+                      i += 1
+                  elif c == "?":
+                      out.append("[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(c))
+                      i += 1
+              return re.compile("".join(out), re.DOTALL)
+
+
+          def compile_patterns(text: str, what: str, reject_catch_all: bool) -> list[re.Pattern[str]]:
+              compiled = []
+              for raw in text.splitlines():
+                  pattern = raw.strip()
+                  if not pattern:
+                      continue
+                  if pattern.startswith(("/", "!", "#")) or ".." in pattern.split("/"):
+                      raise UsageError(f"{what}: {pattern!r} must be a path glob relative to the root (no leading / ! #, no ..)")
+                  rx = glob_to_regex(pattern)
+                  # A catch-all would turn the fast path into "skip everything".
+                  if reject_catch_all and (rx.fullmatch("x") or rx.fullmatch("a/b/c.tf")):
+                      raise UsageError(f"{what}: {pattern!r} matches every path; name the directories or files instead")
+                  compiled.append(rx)
+              return compiled
+
+
+          def paths_of(files: Iterable[dict]) -> set[str]:
+              """Every path a change touches: the new name, and the old one of a rename (it left its directory)."""
+              paths: set[str] = set()
+              for f in files:
+                  paths.add(f["filename"])
+                  if f.get("previous_filename"):
+                      paths.add(f["previous_filename"])
+              return paths
+
+
+          def classify(files: list[dict], patterns: list[re.Pattern[str]], never: list[re.Pattern[str]]) -> tuple[bool, str]:
+              if not patterns:
+                  return False, "no docs-only patterns were given"
+              if not files:
+                  return False, "the pull request lists no changed files"
+              always = [glob_to_regex(p) for p in ALWAYS_RUN]
+              for path in sorted(paths_of(files)):
+                  # The API never returns these forms; a list that does is not one to trust.
+                  if path.startswith("/") or {"", ".", ".."} & set(path.split("/")):
+                      return False, f"{path!r} is not a normal repository path"
+                  if any(rx.fullmatch(path) for rx in always) or any(rx.fullmatch(path) for rx in never):
+                      return False, f"{path!r} is a path that always runs every job"
+                  if not any(rx.fullmatch(path) for rx in patterns):
+                      return False, f"{path!r} is not on the docs-only list"
+              return True, "every changed path is on the docs-only list"
+
+
+          def gh_json(args: list[str]) -> object:
+              done = subprocess.run(["gh", "api", *args], capture_output=True, text=True, timeout=120, check=False)
+              if done.returncode != 0:
+                  raise RuntimeError(f"gh api {args[-1]} failed: {done.stderr.strip()[:200]!r}")
+              return json.loads(done.stdout)
+
+
+          def fetch_files(repo: str, pr: str, head_sha: str, changed: str) -> list[dict]:
+              """The pull request's files from the API, checked against what the event itself says.
+
+              The pull request is read before the file pages and again after the last one; the head must be the commit the
+              run started for both times and the count must agree three ways (event, listing, final read), so a push or a
+              rewrite while the pages were fetched cannot leave a list of no particular commit standing.
+              Raises RuntimeError on any mismatch; the caller turns that into docs-only=false."""
+
+              def read_meta() -> dict:
+                  meta = gh_json([f"repos/{repo}/pulls/{pr}"])
+                  if not isinstance(meta, dict):
+                      raise RuntimeError("the pull request could not be read")
+                  return meta
+
+              if read_meta().get("head", {}).get("sha") != head_sha:
+                  raise RuntimeError("the pull request head is no longer the commit this run was started for")
+              pages = gh_json(["--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/files?per_page=100"])
+              files = [f for page in pages for f in page]
+              final = read_meta()
+              if final.get("head", {}).get("sha") != head_sha:
+                  raise RuntimeError("the pull request head moved while its files were being listed")
+              if not changed.isdigit() or int(changed) != len(files) or final.get("changed_files") != len(files):
+                  raise RuntimeError(
+                      f"file counts disagree: listing {len(files)}, event {changed!r}, final read {final.get('changed_files')!r}"
+                  )
+              if len(files) >= API_FILE_LIMIT:
+                  raise RuntimeError("the file list may be cut short by the API limit")
+              return files
+
+
+          def write_outputs(docs_only: bool, reason: str, changed: int) -> None:
+              reason = " ".join(reason.split())
+              line = f"docs-only={'true' if docs_only else 'false'}\nreason={reason}\nchanged={changed}\n"
+              target = os.environ.get("GITHUB_OUTPUT")
+              if target:
+                  with open(target, "a", encoding="utf-8") as fh:
+                      fh.write(line)
+              print(line, end="")
+
+
+          def main() -> int:
+              env = os.environ
+              try:
+                  patterns = compile_patterns(env.get("CC_PATTERNS", ""), "patterns", True)
+                  never = compile_patterns(env.get("CC_NEVER_SKIP", ""), "never-skip", False)
+              except UsageError as err:
+                  print(f"::error title=classify-changes::{err}")
+                  return 1
+              if env.get("CC_EVENT_NAME") != "pull_request":
+                  write_outputs(False, f"the event is {env.get('CC_EVENT_NAME', '')!r}, not a pull request", 0)
+                  return 0
+              try:
+                  files = fetch_files(
+                      env.get("CC_REPO", ""), env.get("CC_PR", ""), env.get("CC_HEAD_SHA", ""), env.get("CC_CHANGED_FILES", "")
+                  )
+              except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
+                  print(f"::warning title=classify-changes::running every job: {err}")
+                  write_outputs(False, "the changed files could not be read and confirmed", 0)
+                  return 0
+              docs_only, reason = classify(files, patterns, never)
+              print(f"::notice title=classify-changes::docs-only={str(docs_only).lower()}: {reason}")
+              write_outputs(docs_only, reason, len(files))
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+
   lint:
     name: Lint
     runs-on: ${{ fromJSON(inputs.runs-on) }}
@@ -323,7 +653,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), fromJSON(inputs.runs-on))) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -428,7 +758,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), fromJSON(inputs.runs-on))) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -533,7 +863,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), fromJSON(inputs.runs-on))) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -593,7 +923,7 @@ jobs:
           version: 1.7.12
           fail-on-error: true
 
-      - uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           version: 1.30.1
           persona: ${{ inputs.zizmor-persona }}
@@ -603,6 +933,8 @@ jobs:
 
   test:
     name: Test (Python ${{ matrix.python-version }}, ${{ matrix.runner }})
+    needs: classify
+    if: ${{ !cancelled() && needs.classify.outputs.docs-only != 'true' }}
     runs-on: ${{ matrix.runner }}
     # normal: ~1 min (p50 0.6, p95 0.8; last ~30 green runs)
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -637,7 +969,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), matrix.runner)) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -769,11 +1101,18 @@ jobs:
       - name: Run tests
         env:
           COMMAND: ${{ inputs.test-command }}
+          # Used instead of COMMAND on the coverage leg only, when non-empty.
+          COVERAGE_TEST_COMMAND: ${{ inputs.coverage-test-command }}
+          IS_COVERAGE_LEG: ${{ matrix.python-version == inputs.coverage-python-version && matrix.runner == fromJSON(inputs.runners)[0] && 'true' || 'false' }}
           # pytest reads this itself, so `-n` reaches each pytest in the command
           # and no other program; empty when xdist is off.
           PYTEST_ADDOPTS: ${{ inputs.xdist && format('-n {0}', inputs.xdist-workers) || '' }}
         shell: bash
-        run: bash -eo pipefail -c "$COMMAND"
+        run: |
+          if [ "$IS_COVERAGE_LEG" = true ] && [ -n "$COVERAGE_TEST_COMMAND" ]; then
+            COMMAND=$COVERAGE_TEST_COMMAND
+          fi
+          bash -eo pipefail -c "$COMMAND"
 
       # Read from the report the tests just wrote, so the threshold and the
       # upload judge the same numbers. Only the leg that uploads it checks.
@@ -786,20 +1125,37 @@ jobs:
         run: |
           set -euo pipefail
           python - <<'PY'
+          import math
           import os
           import sys
           import xml.etree.ElementTree as ET
 
           path = os.environ["COVERAGE_FILE_PATH"]
-          threshold = float(os.environ["THRESHOLD"])
+          raw_threshold = os.environ["THRESHOLD"]
+          try:
+              threshold = float(raw_threshold)
+          except ValueError:
+              print(f"::error::coverage-threshold must be a finite number in [0, 100], got {raw_threshold!r}")
+              sys.exit(1)
+          if not math.isfinite(threshold) or not (0.0 <= threshold <= 100.0):
+              print(f"::error::coverage-threshold must be a finite number in [0, 100], got {raw_threshold!r}")
+              sys.exit(1)
           if not os.path.isfile(path):
               print(f"::error::coverage-threshold is set but {path} was not written; the test command must produce it")
               sys.exit(1)
-          rate = ET.parse(path).getroot().get("line-rate")
-          if rate is None:
+          raw_rate = ET.parse(path).getroot().get("line-rate")
+          if raw_rate is None:
               print(f"::error::{path} has no line-rate attribute; it must be Cobertura XML")
               sys.exit(1)
-          total = float(rate) * 100
+          try:
+              rate = float(raw_rate)
+          except ValueError:
+              print(f"::error::{path} has a non-numeric line-rate {raw_rate!r}")
+              sys.exit(1)
+          if not math.isfinite(rate) or not (0.0 <= rate <= 1.0):
+              print(f"::error::{path} has an invalid line-rate {raw_rate!r}; expected a finite number in [0, 1]")
+              sys.exit(1)
+          total = rate * 100
           print(f"total line coverage {total:.2f}% (threshold {threshold:g}%)")
           if total < threshold:
               print(f"::error::coverage {total:.2f}% is below the threshold {threshold:g}%")
@@ -821,7 +1177,8 @@ jobs:
   # fresh virtual environment, so nothing here is interpolated into a script.
   distro:
     name: Distro (${{ matrix.image }}, ${{ matrix.runner }})
-    if: inputs.distros != '[]'
+    needs: classify
+    if: ${{ !cancelled() && needs.classify.outputs.docs-only != 'true' && inputs.distros != '[]' }}
     runs-on: ${{ matrix.runner }}
     # normal: ~1 min (p50 0.8, p95 2.8; last ~30 green runs)
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -856,7 +1213,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ ((inputs.egress-policy-secretless == 'audit' || inputs.distro-egress-policy == 'audit') && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), matrix.runner)) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.distro-allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443 github.com:443 api.github.com:443
@@ -962,7 +1319,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -1022,140 +1379,13 @@ jobs:
         with:
           name: coverage
 
-      # --- Doppler (same steps as .github/actions/doppler-secrets) ---------
-      - name: Decide how to authenticate to Doppler
-        id: doppler
-        env:
-          IDENTITY_ID: ${{ inputs.doppler-identity-id }}
-          TOKEN: ${{ secrets.DOPPLER_TOKEN }}
-          PROJECT: ${{ inputs.doppler-project }}
-          CONFIG: ${{ inputs.doppler-config }}
-          REQUIRED: "false"
-          TRUSTED_ONLY: ${{ inputs.doppler-trusted-refs-only }}
-          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          mode=none
-          skip=""
-          untrusted_tag=false
-          # A trusted run is one only a push by someone with write access, a manual
-          # dispatch by such a person, or the schedule can produce, on the default
-          # branch or a version tag (vN.N.N). The event must be on this allow-list:
-          # any other event (issue_comment, workflow_run, an event added later) is
-          # refused when the gate is on, because the ref alone does not say who
-          # triggered it. A pull request is never trusted, whichever repository its
-          # head is in. For a version tag the job also checks, when it can, that the
-          # tagged commit is in the default branch's history (see the README).
-          trusted=false
-          # An inherited BASHOPTS must not make a comparison below case-insensitive.
-          shopt -u nocasematch nocaseglob
-          # The gate is parsed strictly: true or false in any casing, and anything else
-          # stops the job. A typo must never switch the gate off.
-          case "${TRUSTED_ONLY,,}" in
-            true) TRUSTED_ONLY=true ;;
-            false) TRUSTED_ONLY=false ;;
-            *)
-              echo "::error title=Doppler::trusted-refs-only must be true or false"
-              exit 1 ;;
-          esac
-          case "$EVENT" in
-            schedule) trusted=true ;;
-            push|workflow_dispatch)
-              if [ -n "$DEFAULT_BRANCH" ] && [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
-                trusted=true
-              elif [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                # Fail closed: a version tag is trusted only on one verdict, an exact "in" (a
-                # complete history that shows the tagged commit in the default branch). Every
-                # other outcome is untrusted: not an ancestor, no checkout, a shallow clone, a
-                # missing remote ref, any git error or exit status, or an empty or unexpected
-                # verdict. A notice says why an unverifiable tag got no secrets. With the gate
-                # off nothing is checked and the ref is not gated.
-                trusted=false
-                if [ "$TRUSTED_ONLY" = "true" ]; then
-                  verdict=unknown
-                  if [ -n "$DEFAULT_BRANCH" ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${GITHUB_SHA:-}" ] \
-                    && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" >/dev/null 2>&1 \
-                    && git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet "$GITHUB_SHA^{commit}" >/dev/null 2>&1 \
-                    && [ "$(git -C "$GITHUB_WORKSPACE" rev-parse --is-shallow-repository 2>/dev/null)" = "false" ]; then
-                    rc=0
-                    git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" >/dev/null 2>&1 || rc=$?
-                    case "$rc" in
-                      0) verdict=in ;;
-                      1) verdict=out ;;
-                    esac
-                  fi
-                  case "$verdict" in
-                    in) trusted=true ;;
-                    out) trusted=false ;;
-                    *)
-                      trusted=false
-                      echo "::notice title=Doppler::tag $REF could not be verified against the default branch history (no checkout, incomplete history or git error), so it is untrusted and gets no secrets; fetch full history (fetch-depth: 0) or set trusted-refs-only to false" ;;
-                  esac
-                else
-                  trusted=true
-                fi
-              fi ;;
-            *) trusted=false ;;
-          esac
-          if [ "$IS_FORK" = "true" ]; then
-            # A fork's pull request has no id-token and must never receive a
-            # secret. Silent skip is correct here, whatever `required` says.
-            skip="pull request from a fork"
-          elif [ "$TRUSTED_ONLY" = "true" ] && [ "$trusted" != "true" ]; then
-            skip="$EVENT on $REF is not a push or dispatch on the default branch or a version tag (vN.N.N, in the default branch history), or a schedule (trusted-refs-only)"
-            # A tag this rule refused is reported, so a job that was asked for a
-            # secret-backed feature can fail instead of skipping it quietly.
-            case "$REF" in refs/tags/*) untrusted_tag=true ;; esac
-          elif [ -n "$IDENTITY_ID" ]; then
-            mode=oidc
-          elif [ -n "$TOKEN" ]; then
-            mode=token
-          fi
-          if [ -n "$skip" ]; then
-            echo "::notice title=Doppler::$skip - no secrets are fetched"
-          fi
-          if [ "$mode" != "none" ] && { [ -z "$PROJECT" ] || [ -z "$CONFIG" ]; }; then
-            echo "::error title=Doppler::project and config are required when authenticating"
-            exit 1
-          fi
-          if [ "$mode" = "none" ] && [ -z "$skip" ]; then
-            if [ "$REQUIRED" = "true" ]; then
-              echo "::error title=Doppler::no identity-id and no DOPPLER_TOKEN; this job needs one (see README, 'Doppler setup')"
-              exit 1
-            fi
-            echo "::notice title=Doppler::not configured (no identity-id, no DOPPLER_TOKEN) - continuing without CI secrets"
-          fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "untrusted-tag=$untrusted_tag" >> "$GITHUB_OUTPUT"
-          echo "Doppler auth mode: $mode"
+      # Codecov verifies this job's GitHub OIDC token directly, so no Doppler
+      # secret is needed or fetched here. The doppler-* inputs remain declared
+      # as deprecated no-ops so existing callers do not break on re-pin.
+      - name: Note deprecated Doppler inputs
+        if: inputs.doppler-project != '' || inputs.doppler-config != '' || inputs.doppler-identity-id != '' || inputs.doppler-trusted-refs-only == false
+        run: echo "::notice title=Doppler::python-ci.yml no longer fetches Doppler secrets (Codecov uses OIDC); doppler-* inputs are deprecated no-ops"
 
-      - name: Fetch CI secrets from Doppler (OIDC)
-        if: steps.doppler.outputs.mode == 'oidc'
-        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
-        with:
-          auth-method: oidc
-          doppler-identity-id: ${{ inputs.doppler-identity-id }}
-          doppler-project: ${{ inputs.doppler-project }}
-          doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
-
-      - name: Fetch CI secrets from Doppler (Service Token)
-        if: steps.doppler.outputs.mode == 'token'
-        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
-        with:
-          doppler-token: ${{ secrets.DOPPLER_TOKEN }}
-          doppler-project: ${{ inputs.doppler-project }}
-          doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
-      # ---------------------------------------------------------------------
-
-      # Codecov verifies this job's GitHub OIDC token, so a public repository
-      # needs no Codecov token at all and nothing from Doppler reaches this
-      # step. The Doppler steps above stay so a caller's `ci` config is still
-      # exported here for anything else it may hold.
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
@@ -1195,7 +1425,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), fromJSON(inputs.runs-on))) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -1299,7 +1529,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), fromJSON(inputs.runs-on))) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -1354,7 +1584,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # Pull BuildKit by digest from mirror.gcr.io (allowed), not Docker Hub: Docker Hub blob pulls can redirect to a shared
+
+      # S3 host that is not allowed under block (issue 472). Digest = moby/buildkit:buildx-stable-1 index, 2026-11-29.
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+        with:
+
+          driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -1409,7 +1647,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), fromJSON(inputs.runs-on))) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -1503,7 +1741,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), fromJSON(inputs.runs-on))) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -1571,7 +1809,7 @@ jobs:
   ci-green:
     name: CI green
     if: always()
-    needs: [lint, typecheck, workflow-lint, test, distro, coverage, smoke, docker, fragment-check, commit-claims]
+    needs: [classify, lint, typecheck, workflow-lint, test, distro, coverage, smoke, docker, fragment-check, commit-claims]
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     # normal: ~1 min (p50 0.3, p95 0.4; last ~30 green runs)
     timeout-minutes: 5
@@ -1600,7 +1838,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), fromJSON(inputs.runs-on))) && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -1654,13 +1892,27 @@ jobs:
       - name: Every job passed or was deliberately skipped
         env:
           RESULTS: ${{ toJSON(needs) }}
+          DISTRO_REQUESTED: ${{ inputs.distros != '[]' }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs-only }}
         run: |
           set -euo pipefail
           echo "$RESULTS"
+          # A job switched off by its `if:` is skipped on purpose. `test` (and `distro`, when a
+          # matrix was requested) is the exception: a skipped one is a missing check, not a pass.
+          # The exception lifts only on a docs-only verdict from a classify job that succeeded:
+          # the classifier leaves its output empty on every doubt.
+          # A matrix job is success only when every leg succeeded; one failed leg
+          # makes it failure, a cancelled one cancelled.
           bad=$(echo "$RESULTS" | python3 -c '
-          import json, sys
+          import json, os, sys
           needs = json.load(sys.stdin)
-          print(" ".join(k for k, v in needs.items() if v["result"] not in ("success", "skipped")))
+          docs_only = os.environ.get("DOCS_ONLY", "") == "true"
+          strict = {"test"} if not docs_only else set()
+          if not docs_only and os.environ["DISTRO_REQUESTED"] == "true":
+              strict.add("distro")
+          print(" ".join(k for k, v in needs.items()
+                         if v["result"] != "success" and
+                            (v["result"] != "skipped" or k in strict)))
           ')
           if [ -n "$bad" ]; then
             echo "::error::failed jobs: $bad"

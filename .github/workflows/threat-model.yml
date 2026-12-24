@@ -29,7 +29,8 @@
 #                 TBD severity. `fail-on-open-severity` fails on an Open threat
 #                 at or above a severity. `required-topics` fails unless each
 #                 topic appears in some threat, so an AI model cannot omit the
-#                 threats an AI system has.
+#                 threats an AI system has. `require-taxonomy` checks for the
+#                 requested STRIDE types or ATLAS and OWASP LLM tags.
 #   The change    On a pull request, when a changed file matches `ai-paths`, the
 #                 pull request must also change a model file, or carry a line of
 #                 its own in its description: `threat-model: n/a - <reason>`.
@@ -62,7 +63,11 @@ on:
         type: string
         default: ""
       required-topics:
-        description: Comma-separated topics (for example `prompt injection, data leakage`); each must appear, case-insensitively, in the title, type, description or mitigation of some threat in the model. Empty requires none.
+        description: Comma-separated topics to find in threat titles, types, descriptions or mitigations, ignoring case. NotApplicable counts only with a reason in mitigation.
+        type: string
+        default: ""
+      require-taxonomy:
+        description: Comma- or newline-separated names (STRIDE, ATLAS, LLM). Require each taxonomy to appear at least once across the selected models. Empty requires none.
         type: string
         default: ""
       fail-on-open-severity:
@@ -124,7 +129,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -147,20 +152,28 @@ jobs:
           REQUIRE_MODEL: ${{ inputs.require-model }}
           AI_PATHS: ${{ inputs.ai-paths }}
           REQUIRED_TOPICS: ${{ inputs.required-topics }}
+          REQUIRE_TAXONOMY: ${{ inputs.require-taxonomy }}
           FAIL_ON_OPEN: ${{ inputs.fail-on-open-severity }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           python3 -I - <<'PY'
-          import glob
           import json
           import os
           import re
           import subprocess
           import sys
+          from fnmatch import fnmatchcase
+          from pathlib import Path
 
           STATUSES = {"Open", "Mitigated", "NotApplicable"}
+          MODEL_LIMIT = 5 * 1024 * 1024
+          MAX_MODEL_DEPTH = 32
+          MAX_MODEL_ENTRIES = 10_000
+          MAX_MODEL_STATES = 20_000
+          STRIDE = {"spoofing", "tampering", "repudiation", "information disclosure",
+                    "denial of service", "elevation of privilege"}
           SEVERITIES = {"TBD": 0, "Low": 1, "Medium": 2, "High": 3, "Critical": 4}
           failures = []
 
@@ -205,11 +218,81 @@ jobs:
               return any(rx(p).match(path) for p in patterns)
 
 
+          def model_files(patterns):
+              """Share traversal limits across all patterns, including repeated scans by **."""
+              root = Path.cwd().resolve()
+              pending = []
+              visited = set()
+              states = entries = 0
+
+              def enqueue(directory, parts):
+                  nonlocal states
+                  if not parts:
+                      return
+                  if len(directory.relative_to(root).parts) > MAX_MODEL_DEPTH:
+                      raise RuntimeError(f"model-glob exceeds directory depth limit ({MAX_MODEL_DEPTH})")
+                  states += 1
+                  if states > MAX_MODEL_STATES:
+                      raise RuntimeError(f"model-glob exceeds pending state limit ({MAX_MODEL_STATES})")
+                  pending.append((directory, parts))
+
+              for pattern in patterns:
+                  relative = Path(pattern)
+                  if relative.is_absolute() or ".." in relative.parts:
+                      fail(None, f"model-glob must stay inside the repository: {pattern!r}")
+                      continue
+                  enqueue(root, relative.parts)
+              while pending:
+                  directory, parts = pending.pop()
+                  if (directory, parts) in visited:
+                      continue
+                  visited.add((directory, parts))
+                  part, rest = parts[0], parts[1:]
+                  if part == "**" and rest:
+                      enqueue(directory, rest)
+                  with os.scandir(directory) as scan:
+                      for item in scan:
+                          entries += 1
+                          if entries > MAX_MODEL_ENTRIES:
+                              raise RuntimeError(f"model-glob exceeds visited entry limit ({MAX_MODEL_ENTRIES})")
+                          if item.name.startswith(".") and not part.startswith("."):
+                              continue
+                          if not fnmatchcase(item.name, part):
+                              continue
+                          entry = Path(item.path)
+                          name = entry.relative_to(root)
+                          if entry.is_symlink() or not entry.resolve().is_relative_to(root):
+                              fail(name, "model paths must stay inside the repository without symlinks")
+                          elif entry.is_dir():
+                              enqueue(entry, parts if part == "**" else rest)
+                          elif not entry.is_file():
+                              fail(name, "model paths require regular files or directories")
+                          elif not rest:
+                              yield name
+
+
+          def unique_keys(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("duplicate JSON key")
+                  result[key] = value
+              return result
+
+
+          def has_mitigation(threat):
+              value = threat.get("mitigation")
+              return isinstance(value, str) and bool(value.strip())
+
+
           def check_model(path):
               try:
-                  with open(path, encoding="utf-8") as handle:
-                      model = json.load(handle)
-              except (OSError, ValueError) as exc:
+                  with path.open("rb") as handle:
+                      raw = handle.read(MODEL_LIMIT + 1)
+                  if len(raw) > MODEL_LIMIT:
+                      raise ValueError("model exceeds 5 MiB")
+                  model = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
+              except (OSError, ValueError, RecursionError) as exc:
                   fail(path, f"cannot read the model as JSON: {exc}")
                   return []
               if not isinstance(model, dict):
@@ -291,7 +374,7 @@ jobs:
                               fail(path, f"{label} has severity {severity!r}; use one of {sorted(SEVERITIES)}")
                           elif severity == "TBD" and status != "NotApplicable":
                               fail(path, f"{label} has severity TBD: triage it before it ships")
-                          if status == "Mitigated" and not str(threat.get("mitigation", "")).strip():
+                          if status == "Mitigated" and not has_mitigation(threat):
                               fail(path, f"{label} is Mitigated with no mitigation text")
               if not boundaries:
                   fail(path, "the model has no trust boundary; a threat model without one has not found where trust changes")
@@ -310,7 +393,11 @@ jobs:
 
 
           patterns = os.environ["MODEL_GLOB"].split()
-          files = sorted({f for p in patterns for f in glob.glob(p, recursive=True) if os.path.isfile(f)})
+          try:
+              files = sorted(set(model_files(patterns)))
+          except (OSError, RuntimeError) as exc:
+              fail(None, f"cannot discover model files: {exc}")
+              files = []
           all_threats = []
           if not files:
               if os.environ["REQUIRE_MODEL"] == "true":
@@ -329,14 +416,22 @@ jobs:
                           fail(None, f"threat {t.get('id')!r} is Open at severity {t.get('severity')}: mitigate it or lower the bar")
 
           topics = [t.strip().lower() for t in os.environ["REQUIRED_TOPICS"].split(",") if t.strip()]
-          if topics and files:
-              text = " ".join(
-                  f"{t.get('title', '')} {t.get('type', '')} {t.get('description', '')} {t.get('mitigation', '')}".lower()
-                  for t in all_threats
-              )
+          required = {s.strip().upper() for s in re.split(r"[,\n]", os.environ["REQUIRE_TAXONOMY"]) if s.strip()}
+          for unknown in sorted(required - {"STRIDE", "ATLAS", "LLM"}):
+              fail(None, f"unknown require-taxonomy value {unknown!r}")
+          if (topics or required) and files:
+              eligible = [t for t in all_threats if t.get("status") != "NotApplicable" or has_mitigation(t)]
+              fields = [t[k].lower() for t in eligible for k in ("title", "type", "description", "mitigation")
+                        if isinstance(t.get(k), str)]
               for topic in topics:
-                  if topic not in text:
+                  if not any(topic in field for field in fields):
                       fail(None, f"no threat in the model covers {topic!r}")
+              if "STRIDE" in required and not any(str(t.get("type")).strip().lower() in STRIDE for t in eligible):
+                  fail(None, "no threat has a STRIDE type")
+              for name, tag in (("ATLAS", r"\baml\.t[0-9]{4}(?:\.[0-9]{3})?\b(?!\.[0-9])"),
+                                ("LLM", r"\bllm(?:0[1-9]|10)\b")):
+                  if name in required and not any(re.search(tag, field) for field in fields):
+                      fail(None, f"missing {name} tag in threat text")
 
           ai_paths = os.environ["AI_PATHS"].split()
           if ai_paths and os.environ["EVENT_NAME"] == "pull_request":
