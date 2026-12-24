@@ -59,8 +59,9 @@ def test_every_job_starts_with_a_blocking_harden_runner_and_the_exact_allow_list
     audit_hosts = steps("audit")[0]["with"]["allowed-endpoints"]
     assert audit_hosts == ALLOW_LIST
     assert audit_hosts.split() == sorted(audit_hosts.split())
-    # the issue job never talks to Doppler
-    assert "api.doppler.com:443" not in steps("register-issues")[0]["with"]["allowed-endpoints"]
+    issues = steps("register-issues")[0]["with"]
+    assert issues["disable-sudo"] is True
+    assert issues["allowed-endpoints"] == ALLOW_LIST.removeprefix("api.doppler.com:443 ")
 
 
 def test_every_checkout_refuses_to_persist_credentials():
@@ -160,3 +161,13 @@ def test_the_issue_job_dedupes_on_the_title_and_asks_the_script_for_the_entries(
     assert "scripts/audit_baseline.py --expiring" in run
     assert 'title="Risk register: $id expires $date"' in run
     assert "gh issue list" in run and "gh issue create" in run
+
+
+def test_credential_reminders_run_separately_with_the_repository_token():
+    reminders = [s for s in steps("register-issues") if "credential_schedule.py" in s.get("run", "")]
+    assert len(reminders) == 1
+    step = reminders[0]
+    assert step["run"].strip() == "python scripts/credential_schedule.py"
+    assert step["env"] == {"GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.repository }}"}
+    assert not step.get("continue-on-error")
+    assert all("credential_schedule.py" not in s.get("run", "") for s in steps("audit"))
