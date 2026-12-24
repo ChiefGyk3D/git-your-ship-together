@@ -1652,7 +1652,7 @@ def test_every_setup_buildx_step_carries_the_one_approved_buildkit_image():
     for name in found:
         wf = name.removeprefix("workflows/")
         allowed = triggers(load(WORKFLOWS / wf))["workflow_call"]["inputs"]["allowed-endpoints"]["default"].split()
-        assert "mirror.gcr.io:443" in allowed, f"{wf}: mirror.gcr.io is not in the default allow-list"
+        assert any(e == "mirror.gcr.io:443" for e in allowed), f"{wf}: mirror.gcr.io is not in the default allow-list"
 
 
 def test_a_different_digest_in_one_step_is_rejected():

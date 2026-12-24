@@ -353,7 +353,8 @@ def test_the_helper_hardening_bites_against_a_loopback_server(tmp_path, fetch_tl
         if os.environ.get("CI"):
             pytest.fail("CI must permit the loopback fixture")
         pytest.skip("this sandbox does not permit loopback sockets")
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(fetch_tls_cert / "cert.pem", fetch_tls_cert / "key.pem")
     server.socket = context.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
