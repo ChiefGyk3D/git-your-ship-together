@@ -3687,6 +3687,9 @@ run".
      `security_and_analysis` block of the repository itself
    - Repository **Contents: read**: the workflow files, `dependabot.yml` and
      the lock files it reads
+   - Repository **Secrets: read** lets `repository-secrets` check the count
+     returned by `GET /repos/{owner}/{repo}/actions/secrets`. The report
+     omits secret names and values.
    - Repository **Variables: read**: `DOPPLER_IDENTITY_ID` on each repository
    - Repository **Metadata: read** (always granted): the repository,
      collaborators, rulesets and private vulnerability reporting
@@ -3696,8 +3699,8 @@ run".
    - Organization **Members: read**: the organization's owners
      (`/orgs/{org}/members?role=admin`)
 
-   Nothing else: no write permission, no Actions, no code scanning alerts, no
-   Secrets. Generate a private key (a `.pem`) and note the App's **Client ID**.
+   The App needs no write permissions, Actions permission or code scanning
+   alerts permission. Generate a private key (a `.pem`) and note the App's **Client ID**.
 2. **GitHub:** install the App on the user account `ChiefGyk3D` (only the
    repository permissions apply there) and on the organization
    `Renegade-Penguin` (approve the organization permissions), choosing

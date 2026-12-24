@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+import yaml
 from test_workflows import WORKFLOWS, jobs, load, steps_of, triggers
 
 RELEASE = WORKFLOWS / "container-release.yml"
@@ -130,5 +131,9 @@ def test_trivyignores_is_an_input_defaulting_empty_and_passed_to_the_action():
 
 
 def test_the_fixture_trivyignore_names_its_reason_and_a_review_date():
-    text = (WORKFLOWS.parents[1] / "fixture" / ".trivyignore").read_text()
-    assert "CVE-2026-103111" in text and "2026-11-01" in text
+    root = WORKFLOWS.parents[1]
+    text = (root / "fixture" / ".trivyignore").read_text()
+    entries = yaml.safe_load((root / "baseline" / "risk-register.yaml").read_text())["entries"]
+    entry = next(item for item in entries if item["id"] == "CVE-2026-103111")
+    assert entry["id"] in text and entry["package"] in text
+    assert entry["review_by"].isoformat() in text

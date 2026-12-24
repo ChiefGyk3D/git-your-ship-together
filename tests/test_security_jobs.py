@@ -524,6 +524,16 @@ GITLEAKS = jobs(DOC)["gitleaks"]
 GITLEAKS_SUMMARY = WORKFLOWS.parent.parent / "scripts" / "gitleaks_findings.py"
 
 
+def test_selected_actions_limits_chiefgyk3d_to_the_two_shared_repositories():
+    allowed = WORKFLOWS.parent.parent / "baseline" / "selected-actions.json"
+    patterns = json.loads(allowed.read_text())["patterns_allowed"]
+    assert {p for p in patterns if p.lower().startswith("chiefgyk3d/")} == {
+        "ChiefGyk3D/git-your-ship-together/*",
+        "ChiefGyk3D/scrum-around-and-find-out/*",
+        "ChiefGyk3D/scrum-around-and-find-out@*",
+    }
+
+
 def test_gitleaks_is_a_pinned_binary_not_a_licensed_action():
     # #90: gitleaks-action demands a licence under an organisation.
     assert not any("gitleaks/gitleaks-action" in str(s.get("uses", "")) for s in steps_of(GITLEAKS))
