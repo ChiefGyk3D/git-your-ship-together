@@ -118,6 +118,7 @@ publish).
 | `baseline/risk-register.yaml` | Every advisory a pipeline ignores, with reason and expiry |
 | `baseline/credential-schedule.yaml` | Non-secret rotation metadata for tracked credentials (store, project, owner, cadence, and due date) |
 | `scripts/audit_baseline.py` | Reads repository settings from the API: PASS / FAIL / UNKNOWN |
+| `scripts/audit_locks.py` | Audits every version in the fixture and tool locks, including pins for other Python versions and platforms |
 | `scripts/credential_schedule.py` | Validates `baseline/credential-schedule.yaml` and opens or updates reminder issues for credentials due within the lookahead window |
 | `scripts/fleet_status.py` | The fleet report `fleet-status.yml` runs: REST only, standard library only, counts only; also runnable locally with your own token |
 | `.githooks/pre-commit` | The gitleaks hook on staged changes, same pin as `security.yml`; copied byte for byte by `new-repo.sh` |
