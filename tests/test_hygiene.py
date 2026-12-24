@@ -14,6 +14,7 @@ from test_new_repo import DAEMON, adopt, caller_text, write
 from test_workflows import (
     HARDEN_RUNNER,
     REUSABLE,
+    WORKFLOW_FILES,
     WORKFLOWS,
     all_steps,
     jobs,
@@ -62,7 +63,7 @@ def harden_step(job: dict) -> dict:
 # --- disable-sudo -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", HYGIENE_FILES)
+@pytest.mark.parametrize("name", [p.name for p in WORKFLOW_FILES])
 def test_every_harden_runner_disables_sudo_unless_the_job_needs_it(name):
     """A compromised step that can sudo owns the runner; a job that never sudoes should not be able to."""
     for job_name, job in jobs(load(WORKFLOWS / name)).items():

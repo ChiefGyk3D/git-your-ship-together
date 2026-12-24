@@ -82,10 +82,12 @@ def test_the_doppler_decision_is_the_composite_actions_script_and_requires_a_sec
     assert env["IDENTITY_ID"] == "${{ vars.AUDIT_DOPPLER_IDENTITY_ID }}"
     fetch = [s for s in steps("audit") if str(s.get("uses", "")).startswith("dopplerhq/secrets-fetch-action@")]
     assert len(fetch) == 1
+    assert fetch[0]["id"] == "doppler-oidc"
     assert fetch[0]["if"] == "steps.doppler.outputs.mode == 'oidc'"
     assert fetch[0]["with"]["doppler-project"] == "audit"
     assert fetch[0]["with"]["doppler-config"] == "prd"
     assert fetch[0]["with"]["doppler-identity-id"] == "${{ vars.AUDIT_DOPPLER_IDENTITY_ID }}"
+    assert fetch[0]["with"]["inject-env-vars"] is False
 
 
 def mint_steps() -> list[dict]:
@@ -98,7 +100,7 @@ def test_one_installation_token_is_minted_per_owner_from_the_app_key_with_the_cl
     for owner, step in mints.items():
         assert step["with"]["client-id"] == "${{ vars.AUDIT_APP_CLIENT_ID }}"
         assert "app-id" not in step["with"], "app-id is deprecated (#92); client-id is the input"
-        assert step["with"]["private-key"] == "${{ env.AUDIT_APP_PRIVATE_KEY }}"
+        assert step["with"]["private-key"] == "${{ steps.doppler-oidc.outputs.AUDIT_APP_PRIVATE_KEY }}"
         assert "skip-token-revoke" not in step["with"], f"the {owner} token must be revoked when the job ends"
     # the pin is a commit, never a tag
     for step in mint_steps():
