@@ -24,7 +24,7 @@ WORKFLOW = yaml.safe_load(WORKFLOW_PATH.read_text())
 JOBS = WORKFLOW["jobs"]
 CALL = (WORKFLOW.get("on") or WORKFLOW.get(True))["workflow_call"]
 DOWNLOAD = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
-PYPA = "pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33"
+PYPA = "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
 
 
 def caller_job(text: str) -> dict:
@@ -47,7 +47,7 @@ def test_no_composite_action_wraps_the_pypa_publish_action():
 
 def test_the_wrapper_guard_bites(tmp_path):
     (tmp_path / "wrap").mkdir()
-    (tmp_path / "wrap" / "action.yml").write_text(f"runs:\n  steps:\n    - uses: {PYPA} # v1.14.2\n")
+    (tmp_path / "wrap" / "action.yml").write_text(f"runs:\n  steps:\n    - uses: {PYPA} # v1.14.3\n")
     assert wrappers_of_pypa(tmp_path) == ["wrap/action.yml"]
 
 
@@ -55,6 +55,8 @@ def test_the_readme_pins_match_the_ones_this_repository_uses():
     job = caller_job(README)
     assert job["steps"][1]["uses"].startswith(DOWNLOAD) and job["steps"][2]["uses"].startswith(PYPA)
     assert DOWNLOAD in WORKFLOW_PATH.read_text()
+    assert f"{PYPA} # v1.14.3" in README
+    assert f"{PYPA} # v1.14.3" in (REPO / "scripts" / "new-repo.sh").read_text()
 
 
 def test_the_documented_job_is_two_direct_steps_after_harden_runner():
