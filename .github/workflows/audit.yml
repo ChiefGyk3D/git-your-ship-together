@@ -76,6 +76,7 @@ jobs:
         with:
           egress-policy: block
           allowed-endpoints: api.doppler.com:443 api.github.com:443 files.pythonhosted.org:443 github.com:443 pypi.org:443 results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -197,6 +198,7 @@ jobs:
           echo "untrusted-tag=$untrusted_tag" >> "$GITHUB_OUTPUT"
           echo "Doppler auth mode: $mode"
       - name: Fetch the audit token from Doppler (OIDC)
+        id: doppler-oidc
         if: steps.doppler.outputs.mode == 'oidc'
         uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
         with:
@@ -204,7 +206,8 @@ jobs:
           doppler-identity-id: ${{ vars.AUDIT_DOPPLER_IDENTITY_ID }}
           doppler-project: audit
           doppler-config: prd
-          inject-env-vars: true
+          # Step outputs (masked), not GITHUB_ENV: only the token-minting steps read the App key.
+          inject-env-vars: false
       # ---------------------------------------------------------------------
 
       # One installation token per owner: an installation belongs to one
@@ -224,14 +227,14 @@ jobs:
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.AUDIT_APP_CLIENT_ID }}
-          private-key: ${{ env.AUDIT_APP_PRIVATE_KEY }}
+          private-key: ${{ steps.doppler-oidc.outputs.AUDIT_APP_PRIVATE_KEY }}
           owner: ChiefGyk3D
       - name: Mint a one-hour installation token for the organization
         id: app-org
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.AUDIT_APP_CLIENT_ID }}
-          private-key: ${{ env.AUDIT_APP_PRIVATE_KEY }}
+          private-key: ${{ steps.doppler-oidc.outputs.AUDIT_APP_PRIVATE_KEY }}
           owner: Renegade-Penguin
 
       # An owner in baseline/repos.txt with no --owner-token below is UNKNOWN
