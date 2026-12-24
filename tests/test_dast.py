@@ -493,7 +493,7 @@ def test_the_port_picker_skips_a_port_something_holds(job, tmp_path):
     assert from_workflow, "the step no longer picks ZAP's port with an inline python3 heredoc"
     picker = textwrap.dedent(from_workflow.group(1))
     held = socket.socket()
-    held.bind(("0.0.0.0", 0))
+    held.bind(("127.0.0.1", 0))
     held.listen()
     taken = held.getsockname()[1]
     try:
@@ -512,7 +512,7 @@ def test_the_port_picker_fails_the_step_when_no_port_is_free(job, tmp_path):
     block = re.search(r"(zap_port=\"\$\(python3 - <<'PORT'\n.*?\nPORT\n\)\" \|\| \{[^\n]*\})", step_text, re.S)
     assert block, "the step no longer picks ZAP's port with an inline python3 heredoc and an error handler"
     held = socket.socket()
-    held.bind(("0.0.0.0", 0))
+    held.bind(("127.0.0.1", 0))
     held.listen()
     taken = held.getsockname()[1]
     try:
