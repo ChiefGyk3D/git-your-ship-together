@@ -1,4 +1,5 @@
-# litellm 1.106.6 requires filelock<4.0, which excludes the fixes in 4.2.1 and 4.3.3.
-# Override that cap for the skill scanner (issues #492 and #493).
-# Re-check on a skill-scanner or litellm bump: drop this once litellm allows filelock 4.
+# litellm 1.113.2 allows filelock<5,>=3.16.1; keep an explicit filelock==4.3.3
+# floor override for the skill scanner (issues #492 and #493) to keep this lock
+# diff minimal while holding the fixed release.
+# Re-check on a future skill-scanner or litellm bump if this override can be dropped.
 filelock==4.3.3
