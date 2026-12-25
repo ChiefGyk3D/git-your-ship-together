@@ -62,11 +62,12 @@ Public registries only: no credential is passed. One platform (`platform`). Tag 
 blob transfer) with bounded exponential-backoff retry so a yanked or updated upstream tag is never masked by a stale mirror
 cache. Digest-pinned Trivy layer scans (`@sha256:...`) pull Docker Hub images through `mirror.gcr.io` first (`mirror.gcr.io:443`
 serves blobs directly), falling back to Docker Hub (`registry-1.docker.io`, `auth.docker.io`, `production.cloudfront.docker.com`)
-only on a mirror miss. The shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally
-excluded from `allowed-endpoints` (`#474`); if an uncached Docker Hub fallback redirects to legacy S3 under `block`, the step
-fails with a diagnostic pointing callers to mirror the image to `ghcr.io` (preferred) or opt in via `extra-allowed-endpoints`.
-A registry that is not Docker Hub or GHCR needs its hosts in `extra-allowed-endpoints`. The comparison is by advisory ID and
-package.
+only on a mirror miss. Default `egress-policy: block` intentionally excludes the retargetable shared S3 virtual host
+(`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, `#474`) and guarantees Docker Hub pulls only for images served
+through `mirror.gcr.io` or `production.cloudfront.docker.com`; legacy S3-redirected uncached blobs are outside the default
+`block` guarantee and require mirroring to `ghcr.io` (already allowed by default via `ghcr.io:443` and
+`pkg-containers.githubusercontent.com:443`, preferred) or explicit caller opt-in via `extra-allowed-endpoints`. A registry that
+is not Docker Hub or GHCR needs its hosts in `extra-allowed-endpoints`. The comparison is by advisory ID and package.
 
 <!-- inputs -->
 

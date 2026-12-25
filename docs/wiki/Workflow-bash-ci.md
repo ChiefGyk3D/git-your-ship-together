@@ -40,8 +40,10 @@ jobs:
 
 Notes: four-space indent is the default because seven of nine callers write it; two pass `-i 2 -ci`. A shell-only repository
 also sets `codeql-languages: actions` and `pip-audit-requirements: ""` on [security](Workflow-security.md). The `distro`
-job's egress list (`mirror.gcr.io` first with bounded pull retries and without the shared S3 virtual host), its Kali and
-Parrot pinning and the Fedora caveat are described on the [python-ci](Workflow-python-ci.md) page.
+job's egress list (`mirror.gcr.io` first with bounded pull retries; default `block` egress guarantees pulls via `mirror.gcr.io`
+or `production.cloudfront.docker.com` and intentionally excludes the shared S3 virtual host; using `ghcr.io` in `distro`
+requires adding `ghcr.io:443 pkg-containers.githubusercontent.com:443` via `extra-allowed-endpoints`), its Kali and Parrot
+pinning and the Fedora caveat are described on the [python-ci](Workflow-python-ci.md) page.
 
 <!-- inputs -->
 

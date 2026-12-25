@@ -90,7 +90,7 @@ on:
         type: string
         default: block
       allowed-endpoints:
-        description: harden-runner allow-list for `block`, space-separated host:port entries. The default covers the Trivy download and database, GitHub, `mirror.gcr.io` (used for digest-pinned layer scans; serves blobs directly on `mirror.gcr.io:443`), Docker Hub registry/auth/CloudFront CDN (used for authoritative upstream tag resolution and fallback without the shared S3 virtual host `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, excluded under #474), and GHCR; wildcards are not supported.
+        description: harden-runner allow-list for `block`, space-separated host:port entries. Covers the Trivy download and database, GitHub, GHCR (`ghcr.io:443` and `pkg-containers.githubusercontent.com:443`), `mirror.gcr.io:443` (used for digest-pinned layer scans), and Docker Hub registry/auth/CloudFront CDN (`registry-1.docker.io:443`, `auth.docker.io:443`, `production.cloudfront.docker.com:443`). Under default `block` egress, Docker Hub layer pulls are guaranteed only for images served through `mirror.gcr.io` or `production.cloudfront.docker.com`; the retargetable shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally excluded (#474) and legacy S3-redirected uncached blobs require mirroring to `ghcr.io` (already allowed by default) or explicit caller opt-in via `extra-allowed-endpoints`. Wildcards are not supported.
         type: string
         default: "api.github.com:443 auth.docker.io:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 index.docker.io:443 mirror.gcr.io:443 pkg-containers.githubusercontent.com:443 production.cloudfront.docker.com:443 raw.githubusercontent.com:443 registry-1.docker.io:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tmaproduction.blob.core.windows.net:443 tuf-repo-cdn.sigstore.dev:443"
       extra-allowed-endpoints:
@@ -590,7 +590,7 @@ jobs:
               rc=0
               docker_pull_retry "$trivy" image "${common[@]}" --output "$out_file" "${orig_repo}@${digest}" || rc=$?
               if [ "$rc" -ne 0 ] && { docker_pull_transient "$PULL_ERR" || grep -Eqi 'domain not allowed|docker-images-prod\.s3|no such host|operation not permitted' <<< "$PULL_ERR"; }; then
-                echo "::error title=docker hub egress::fallback scan of ${orig_repo}@${digest} failed after mirror.gcr.io miss; docker-images-prod.s3.dualstack.us-east-1.amazonaws.com is intentionally excluded from the default block allow-list (#474). Mirror the image to ghcr.io (preferred) or opt in via extra-allowed-endpoints."
+                echo "::error title=docker hub egress::fallback scan of ${orig_repo}@${digest} failed after mirror.gcr.io miss; default block egress guarantees pulls via mirror.gcr.io or production.cloudfront.docker.com and intentionally excludes docker-images-prod.s3.dualstack.us-east-1.amazonaws.com (#474). Mirror the image to ghcr.io (already allowed by default, preferred) or opt in to legacy S3 via extra-allowed-endpoints."
               fi
             fi
             return "$rc"

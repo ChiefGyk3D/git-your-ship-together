@@ -104,15 +104,18 @@ row, and a test checks that the example grants every permission the workflow dec
   path, the step copies its base prefix cleanly with group/world write bits removed, creates a fresh virtual environment,
   verifies every traversed directory and symlink target plus the live interpreter, and exports it via `GITHUB_PATH` and
   `GITHUB_ENV`. Windows runners or any group-/world-writable ancestor fail closed.
-- **Registry mirror and bounded pull retry (`#428`, `#474`).** The `distro` job pulls Docker Hub images through `mirror.gcr.io`
-  first (`mirror.gcr.io:443` serves layer blobs directly with no external redirect), preserving digest pins and leaving explicit
-  non-Docker-Hub registries untouched, with up to 4 attempts and exponential backoff (5, 10, 20 s) on transient transport errors
-  (`i/o timeout`, `failed to copy`, HTTP 429/5xx). On a mirror miss (`manifest unknown` / `not found`), it falls back to Docker
-  Hub (`registry-1.docker.io`, `auth.docker.io`, `production.cloudfront.docker.com`). The `docker` job configures BuildKit with
-  `[registry."docker.io"] mirrors = ["mirror.gcr.io"]`. The shared S3 virtual host
-  (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally excluded from `distro-allowed-endpoints` (`#474`);
-  callers pulling uncached Docker Hub images whose blobs redirect to legacy S3 get an explicit error pointing them to mirror the
-  image to `ghcr.io` (preferred) or opt in via `extra-allowed-endpoints`. Verified by `tests/test_docker_pull_retry.py`.
+- **Registry mirror, availability scope, and bounded pull retry (`#428`, `#474`).** The `distro` job pulls Docker Hub images
+  through `mirror.gcr.io` first (`mirror.gcr.io:443` serves layer blobs directly with no external redirect), preserving digest
+  pins and leaving explicit non-Docker-Hub registries untouched, with up to 4 attempts and exponential backoff (5, 10, 20 s)
+  on transient transport errors (`i/o timeout`, `failed to copy`, HTTP 429/5xx). On a mirror miss (`manifest unknown` /
+  `not found`), it falls back to Docker Hub (`registry-1.docker.io`, `auth.docker.io`, `production.cloudfront.docker.com`).
+  The `docker` job configures BuildKit with `[registry."docker.io"] mirrors = ["mirror.gcr.io"]`. Default `egress-policy: block`
+  intentionally excludes the retargetable shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`,
+  `#474`) and guarantees Docker Hub pulls only for images served via `mirror.gcr.io` or `production.cloudfront.docker.com`.
+  Callers pulling uncached Docker Hub images whose blobs redirect to legacy S3 must mirror the image to `ghcr.io` and add
+  `ghcr.io:443 pkg-containers.githubusercontent.com:443` to `extra-allowed-endpoints` (preferred, since `distro-allowed-endpoints`
+  does not include GHCR by default), or explicitly opt in to legacy S3 via `extra-allowed-endpoints`. Verified by
+  `tests/test_docker_pull_retry.py`.
 
 <!-- inputs -->
 

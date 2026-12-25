@@ -278,7 +278,7 @@ on:
         type: string
         default: block
       distro-allowed-endpoints:
-        description: harden-runner allow-list for the `distro` job in `block`, space-separated host:port entries. The default covers `mirror.gcr.io` (tried first for Docker Hub images; serves blobs directly on `mirror.gcr.io:443`), Docker Hub's registry, auth and CloudFront CDN fallback (without the shared S3 virtual host `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, intentionally excluded under #474; uncached images that redirect to legacy S3 must mirror to `ghcr.io` or opt in via `extra-allowed-endpoints`), the package mirrors of the Debian, Ubuntu, Kali and Parrot images, and the PyPI hosts the install command reaches. A distribution not named here (Fedora, whose metalink mirrors vary by run) needs its hosts in `extra-allowed-endpoints`, or `distro-egress-policy` set to `audit`. Wildcards are not supported and a newline-separated list matches nothing.
+        description: harden-runner allow-list for the `distro` job in `block`, space-separated host:port entries. Under default `block` egress, Docker Hub pulls are guaranteed only for images served through `mirror.gcr.io` (`mirror.gcr.io:443`) or Docker Hub's CloudFront CDN (`production.cloudfront.docker.com:443` via `registry-1.docker.io:443` and `auth.docker.io:443`). The retargetable shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally excluded (#474); legacy S3-redirected uncached Docker Hub blobs are outside the default `block` guarantee and require mirroring to `ghcr.io` (with `ghcr.io:443 pkg-containers.githubusercontent.com:443` in `extra-allowed-endpoints`) or explicit caller opt-in via `extra-allowed-endpoints`. Also covers the Debian, Ubuntu, Kali and Parrot package mirrors and PyPI. A distribution not named here (Fedora, whose metalink mirrors vary by run) needs its hosts in `extra-allowed-endpoints`, or `distro-egress-policy` set to `audit`. Wildcards are not supported and a newline-separated list matches nothing.
         type: string
         default: "archive.ubuntu.com:80 auth.docker.io:443 deb.debian.org:80 deb.parrot.sh:443 files.pythonhosted.org:443 kali.download:80 mirror.gcr.io:443 ports.ubuntu.com:80 production.cloudfront.docker.com:443 pypi.org:443 registry-1.docker.io:443 security.ubuntu.com:80"
       distro-continue-on-error:
@@ -1756,7 +1756,7 @@ jobs:
               docker_pull_retry docker pull "$IMAGE" || fb_rc=$?
               if [ "$fb_rc" -ne 0 ]; then
                 if docker_pull_transient "$PULL_ERR" || grep -Eqi 'domain not allowed|docker-images-prod\.s3|no such host|operation not permitted' <<< "$PULL_ERR"; then
-                  echo "::error title=docker hub egress::fallback pull of $IMAGE failed after mirror.gcr.io miss; docker-images-prod.s3.dualstack.us-east-1.amazonaws.com is intentionally excluded from the default block allow-list (#474). Mirror the image to ghcr.io (preferred) or opt in via extra-allowed-endpoints."
+                  echo "::error title=docker hub egress::fallback pull of $IMAGE failed after mirror.gcr.io miss; default block egress guarantees pulls via mirror.gcr.io or production.cloudfront.docker.com and intentionally excludes docker-images-prod.s3.dualstack.us-east-1.amazonaws.com (#474). Mirror the image to ghcr.io and add ghcr.io:443 pkg-containers.githubusercontent.com:443 to extra-allowed-endpoints (preferred), or opt in to legacy S3 via extra-allowed-endpoints."
                 fi
                 exit "$fb_rc"
               fi

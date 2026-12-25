@@ -304,9 +304,11 @@ exit 1
     assert pulls[1] == "pull uncached-org/legacy-s3:1"
     assert outputs == {}
     assert "::error title=docker hub egress::" in proc.stdout
+    assert "production.cloudfront.docker.com" in proc.stdout
     assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com" in proc.stdout
     assert "#474" in proc.stdout
-    assert "ghcr.io" in proc.stdout
+    assert "ghcr.io:443" in proc.stdout
+    assert "pkg-containers.githubusercontent.com:443" in proc.stdout
     assert "extra-allowed-endpoints" in proc.stdout
 
 
@@ -492,10 +494,18 @@ exit 1
     assert any(line.endswith(f"mirror.gcr.io/uncached-org/legacy-s3@{D1}") for line in tlog)
     assert any(line.endswith(f"uncached-org/legacy-s3@{D1}") for line in tlog)
     assert "::error title=docker hub egress::" in proc.stdout
+    assert "production.cloudfront.docker.com" in proc.stdout
     assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com" in proc.stdout
     assert "#474" in proc.stdout
-    assert "ghcr.io" in proc.stdout
+    assert "ghcr.io (already allowed by default" in proc.stdout
     assert "extra-allowed-endpoints" in proc.stdout
+    # Confirm base-image-digest.yml really allows GHCR by default while distro jobs do not.
+    base_eps = set(wf_inputs(load_wf("base-image-digest.yml"))["allowed-endpoints"]["default"].split())
+    assert {"ghcr.io:443", "pkg-containers.githubusercontent.com:443"} <= base_eps
+    for distro_wf in ("python-ci.yml", "bash-ci.yml"):
+        distro_eps = set(wf_inputs(load_wf(distro_wf))["distro-allowed-endpoints"]["default"].split())
+        assert "ghcr.io:443" not in distro_eps
+        assert "pkg-containers.githubusercontent.com:443" not in distro_eps
 
 
 def test_base_image_digest_leaves_non_docker_hub_registries_untouched(tmp_path):
