@@ -297,6 +297,7 @@ Inputs of `python-ci.yml`:
 | `distro-egress-policy` | `block` | harden-runner policy for the `distro` job only; `audit` for a distribution whose mirrors are not on the list |
 | `distro-allowed-endpoints` | the measured list | The `distro` job's own allow-list, kept apart from `allowed-endpoints`: Docker Hub's image pull (registry, auth, CDN and the S3 blob host), the Debian, Ubuntu, Kali and Parrot mirrors, and PyPI. `extra-allowed-endpoints` is appended to it |
 | `distro-continue-on-error` | `false` | Let a failing distro run leave the gate green, for a suite that assumes a non-root user or a newer Python than the distribution ships. |
+| `distro-user` | `""` (root) | Non-root user for the `distro` job's install and test commands (setup still runs as root for `apt-get`/`dnf`). Empty preserves root execution; set `runner` to use the host runner's non-zero UID:GID or a numeric `uid:gid` in `1..2147483647`. Creates an atomic `0700` temp directory with private `HOME`, `TMPDIR` and `venv` subdirectories inside the container and drops privileges before install and test; `0` or any invalid value fails closed before `docker run` |
 | `pr-python-versions` | `""` (off) | JSON array of versions the `test` matrix runs on a pull request, e.g. `'["3.11", "3.15"]'` (oldest and newest). Empty runs `python-versions` on every event, so a caller that sets nothing sees no change. Push, schedule and dispatch always run the full `python-versions`; add a `schedule` trigger for a weekly full run. Entries must be in `python-versions`, and with `coverage-threshold` set `coverage-python-version` must be one of them (a bad value fails the job). `CI green` is unchanged |
 | `skip-docs-only` | `false` | Leave `test` and `distro` out of a pull request that changes only markdown, with no wiring in your `ci.yml`. A built-in `classify` job (the same classifier as the `classify-changes` action) reads the changed files from the API. Off by default because a workflow cannot read whether a repository is private. Every caller grants `pull-requests: read` in its `permissions:`, whether or not it sets this input; the classifier reads the changed files with it, and without it the classifier fails closed and every job runs. Lint and the security scans never skip, and `CI green` still fails on any failed job |
 | `docs-only-patterns` | `*.md` and `docs/**/*.md` | Globs for the paths that make the tests unnecessary, used with `skip-docs-only`. Anchored at the root, `*` stops at `/`, `**` crosses it |
@@ -307,6 +308,7 @@ Inputs of `python-ci.yml`:
 | `coverage-test-command` | `""` (off) | Run instead of `test-command` on the coverage leg only (`coverage-python-version`, first runner), so other legs skip coverage overhead. Empty runs `test-command` on every leg, so a caller that sets nothing sees no change. Reaches the shell through `env:`, never interpolated |
 | `xdist` | `false` | Run the `test` job's pytest in parallel: installs `pytest-xdist` after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step only. The command runs as written, so a command that chains scripts before `pytest` is unchanged and every `pytest` in it is parallel. The `distro` job does not use it. Tests must not share state (a port, a file) to run under it, and test ids must be the same on every worker (no memory addresses in a parametrize id). See [Docs-only fast path and parallel CI](docs/wiki/Docs-only-fast-path.md) |
 | `xdist-workers` | `auto` | With `xdist`: `auto`, `logical` or a whole number of workers; anything else fails the job |
+| `non-group-writable-python` | `false` | Run the `test` job with a Python interpreter whose full directory chain (including symlink targets and `sys.base_prefix`) has no group-writable or world-writable components, working under `disable-sudo: true`. Copies a group-writable toolcache installation into a `0700` directory under `$HOME`, builds a clean virtual environment, verifies every path component and the live interpreter, and fails closed on Windows or misconfigured permissions |
 | `coverage-file` | `coverage.xml` | Uploaded as an artifact when present |
 | `coverage-threshold` | empty (no check) | Minimum total line coverage as a percentage, e.g. `85`. The `test` job fails below it, judged from the `line-rate` of `coverage-file` (Cobertura XML, as coverage.py and pytest-cov write it) on the leg that uploads it; the test command must write that file |
 | `codecov` | `false` | Also upload to Codecov over GitHub OIDC; no token, the repository just has to be enabled in the Codecov GitHub App |
@@ -351,6 +353,10 @@ runner, with `distros` and `distro-runners`; putting `ubuntu-24.04-arm` in
 Each image gets the workspace mounted, the install and test commands as
 environment variables and a fresh virtual environment, after
 `distro-setup-command` has installed Python and git with `apt-get` or `dnf`.
+Set `distro-user: runner` (to match the host runner's non-zero UID:GID) or a
+numeric `uid:gid` to drop privileges before creating the virtual environment
+and running `install-command` and `test-command`, with `0700` `HOME` and
+`TMPDIR` inside the container.
 
 | To cover | Use |
 |---|---|
