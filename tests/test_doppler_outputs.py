@@ -1089,27 +1089,53 @@ def test_curl_captures_headers_instead_of_discarding_bodies_with_fail(h):
 @pytest.mark.parametrize(
     "status, body, expected",
     [
-        ("401", '{"messages":["Invalid Auth token"],"success":false}', "Invalid Auth token"),
+        ("401", '{"messages":["Invalid Auth token"],"success":false}', "invalid or expired authentication token"),
         (
             "403",
             '{"messages":["You do not have access to this config"],"success":false}',
-            "You do not have access to this config",
+            "access denied to requested config",
+        ),
+        (
+            "403",
+            '{"messages":["Key fetch denied: insufficient permissions"],"success":false}',
+            "access denied or insufficient permissions",
         ),
         (
             "404",
             '{"messages":["Could not find requested project \'reach-around\'"],"success":false}',
-            "Could not find requested project 'reach-around'",
+            "requested project not found or not visible to this identity",
         ),
-        ("500", '{"messages":["Internal server error"],"success":false}', "Internal server error"),
+        (
+            "404",
+            '{"messages":["Could not find requested config \'prd\'"],"success":false}',
+            "requested config not found or not visible",
+        ),
+        (
+            "404",
+            '{"messages":["Could not find requested secret \'API_KEY\'"],"success":false}',
+            "requested secret not found",
+        ),
+        ("429", '{"messages":["Rate limit exceeded"],"success":false}', "rate limit exceeded"),
+        ("500", '{"messages":["Internal server error"],"success":false}', "upstream service error"),
         (
             "400",
-            '{"messages":["First error","Second error","First error"],"success":false}',
-            "First error; Second error",
+            '{"messages":["Could not find requested project \'p\'","Bad request","Bad request"],"success":false}',
+            "requested project not found or not visible to this identity; bad request or invalid parameters",
         ),
     ],
-    ids=["401-auth", "403-scope", "404-project", "500-server", "400-multi-message"],
+    ids=[
+        "401-auth",
+        "403-config-access",
+        "403-key-fetch-denied",
+        "404-project",
+        "404-config",
+        "404-secret",
+        "429-rate-limit",
+        "500-server",
+        "400-multi-category",
+    ],
 )
-def test_http_errors_report_status_and_doppler_message(tmp_path, status, body, expected):
+def test_http_errors_report_status_and_safe_diagnostic_category(tmp_path, status, body, expected):
     h2 = Harness(tmp_path)
     err_body = tmp_path / "err.json"
     err_body.write_text(body)
@@ -1118,12 +1144,13 @@ def test_http_errors_report_status_and_doppler_message(tmp_path, status, body, e
     assert h2.out.read_text() == "" and h2.env_file.read_text() == ""
     errs = _error_lines(proc)
     assert len(errs) == 1, _non_mask_lines(proc)
-    assert f"HTTP {status}: {expected}" in errs[0]
+    assert errs[0] == f"::error title=Doppler::reading the Doppler config failed (HTTP {status}: {expected})"
+    assert "reach-around" not in errs[0] and "API_KEY" not in errs[0]
     calls = [ln for ln in h2.log.read_text().splitlines() if ln.startswith("ARGS:") and "config/secrets" in ln]
     if status in ("400", "401", "403", "404"):
         assert len(calls) == 1, "non-transient 4xx should not be retried"
     else:
-        assert len(calls) == 3, "transient 500 should retry twice before failing"
+        assert len(calls) == 3, "transient 429/500 should retry twice before failing"
 
 
 def test_transient_503_retry_succeeds_without_concatenating_error_body(tmp_path):
@@ -1141,7 +1168,7 @@ def test_transient_503_retry_succeeds_without_concatenating_error_body(tmp_path)
     assert (seq / "count").read_text().strip() == "2"
 
 
-def test_oidc_exchange_subject_mismatch_prints_status_and_message_without_leaking_jwt(tmp_path):
+def test_oidc_exchange_subject_mismatch_prints_status_and_safe_category_without_leaking_jwt(tmp_path):
     h2 = Harness(tmp_path)
     err_body = tmp_path / "oidc_err.json"
     err_body.write_text(
@@ -1166,18 +1193,17 @@ def test_oidc_exchange_subject_mismatch_prints_status_and_message_without_leakin
     assert proc.returncode == 1
     assert h2.out.read_text() == ""
     errs = _error_lines(proc)
-    assert len(errs) == 1
-    assert "Doppler refused the OIDC exchange (HTTP 401:" in errs[0]
-    assert 'claim "sub" does not match identity auth config' in errs[0]
-    assert "[REDACTED]" in errs[0]
+    assert errs == [
+        "::error title=Doppler::Doppler refused the OIDC exchange (HTTP 401: OIDC identity or claims mismatch)"
+    ]
     assert "fake.jwt.token" not in errs[0]
     assert "synthetic-request-token" not in errs[0]
 
 
-def test_oidc_token_request_error_prints_status_and_redacts_request_token(tmp_path):
+def test_oidc_token_request_error_prints_status_and_safe_category_without_leaking_token(tmp_path):
     h2 = Harness(tmp_path)
     err_body = tmp_path / "gh_oidc_err.json"
-    err_body.write_text('{"message":"Denied for Bearer synthetic-request-token"}')
+    err_body.write_text('{"message":"Unable to get ACTIONS_ID_TOKEN_REQUEST_URL for Bearer synthetic-request-token"}')
     proc = h2.fetch(
         "outputs",
         "PROD_TOKEN",
@@ -1189,9 +1215,7 @@ def test_oidc_token_request_error_prints_status_and_redacts_request_token(tmp_pa
     )
     assert proc.returncode == 1
     errs = _error_lines(proc)
-    assert len(errs) == 1
-    assert "could not get the job's OIDC token (HTTP 403:" in errs[0]
-    assert "Bearer [REDACTED]" in errs[0]
+    assert errs == ["::error title=Doppler::could not get the job's OIDC token (HTTP 403: OIDC token error)"]
     assert "synthetic-request-token" not in errs[0]
 
 
@@ -1203,25 +1227,25 @@ def _fake_jwt(parts: int = 3) -> str:
 
 
 @pytest.mark.parametrize(
-    "secret_text, expected_marker",
+    "secret_text",
     [
-        ("dp" + ".st.prd.abcd1234efgh5678", "[REDACTED]"),
-        ("dp" + ".pt.personal12345678", "[REDACTED]"),
-        ("dp" + ".ct.cli1234567890", "[REDACTED]"),
-        ("dp" + ".sa.serviceacct1234", "[REDACTED]"),
-        ("dp" + ".said.identity12345", "[REDACTED]"),
-        ("dp" + ".audit.audit1234567", "[REDACTED]"),
-        ("dp" + ".scim.scim123456789", "[REDACTED]"),
-        ("DP" + ".ST.UPPER1234567890", "[REDACTED]"),
-        ("Bearer " + "raw-bearer-secret-999", "Bearer [REDACTED]"),
-        ('bearer "' + 'quoted:bearer-secret"', "bearer [REDACTED]"),
-        ("Basic " + base64.b64encode(b"user:synthetic").decode(), "Basic [REDACTED]"),
-        ("basic '" + base64.b64encode(b"other:synthetic").decode() + "'", "basic [REDACTED]"),
-        (_fake_jwt(3), "[REDACTED]"),
-        (_fake_jwt(2), "[REDACTED]"),
-        (_fake_jwt(1), "[REDACTED]"),
-        ("ghp_" + "a1b2c3d4e5f6" * 2, "[REDACTED]"),
-        ("github_pat_" + "a1b2c3d4e5f6" * 2, "[REDACTED]"),
+        "dp" + ".st.prd.abcd1234efgh5678",
+        "dp" + ".pt.personal12345678",
+        "dp" + ".ct.cli1234567890",
+        "dp" + ".sa.serviceacct1234",
+        "dp" + ".said.identity12345",
+        "dp" + ".audit.audit1234567",
+        "dp" + ".scim.scim123456789",
+        "DP" + ".ST.UPPER1234567890",
+        "Bearer " + "raw-bearer-secret-999",
+        'bearer "' + 'quoted:bearer-secret"',
+        "Basic " + base64.b64encode(b"user:synthetic").decode(),
+        "basic '" + base64.b64encode(b"other:synthetic").decode() + "'",
+        _fake_jwt(3),
+        _fake_jwt(2),
+        _fake_jwt(1),
+        "ghp_" + "a1b2c3d4e5f6" * 2,
+        "github_pat_" + "a1b2c3d4e5f6" * 2,
     ],
     ids=[
         "dp.st",
@@ -1243,22 +1267,22 @@ def _fake_jwt(parts: int = 3) -> str:
         "github_pat",
     ],
 )
-def test_token_like_strings_in_error_bodies_are_redacted(tmp_path, secret_text, expected_marker):
+def test_token_like_strings_in_error_bodies_never_reach_logs(tmp_path, secret_text):
     h2 = Harness(tmp_path)
     err_body = tmp_path / "tok_err.json"
-    err_body.write_text(json.dumps({"messages": [f"Auth rejected credential {secret_text} for config ci"]}))
+    err_body.write_text(json.dumps({"messages": [f"Auth rejected credential {secret_text} for project ci"]}))
     proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="401", FAKE_SECRETS_BODY_FILE=str(err_body))
     assert proc.returncode == 1
+    out = proc.stdout + proc.stderr
     errs = _error_lines(proc)
-    assert len(errs) == 1
-    assert "HTTP 401:" in errs[0]
-    assert expected_marker in errs[0]
-    # Check the sensitive portion itself never appears in the error line.
+    assert errs == [
+        "::error title=Doppler::reading the Doppler config failed (HTTP 401: invalid or expired authentication token)"
+    ]
     raw_value = secret_text.split(" ", 1)[-1].strip("\"'")
-    assert raw_value not in errs[0]
+    assert raw_value not in out
 
 
-def test_active_credentials_and_uri_encoded_forms_are_redacted_without_scheme_prefix(tmp_path):
+def test_active_credentials_and_uri_encoded_forms_never_reach_logs(tmp_path):
     h2 = Harness(tmp_path)
     tok = "custom-active-token+with/plus=="
     auth_b64 = base64.b64encode(f"{tok}:".encode()).decode()
@@ -1272,7 +1296,7 @@ def test_active_credentials_and_uri_encoded_forms_are_redacted_without_scheme_pr
         json.dumps(
             {
                 "messages": [
-                    f"Rejected raw={tok} upper={enc_upper} lower={enc_lower} "
+                    f"Access denied raw={tok} upper={enc_upper} lower={enc_lower} "
                     f"mixed={enc_mixed} dbl={enc_double_lower} header={auth_b64}",
                 ]
             }
@@ -1281,35 +1305,43 @@ def test_active_credentials_and_uri_encoded_forms_are_redacted_without_scheme_pr
     proc = h2.fetch("outputs", "PROD_TOKEN", TOKEN=tok, FAKE_SECRETS_STATUS="403", FAKE_SECRETS_BODY_FILE=str(err_body))
     assert proc.returncode == 1
     errs = _error_lines(proc)
-    assert len(errs) == 1
-    assert "HTTP 403:" in errs[0]
+    assert errs == [
+        "::error title=Doppler::reading the Doppler config failed (HTTP 403: access denied or insufficient permissions)"
+    ]
     for leaked in (tok, enc_upper, enc_lower, enc_mixed, enc_double_lower, auth_b64, "custom-active-token"):
         assert leaked not in errs[0], f"leaked {leaked!r} in {errs[0]!r}"
-    assert errs[0].count("[REDACTED]") >= 6
 
 
 @pytest.mark.parametrize(
-    "payload",
+    "payload, expected_reason",
     [
-        '{"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"}}}',
+        ('{"messages":["Denied: prod-synthetic-value-111"]}', "access denied or insufficient permissions"),
+        ('{"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"}}}', "access denied"),
         (
             '{"messages":["Denied: prod-synthetic-value-111"],'
-            '"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"}}}'
+            '"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"}}}',
+            "access denied",
         ),
-        '{"messages":["Denied: leaked-oidc-value"],"token":"leaked-oidc-value"}',
+        ('{"messages":["Denied: leaked-oidc-value"],"token":"leaked-oidc-value"}', "access denied"),
         (
             '{"messages":["Denied: prod-synthetic-value-111"],'
-            '"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"'
+            '"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"',
+            "access denied",
         ),
+        ('{"\\u0073ecrets":{"PROD":{"computed":"prod-synthetic-value-222"}}', "access denied"),
+        ('{"\\u0073ecrets":{"PROD":{"computed":"prod-synthetic-value-222"}}}', "access denied"),
     ],
     ids=[
+        "messages-only-reflected-secret",
         "valid-json-secrets",
         "valid-json-messages-and-secrets",
         "valid-json-messages-and-token",
         "truncated-json-secrets",
+        "truncated-unicode-escaped-secrets",
+        "valid-unicode-escaped-secrets",
     ],
 )
-def test_error_response_carrying_secrets_payload_never_leaks_secret_values(tmp_path, payload):
+def test_arbitrary_and_escaped_secret_values_in_error_responses_never_leak(tmp_path, payload, expected_reason):
     h2 = Harness(tmp_path)
     err_body = tmp_path / "secrets_err.json"
     err_body.write_text(payload)
@@ -1317,12 +1349,13 @@ def test_error_response_carrying_secrets_payload_never_leaks_secret_values(tmp_p
     assert proc.returncode == 1
     out = proc.stdout + proc.stderr
     assert "prod-synthetic-value-111" not in out
+    assert "prod-synthetic-value-222" not in out
     assert "leaked-oidc-value" not in out
     errs = _error_lines(proc)
-    assert len(errs) == 1 and errs[0] == "::error title=Doppler::reading the Doppler config failed (HTTP 403)"
+    assert errs == [f"::error title=Doppler::reading the Doppler config failed (HTTP 403: {expected_reason})"]
 
 
-def test_workflow_commands_and_control_characters_in_error_body_are_neutralized(tmp_path):
+def test_workflow_commands_and_control_characters_in_error_body_never_reach_logs(tmp_path):
     h2 = Harness(tmp_path)
     hostile = (
         "\x1b[31mDenied\x1b[0m\n"
@@ -1338,37 +1371,26 @@ def test_workflow_commands_and_control_characters_in_error_body_are_neutralized(
     proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="403", FAKE_SECRETS_BODY_FILE=str(err_body))
     assert proc.returncode == 1
     non_mask = _non_mask_lines(proc)
-    assert len(non_mask) == 1, f"hostile error body forged extra output lines: {non_mask!r}"
-    line = non_mask[0]
-    assert line.startswith("::error title=Doppler::")
-    payload = line.removeprefix("::error title=Doppler::")
-    assert "::" not in payload, f"un-neutralized :: survived in error payload: {payload!r}"
-    assert "\x1b" not in payload
-    assert "%0A" not in payload and "%0D" not in payload and "%0a" not in payload and "%0d" not in payload
-    for ch in payload:
-        cp = ord(ch)
-        assert cp >= 32 and not (127 <= cp <= 159), f"control char U+{cp:04X} survived in {payload!r}"
-        assert cp not in (0x2028, 0x2029, 0x202E, 0x202C, 0x200E, 0x200F, 0x061C)
-    assert "HTTP 403:" in payload and "Denied" in payload and "click" in payload and "BIDI" in payload
+    assert non_mask == [
+        "::error title=Doppler::reading the Doppler config failed (HTTP 403: access denied or insufficient permissions)"
+    ]
+    payload = non_mask[0].removeprefix("::error title=Doppler::")
+    assert "::" not in payload
+    assert "forged" not in payload and "stop-commands" not in payload and "BIDI" not in payload
 
 
-def test_oversized_and_non_json_error_bodies_are_bounded_and_redacted_before_truncation(tmp_path):
+def test_oversized_and_non_json_error_bodies_emit_status_fallback_only(tmp_path):
     h2 = Harness(tmp_path)
     jwt = _fake_jwt(3)
-    # Place the JWT right across the 300-char truncation boundary inside a large non-JSON HTML error body.
     err_body = tmp_path / "big_err.html"
     err_body.write_text(f"<html><body>{'A' * 270} {jwt} {'B' * 80_000}</body></html>")
     proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="502", FAKE_SECRETS_BODY_FILE=str(err_body))
     assert proc.returncode == 1
-    errs = _error_lines(proc)
-    assert len(errs) == 1
-    payload = errs[0].removeprefix("::error title=Doppler::")
-    assert payload.startswith("reading the Doppler config failed (HTTP 502: ")
-    assert payload.endswith("...)")
-    assert len(payload) <= 360
-    assert jwt[:16] not in payload
-    assert jwt[-16:] not in payload
-    assert "[REDACTED]" in payload
+    out = proc.stdout + proc.stderr
+    assert _error_lines(proc) == [
+        "::error title=Doppler::reading the Doppler config failed (HTTP 502: upstream server error)"
+    ]
+    assert "<html>" not in out and jwt[:16] not in out and jwt[-16:] not in out
 
 
 def test_oversize_over_reply_cap_error_body_still_fails_closed_with_status_and_cleans_up(tmp_path):
@@ -1387,11 +1409,10 @@ def test_oversize_over_reply_cap_error_body_still_fails_closed_with_status_and_c
     )
     assert proc.returncode == 1
     assert list(tmpdir.iterdir()) == [], "temp files leaked after oversized HTTP error"
-    errs = _error_lines(proc)
-    assert len(errs) == 1
-    assert "HTTP 500: Gateway error [REDACTED]" in errs[0]
-    assert tok not in errs[0]
-    assert errs[0].endswith("...)")
+    assert _error_lines(proc) == [
+        "::error title=Doppler::reading the Doppler config failed (HTTP 500: upstream server error)"
+    ]
+    assert tok not in proc.stdout + proc.stderr
 
 
 def test_invalid_utf8_and_nul_bytes_in_error_body_do_not_crash_diagnostics(tmp_path):
@@ -1401,19 +1422,26 @@ def test_invalid_utf8_and_nul_bytes_in_error_body_do_not_crash_diagnostics(tmp_p
     err_body.write_bytes(b"Broken\x00gateway\xff\xfe reply with " + tok.encode())
     proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="502", FAKE_SECRETS_BODY_FILE=str(err_body))
     assert proc.returncode == 1
-    errs = _error_lines(proc)
-    assert len(errs) == 1
-    assert "HTTP 502: Broken gateway reply with [REDACTED]" in errs[0]
-    assert tok not in errs[0]
+    assert _error_lines(proc) == [
+        "::error title=Doppler::reading the Doppler config failed (HTTP 502: upstream server error)"
+    ]
+    assert tok not in proc.stdout + proc.stderr
 
 
-def test_empty_error_body_prints_status_without_dangling_colon(tmp_path):
+def test_empty_and_unrecognized_error_bodies_use_fixed_status_fallback(tmp_path):
     h2 = Harness(tmp_path)
     err_body = tmp_path / "empty.txt"
     err_body.write_text("")
     proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="403", FAKE_SECRETS_BODY_FILE=str(err_body))
     assert proc.returncode == 1
-    assert _error_lines(proc) == ["::error title=Doppler::reading the Doppler config failed (HTTP 403)"]
+    assert _error_lines(proc) == ["::error title=Doppler::reading the Doppler config failed (HTTP 403: access denied)"]
+
+    unrecognized = tmp_path / "unrecognized.json"
+    unrecognized.write_text('{"messages":["opaque vendor text with secret-xyz-999"]}')
+    proc2 = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="418", FAKE_SECRETS_BODY_FILE=str(unrecognized))
+    assert proc2.returncode == 1
+    assert _error_lines(proc2) == ["::error title=Doppler::reading the Doppler config failed (HTTP 418)"]
+    assert "secret-xyz-999" not in proc2.stdout + proc2.stderr
 
 
 def test_http_100_continue_uses_final_status_code(tmp_path):
@@ -1430,17 +1458,20 @@ def test_http_100_continue_uses_final_status_code(tmp_path):
     )
     assert proc.returncode == 1
     assert _error_lines(proc) == [
-        "::error title=Doppler::reading the Doppler config failed (HTTP 403: Access denied to config)"
+        "::error title=Doppler::reading the Doppler config failed (HTTP 403: access denied to requested config)"
     ]
 
 
 def test_redirect_and_missing_http_status_fail_closed(tmp_path):
     h2 = Harness(tmp_path)
     err_body = tmp_path / "redir.txt"
-    err_body.write_text("Moved")
+    err_body.write_text("Moved to https://evil.example/steal")
     redir = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="302", FAKE_SECRETS_BODY_FILE=str(err_body))
     assert redir.returncode == 1
-    assert "HTTP 302: Moved" in _error_lines(redir)[0]
+    assert _error_lines(redir) == [
+        "::error title=Doppler::reading the Doppler config failed (HTTP 302: unexpected redirect)"
+    ]
+    assert "evil.example" not in redir.stdout + redir.stderr
     assert h2.out.read_text() == ""
 
     missing = h2.fetch("outputs", "PROD_TOKEN", FAKE_OMIT_HEADERS="1")
@@ -1472,7 +1503,7 @@ def test_many_header_lines_after_connect_200_cannot_hide_final_401(tmp_path, pre
     assert proc.returncode == 1
     assert h2.out.read_text() == ""
     assert _error_lines(proc) == [
-        "::error title=Doppler::reading the Doppler config failed (HTTP 401: Invalid Auth token)"
+        "::error title=Doppler::reading the Doppler config failed (HTTP 401: invalid or expired authentication token)"
     ]
 
 

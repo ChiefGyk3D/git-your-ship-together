@@ -339,7 +339,6 @@ runs:
         masks="$work/masks"
         hdr_cap=1048576
         err_cap=65536
-        err_out_cap=300
         fail() {
           local msg=$1
           msg=${msg//$'\r'/ }
@@ -348,8 +347,8 @@ runs:
           exit 1
         }
         # Credentials arrive on stdin; headers go to a private file so HTTP status is checked explicitly and error
-        # bodies can be sanitized instead of discarded by --fail. Retries happen around the pipeline with fresh files
-        # so a transient 5xx body can never concatenate onto a subsequent 200 response.
+        # bodies are classified into fixed safe phrases instead of discarded by --fail. Retries happen around the
+        # pipeline with fresh files so a transient 5xx body can never concatenate onto a subsequent 200 response.
         call() {
           curl --disable --silent --show-error --proto '=https' --tlsv1.2 \
             --max-time 60 --max-filesize "$reply_cap" --dump-header "$hdr" "$@"
@@ -373,97 +372,93 @@ runs:
           done < <(tr -d '\000' <"$hdr")
           printf '%s' "$code"
         }
-        sanitize_error_body() {
+        # Map a bounded JSON error body to fixed repo-authored diagnostic phrases only; no raw bytes from an HTTP
+        # response body are ever printed to logs, so arbitrary secrets, tokens, or workflow commands cannot leak.
+        classify_http_error() {
           [ -s "$raw" ] || return 0
           (head -c "$err_cap" "$raw" | tr '\000' ' ' | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null || true) |
-            S1="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
-            S2="${jwt:-}" \
-            S3="${dtoken:-}" \
-            S4="${auth:-}" \
-            S5="${TOKEN:-}" \
-            jq -Rrs --argjson max "$err_out_cap" '
+            jq -Rrs '
               def dedup: reduce .[] as $x ([]; if index($x) == null then . + [$x] else . end);
-              def extract:
-                (try {ok: true, val: fromjson} catch {ok: false}) as $p
-                | if $p.ok then
-                    ($p.val) as $j
-                    | if ($j | type) == "object" then
-                        if ($j | has("secrets")) or ($j | has("token")) or ($j | has("value")) then
-                          ""
-                        else
-                          [
-                            ($j.messages | if type == "array" then (.[] | select(type == "string")) elif type == "string" then . else empty end),
-                            ($j.message | select(type == "string")),
-                            ($j.error_description | select(type == "string")),
-                            ($j.error | if type == "string" then . elif type == "object" then (.message | select(type == "string")) else empty end),
-                            ($j.detail | select(type == "string"))
-                          ]
-                          | map(select(length > 0))
-                          | dedup
-                          | join("; ")
-                        end
-                      elif ($j | type) == "string" then
-                        $j
-                      elif ($j | type) == "array" and ($j | all(type == "string")) then
-                        $j | map(select(length > 0)) | dedup | join("; ")
-                      else
-                        ""
-                      end
+              def classify_msg:
+                ascii_downcase as $m
+                | if ($m | test("oidc|actions_id_token|id_token"))
+                     or (($m | test("claim|subject|audience")) and ($m | test("identity|match|mismatch|invalid|oidc|token"))) then
+                    if ($m | test("claim|subject|audience|mismatch|does not match")) then
+                      "OIDC identity or claims mismatch"
+                    else
+                      "OIDC token error"
+                    end
+                  elif ($m | test("\\bproject\\b"))
+                       and ($m | test("not found|could not find|not visible|no access|do not have access|access|invalid|unknown|denied|forbidden")) then
+                    "requested project not found or not visible to this identity"
+                  elif ($m | test("\\bconfig\\b"))
+                       and ($m | test("not found|could not find|not visible|no access|do not have access|access|invalid|unknown|denied|forbidden")) then
+                    if ($m | test("not found|could not find|not visible|unknown")) then
+                      "requested config not found or not visible"
+                    else
+                      "access denied to requested config"
+                    end
+                  elif ($m | test("\\bsecret\\b")) and ($m | test("not found|could not find|unknown")) then
+                    "requested secret not found"
+                  elif ($m | test("rate limit|too many requests")) then
+                    "rate limit exceeded"
+                  elif ($m | test("forbidden|denied|permission|not allowed|insufficient|scope|do not have access|no access")) then
+                    "access denied or insufficient permissions"
+                  elif ($m | test("(invalid|rejected).*(auth|token|credential|key)|(auth|token|credential|key).*(invalid|rejected)|expired|revoked|unauthorized|authentication|auth token")) then
+                    "invalid or expired authentication token"
+                  elif ($m | test("internal server|bad gateway|service unavailable|gateway timeout|upstream")) then
+                    "upstream service error"
+                  elif ($m | test("bad request|invalid|malformed|missing")) then
+                    "bad request or invalid parameters"
                   else
-                    if test("\"secrets\"\\s*:"; "i") then ""
-                    else .
-                    end
+                    empty
                   end;
-              def strip_controls:
-                gsub("\u001b\\[[0-9;?]*[ -/]*[@-~]"; "")
-                | gsub("\u009b[0-9;?]*[ -/]*[@-~]"; "")
-                | gsub("\u001b\\][^\u0007\u001b]*(\u0007|\u001b\\\\)"; "")
-                | gsub("%0[ad]"; " "; "i")
-                | explode
-                | map(
-                    if . == 9 or . == 10 or . == 13 or . == 133 or . == 8232 or . == 8233 then 32
-                    elif . < 32 or (. >= 127 and . <= 159) or . == 1564 or . == 8206 or . == 8207
-                         or (. >= 8234 and . <= 8238) or (. >= 8294 and . <= 8297) then empty
-                    else .
-                    end
-                  )
-                | implode;
-              def redact_env:
-                ([env.S1, env.S2, env.S3, env.S4, env.S5]
-                 | map(select(type == "string" and length >= 4))
-                 | map(., @uri, (@uri | @uri))
-                 | unique
-                 | sort_by(-(length))) as $secrets
-                | gsub("(?<pct>%[0-9a-fA-F]{2})"; .pct | ascii_upcase)
-                | gsub("(?<pct>%25[0-9a-fA-F]{2})"; .pct | ascii_upcase)
-                | reduce $secrets[] as $s (.; split($s) | join("[REDACTED]"));
-              def redact_patterns:
-                gsub("(?<![A-Za-z0-9_])dp\\.[a-z][a-z0-9_-]*\\.[A-Za-z0-9._~+/=-]+"; "[REDACTED]"; "i")
-                | gsub("(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_=-]+\\.[A-Za-z0-9_=-]*\\.[A-Za-z0-9_=-]*"; "[REDACTED]")
-                | gsub("(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_=-]{6,}\\.[A-Za-z0-9_=-]{6,}"; "[REDACTED]")
-                | gsub("(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_=-]{20,}"; "[REDACTED]")
-                | gsub("(?<![A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})"; "[REDACTED]")
-                | gsub("(?<![A-Za-z0-9_])(?<s>Bearer|Basic)([[:space:]]+|[:=][[:space:]]*)[\u0027\"]?[^[:space:]\u0027\",;}\\[\\])]+[\u0027\"]?"; "\(.s) [REDACTED]"; "i");
-              extract
-              | strip_controls
-              | redact_env
-              | redact_patterns
-              | gsub(":(?=:)"; ": ")
-              | gsub("[[:space:]]+"; " ")
-              | sub("^ "; "")
-              | sub(" $"; "")
-              | if length > $max then .[0:$max] + "..." else . end
+              (try {ok: true, val: fromjson} catch {ok: false}) as $p
+              | if $p.ok and ($p.val | type) == "object"
+                   and ($p.val | has("secrets") | not)
+                   and ($p.val | has("token") | not)
+                   and ($p.val | has("value") | not) then
+                  ($p.val) as $j
+                  | [
+                      ($j.messages | if type == "array" then (.[] | select(type == "string")) elif type == "string" then . else empty end),
+                      ($j.message | select(type == "string")),
+                      ($j.error_description | select(type == "string")),
+                      ($j.error | if type == "string" then . elif type == "object" then (.message | select(type == "string")) else empty end),
+                      ($j.detail | select(type == "string"))
+                    ]
+                  | map(select(length > 0))
+                  | .[:10]
+                  | [ .[] | classify_msg ]
+                  | dedup
+                  | join("; ")
+                else
+                  ""
+                end
             ' 2>/dev/null || true
+        }
+        http_status_reason() {
+          case "$1" in
+            30[12378]) printf '%s' "unexpected redirect" ;;
+            400) printf '%s' "bad request" ;;
+            401) printf '%s' "authentication rejected" ;;
+            403) printf '%s' "access denied" ;;
+            404) printf '%s' "resource not found" ;;
+            408) printf '%s' "request timed out" ;;
+            429) printf '%s' "rate limit exceeded" ;;
+            5*) printf '%s' "upstream server error" ;;
+            *) printf '%s' "" ;;
+          esac
         }
         format_http_error() {
           local label=$1 code=$2 detail=""
-          detail=$(sanitize_error_body) || detail=""
+          detail=$(classify_http_error) || detail=""
+          if [ -z "$detail" ] && [ -n "$code" ]; then
+            detail=$(http_status_reason "$code")
+          fi
           if [ -n "$code" ] && [ -n "$detail" ]; then
             printf '%s (HTTP %s: %s)' "$label" "$code" "$detail"
           elif [ -n "$code" ]; then
             printf '%s (HTTP %s)' "$label" "$code"
-          elif [ -n "$detail" ]; then
-            printf '%s (%s)' "$label" "$detail"
           else
             printf '%s' "$label"
           fi
