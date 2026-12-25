@@ -14,7 +14,9 @@ fix - a check that cannot fail is decoration.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 import textwrap
@@ -1599,30 +1601,97 @@ BUILDKIT_DIGEST = "sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9
 BUILDKIT_IMAGE = f"image=mirror.gcr.io/moby/buildkit@{BUILDKIT_DIGEST}"
 
 
+_BUILDX_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", "node_modules"})
+_ACTION_FILENAMES = frozenset({"action.yml", "action.yaml"})
+
+
+def _is_confined_regular_file(path: Path, root_resolved: Path) -> bool:
+    """True when path resolves to an existing regular file under root_resolved outside skipped dirs."""
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    if not resolved.is_relative_to(root_resolved):
+        return False
+    if any(part in _BUILDX_SKIP_DIRS for part in resolved.relative_to(root_resolved).parts[:-1]):
+        return False
+    try:
+        st = resolved.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _is_setup_buildx_uses(uses: str) -> bool:
+    lower = uses.lower()
+    return lower == "docker/setup-buildx-action" or lower.startswith(
+        ("docker/setup-buildx-action@", "docker/setup-buildx-action/")
+    )
+
+
 def _buildx_steps(root=REPO):
     """Every docker/setup-buildx-action step in .github/workflows (.yml and .yaml) and in composite actions."""
-    files = [
-        *(root / ".github" / "workflows").glob("*.y*ml"),
-        *(root / ".github" / "actions").glob("**/action.y*ml"),
-    ]
-    found = {}
-    for path in sorted(f for f in files if f.suffix in (".yml", ".yaml")):
-        doc = load(path) or {}
-        blocks = list((doc.get("jobs") or {}).values()) + [doc.get("runs") or {}]
+    root_resolved = Path(root).resolve()
+    files: set[Path] = set()
+
+    workflows_dir = root_resolved / ".github" / "workflows"
+    try:
+        workflows_resolved = workflows_dir.resolve(strict=True)
+    except (OSError, RuntimeError):
+        workflows_resolved = None
+    if (
+        workflows_resolved is not None
+        and workflows_resolved.is_relative_to(root_resolved)
+        and workflows_resolved.is_dir()
+    ):
+        for entry in workflows_dir.iterdir():
+            if entry.suffix.lower() in WORKFLOW_EXTENSIONS and _is_confined_regular_file(entry, root_resolved):
+                files.add(entry)
+
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        dir_p = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if d not in _BUILDX_SKIP_DIRS and not (dir_p / d).is_symlink())
+        for fname in filenames:
+            if fname in _ACTION_FILENAMES:
+                candidate = dir_p / fname
+                if _is_confined_regular_file(candidate, root_resolved):
+                    files.add(candidate)
+
+    found: dict[str, list[dict]] = {}
+    for path in sorted(files):
+        doc = load(path)
+        if not isinstance(doc, dict):
+            continue
+        jobs_map = doc.get("jobs")
+        blocks = list(jobs_map.values()) if isinstance(jobs_map, dict) else []
+        runs = doc.get("runs")
+        if isinstance(runs, dict):
+            blocks.append(runs)
         for block in blocks:
-            for step in block.get("steps") or []:
-                if str(step.get("uses", "")).startswith("docker/setup-buildx-action@"):
-                    found.setdefault(str(path.relative_to(root / ".github")), []).append(step)
+            if not isinstance(block, dict):
+                continue
+            steps = block.get("steps")
+            if not isinstance(steps, list):
+                continue
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                if _is_setup_buildx_uses(str(step.get("uses", "")).strip()):
+                    found.setdefault(path.relative_to(root_resolved).as_posix(), []).append(step)
     return found
 
 
 def _buildx_problems(found):
-    return [
-        f"{name}: {(step.get('with') or {}).get('driver-opts')!r}"
-        for name, steps in found.items()
-        for step in steps
-        if str((step.get("with") or {}).get("driver-opts", "")).strip() != BUILDKIT_IMAGE
-    ]
+    problems = []
+    for name, steps in found.items():
+        for step in steps:
+            uses = str(step.get("uses", "")).strip()
+            _, _, ref = uses.partition("@")
+            with_map = step.get("with") if isinstance(step.get("with"), dict) else {}
+            driver_opts = with_map.get("driver-opts")
+            if not SHA.fullmatch(ref) or not isinstance(driver_opts, str) or driver_opts.strip() != BUILDKIT_IMAGE:
+                problems.append(f"{name}: uses={uses!r}, driver-opts={driver_opts!r}")
+    return problems
 
 
 # Issue 482: the fixture images' base pulls hit the same Docker Hub to S3 redirect as issue 472 (main run 46549238135,
@@ -1702,15 +1771,20 @@ def test_the_fixture_mirror_guard_skips_scratch_and_earlier_stage_references():
 
 
 def test_the_workflows_that_use_setup_buildx_are_the_expected_set():
-    assert sorted(_buildx_steps()) == ["workflows/container-release.yml", "workflows/python-ci.yml"]
+    assert sorted(_buildx_steps()) == [
+        ".github/workflows/container-release.yml",
+        ".github/workflows/python-ci.yml",
+    ]
 
 
 def test_every_setup_buildx_step_carries_the_one_approved_buildkit_image():
     found = _buildx_steps()
     assert found, "no setup-buildx step collected"
     assert _buildx_problems(found) == []
-    for name in found:
-        wf = name.removeprefix("workflows/")
+    workflow_names = [name for name in found if name.startswith(".github/workflows/")]
+    assert workflow_names, "no setup-buildx workflow collected"
+    for name in workflow_names:
+        wf = name.removeprefix(".github/workflows/")
         allowed = triggers(load(WORKFLOWS / wf))["workflow_call"]["inputs"]["allowed-endpoints"]["default"].split()
         assert any(e == "mirror.gcr.io:443" for e in allowed), f"{wf}: mirror.gcr.io is not in the default allow-list"
 
@@ -1741,8 +1815,87 @@ def test_the_collector_sees_a_yaml_workflow_and_a_composite_action(tmp_path):
         "runs:\n  using: composite\n  steps:\n    - uses: docker/setup-buildx-action@" + "a" * 40 + "\n"
     )
     found = _buildx_steps(tmp_path)
-    assert sorted(found) == ["actions/x/action.yaml", "workflows/new.yaml"]
+    assert sorted(found) == [".github/actions/x/action.yaml", ".github/workflows/new.yaml"]
     assert len(_buildx_problems(found)) == 2
+
+
+def test_the_collector_catches_composite_actions_outside_dotgithub(tmp_path):
+    sha = "a" * 40
+    missing_opt = tmp_path / "ci" / "buildx"
+    wrong_opt = tmp_path / "tools" / "nested"
+    tag_ref = tmp_path / "scripts" / "tag-ref"
+    for d in (missing_opt, wrong_opt, tag_ref):
+        d.mkdir(parents=True)
+    (missing_opt / "action.yml").write_text(
+        f"runs:\n  using: composite\n  steps:\n    - uses: docker/setup-buildx-action@{sha}\n"
+    )
+    (wrong_opt / "action.yaml").write_text(
+        f"runs:\n  using: composite\n  steps:\n    - uses: docker/setup-buildx-action@{sha}\n"
+        "      with:\n        driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1\n"
+    )
+    (tag_ref / "action.yml").write_text(
+        "runs:\n  using: composite\n  steps:\n    - uses: docker/setup-buildx-action@v3\n"
+        f"      with:\n        driver-opts: {BUILDKIT_IMAGE}\n"
+    )
+    found = _buildx_steps(tmp_path)
+    assert sorted(found) == [
+        "ci/buildx/action.yml",
+        "scripts/tag-ref/action.yml",
+        "tools/nested/action.yaml",
+    ]
+    assert len(_buildx_problems(found)) == 3
+
+
+def test_a_valid_pinned_composite_action_outside_dotgithub_passes(tmp_path):
+    sha = "a" * 40
+    act = tmp_path / "ci" / "buildx"
+    act.mkdir(parents=True)
+    valid_body = (
+        f"runs:\n  using: composite\n  steps:\n    - uses: docker/setup-buildx-action@{sha}\n"
+        f"      with:\n        driver-opts: {BUILDKIT_IMAGE}\n"
+    )
+    (act / "action.yml").write_text(valid_body)
+    (tmp_path / "action.yaml").write_text(valid_body)
+    found = _buildx_steps(tmp_path)
+    assert sorted(found) == ["action.yaml", "ci/buildx/action.yml"]
+    assert _buildx_problems(found) == []
+
+
+def test_the_collector_skips_ignored_dirs_and_symlink_escapes_or_loops(tmp_path):
+    sha = "a" * 40
+    bad_body = f"runs:\n  using: composite\n  steps:\n    - uses: docker/setup-buildx-action@{sha}\n"
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+    (outside / "action.yml").write_text(bad_body)
+
+    for skipped in (".git/hooks", "__pycache__", ".venv/pkg", "node_modules/pkg"):
+        d = repo / skipped
+        d.mkdir(parents=True)
+        (d / "action.yml").write_text(bad_body)
+
+    ci = repo / "ci"
+    ci.mkdir()
+    (ci / "escape_dir").symlink_to(outside, target_is_directory=True)
+    escape_file_dir = ci / "escape_file"
+    escape_file_dir.mkdir()
+    (escape_file_dir / "action.yml").symlink_to(outside / "action.yml")
+    (ci / "dir_loop").symlink_to(repo, target_is_directory=True)
+    file_loop_dir = ci / "file_loop"
+    file_loop_dir.mkdir()
+    (file_loop_dir / "action.yml").symlink_to(file_loop_dir / "action.yml")
+    broken_dir = ci / "broken"
+    broken_dir.mkdir()
+    (broken_dir / "action.yml").symlink_to(ci / "does-not-exist" / "action.yml")
+
+    real_dir = ci / "real"
+    real_dir.mkdir()
+    (real_dir / "action.yml").write_text(bad_body)
+
+    found = _buildx_steps(repo)
+    assert sorted(found) == ["ci/real/action.yml"]
+    assert len(_buildx_problems(found)) == 1
 
 
 def test_the_dependabot_pin_file_carries_the_approved_digest():
