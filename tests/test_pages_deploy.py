@@ -279,17 +279,23 @@ def tool_problems(text: str) -> list[str]:
         code = line.split("#", 1)[0]
         if re.search(r"\bnpx\b|\bnpm exec\b|\bpnpm dlx\b|\byarn dlx\b", code):
             problems.append(f"runs an unpinned package: {line.strip()}")
-        if re.search(r"\bnpm (install|i|add)\b", code) and "@$WRANGLER_VERSION" not in code:
-            problems.append(f"installs without the pinned version: {line.strip()}")
+        if re.search(r"\bnpm (install|i|add)\b", code):
+            problems.append(f"runs ad-hoc npm install outside a lockfile: {line.strip()}")
         if re.search(r"curl[^|]*\|\s*(ba)?sh", code):
             problems.append(f"pipes a download to a shell: {line.strip()}")
     return problems
 
 
+def extract_heredoc(run: str, marker: str) -> str:
+    match = re.search(rf"cat <<'{re.escape(marker)}' > [^\n]+\n(.*?)\n{re.escape(marker)}(?:\n|$)", run, re.S)
+    assert match, f"missing quoted heredoc {marker!r}"
+    return match.group(1) + "\n"
+
+
 def test_wrangler_is_installed_at_a_pinned_version_and_checked():
     assert tool_problems(TEXT) == []
     run = str(step_named("deploy", "Install the pinned wrangler")["run"])
-    assert "--ignore-scripts" in run and '"wrangler@$WRANGLER_VERSION"' in run
+    assert "npm ci " in run and "--ignore-scripts" in run
     assert "package-lock.json" in run and "$WRANGLER_INTEGRITY" in run
     inputs = triggers(DOC)["workflow_call"]["inputs"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", inputs["wrangler-version"]["default"])
@@ -299,12 +305,42 @@ def test_wrangler_is_installed_at_a_pinned_version_and_checked():
     assert order.index("Install the pinned wrangler") < order.index("Fetch CI secrets from Doppler (OIDC)")
 
 
+def test_the_inlined_wrangler_lockfile_matches_the_tracked_files_and_pins_every_package():
+    lock_dir = REPO / ".github" / "npm" / "wrangler"
+    tracked_pkg = (lock_dir / "package.json").read_text()
+    tracked_lock = (lock_dir / "package-lock.json").read_text()
+    run = str(step_named("deploy", "Install the pinned wrangler")["run"])
+    assert extract_heredoc(run, "GYST_WRANGLER_PACKAGE") == tracked_pkg
+    assert extract_heredoc(run, "GYST_WRANGLER_LOCK") == tracked_lock
+    lock = json.loads(tracked_lock)
+    assert lock["lockfileVersion"] == 3
+    packages = lock["packages"]
+    assert len(packages) > 10, "the lock must hold wrangler and its transitive tree"
+    inputs = triggers(DOC)["workflow_call"]["inputs"]
+    wrangler = packages["node_modules/wrangler"]
+    assert wrangler["version"] == inputs["wrangler-version"]["default"]
+    assert wrangler["integrity"] == inputs["wrangler-integrity"]["default"]
+    for key, entry in packages.items():
+        if not key:
+            continue
+        assert str(entry.get("resolved", "")).startswith("https://registry.npmjs.org/"), key
+        assert re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", str(entry.get("integrity", ""))), key
+    cfg = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text())
+    entries = [
+        u for u in cfg["updates"] if u["package-ecosystem"] == "npm" and u["directory"] == "/.github/npm/wrangler"
+    ]
+    assert len(entries) == 1
+    assert entries[0]["cooldown"]["default-days"] >= 7
+    assert entries[0]["schedule"]["interval"] == "weekly"
+
+
 def test_the_tool_guard_bites():
     assert tool_problems("run: npx wrangler pages deploy site")
     assert tool_problems("run: npm install wrangler")
     assert tool_problems("run: npm install wrangler@latest")
+    assert tool_problems('run: npm install --prefix p --ignore-scripts "wrangler@$WRANGLER_VERSION"')
     assert tool_problems("run: curl -fsSL https://example.test/x | sh")
-    assert not tool_problems('run: npm install --prefix p --ignore-scripts "wrangler@$WRANGLER_VERSION"')
+    assert not tool_problems('run: npm ci --prefix "$prefix" --ignore-scripts --no-audit --no-fund')
 
 
 def test_the_order_in_the_deploy_job():
@@ -629,24 +665,23 @@ def test_the_tag_check_runs_on_every_tag_before_any_secret_exists():
 def install_problems(run: str) -> list[str]:
     problems = []
     cd = re.search(r'^\s*cd "\$prefix"\s*$', run, re.M)
-    npm = re.search(r"^\s*npm install\b", run, re.M)
+    npm = re.search(r"^\s*npm ci\b", run, re.M)
     if not cd or not npm or cd.start() > npm.start():
-        problems.append("npm does not run after cd into the clean directory")
+        problems.append("npm ci does not run after cd into the clean directory")
     if 'prefix="$RUNNER_TEMP/' not in run:
         problems.append("the clean directory is not under RUNNER_TEMP")
-    found = re.search(r"^\s*npm install\b.*$", run, re.M)
+    found = re.search(r"^\s*npm ci\b.*$", run, re.M)
     line = found.group(0) if found else ""
     for needle in (
-        '--userconfig "$prefix/',
-        '--globalconfig "$prefix/',
+        '--userconfig "$prefix/user.npmrc"',
+        '--globalconfig "$prefix/global.npmrc"',
         "--registry=https://registry.npmjs.org/",
         "--ignore-scripts",
         "--no-audit",
         "--no-fund",
-        '"wrangler@$WRANGLER_VERSION"',
     ):
         if needle not in line:
-            problems.append(f"npm install lacks {needle}")
+            problems.append(f"npm ci lacks {needle}")
     if not re.search(r"npm_config_", run, re.I) or "unset" not in run:
         problems.append("the npm_config_* environment is not unset")
     return problems
@@ -667,6 +702,7 @@ def test_the_install_guard_bites():
         "no registry": run.replace("--registry=https://registry.npmjs.org/ ", ""),
         "no userconfig": re.sub(r'--userconfig "[^"]*" ', "", run),
         "no globalconfig": re.sub(r'--globalconfig "[^"]*" ', "", run),
+        "same npmrc file": run.replace('--globalconfig "$prefix/global.npmrc"', '--globalconfig "$prefix/user.npmrc"'),
         "workspace dir": run.replace('prefix="$RUNNER_TEMP/', 'prefix="$GITHUB_WORKSPACE/'),
         "scripts on": run.replace("--ignore-scripts ", ""),
         "env kept": run.replace("unset", "echo"),
@@ -686,15 +722,15 @@ def test_the_wrangler_install_ignores_a_hostile_npmrc_and_npm_environment(tmp_pa
     bin_dir.mkdir()
     log = tmp_path / "npm.log"
     version = "4.171.0"
-    lock = json.dumps({"packages": {"node_modules/wrangler": {"version": version, "integrity": GOOD_INTEGRITY}}})
     npm = bin_dir / "npm"
     npm.write_text(
         "#!/usr/bin/env bash\n"
         f'{{ echo "cwd=$PWD"; echo "args=$*"; env | grep -i "^npm_config_" || true; }} > "{log}"\n'
+        "test -f package.json && test -f package-lock.json\n"
+        "test -f user.npmrc && test -f global.npmrc\n"
         "mkdir -p node_modules/.bin\n"
         'printf "#!/usr/bin/env bash\\necho 4.171.0\\n" > node_modules/.bin/wrangler\n'
         "chmod +x node_modules/.bin/wrangler\n"
-        f"cat > package-lock.json <<'JSON'\n{lock}\nJSON\n"
     )
     npm.chmod(npm.stat().st_mode | stat.S_IXUSR)
     env = {
@@ -709,9 +745,39 @@ def test_the_wrangler_install_ignores_a_hostile_npmrc_and_npm_environment(tmp_pa
     assert result.returncode == 0, result.stdout + result.stderr
     seen = log.read_text()
     assert f"cwd={runner_temp}/" in seen
+    assert "args=ci " in seen
+    assert f"--userconfig {runner_temp}/wrangler/user.npmrc" in seen
+    assert f"--globalconfig {runner_temp}/wrangler/global.npmrc" in seen
     assert "--registry=https://registry.npmjs.org/" in seen
     assert "evil.example.test" not in seen
     assert not [line for line in seen.splitlines() if line.lower().startswith("npm_config_")]
+
+
+@pytest.mark.parametrize(
+    ("version", "integrity"),
+    [
+        ("4.170.0", GOOD_INTEGRITY),
+        ("4.171.0", "sha512-" + "A" * 86 + "=="),
+    ],
+)
+def test_a_wrangler_input_that_disagrees_with_the_lockfile_fails_before_npm_runs(tmp_path, version, integrity):
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "npm-called"
+    npm = bin_dir / "npm"
+    npm.write_text(f'#!/usr/bin/env bash\ntouch "{marker}"\nexit 0\n')
+    npm.chmod(npm.stat().st_mode | stat.S_IXUSR)
+    env = {
+        "RUNNER_TEMP": str(runner_temp),
+        "WRANGLER_VERSION": version,
+        "WRANGLER_INTEGRITY": integrity,
+    }
+    result = run_script("deploy", "Install the pinned wrangler", env, path_dir=bin_dir)
+    assert result.returncode != 0
+    assert "::error title=Pages deploy::" in result.stdout
+    assert not marker.exists(), "npm must never run when the requested version or integrity differs from the lockfile"
 
 
 # --- the live-check exemption is an allowlist ------------------------------------------------------------------------

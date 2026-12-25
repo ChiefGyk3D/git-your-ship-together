@@ -1065,23 +1065,23 @@ EGRESS_POLICY_BASELINE = {
     "base-image-digest.yml": "block",
     "bash-ci.yml": "audit",
     "ci-gate.yml": "block",
-    "container-release.yml": "audit",
+    "container-release.yml": "block",
     "dast.yml": "audit",
     "dependabot-auto-merge.yml": "audit",
     "docs-pages.yml": "audit",
-    "lory-audit.yml": "audit",
+    "lory-audit.yml": "block",
     "parallel-ci.yml": "block",
     "pin-comments.yml": "block",
     "node-typecheck.yml": "block",
     "pages-deploy.yml": "audit",
     "pr-title-lint.yml": "block",
-    "project-sync.yml": "audit",
+    "project-sync.yml": "block",
     "python-ci.yml": "audit",
     "python-docker-release.yml": "audit",
     "python-fuzz.yml": "audit",
-    "python-package-release.yml": "audit",
+    "python-package-release.yml": "block",
     "repin.yml": "block",
-    "security.yml": "audit",
+    "security.yml": "block",
     "threat-model.yml": "audit",
     "tofu-ci.yml": "audit",
     "token-drift.yml": "block",
@@ -1130,6 +1130,13 @@ def policy_default_problems(defaults: dict[tuple[str, str], object]) -> list[str
         if k == "egress-policy-secretless" and v != "block"
     ]
     return problems
+
+
+def test_security_self_explicitly_blocks_egress_on_the_local_security_workflow():
+    caller = yaml.safe_load((REPO / ".github/workflows/security-self.yml").read_text())
+    job = caller["jobs"]["security"]
+    assert job["uses"] == "./.github/workflows/security.yml"
+    assert job["with"]["egress-policy"] == "block"
 
 
 def test_every_egress_policy_default_equals_its_reviewed_baseline():

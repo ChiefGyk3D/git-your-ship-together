@@ -112,9 +112,9 @@ on:
       egress-policy:
         description: harden-runner egress policy - `audit` logs outbound connections, `block` allows only `allowed-endpoints`.
         type: string
-        default: audit
+        default: block
       allowed-endpoints:
-        description: harden-runner allow-list for `block`, space-separated host:port entries. Doppler and the GitHub API are all this job reaches.
+        description: harden-runner allow-list for `block`, space-separated host:port entries. The default covers Doppler, the GitHub API and PyPI.
         type: string
         default: "api.doppler.com:443 api.github.com:443 files.pythonhosted.org:443 pypi.org:443"
       extra-allowed-endpoints:
@@ -183,10 +183,11 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443 github.com:443
+          disable-sudo: true
           # The agent may only stop reporting to StepSecurity in block mode.
           disable-telemetry: ${{ (inputs.egress-policy == 'audit' && 'audit' || 'block') == 'block' }}
 
@@ -231,17 +232,29 @@ jobs:
               echo "::error title=Doppler::trusted-refs-only must be true or false"
               exit 1 ;;
           esac
+          # required is parsed strictly too: true or false in any casing, and anything else
+          # stops the job. A typo must never silently treat required as false.
+          REQUIRED=${REQUIRED:-}
+          case "${REQUIRED,,}" in
+            true) REQUIRED=true ;;
+            false) REQUIRED=false ;;
+            *)
+              echo "::error title=Doppler::required must be true or false"
+              exit 1 ;;
+          esac
           case "$EVENT" in
             schedule) trusted=true ;;
             push|workflow_dispatch)
               if [ -n "$DEFAULT_BRANCH" ] && [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
                 trusted=true
               elif [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                trusted=true
-                # Best effort: refuse a tag only on a clean "not an ancestor" answer from a
-                # complete history. No checkout, a shallow clone, a missing remote ref or any
-                # git error cannot show where the tag points, so the name rule stands and a
-                # notice says the tag was not verified.
+                # Fail closed: a version tag is trusted only on one verdict, an exact "in" (a
+                # complete history that shows the tagged commit in the default branch). Every
+                # other outcome is untrusted: not an ancestor, no checkout, a shallow clone, a
+                # missing remote ref, any git error or exit status, or an empty or unexpected
+                # verdict. A notice says why an unverifiable tag got no secrets. With the gate
+                # off nothing is checked and the ref is not gated.
+                trusted=false
                 if [ "$TRUSTED_ONLY" = "true" ]; then
                   verdict=unknown
                   if [ -n "$DEFAULT_BRANCH" ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${GITHUB_SHA:-}" ] \
@@ -256,9 +269,14 @@ jobs:
                     esac
                   fi
                   case "$verdict" in
+                    in) trusted=true ;;
                     out) trusted=false ;;
-                    unknown) echo "::notice title=Doppler::tag $REF not verified against the default branch history (no checkout, incomplete history or git error); only its name was checked" ;;
+                    *)
+                      trusted=false
+                      echo "::notice title=Doppler::tag $REF could not be verified against the default branch history (no checkout, incomplete history or git error), so it is untrusted and gets no secrets; fetch full history (fetch-depth: 0) or set trusted-refs-only to false" ;;
                   esac
+                else
+                  trusted=true
                 fi
               fi ;;
             *) trusted=false ;;
@@ -296,23 +314,26 @@ jobs:
           echo "Doppler auth mode: $mode"
 
       - name: Fetch CI secrets from Doppler (OIDC)
+        id: doppler-oidc
         if: steps.doppler.outputs.mode == 'oidc'
-        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        uses: dopplerhq/secrets-fetch-action@b2b4eeeab4991d60546bcba16f46a189eda9e764 # v2.0.1
         with:
           auth-method: oidc
           doppler-identity-id: ${{ inputs.doppler-identity-id }}
           doppler-project: ${{ inputs.doppler-project }}
           doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
+          # Step outputs (masked), not GITHUB_ENV: only the safo step reads the App key.
+          inject-env-vars: false
 
       - name: Fetch CI secrets from Doppler (Service Token)
+        id: doppler-token
         if: steps.doppler.outputs.mode == 'token'
-        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        uses: dopplerhq/secrets-fetch-action@b2b4eeeab4991d60546bcba16f46a189eda9e764 # v2.0.1
         with:
           doppler-token: ${{ secrets.DOPPLER_TOKEN }}
           doppler-project: ${{ inputs.doppler-project }}
           doppler-config: ${{ inputs.doppler-config }}
-          inject-env-vars: true
+          inject-env-vars: false
       # ---------------------------------------------------------------------
 
       # The key reaches safo as an input, never a command line; with no key (a
@@ -322,7 +343,7 @@ jobs:
         if: ${{ inputs.reconcile || (github.event_name != 'schedule' && github.event_name != 'workflow_dispatch') }}
         uses: ChiefGyk3D/scrum-around-and-find-out@180002332e359b883c33aa4d512b5ba29b2c7657 # v0.2.0
         with:
-          mode: ${{ inputs.dry-run && env.PROJECTS_APP_PRIVATE_KEY == '' && 'validate' || (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'reconcile' || 'sync' }}
+          mode: ${{ inputs.dry-run && (steps.doppler-oidc.outputs.PROJECTS_APP_PRIVATE_KEY || steps.doppler-token.outputs.PROJECTS_APP_PRIVATE_KEY) == '' && 'validate' || (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'reconcile' || 'sync' }}
           project-url: ${{ inputs.project-url }}
           status-field: ${{ inputs.status-field }}
           status-open-issue: ${{ inputs.status-open-issue }}
@@ -336,5 +357,5 @@ jobs:
           client-id: ${{ inputs.client-id }}
           app-id: ${{ inputs.app-id }}
           app-owner: ${{ inputs.app-owner }}
-          private-key: ${{ env.PROJECTS_APP_PRIVATE_KEY }}
+          private-key: ${{ steps.doppler-oidc.outputs.PROJECTS_APP_PRIVATE_KEY || steps.doppler-token.outputs.PROJECTS_APP_PRIVATE_KEY }}
           repositories: ${{ inputs.repositories || github.event.repository.name }}

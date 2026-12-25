@@ -159,7 +159,7 @@ GUARD_ENV = {
     "ALLOW_SELF_HOSTED": "${{ inputs.allow-self-hosted }}",
 }
 VALIDATOR = "Validate the egress policy inputs"
-HARDEN = "step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c"  # v2.23.0
+HARDEN = "step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab"  # v2.24.0
 HARDEN_WITH = {"egress-policy", "allowed-endpoints", "disable-telemetry", "disable-sudo"}
 # The POLICY_ variables each workflow's validator declares. A job's validator env must be exactly these.
 VALIDATOR_VARS = {
@@ -530,7 +530,7 @@ def mutations(doc: dict, victim: str):
     steps[1]["uses"] = "attacker/harden-runner-backdoor@main"
     yield "harden-runner replaced", d
     d, job, steps = fresh()
-    steps[1]["uses"] = steps[1]["uses"].replace("@aebd", "@0000")
+    steps[1]["uses"] = steps[1]["uses"].split("@", 1)[0] + "@" + "0" * 40
     yield "harden-runner repinned", d
     d, job, steps = fresh()
     steps.insert(0, {"name": "extra", "run": "echo before the validator"})

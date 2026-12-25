@@ -23,8 +23,8 @@ GitHub-signed JWT in the environment of every step, so a build command running t
 ## Order inside the deploy job
 
 1. Validate the inputs it uses (project name, branch, `wrangler` version and integrity).
-2. For a tag only: a full checkout, and a step that fails the job unless the tagged commit is proven to be in the default branch's history (a missing ref, a shallow history or a git error all stop it). Nothing in the checkout is run. The wrangler install runs from a clean directory under `RUNNER_TEMP` with empty npm config files and the public registry named, so a committed `.npmrc` cannot steer it.
-3. Install `wrangler` at the exact version, install scripts off, and compare the lock's integrity with `wrangler-integrity`. No credential exists yet. Never `npx`.
+2. For a tag only: a full checkout, and a step that fails the job unless the tagged commit is proven to be in the default branch's history (a missing ref, a shallow history or a git error all stop it). Nothing in the checkout is run. The wrangler install runs from a clean directory under `RUNNER_TEMP` with two separate empty npm config files and the public registry named, so a committed `.npmrc` cannot steer it.
+3. Install `wrangler` and all transitive dependencies from the inlined lockfile (`.github/npm/wrangler/package-lock.json`) with `npm ci --ignore-scripts --no-audit --no-fund`, after verifying `wrangler-version` and `wrangler-integrity` match the lockfile. No credential exists yet. Never `npx` and never ad-hoc `npm install`.
 4. Download the build to the runner's temp directory and compare its digest with the one the build job recorded.
 5. Decide how to authenticate (the same script as `.github/actions/doppler-secrets`: trusted refs only), then fetch from Doppler. The values are masked step outputs, never environment variables for the rest of the job.
 6. `wrangler pages deploy`, run from the temp directory so a `wrangler.toml` in the repository cannot steer it. This is the one step that reads the token. A missing credential fails the job; the step never skips.
@@ -85,6 +85,6 @@ where you add the host of `verify-url`. The defaults have not been measured agai
 - It never deploys from a pull request, whatever `deploy` says, and never from a branch that is not the default branch or a tag that is not `v` plus a version.
 - It never runs a command you supply in the job that holds the OIDC grant or the Cloudflare token.
 - It never fetches credentials on an untrusted ref; a deploy that reaches the fetch on one fails.
-- It never installs an unpinned `wrangler`, never runs `npx`, and refuses a tarball whose integrity is not the pinned one. Its transitive packages are resolved by npm, installed with scripts off before any credential exists.
+- It never installs an unpinned `wrangler`, never runs `npx` or ad-hoc `npm install`, and installs `wrangler` and every transitive package from the hash-pinned lockfile (`.github/npm/wrangler/package-lock.json`) with `npm ci --ignore-scripts` before any credential exists.
 - It never passes the token to any step but the deploy, never writes it to the environment, an output or a summary, and never deploys a build that differs from the one the build job recorded.
 - It never follows a symbolic link in the output directory, and never deploys an empty or missing one.

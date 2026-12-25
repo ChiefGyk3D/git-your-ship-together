@@ -43,9 +43,10 @@ jobs:
     outputs:
       docs-only: ${{ steps.c.outputs.docs-only }}
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -53,7 +54,7 @@ jobs:
       - id: c
         uses: ./.github/actions/classify-changes # zizmor: ignore[self-repository]
         with:
-          # No gated job reads docs/ or CHANGELOG.md, and the tests/ files it does read are on the never-skip list
+          # Only Markdown under docs/ qualifies. The GYST model is JSON. Gated tests are on the never-skip list
           # below; the suite reads all of tests/ and is never skipped. README.md is not here: tests/test_sbom.py
           # reads it. The list is by file type, because bash-ci takes every tracked file with a shell name or a shell
           # shebang repo-wide; shell names are also never-skip below. tests/test_path_aware_gating.py checks this list
@@ -65,11 +66,13 @@ jobs:
             tests/**/*.txt
             CHANGELOG.md
           # The test files gated jobs run or import (.github/ and fixture/ are never docs only already):
-          # dast-live runs tests/test_dast.py, which imports tests/test_workflows.py; rescan-live runs
-          # tests/test_verify_published.py; fixture-sbom runs tests/test_sbom.py; tests/fixtures/ holds their samples.
+          # pytest loads tests/conftest.py for every pytest-based gated job; dast-live runs tests/test_dast.py,
+          # which imports tests/test_workflows.py; rescan-live runs tests/test_verify_published.py; fixture-sbom
+          # runs tests/test_sbom.py; tests/fixtures/ holds their samples.
           never-skip-patterns: |
             **/*.sh
             **/*.bash
+            tests/conftest.py
             tests/test_dast.py
             tests/test_verify_published.py
             tests/test_workflows.py
@@ -84,14 +87,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+      - uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
         with:
           version: 1.7.12
           fail-on-error: true
@@ -104,9 +108,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -118,17 +123,22 @@ jobs:
           advanced-security: false
 
   test:
-    name: Test the workflows
+    name: Test the workflows (shard ${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
-    # tests/test_wait_ci.py alone is about 540 process-bound scenarios; main took six minutes of the old ten and
-    # the wait-ci pull request (#262) was cancelled at ten. A hung scenario still fails on its own: every run of the
-    # script under test has a 60 second subprocess timeout.
-    # normal: ~12 min (p50 12.5, p95 16.2; last ~30 green runs)
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    # tests/test_wait_ci.py alone is about 580 process-bound scenarios; sharding 8 ways across runners with
+    # file-balanced SHA-256 stride partitioning in tests/conftest.py and pytest-xdist on each shard cuts
+    # shard wall time to ~1.5-2 min with minimal skew (issues #539, #547).
+    # A hung scenario still fails on its own: every run of the script under test has a 60 second subprocess timeout.
+    # normal: ~2 min per shard (8 parallel shards)
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,10 +164,14 @@ jobs:
       - name: Require jq
         run: command -v jq >/dev/null || sudo apt-get install -y --no-install-recommends jq
 
-      # pytest-xdist (requirements-dev.txt): one worker per CPU. The tests share no port, fixed path or working
-      # directory (each scenario builds its own tmp_path and binds port 0), so the suite asserts the same things in
-      # a fraction of the wall time. -n is in the command, not in pyproject.toml, so a local `pytest` stays serial.
+      # pytest-xdist (requirements-dev.txt): one worker per CPU, combined with deterministic 8-way sharding in
+      # tests/conftest.py (issues #539, #547). The tests share no port, fixed path or working directory (each scenario
+      # builds its own tmp_path and binds port 0), so the suite asserts the same things in a fraction of the wall time.
+      # -n is in the command, not in pyproject.toml, so a local `pytest` stays serial and unsharded.
       - name: Run the tests
+        env:
+          GYST_SHARD_INDEX: ${{ matrix.shard }}
+          GYST_SHARD_TOTAL: "8"
         run: pytest -q -n auto
 
   # The fixture project (fixture/README.md) through python-ci.yml at this ref.
@@ -490,9 +504,10 @@ jobs:
       identity-regexp: ${{ steps.pin.outputs.identity-regexp }}
       test-command: ${{ steps.pin.outputs.test-command }}
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: fixture/gyst-fixture/DIGEST
@@ -719,9 +734,10 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - name: The check fired on the planted fixtures
         env:
           PIN: ${{ needs.fixture-token-drift-planted-pin.outputs.drifted }}
@@ -824,9 +840,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -878,18 +895,51 @@ jobs:
   # set, and fails them when it is set and docker is not usable, so this is
   # the job that holds the proof. The active scans take minutes each.
   dast-live:
-    name: dast fails when it should
+    name: dast fails when it should (${{ matrix.group }})
     needs: changes
     if: needs.changes.outputs.docs-only != 'true'
     runs-on: ubuntu-24.04
-    # normal: ~9 min (p50 8.6, p95 9.2; last ~30 green runs)
-    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: baseline-core
+            tests: >-
+              test_live_a_page_with_its_headers_passes_at_low
+              test_live_the_same_page_without_its_headers_fails_at_medium_and_passes_at_high
+              test_live_baseline_passes_the_vulnerable_page_because_nothing_in_its_headers_is_wrong
+          - group: api-and-baseline-auth
+            tests: >-
+              test_live_the_api_scan_imports_the_repository_definition_and_scans_the_loopback_service
+              test_live_the_baseline_spider_signs_in_too_which_is_why_it_is_not_refused_the_context
+          - group: full-unauth
+            tests: >-
+              test_live_the_full_scan_fails_the_vulnerable_page_at_high_naming_the_xss
+              test_live_the_full_scan_passes_the_same_page_when_it_escapes_at_medium
+              test_live_a_context_with_no_effective_login_method_fails_before_the_scan
+          - group: full-auth
+            tests: >-
+              test_live_the_anonymous_full_scan_passes_a_hole_that_only_a_signed_in_session_reaches
+              test_live_the_authenticated_full_scan_fails_the_same_service_at_high_naming_the_xss
+          - group: https-auth
+            tests: >-
+              test_live_an_https_target_is_verified_signed_in_as_the_user_and_not_anonymously
+              test_live_an_https_login_whose_session_the_protected_page_rejects_still_fails
+          - group: auth-never-signs-in
+            tests: >-
+              test_live_a_scan_that_never_signs_in_fails_and_is_not_reported_as_authenticated
+          - group: auth-rejected-session
+            tests: >-
+              test_live_a_login_that_redirects_as_expected_but_whose_session_the_protected_page_rejects_fails
+    # normal: ~2 min per group (7 parallel groups replacing 4 groups where full-auth-and-https took 206s; issue #547)
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -904,8 +954,28 @@ jobs:
       - name: Run the live scans
         env:
           DAST_LIVE: "1"
+          DAST_LIVE_TESTS: ${{ matrix.tests }}
         # -vv: without it pytest elides the middle of a failing step's output, which is ZAP's own log (issue 133).
-        run: pytest -vv tests/test_dast.py -k live
+        run: |
+          set -euo pipefail
+          if [[ "$DAST_LIVE_TESTS" == *$'\n'* || "$DAST_LIVE_TESTS" == *$'\r'* ]]; then
+            echo "::error::DAST_LIVE_TESTS must be a single line of test function names"
+            exit 1
+          fi
+          IFS=' ' read -r -a names <<< "$DAST_LIVE_TESTS"
+          if [ "${#names[@]}" -eq 0 ]; then
+            echo "::error::DAST_LIVE_TESTS is empty"
+            exit 1
+          fi
+          targets=()
+          for name in "${names[@]}"; do
+            if [[ ! "$name" =~ ^test_live_[A-Za-z0-9_]+$ ]]; then
+              echo "::error::invalid live test name: $name"
+              exit 1
+            fi
+            targets+=("tests/test_dast.py::$name")
+          done
+          pytest -vv "${targets[@]}"
 
   # The SBOMs the fixture-package job just wrote, validated against the
   # CycloneDX schema: the product of the workflow, not a sample of it. The
@@ -920,9 +990,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -943,11 +1014,22 @@ jobs:
           pip install --require-hashes -r requirements-dev.txt
           pytest tests/test_sbom.py
 
-  # threat-model.yml at this ref over a one-model fixture: the model check in
-  # block mode with the workflow's own default list, and a required topic so
-  # the topic rule runs too. ai-paths stays empty, because this repository has
-  # no AI surface of its own; the pull request rule is run against real git
-  # repositories in tests/test_threat_model.py.
+  # The GYST model must pass independently of the teaching fixture, including on forks.
+  gyst-threat-model:
+    name: GYST threat model
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
+    uses: ./.github/workflows/threat-model.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+    with:
+      timeout-minutes: 5
+      model-glob: docs/threat-model/gyst.threat-dragon.json
+      required-topics: prompt injection, data leakage, tool abuse
+      require-taxonomy: STRIDE,ATLAS,LLM
+      egress-policy-secretless: block
+
+  # Keep the minimal fixture as a caller that leaves taxonomy checks off.
   fixture-threat-model:
     name: fixture threat model
     needs: changes
@@ -1011,9 +1093,10 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - name: The scanners fired on the planted files
         env:
           SKILL_MAX: ${{ needs.fixture-agent-scan-planted.outputs.skill-max-severity }}
@@ -1051,9 +1134,10 @@ jobs:
     permissions:
       contents: read  # check out the repository so the local ci-gate action and its script can be loaded; nothing is written
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1087,9 +1171,10 @@ jobs:
       contents: read  # check out the repository so the local classify-changes action and its script can be loaded; nothing is written
       pull-requests: read  # classify-changes lists the pull request's changed files through the API; a fork's token has it too
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1118,16 +1203,17 @@ jobs:
   ci-green:
     name: CI green
     if: always()
-    needs: [changes, actionlint, zizmor, test, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-pages-deploy, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-node-typecheck, fixture-pin-comments, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
+    needs: [changes, actionlint, zizmor, test, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-pages-deploy, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-node-typecheck, fixture-pin-comments, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, gyst-threat-model, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
     runs-on: ubuntu-latest
     # normal: ~1 min (p50 0.2, p95 0.4; last ~30 green runs)
     timeout-minutes: 5
     permissions:
       contents: read  # the gate action and script are read from the trusted checkout below
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+          disable-sudo: true
       # The code that judges a pull request must not come from the pull request: on a pull request this reads the gate
       # action and script from the base commit, otherwise from the commit that triggered the run. The verdict inputs
       # still come from `needs` and the changes job.
@@ -1148,8 +1234,8 @@ jobs:
         uses: ./.github/actions/ci-gate # zizmor: ignore[self-repository]
         with:
           needs: ${{ toJSON(needs) }}
-          required-jobs: changes actionlint zizmor test fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
-          skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
+          required-jobs: changes actionlint zizmor test fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
+          skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-pin-comments fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
           classifier-job: changes
           fork-skippable-jobs: fixture-package fixture-artifact fixture-pages fixture-pages-deploy fixture-wiki fixture-release fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
           fork-pull-request: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}

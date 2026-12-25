@@ -68,17 +68,19 @@ because GitHub mints no OIDC token for it and the step refuses it.
 on, whatever the ref. A `schedule`
 run fetches; a `push` or `workflow_dispatch` fetches on the default branch or a release-shaped tag. The
 `doppler-trusted-refs-only` value is `true` or `false` in any casing; anything else (empty, a typo) stops the
-job and never means off.
+job and never means off. The composite action's `required` input is parsed the same way (`true` or `false` in any
+casing; anything else fails the job).
 
-**Tags, and the residual risk.** The step trusts a tag by its name (`vN.N.N`), and when the job has a checkout
-with the default branch's remote ref and a complete (not shallow) history, it also requires the tagged commit to be in that
-history; a tag that a clean ancestry check shows not to be is refused and flagged `untrusted-tag`. A job with no checkout, a
-shallow clone (for example the default `actions/checkout` depth) or no `origin/<default branch>` ref cannot show
-it, and then only the name is checked (a notice says so). The action holds no credential to ask GitHub whether a
-tag is protected, so anyone who can push a `vN.N.N` tag can still reach a fetch from a job that cannot verify
-it. Close that with a tag protection ruleset on `v*` in the repository, and check out with `fetch-depth: 0`
-before the step if releases are cut from the default branch. A release cut from another branch is refused when
-the history is available.
+**Tags, and failing closed.** A tag is trusted only when it is named `vN.N.N` and the job has a checkout with the
+default branch's remote ref and a complete (not shallow) history that shows the tagged commit in that history. Every
+other outcome is untrusted, gets no secret and is flagged `untrusted-tag`: a clean "not an ancestor" answer, and also
+no checkout, a shallow clone (for example the default `actions/checkout` depth), no `origin/<default branch>` ref,
+a git error or any unexpected result (a notice says the tag could not be verified). **Behavior change:** a job that
+cuts releases must check out with `fetch-depth: 0` before the step, or set `doppler-trusted-refs-only` to `false` and
+accept the risk; earlier versions kept the name rule when the tag could not be verified. In `container-release.yml`,
+the `plan` job checks out with `fetch-depth: 0` on tag publishes with Docker Hub enabled and passes the ancestry
+verdict (`in`, `out`, or `unknown`) to the checkout-free `merge` job. A tag protection ruleset on
+`v*` in the repository is still worth having.
 
 **`pull_request_target` is different.** It runs the workflow file from the base
 branch with access to secrets, and the step computes its fork check for
@@ -97,11 +99,12 @@ This repository's own tags are all that shape. A caller that releases from a
 pre-release tag does not fetch secrets on it; it fetches on the default branch
 or on a release tag.
 
-**A refused tag fails a job that asked for a secret.** When a tag is not a
-`vMAJOR.MINOR.PATCH` release tag, the decide step fetches nothing and reports
+**A refused tag fails a job that asked for a secret.** When the gate refuses a tag (an invalid shape, not an
+ancestor of the default branch, or ancestry that cannot be verified), the decide step fetches nothing and reports
 `untrusted-tag=true`. A job that was asked for a secret-backed feature then fails
-with an error naming the ref (`ref is not a vMAJOR.MINOR.PATCH release tag:
-Doppler secrets are not fetched`) instead of skipping it and staying green:
+with an error naming the ref (`ref is not a trusted release tag (must be
+vMAJOR.MINOR.PATCH with verified default-branch ancestry): Doppler secrets are
+not fetched`) instead of skipping it and staying green:
 `security.yml` with `snyk: true`, and `container-release.yml` with `push: true`
 and `dockerhub: true`. In `container-release.yml` the guard sits in the `merge` job, after the `build` job has already pushed the
 per-architecture images to GHCR: the run fails after per-architecture images were pushed to GHCR, and no
@@ -133,7 +136,8 @@ The Doppler steps are copied into each workflow that needs them rather than call
 as a shared action, because a reusable workflow cannot name the commit it runs
 from; a test holds the copies byte-identical to
 [`.github/actions/doppler-secrets`](../../.github/actions/doppler-secrets/action.yml),
-which is the source.
+which is the source (with `container-release.yml` reading the ancestry verdict from
+`plan` so `merge` stays checkout-free).
 
 ## Keeping a production credential away from the rest of the job
 
@@ -156,7 +160,7 @@ In `outputs` mode every non-empty value is masked whatever Doppler's visibility 
 `DOPPLER_PROJECT`/`CONFIG`/`ENVIRONMENT` labels are never returned, a selected value that is empty fails the job (a
 missing credential must not come back as an empty string), a value shorter than 8 characters fails the job (masking a
 short or common-word value such as `true` or `prod` would redact that text from every later log line), and a value
-holding a NUL or a U+FFFD replacement character (which is what an escaped lone surrogate would silently become) fails the job. The Doppler reply must be valid UTF-8 and at most 4,000,000 bytes, and every stage of reading it (request builder, curl, head) must succeed. In OIDC mode the job's request URL and token are shape-checked and the token masked before any request is made. In `export: env` mode,
+holding a NUL or a U+FFFD replacement character (which is what an escaped lone surrogate would silently become) fails the job. The Doppler reply must be valid UTF-8 and at most 4,000,000 bytes, and every stage of reading it (request builder, curl, head) must succeed. When an OIDC or Doppler API request returns a non-2xx HTTP status, the action fails closed and prints the HTTP status code with a fixed diagnostic category (such as an OIDC identity or claims mismatch, project or config not found, access denied, or invalid authentication token); no raw response body text is ever printed to logs. In OIDC mode the job's request URL and token are shape-checked and the token masked before any request is made. In `export: env` mode,
 values Doppler marked unmasked stay unmasked (compatibility with the pinned action), and `outputs` mode is the form to
 use for production credentials. GitHub caps a step output at about 1 MB, counted in
 UTF-16; the action refuses more than 500,000 UTF-16 code units, so list fewer names.

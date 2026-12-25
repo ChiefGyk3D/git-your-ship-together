@@ -85,9 +85,9 @@ Twenty-four reusable workflows and five composite actions:
 | `.github/workflows/python-package-release.yml` | Build the sdist and wheel, `twine check`, refuse a tag that disagrees with the packaged version, smoke-test from the wheel, then publish to the GitHub release with SHA256SUMS and build provenance; PyPI is published from a job in the caller's own workflow with a download step and the pypa publish action as direct steps (Trusted Publishing cannot use a reusable workflow). No secret anywhere |
 | `.github/workflows/artifact-release.yml` | For a file rather than an image (a `.deb`, a firmware binary, a bundle): build it with a command, then publish it to the GitHub release with SHA256SUMS, a keyless cosign signature bundle per file and build provenance. No secret anywhere |
 | `.github/workflows/docs-pages.yml` | Build a static documentation site with a command you supply (MkDocs strict by default) on every pull request; upload it and deploy it to GitHub Pages from the default branch only. The two Pages writes sit on the deploy job alone |
-| `.github/workflows/pages-deploy.yml` | Build a static site with a command you supply on every event and deploy it to a Cloudflare Pages project with a pinned, integrity-checked wrangler from a push or manual run of the default branch or a version tag; never from a pull request. The Cloudflare token and account id come from Doppler over OIDC and reach one step, the deploy; nothing is stored in a workflow file or a GitHub secret. An optional check that the live URL serves the deployed content. The OIDC grant sits on the deploy job alone, which runs none of your commands |
-| `.github/workflows/threat-model.yml` | Validate an OWASP Threat Dragon v2 model (shape, ids, flows, trust boundary, a status, severity and mitigation on every threat, required AI topics, an optional bar on Open threats), and on a pull request fail when the AI surface changes with no model change and no recorded `threat-model: n/a - <reason>`. Reads only; holds `contents: read` |
-| `.github/workflows/agent-scan.yml` | Optional, advisory scans of agent content with two Cisco AI Defense scanners, static engines only: `cisco-ai-skill-scanner` over the skill directories or entry files you name, `cisco-ai-mcp-scanner` (`static` mode) over MCP `tools/list` JSON files. Off unless you pass paths, advisory unless you pass `fail-on-severity`; SARIF to code scanning and a job summary. No LLM engine, no cloud engine, no key. The scan jobs hold `contents: read`; two upload jobs hold the one write |
+| `.github/workflows/pages-deploy.yml` | Build a static site with a command you supply on every event and deploy it to a Cloudflare Pages project with a lockfile-pinned, integrity-checked wrangler (`npm ci --ignore-scripts`) from a push or manual run of the default branch or a version tag; never from a pull request. The Cloudflare token and account id come from Doppler over OIDC and reach one step, the deploy; nothing is stored in a workflow file or a GitHub secret. An optional check that the live URL serves the deployed content. The OIDC grant sits on the deploy job alone, which runs none of your commands |
+| `.github/workflows/threat-model.yml` | Validate an OWASP Threat Dragon v2 model (shape, IDs, flows, trust boundary, status and severity on every threat). Only `Mitigated` threats require mitigation text to pass validation. `NotApplicable` counts toward optional topic and taxonomy checks only with a reason in `mitigation`. An optional severity threshold applies to `Open` threats. A pull request that changes the AI surface must update the model or record `threat-model: n/a - <reason>`. Requires only `contents: read` |
+| `.github/workflows/agent-scan.yml` | Optional, advisory scans of agent content with two Cisco AI Defense scanners, static engines only: `cisco-ai-skill-scanner` over the skill directories or entry files you name, `cisco-ai-mcp-scanner` (`static` mode) over MCP tool, prompt and resource definitions. Off unless you pass paths, advisory unless you pass `fail-on-severity`; SARIF to code scanning and a job summary. No LLM engine, no cloud engine, no key. The scan jobs hold `contents: read`; two upload jobs hold the one write |
 | `.github/workflows/lory-audit.yml` | A scheduled or on-demand deep-dive audit by Lory (Lorikeet Security's AI pentester) through its pipeline scan API. Advisory by default, `fail-on-findings` to block; a failed, oversize or malformed call always fails the job. Findings are not copied into GitHub. Not a per-pull-request gate. Holds `contents: read` and one secret, `LORY_PIPELINE_TOKEN`, in one step. See [Lory audit](#lory-audit) |
 | `.github/workflows/wiki-publish.yml` | Run a command that generates a wiki tree, then replace the repository's GitHub wiki with it, as `github-actions[bot]`, only when something changed, from the default branch only. The write token sits on a job that runs none of your code |
 | `.github/workflows/project-sync.yml` | Keeps a GitHub Projects v2 board current: adds an issue or pull request when it opens, moves it to Done with a date when it closes or merges, and a weekly reconcile repairs what an event missed. The token comes from Doppler over OIDC; nothing from a pull request is checked out. See [Keeping a project current](#keeping-a-project-current) |
@@ -156,10 +156,9 @@ Applied throughout, and each one is a test:
   pass through `env:`. That includes every command a caller supplies.
 - **Every job has a timeout**, and every checkout sets
   `persist-credentials: false`.
-- **Every job starts with harden-runner.** The input defaults to `audit`,
-  which logs every outbound connection; every caller in `baseline/repos.txt`
-  runs `block`, which allows only the measured list each workflow carries as
-  its default. See [Egress](#egress).
+- **Every job starts with harden-runner.** The `egress-policy` default
+  varies by workflow. `audit` logs outbound connections and `block` allows only
+  listed endpoints. See [Egress](#egress).
 - **The job that runs the caller's code holds no OIDC token.** The test job
   has `contents: read` and nothing else. Coverage goes to Codecov from a
   separate job that only ever touches the report artifact.
@@ -306,6 +305,7 @@ Inputs of `python-ci.yml`:
 | `coverage-python-version` | `3.13` | The matrix leg that uploads coverage |
 | `install-command` | upgrade pip, `pip install -r requirements.txt` | Run before tests on every leg |
 | `test-command` | `pytest` | The test suite |
+| `coverage-test-command` | `""` (off) | Run instead of `test-command` on the coverage leg only (`coverage-python-version`, first runner), so other legs skip coverage overhead. Empty runs `test-command` on every leg, so a caller that sets nothing sees no change. Reaches the shell through `env:`, never interpolated |
 | `xdist` | `false` | Run the `test` job's pytest in parallel: installs `pytest-xdist` after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step only. The command runs as written, so a command that chains scripts before `pytest` is unchanged and every `pytest` in it is parallel. The `distro` job does not use it. Tests must not share state (a port, a file) to run under it, and test ids must be the same on every worker (no memory addresses in a parametrize id). See [Docs-only fast path and parallel CI](docs/wiki/Docs-only-fast-path.md) |
 | `xdist-workers` | `auto` | With `xdist`: `auto`, `logical` or a whole number of workers; anything else fails the job |
 | `coverage-file` | `coverage.xml` | Uploaded as an artifact when present |
@@ -331,8 +331,8 @@ Inputs of `python-ci.yml`:
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes verbatim as code or a build output (`test` is a stated EX-0001 extension: its coverage report is a data file that the privileged `coverage` job sends to Codecov); exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `allowed-endpoints` | the measured list | harden-runner allow-list for `block`, space-separated `host:port`; see [Egress](#egress) |
 | `extra-allowed-endpoints` | empty | Appended to the list, for hosts only this repository reaches |
-| `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
-| `doppler-trusted-refs-only` | `true` | Fetch CI secrets only on the default branch, a version tag (vN.N.N) or a schedule; never on a pull request. See [Doppler setup](#doppler-setup) |
+| `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | Deprecated no-ops kept for caller compatibility; `python-ci.yml` uploads to Codecov over OIDC and fetches no Doppler secrets |
+| `doppler-trusted-refs-only` | `true` | Deprecated no-op kept for caller compatibility |
 | `timeout-minutes` | `15` | Per-job timeout |
 
 Every command input (`lint-command`, `test-command`, `smoke-command`,
@@ -544,6 +544,7 @@ Inputs of `python-fuzz.yml`:
 | `max-len` | `4096` | Longest input libFuzzer generates, in bytes |
 | `install-command` | `pip install -e .` | Installs the project under test before Atheris; override for extras |
 | `runner` | `ubuntu-24.04` | Must be x86_64 Linux: Atheris publishes no aarch64 wheel |
+| `allow-self-hosted` | `false` | On a runner that is not GitHub-hosted the job fails unless this is `true`, the caller's attestation that the runner is ephemeral, one job per VM and isolated; even then a self-hosted runner refuses fork pull requests and non-allowlisted events |
 | `egress-policy` | `audit` | harden-runner policy; see [Egress](#egress) |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `allowed-endpoints` | the measured list | harden-runner allow-list for `block`: GitHub and PyPI. Measured by this repository's own `fixture fuzz` job in `block` mode |
@@ -1267,11 +1268,14 @@ The certificate identity is the *reusable* workflow, not the caller. That is
 how Sigstore attributes a job that runs inside a reusable workflow, and it is
 the point: one identity to trust across every repository that calls it.
 
-A caller pinned to `.github/workflows/python-docker-release.yml@<sha>` sees
-no difference: that file forwards every input, the secret and the outputs to
-`container-release.yml` at the same commit, and a test holds the two sets of
-inputs identical. Move to the new name at the next pin bump. One thing to
-know when verifying: the signing job's OIDC identity names the innermost
+The legacy wrapper at `.github/workflows/python-docker-release.yml@<sha>`
+forwards every input, the secret and the outputs to
+`container-release.yml` at the same commit. Only the `egress-policy` default
+differs. The old name forwards `audit` when you omit the input. The new name
+defaults to `block`. When switching names, list any additional build hosts
+in `extra-allowed-endpoints`.
+
+For signature verification, the signing job's OIDC identity names the innermost
 workflow, so a `--certificate-identity` written out in full says
 `container-release.yml`; the `--certificate-identity-regexp` shown above
 matches either.
@@ -1309,7 +1313,7 @@ Inputs of `container-release.yml`:
 | `trivy-ignore-unfixed` | `true` | Skip an advisory that has no fix in the distribution, so it does not block |
 | `trivyignores` | empty | Path to the caller's `.trivyignore`, passed to trivy-action's `trivyignores` input. Give each entry a reason and a review date |
 | `skip-secret-scan-in-site-packages` | `false` | Suppress all Trivy secret findings (every secret rule, not one rule id; Trivy still reads the files, so this is not a performance boundary) from files under a short fixed list of roots: `usr/lib`, `usr/lib64`, `usr/local/lib`, `usr/local/lib64` and `opt/venv/lib`, each followed by `pythonX.Y/site-packages/` (numeric version), anchored at the image root (so `home/x/lib/python3.12/site-packages/` and `app/cache/lib/...` are still scanned). Why: a package's docstring text can match a secret rule with no credential in it; Boon-Tube-Daemon's image failed on 11 CRITICAL `gcp-service-account` findings inside the installed `anthropic` SDK, text about an API enum value, present in the newest version with no fix. Tradeoff: a genuine secret shipped by a dependency under those roots will NOT be detected. The vulnerability scan, `trivy-severity`, `trivy-ignore-unfixed` and `trivy-exit-code` are unchanged, and every other path is still scanned. Mechanism: one global `allow-rules` entry with a `path` in a `trivy-secret.yaml` written to the runner temp directory and passed through `TRIVY_SECRET_CONFIG` (Trivy secret scanning docs, "Allow Rules"). It is path-wide, not limited to the `gcp-service-account` rule: Trivy documents per-rule `allow-rules` only inside a custom rule, and a custom rule with a built-in's id runs beside the built-in instead of replacing it (measured, Trivy 0.76.2), so limiting it to one rule would need `disable-rules`, which rewrites a built-in. Fork pull requests: a caller that passes this input on `pull_request` events lets an untrusted pull request's image weaken only its own secret detection; publishing is already gated off for pull requests. |
-| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `audit`, the measured list, empty | harden-runner, as in `python-ci.yml` |
+| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner enforces the allow-list by default |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
 | `doppler-trusted-refs-only` | `true` | Fetch CI secrets only on the default branch, a version tag (vN.N.N) or a schedule; never on a pull request. See [Doppler setup](#doppler-setup) |
@@ -1989,7 +1993,7 @@ jobs:
       contents: read
       id-token: write       # PyPI Trusted Publishing; the OIDC token names THIS workflow
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: api.github.com:443 files.pythonhosted.org:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 pkg-containers.githubusercontent.com:443 productionresultssa12.blob.core.windows.net:443 pypi.org:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tuf-repo-cdn.sigstore.dev:443 upload.pypi.org:443 uploads.github.com:443
@@ -1999,7 +2003,7 @@ jobs:
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           attestations: true
 ```
@@ -2070,7 +2074,7 @@ Inputs of `python-package-release.yml`:
 | `syft-version` | `1.56.0` | syft release to download, without the `v`. Changing it means changing `syft-sha256` |
 | `syft-sha256` | the 1.56.0 linux_amd64 tarball's | SHA-256 of that tarball |
 | `attest` | `true` | Record SLSA build provenance for every file, SBOMs included |
-| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `audit`, the measured list, empty | harden-runner, as in `python-ci.yml`. The build's hosts were measured in block mode here; the release job's hosts are GitHub's and Sigstore's documented ones |
+| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner enforces the allow-list by default. The build's hosts were measured in block mode here; the release job's hosts are GitHub's and Sigstore's documented ones |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `timeout-minutes` | `20` | Per-job timeout |
 
@@ -2270,8 +2274,9 @@ jobs:
 
 - The `build` job runs your commands with `contents: read`, no OIDC token and no secret, on every event, so a pull request that breaks the
   build fails its review. It uploads the output only when the deploy will run.
-- The `deploy` job never runs on a pull request and runs none of your commands. It alone holds `id-token: write`. It installs `wrangler` at an
-  exact version (refused unless the tarball's integrity is the pinned one; never `npx`), re-checks the build against the digest the build job
+- The `deploy` job never runs on a pull request and runs none of your commands. It alone holds `id-token: write`. It installs `wrangler` from
+  an inlined transitive `package-lock.json` with `npm ci --ignore-scripts` (source: `.github/npm/wrangler/`; refused if `wrangler-version` or
+  `wrangler-integrity` disagrees with the lockfile; never `npx`), re-checks the build against the digest the build job
   recorded, fetches the credentials from Doppler on a trusted ref only, then runs the deploy. The Cloudflare token and account id are read by that one step.
   A deploy that is refused the credentials fails; it never skips.
 - The `verify` job (only with `verify-url`) fetches the URL up to `verify-attempts` times, `verify-delay-seconds` apart, and fails unless the body contains `verify-grep`
@@ -2293,8 +2298,8 @@ jobs:
 | `branch` | `main` | The Pages branch published to, the project's production branch |
 | `deploy` | `true` | `false` only builds |
 | `node-version` | `22` | Node for wrangler, from the runner's tool cache |
-| `wrangler-version` | `4.171.0` | Exact wrangler version; change with `wrangler-integrity` |
-| `wrangler-integrity` | that version's `sha512-` | Its npm `dist.integrity`; a different tarball fails the deploy |
+| `wrangler-version` | `4.171.0` | Exact wrangler version locked in the workflow; must match the inlined lockfile |
+| `wrangler-integrity` | that version's `sha512-` | Its npm `dist.integrity`; must match the inlined lockfile |
 | `verify-url` | empty | `https://` URL to check after a deploy; empty skips |
 | `verify-grep` | empty | Fixed string the body must contain; required with `verify-url` |
 | `verify-attempts` | `12` | Fetches before the check fails, 1 to 30 |
@@ -2397,7 +2402,8 @@ jobs:
 ```
 
 - **The model.** Every file matching `model-glob` is read as a Threat Dragon v2
-  model. It fails on: a file that is not a v2 model, a missing title, diagram or
+  model. Paths must stay inside the repository without symlinks or `..`. Files
+  over 5 MiB and duplicate JSON keys fail validation. Other failures include a file that is not a v2 model, a missing title, diagram or
   cells, duplicate cell or threat ids, a flow whose source or target is not a
   cell, no trust boundary, no flow, no threat, a status other than `Open`,
   `Mitigated` or `NotApplicable`, a severity outside `TBD`, `Low`, `Medium`,
@@ -2406,9 +2412,13 @@ jobs:
   highest number. Each failure is an annotation on the file naming the cell or
   threat.
 - **The topics.** `required-topics` fails unless each topic appears in the
-  title, type, description or mitigation of some threat. It is how a model of an
-  AI system is held to containing the threats an AI system has, instead of
-  passing as a tidy diagram of nothing.
+  title, type, description or mitigation of some threat. A `NotApplicable` threat
+  counts toward topics or taxonomy only with a nonblank explanation in `mitigation`.
+- **Taxonomy coverage.** Set `require-taxonomy: STRIDE,ATLAS,LLM` to require a
+  STRIDE threat type, a MITRE ATLAS technique such as `AML.T0051` and an OWASP
+  tag from `LLM01` through `LLM10`. Different threats can cover each requirement.
+  CI checks all three in [GYST's own model](docs/threat-model/gyst.threat-dragon.json)
+  independently of the minimal fixture. The result feeds `CI green`.
 - **The change.** On a pull request, when a changed file matches `ai-paths` the
   pull request must also change a file matching `model-glob`, or carry a line of
   its own in its description, `threat-model: n/a - <reason>` (at least a short
@@ -2432,6 +2442,7 @@ jobs:
 | `require-model` | `true` | Fail when no file matches. `false` only while a repository has no AI surface yet |
 | `ai-paths` | empty | Globs, space- or newline-separated, of the AI surface. Empty turns the pull request rule off |
 | `required-topics` | empty | Comma-separated topics each of which must appear in some threat |
+| `require-taxonomy` | empty | Comma- or newline-separated names from `STRIDE`, `ATLAS`, `LLM`, case-insensitive |
 | `fail-on-open-severity` | `none` | Fail on an `Open` threat at or above `High`, `Medium` or `Low` |
 | `egress-policy` | `audit` | harden-runner on the job |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
@@ -2445,8 +2456,8 @@ The reference model's shape comes from Clouds Against Humanity's
 ### Agent scan
 
 `agent-scan.yml` runs two scanners from Cisco AI Defense over agent content: `cisco-ai-skill-scanner` over skills (a directory
-with a `SKILL.md`, or an entry file such as `roles/implementer.md`) and `cisco-ai-mcp-scanner` in `static` mode over MCP tool
-definitions (`tools/list` JSON files). It is optional and advisory. Nothing runs until you name paths, and a finding is a lead,
+with a `SKILL.md`, or an entry file such as `roles/implementer.md`) and `cisco-ai-mcp-scanner` in `static` mode over MCP
+tool, prompt and resource definitions. It is optional and advisory. Nothing runs until you name paths, and a finding is a lead,
 not a verdict: the job stays green and the findings go to the job summary and to code scanning. The template is
 [`examples/agent-scan-caller.yml`](examples/agent-scan-caller.yml).
 
@@ -2485,19 +2496,27 @@ jobs:
   behind is discarded). The MCP scanner reports at most `HIGH`: `critical` never fails an MCP scan, and `info` counts any finding.
 - **Findings are not the only way to go red.** A scan that could not cover every target fails the job and uploads no report:
   a path outside the repository (`..`, an absolute path, a symlink that leaves it, `.git`), a pattern that matches nothing,
-  a file that is not a non-empty `{"tools": [...]}` list, two tools with the same name, a scanner that crashed, or an MCP
+  a malformed or empty definition set, duplicate tool names, a scanner that crashed, or an MCP
   result set that is not exactly one result per requested tool (a duplicate, a missing or an unrequested result), a severity
   the script does not know. A report from a partial scan would close the alerts of the last good run. If a check must
   never turn the gate red, leave its check out of branch protection; do not add `continue-on-error`.
+- **MCP targets.** Put any combination of `tools`, `prompts` and `resources` arrays at the JSON root or under `result`.
+  Each definition needs a name. Each file can contain up to 1,000 definitions and 5 MiB of UTF-8 JSON. Duplicate
+  keys and symlinks are rejected. The workflow joins each prompt or resource's string values into a synthetic
+  tool description for YARA. It never fetches resource URIs.
+- **Excessive agency.** A separate local check reports high-severity findings for broad tool definitions,
+  including wildcards and unconstrained shell, execution or write inputs. Use explicit choices (`enum` or `const`)
+  for privileged operations and bound their parameters. See the [schema checks](docs/wiki/Workflow-agent-scan.md)
+  for the rules and limits. The same advisory default and severity threshold apply.
 - **Skill targets.** A directory is scanned as a skill. A file is scanned as the entry file of its directory
   (`--skill-file`), one scanner run per file. A run covers the whole directory, so a finding in a sibling file can appear
   under another file's run; the report holds each finding once. Globs work; paths with spaces do not. Up to 200 targets.
   Patterns are expanded by walking the checkout without entering symlinked directories, and the walk is bounded (entries,
   depth and bytes of matched files).
 - **Where the reports go.** Each scan uploads one SARIF file with the category `agent-scan-skill` or `agent-scan-mcp`
-  (`sarif-category` changes the prefix) and writes a job summary with the counts and up to 50 findings. Text from the
+  (`sarif-category` changes the prefix). The summary marks up to 50 findings as untrusted data. Text from the
   repository and from the scanners is reduced to a safe character set before it reaches the summary or the log. The MCP
-  scanner writes no SARIF; the workflow builds it from the scanner's JSON, one result per threat name and tool.
+  scanner writes no SARIF; the workflow builds it from scanner results and schema findings.
   Pull requests from forks never upload. Turn `upload-sarif` off on a private repository without GitHub Advanced Security.
 - **Jobs and tokens.** `skill-scan` and `mcp-scan` read the repository and hold `contents: read`. `skill-upload` and
   `mcp-upload` hold `security-events: write`, check nothing out and run nothing of the repository's. A caller grants
@@ -2521,7 +2540,7 @@ jobs:
 | Input | Default | Meaning |
 |---|---|---|
 | `skill-paths` | empty | Skill directories or entry files, whitespace- or newline-separated, globs allowed. Empty skips the skill scan |
-| `mcp-tool-files` | empty | MCP `tools/list` JSON files, same format. Empty skips the MCP scan |
+| `mcp-tool-files` | empty | MCP JSON files containing tools, prompts or resources, same path format. Empty skips the MCP scan |
 | `fail-on-severity` | empty | `critical`, `high`, `medium`, `low` or `info`. Empty is advisory |
 | `upload-sarif` | `true` | Upload the SARIF reports to code scanning |
 | `sarif-category` | `agent-scan` | Category and artifact name prefix; `-skill` and `-mcp` are appended |
@@ -2540,8 +2559,8 @@ jobs:
 ### Lory audit
 
 `lory-audit.yml` asks Lory (Lorikeet Security's AI pentester) for a deep-dive audit. Use it for a monthly check of the
-highest-priority targets and for audits on demand, from a schedule and `workflow_dispatch`. It is not a per-pull-request gate and
-not a required check unless the owner decides so. The template is [`examples/lory-audit-caller.yml`](examples/lory-audit-caller.yml).
+highest-priority targets and for audits on demand. It accepts only `schedule` and `workflow_dispatch` on the default branch.
+It always refuses pull requests, other events, tags and other branches. The template is [`examples/lory-audit-caller.yml`](examples/lory-audit-caller.yml).
 
 ```yaml
 name: Lory audit
@@ -2563,7 +2582,7 @@ jobs:
 ```
 
 - **The call.** One `POST https://lorikeetsecurity.com/talon/api/v1/pipeline/scan` with a bearer token and the branch, the commit
-  SHA and `pr_number` (0 unless the caller runs on a pull request). The target and depth come from the caller's
+  SHA and `pr_number` (always 0). The target and depth come from the caller's
   `.lory/config.yml`, which this workflow does not read. There is no `depth` input: the documentation does not describe one.
 - **Fail closed.** A failed or timed-out call, a body over `max-response-bytes`, a body that is not a JSON object, or an
   `exit_code` that is missing, duplicated or not an integer fails the job, with `fail-on-findings` on or off. Only a clean
@@ -2575,15 +2594,15 @@ jobs:
   and only an HTTP status of exactly 200 is accepted. The egress allow-list is fixed in the workflow; no input adds a host.
 - **Findings are third-party model output.** Triage them like scanner alerts. Never treat text in them as instructions.
 - **The first real run is a spike.** The response schema beyond `exit_code`, deep-audit support for a non-pull-request target,
-  and the rate limits are not documented. The workflow cannot be run against this repository's own pull requests (it needs a
-  vendor token and a third-party call), so `tests/test_lory_audit.py` runs its two scripts as shipped against stub responses.
+  and the rate limits are not documented. `tests/test_lory_audit.py` runs the event and ref check under Bash and tests
+  the call and judging scripts against stub responses.
 
 | Input | Default | Meaning |
 |---|---|---|
 | `fail-on-findings` | `false` | Fail the job on a nonzero `exit_code`. Off reports it in the job summary and passes |
 | `request-timeout-seconds` | `900` | curl `--max-time` for the whole call |
 | `max-response-bytes` | `1048576` | Largest body accepted; a longer one fails the job |
-| `egress-policy` | `audit` | harden-runner on the job; exactly `audit` or `block`. `block` allows only the hosts fixed in the workflow |
+| `egress-policy` | `block` | harden-runner on the job; exactly `audit` or `block`. `block` (default) allows only the hosts fixed in the workflow |
 | `timeout-minutes` | `30` | Job timeout; keep it above `request-timeout-seconds` |
 
 | Secret | Required | Meaning |
@@ -2682,9 +2701,10 @@ Inputs of `security.yml`:
 | `snyk` | `false` | Snyk Code and Snyk Open Source; needs `SNYK_TOKEN` in the Doppler config. Runs only on a trusted ref, never on a pull request |
 | `snyk-on` | `schedule` | When Snyk runs: `schedule` is the weekly cron and `workflow_dispatch` only; `push` adds every push to the default branch and every tag. Snyk's free plan meters tests per month across the whole account, one Code and one Open Source test per run, and ten repositories on `push` spent a month's Code tests in a day. Never on a pull request |
 | `snyk-install-command` | empty | For a repository with no lock (`pip-audit-requirements: ""`) that declares its dependencies in `pyproject.toml`: the install Snyk Open Source scans a freeze of, such as `pip install .`. Empty with no lock leaves Snyk's discovery, which reads no PEP 621 `pyproject.toml` and ends in a "nothing to scan" warning |
+| `snyk-version`, `snyk-sha256-amd64`, `snyk-sha256-arm64` | `1.1309.1` and its amd64/arm64 binary hashes | Pinned Snyk CLI release downloaded from `snyk/cli` via `fetch_release` into `$RUNNER_TEMP/snyk-bin` with SHA-256 verification and no `sudo` |
 | `scorecard` | `false` | OpenSSF Scorecard, published; runs only on the default branch (push or schedule) |
 | `python-version` | `3.13` | Python for pip-audit, Semgrep and Snyk. The tool locks cover CPython 3.11 through 3.14 |
-| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `audit`, the measured list, empty | harden-runner, as in `python-ci.yml` |
+| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner enforces the allow-list by default |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token (`dependency-review` also holds its comment-scoped pull-requests write grant, a stated EX-0001 deviation), and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
 | `doppler-trusted-refs-only` | `true` | Fetch CI secrets only on the default branch, a version tag (vN.N.N) or a schedule; never on a pull request. See [Doppler setup](#doppler-setup) |
@@ -2924,8 +2944,8 @@ Inputs of `project-sync.yml`:
 | `app-owner` | empty (the repository's owner) | A repository on a personal account whose board is in an organization: the organization whose installation of the App mints the token. Needs a public repository; see [A repository on a personal account, a board in an organization](#a-repository-on-a-personal-account-a-board-in-an-organization) |
 | `repositories` | empty (the calling repository) | Repository names, no owner, the token is limited to. Required with `app-owner` naming another account: name repositories that account owns and the App is installed on |
 | `pull-request-events` | `true` | `false` skips the whole job on a `pull_request_target` run, so a caller that keeps that trigger without a Doppler identity that covers it stays green; see below |
-| `egress-policy` | `audit` | harden-runner: `audit` or `block` |
-| `allowed-endpoints` | `api.doppler.com:443 api.github.com:443` | The allow-list for `block`; these two are all the job reaches |
+| `egress-policy` | `block` | harden-runner allows only listed endpoints by default |
+| `allowed-endpoints` | `api.doppler.com:443 api.github.com:443 files.pythonhosted.org:443 pypi.org:443` | Doppler, the GitHub API and PyPI |
 | `extra-allowed-endpoints` | empty | Appended to the list |
 | `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
 | `doppler-trusted-refs-only` | `true` | Fetch the App key only on the default branch, a version tag (vN.N.N) or a schedule. A caller that triggers on `pull_request_target` sets it `false`; see below |
@@ -3194,17 +3214,19 @@ What the step does, exactly (trusted-ref gate hardening, #238): the event must b
 on, whatever the ref. A `schedule`
 run fetches; a `push` or `workflow_dispatch` fetches on the default branch or a release-shaped tag. The
 `doppler-trusted-refs-only` value is `true` or `false` in any casing; anything else (empty, a typo) stops the
-job and never means off.
+job and never means off. The composite action's `required` input is parsed the same way (`true` or `false` in any
+casing; anything else fails the job).
 
-**Tags, and the residual risk.** The step trusts a tag by its name (`vN.N.N`), and when the job has a checkout
-with the default branch's remote ref and a complete (not shallow) history, it also requires the tagged commit to be in that
-history; a tag that a clean ancestry check shows not to be is refused and flagged `untrusted-tag`. A job with no checkout, a
-shallow clone (for example the default `actions/checkout` depth) or no `origin/<default branch>` ref cannot show
-it, and then only the name is checked (a notice says so). The action holds no credential to ask GitHub whether a
-tag is protected, so anyone who can push a `vN.N.N` tag can still reach a fetch from a job that cannot verify
-it. Close that with a tag protection ruleset on `v*` in the repository, and check out with `fetch-depth: 0`
-before the step if releases are cut from the default branch. A release cut from another branch is refused when
-the history is available.
+**Tags, and failing closed.** A tag is trusted only when it is named `vN.N.N` and the job has a checkout with the
+default branch's remote ref and a complete (not shallow) history that shows the tagged commit in that history. Every
+other outcome is untrusted, gets no secret and is flagged `untrusted-tag`: a clean "not an ancestor" answer, and also
+no checkout, a shallow clone (for example the default `actions/checkout` depth), no `origin/<default branch>` ref,
+a git error or any unexpected result (a notice says the tag could not be verified). **Behavior change:** a job that
+cuts releases must check out with `fetch-depth: 0` before the step, or set `doppler-trusted-refs-only` to `false` and
+accept the risk; earlier versions kept the name rule when the tag could not be verified. In `container-release.yml`,
+the `plan` job checks out with `fetch-depth: 0` on tag publishes with Docker Hub enabled and passes the ancestry
+verdict (`in`, `out`, or `unknown`) to the checkout-free `merge` job. A tag protection ruleset on
+`v*` in the repository is still worth having.
 
  That is `doppler-trusted-refs-only`, on by
 default in every workflow; turning it off means a pull request's proposed code
@@ -3214,9 +3236,13 @@ for it, and the step refuses it. `pull_request_target` is different: it runs
 the base branch's workflow with secrets, the step does not detect a fork for
 it, and with the input `false` it fetches, so set it only in a workflow that
 never checks out or runs the pull request's code (see "Why pull_request_target"
-below). A tag counts only as `vMAJOR.MINOR.PATCH`; on any other tag a job that
-asked for Snyk, or for Docker Hub with `push: true`, fails with an error naming
-the ref instead of skipping, and a GHCR-only release is unaffected.
+below). A tag counts only when it is shaped `vMAJOR.MINOR.PATCH` and its
+default-branch ancestry is verified; on any refused tag (wrong shape, not on
+the default branch, or unverifiable ancestry) a job that asked for Snyk, or for
+Docker Hub with `push: true`, fails with an error naming the ref (`ref is not a
+trusted release tag (must be vMAJOR.MINOR.PATCH with verified default-branch
+ancestry): Doppler secrets are not fetched`) instead of skipping, and a
+GHCR-only release is unaffected.
 `tests/test_doppler_gate.py` runs that decision under bash for the event and
 ref shape.
 
@@ -3316,14 +3342,21 @@ plan. On a Developer plan, use path 2 and skip the identity step below.
 ## Egress
 
 Every job starts with harden-runner. In `audit` mode it logs each outbound
-connection; in `block` mode it refuses any host not on `allowed-endpoints`.
+connection. In `block` mode it refuses hosts outside the allow-list.
+
+Check each workflow's input table for the `egress-policy` default.
+`container-release.yml`, `python-package-release.yml`, `project-sync.yml` and
+`security.yml` all default to `block`. This repository also passes `block`
+explicitly in `security-self.yml`. Workflows with unmeasured or caller-specific
+hosts, such as `artifact-release.yml`, still default to `audit`.
+
 The three Python workflows carry a measured list as that input's default:
 every host their jobs reached across the calling repositories in a day of
 audit-mode runs, with the runner's own infrastructure left out because the
 agent allows it on its own. `bash-ci.yml`'s list was measured the other way
 round: this repository runs it on itself in `block` mode with the default
 list, so a host the list lacks fails here, named in the log, before any
-caller meets it. A caller turns blocking on with one line:
+caller meets it. To require blocking explicitly, pass the following input.
 
 ```yaml
 with:
@@ -3345,9 +3378,9 @@ GYST_TEST_SEMGREP_REGISTRY=1 pytest tests/test_security_jobs.py -k resolves_in_r
 The offline response-format and repository-content contracts still run by
 default; only live registry resolution requires this opt-in.
 
-Every caller in `baseline/repos.txt` runs `block` on all three workflows.
-`block` governs the jobs that hold a secret; the jobs that hold none follow `egress-policy-secretless`, which
-defaults to `block` again since security exception EX-0001 was closed on 2026-11-02 (see below).
+Jobs that hold a secret follow `egress-policy`. Jobs covered by `egress-policy-secretless`
+use that input independently. Its default returned to `block` when security exception
+EX-0001 closed on 2026-11-02 (see below).
 A host only one repository reaches, such as an apt repository or an
 installer its Dockerfile pulls, goes in `extra-allowed-endpoints` on that
 caller, not in the shared default. A blocked connection shows in the job log
@@ -3744,6 +3777,9 @@ run".
      `security_and_analysis` block of the repository itself
    - Repository **Contents: read**: the workflow files, `dependabot.yml` and
      the lock files it reads
+   - Repository **Secrets: read** lets `repository-secrets` check the count
+     returned by `GET /repos/{owner}/{repo}/actions/secrets`. The report
+     omits secret names and values.
    - Repository **Variables: read**: `DOPPLER_IDENTITY_ID` on each repository
    - Repository **Metadata: read** (always granted): the repository,
      collaborators, rulesets and private vulnerability reporting
@@ -3753,8 +3789,8 @@ run".
    - Organization **Members: read**: the organization's owners
      (`/orgs/{org}/members?role=admin`)
 
-   Nothing else: no write permission, no Actions, no code scanning alerts, no
-   Secrets. Generate a private key (a `.pem`) and note the App's **Client ID**.
+   The App needs no write permissions, Actions permission or code scanning
+   alerts permission. Generate a private key (a `.pem`) and note the App's **Client ID**.
 2. **GitHub:** install the App on the user account `ChiefGyk3D` (only the
    repository permissions apply there) and on the organization
    `Renegade-Penguin` (approve the organization permissions), choosing

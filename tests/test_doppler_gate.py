@@ -25,11 +25,11 @@ def script() -> str:
     return doc["runs"]["steps"][0]["run"]
 
 
-def decide_outputs(tmp_path: Path, **env: str) -> tuple[int, dict[str, str], str]:
+def decide_outputs(tmp_path: Path, **env: str | None) -> tuple[int, dict[str, str], str]:
     """Run the decide step; return (exit code, every GITHUB_OUTPUT pair, combined output)."""
     output = tmp_path / "github_output"
     output.write_text("")
-    base = {
+    base: dict[str, str] = {
         "IDENTITY_ID": "00000000-0000-0000-0000-000000000000",
         "TOKEN": "",
         "PROJECT": "demo",
@@ -43,13 +43,17 @@ def decide_outputs(tmp_path: Path, **env: str) -> tuple[int, dict[str, str], str
         "GITHUB_OUTPUT": str(output),
         "PATH": os.environ["PATH"],
     }
-    base.update(env)
+    for key, val in env.items():
+        if val is None:
+            base.pop(key, None)
+        else:
+            base[key] = val
     proc = subprocess.run(["bash", "-c", script()], env=base, capture_output=True, text=True)
     written = dict(line.split("=", 1) for line in output.read_text().splitlines() if "=" in line)
     return proc.returncode, written, proc.stdout + proc.stderr
 
 
-def decide(tmp_path: Path, **env: str) -> tuple[int, str, str]:
+def decide(tmp_path: Path, **env: str | None) -> tuple[int, str, str]:
     """Run the decide step; return (exit code, mode written to GITHUB_OUTPUT, combined output)."""
     code, written, out = decide_outputs(tmp_path, **env)
     return code, written.get("mode", ""), out
@@ -58,8 +62,7 @@ def decide(tmp_path: Path, **env: str) -> tuple[int, str, str]:
 TRUSTED = [
     pytest.param({"EVENT": "push", "REF": "refs/heads/main", "DEFAULT_BRANCH": "main"}, id="push-default-branch"),
     pytest.param({"EVENT": "push", "REF": "refs/heads/master", "DEFAULT_BRANCH": "master"}, id="push-master-default"),
-    pytest.param({"EVENT": "push", "REF": "refs/tags/v1.2.3", "DEFAULT_BRANCH": "main"}, id="push-version-tag"),
-    pytest.param({"EVENT": "push", "REF": "refs/tags/v10.20.300", "DEFAULT_BRANCH": "main"}, id="push-multidigit-tag"),
+    # A version tag is not here: it is trusted only with a verified ancestry (see the ancestry section below).
     pytest.param(
         {"EVENT": "schedule", "REF": "refs/heads/main", "DEFAULT_BRANCH": ""}, id="schedule-without-repo-payload"
     ),
@@ -181,8 +184,16 @@ def test_an_inherited_nocasematch_does_not_make_a_tag_trusted(tmp_path, ref):
     assert code == 0 and mode == "none", out
 
 
-def test_an_inherited_nocasematch_still_trusts_a_real_release_tag(tmp_path):
-    code, mode, out = decide(tmp_path, BASHOPTS="nocasematch:nocaseglob", EVENT="push", REF="refs/tags/v1.2.3")
+def test_an_inherited_nocasematch_still_trusts_a_real_release_tag(tmp_path, repo):
+    work, main_sha, _, _ = repo
+    code, mode, out = decide(
+        tmp_path,
+        BASHOPTS="nocasematch:nocaseglob",
+        GITHUB_WORKSPACE=str(work),
+        GITHUB_SHA=main_sha,
+        EVENT="push",
+        REF="refs/tags/v1.2.3",
+    )
     assert code == 0 and mode == "oidc", out
 
 
@@ -205,7 +216,6 @@ def test_a_refused_tag_is_flagged_for_the_caller(tmp_path, event, label):
 @pytest.mark.parametrize(
     "env",
     [
-        {"EVENT": "push", "REF": "refs/tags/v1.2.3"},
         {"EVENT": "push", "REF": "refs/heads/main"},
         {"EVENT": "push", "REF": "refs/heads/feature"},
         {"EVENT": "push", "REF": "refs/heads/v1.2.3"},
@@ -215,7 +225,7 @@ def test_a_refused_tag_is_flagged_for_the_caller(tmp_path, event, label):
         {"EVENT": "pull_request_target", "REF": "refs/heads/main"},
         {"EVENT": "push", "REF": "refs/tags/v1.2.3-rc.1", "TRUSTED_ONLY": "false"},
     ],
-    ids=["release-tag", "default", "other-branch", "branch-like-tag", "schedule", "pr", "fork-pr", "prt", "gate-off"],
+    ids=["default", "other-branch", "branch-like-tag", "schedule", "pr", "fork-pr", "prt", "gate-off"],
 )
 def test_every_other_case_is_not_flagged(tmp_path, env):
     code, written, out = decide_outputs(tmp_path, **env)
@@ -225,7 +235,11 @@ def test_every_other_case_is_not_flagged(tmp_path, env):
 # --- the consumers: a requested secret-backed feature fails closed on a refused tag ---------------
 
 WORKFLOWS = REPO / ".github" / "workflows"
-REFUSED = "ref is not a vMAJOR.MINOR.PATCH release tag: Doppler secrets are not fetched"
+REFUSED = (
+    "ref is not a trusted release tag "
+    "(must be vMAJOR.MINOR.PATCH with verified default-branch ancestry): "
+    "Doppler secrets are not fetched"
+)
 
 
 def step_script(workflow: str, name: str, job: str | None = None) -> dict:
@@ -269,9 +283,10 @@ def test_the_consumers_are_wired_to_the_decide_outputs():
         assert env["REF"] == "${{ github.ref }}"
 
 
-def test_snyk_requested_on_a_refused_tag_fails_naming_the_ref(tmp_path):
-    code, written, out = run_step(tmp_path, snyk_check(), UNTRUSTED_TAG="true", REF="refs/tags/v1.2.3-rc.1")
-    assert code == 1 and "::error" in out and "refs/tags/v1.2.3-rc.1" in out and REFUSED in out, out
+@pytest.mark.parametrize("ref", ["refs/tags/v1.2.3-rc.1", "refs/tags/v1.2.3"])
+def test_snyk_requested_on_a_refused_tag_fails_naming_the_ref(tmp_path, ref):
+    code, written, out = run_step(tmp_path, snyk_check(), UNTRUSTED_TAG="true", REF=ref)
+    assert code == 1 and "::error" in out and ref in out and REFUSED in out, out
     assert written.get("present") != "true"
 
 
@@ -294,10 +309,11 @@ NAMES_ENV = {
 }
 
 
-def test_docker_hub_requested_on_a_refused_tag_fails_naming_the_ref(tmp_path):
-    env = {**NAMES_ENV, "PUSH": "true", "DOCKERHUB": "true", "UNTRUSTED_TAG": "true"}
+@pytest.mark.parametrize("ref", ["refs/tags/v1.2.3-rc.1", "refs/tags/v1.2.3"])
+def test_docker_hub_requested_on_a_refused_tag_fails_naming_the_ref(tmp_path, ref):
+    env = {**NAMES_ENV, "REF": ref, "PUSH": "true", "DOCKERHUB": "true", "UNTRUSTED_TAG": "true"}
     code, written, out = run_step(tmp_path, names_step(), **env)
-    assert code == 1 and "::error" in out and "refs/tags/v1.2.3-rc.1" in out and REFUSED in out, out
+    assert code == 1 and "::error" in out and ref in out and REFUSED in out, out
     assert "dockerhub" not in written
 
 
@@ -402,6 +418,92 @@ def test_a_bad_gate_value_stops_a_fork_pull_request_too(tmp_path):
     assert code == 1, out
 
 
+# --- required is parsed strictly (#436) -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "True", "tRuE"])
+def test_required_fails_when_unconfigured_for_any_casing_of_true(tmp_path, value):
+    code, written, out = decide_outputs(tmp_path, IDENTITY_ID="", TOKEN="", REQUIRED=value)
+    assert code == 1 and "mode" not in written and "untrusted-tag" not in written, out
+    assert "::error title=Doppler::no identity-id and no DOPPLER_TOKEN" in out, out
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "True", "tRuE"])
+def test_required_allows_configured_fetch_for_any_casing_of_true(tmp_path, value):
+    code, mode, out = decide(tmp_path, REQUIRED=value)
+    assert code == 0 and mode == "oidc", out
+
+
+@pytest.mark.parametrize("value", ["false", "FALSE", "False", "fAlSe"])
+def test_required_continues_when_unconfigured_for_any_casing_of_false(tmp_path, value):
+    code, mode, out = decide(tmp_path, IDENTITY_ID="", TOKEN="", REQUIRED=value)
+    assert code == 0 and mode == "none" and "not configured" in out, out
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        None,
+        "ture",
+        "flase",
+        "yes",
+        "1",
+        "0",
+        "on",
+        "off",
+        " true",
+        "true ",
+        "true\n",
+        "false\n",
+        "no",
+        "null",
+        "*",
+        "t*",
+    ],
+)
+@pytest.mark.parametrize("event", ["push", "pull_request"])
+def test_any_other_required_value_stops_the_job_and_never_means_false(tmp_path, value, event):
+    code, written, out = decide_outputs(
+        tmp_path,
+        IDENTITY_ID="",
+        TOKEN="",
+        REQUIRED=value,
+        EVENT=event,
+        REF="refs/heads/main",
+        BASHOPTS="nocasematch:nocaseglob",
+    )
+    assert code == 1 and "mode" not in written and "untrusted-tag" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
+
+
+def test_a_bad_required_value_stops_even_when_auth_is_configured(tmp_path):
+    code, written, out = decide_outputs(tmp_path, REQUIRED="ture")
+    assert code == 1 and "mode" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
+
+
+def test_a_bad_required_value_stops_a_fork_pull_request_too(tmp_path):
+    code, written, out = decide_outputs(
+        tmp_path, REQUIRED="TRU", IS_FORK="true", EVENT="pull_request", REF="refs/pull/7/merge"
+    )
+    assert code == 1 and "mode" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
+
+
+def test_a_bad_required_value_is_not_echoed_into_workflow_commands(tmp_path):
+    code, written, out = decide_outputs(tmp_path, REQUIRED="bad\n::warning::injected")
+    assert code == 1 and "mode" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
+    assert "::warning::injected" not in out, out
+
+
+def test_container_release_merge_rejects_malformed_required(tmp_path):
+    code, written, out = container_release_merge_decide(tmp_path, REQUIRED="ture", TAG_ANCESTRY_VERDICT="in")
+    assert code == 1 and "mode" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
+
+
 # --- a release tag must be on the default branch's history, when the job can show it -----------------
 
 
@@ -461,12 +563,53 @@ def test_the_ancestry_check_does_not_touch_the_gate_off_path(tmp_path, repo):
     assert code == 0 and written["mode"] == "oidc", out
 
 
-def test_a_tag_that_cannot_be_checked_keeps_the_name_rule_and_says_so(tmp_path):
-    """RESIDUAL (README): with no checkout or no history the job cannot show where the tag points."""
-    code, written, out = decide_outputs(
-        tmp_path, GITHUB_WORKSPACE=str(tmp_path / "nothing"), GITHUB_SHA="a" * 40, **TAG
+def test_a_multidigit_release_tag_on_the_default_branch_is_trusted(tmp_path, repo):
+    work, main_sha, _, _ = repo
+    env = {**TAG, "REF": "refs/tags/v10.20.300"}
+    code, written, out = decide_outputs(tmp_path, GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha, **env)
+    assert code == 0 and written["mode"] == "oidc" and written["untrusted-tag"] == "false", out
+
+
+def assert_fails_closed(code, written, out):
+    """An unverifiable tag is untrusted: no secrets, flagged for the caller, and it says why."""
+    assert code == 0 and written["mode"] == "none" and written["untrusted-tag"] == "true", out
+    assert "::notice" in out and "could not be verified" in out, out
+
+
+def test_a_tag_that_cannot_be_checked_is_untrusted_and_says_so(tmp_path):
+    """Fail closed (#437): with no checkout or no history the job cannot show where the tag points."""
+    assert_fails_closed(
+        *decide_outputs(tmp_path, GITHUB_WORKSPACE=str(tmp_path / "nothing"), GITHUB_SHA="a" * 40, **TAG)
     )
-    assert code == 0 and written["mode"] == "oidc" and "::notice" in out and "not verified" in out, out
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["GITHUB_WORKSPACE", "GITHUB_SHA", "DEFAULT_BRANCH"],
+)
+def test_a_tag_with_a_missing_or_empty_input_is_untrusted(tmp_path, repo, missing):
+    work, main_sha, _, _ = repo
+    env = {"GITHUB_WORKSPACE": str(work), "GITHUB_SHA": main_sha, **TAG}
+    env[missing] = ""
+    assert_fails_closed(*decide_outputs(tmp_path, **env))
+
+
+def test_a_tag_whose_default_branch_ref_is_missing_is_untrusted(tmp_path, repo):
+    work, main_sha, _, _ = repo
+    env = {**TAG, "DEFAULT_BRANCH": "nonexistent"}
+    assert_fails_closed(*decide_outputs(tmp_path, GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha, **env))
+
+
+def test_a_tag_whose_commit_is_unknown_to_the_workspace_is_untrusted(tmp_path, repo):
+    work, _, _, _ = repo
+    assert_fails_closed(*decide_outputs(tmp_path, GITHUB_WORKSPACE=str(work), GITHUB_SHA="b" * 40, **TAG))
+
+
+def test_the_gate_off_path_still_does_not_check_a_tag(tmp_path):
+    code, written, out = decide_outputs(
+        tmp_path, GITHUB_WORKSPACE=str(tmp_path / "nothing"), GITHUB_SHA="a" * 40, TRUSTED_ONLY="false", **TAG
+    )
+    assert code == 0 and written["mode"] == "oidc" and written["untrusted-tag"] == "false", out
 
 
 def test_an_unknown_tag_shape_is_still_refused_before_any_ancestry_check(tmp_path, repo):
@@ -477,17 +620,15 @@ def test_an_unknown_tag_shape_is_still_refused_before_any_ancestry_check(tmp_pat
     assert code == 0 and written["mode"] == "none" and written["untrusted-tag"] == "true"
 
 
-def test_a_shallow_workspace_cannot_verify_and_never_refuses(tmp_path, repo):
-    """Round 2: a shallow history can answer "not an ancestor" when ancestry is only unknown."""
+def test_a_shallow_workspace_cannot_verify_and_is_untrusted(tmp_path, repo):
+    """A shallow history can answer "not an ancestor" when ancestry is only unknown: untrusted either way."""
     work, main_sha, _, side_sha = repo
     (work / ".git" / "shallow").write_text(main_sha + "\n")
-    code, written, out = decide_outputs(tmp_path, GITHUB_WORKSPACE=str(work), GITHUB_SHA=side_sha, **TAG)
-    assert code == 0 and written["mode"] == "oidc" and written["untrusted-tag"] == "false", out
-    assert "not verified" in out
+    assert_fails_closed(*decide_outputs(tmp_path, GITHUB_WORKSPACE=str(work), GITHUB_SHA=side_sha, **TAG))
 
 
 @pytest.mark.parametrize("status", [2, 3, 128, 255])
-def test_a_git_error_from_the_ancestry_check_is_not_verified_and_never_refuses(tmp_path, repo, status):
+def test_a_git_error_from_the_ancestry_check_is_untrusted(tmp_path, repo, status):
     work, _, _, side_sha = repo
     shim = tmp_path / "shim"
     shim.mkdir()
@@ -499,11 +640,11 @@ def test_a_git_error_from_the_ancestry_check_is_not_verified_and_never_refuses(t
     code, written, out = decide_outputs(
         tmp_path, GITHUB_WORKSPACE=str(work), GITHUB_SHA=side_sha, PATH=f"{shim}:{os.environ['PATH']}", **TAG
     )
-    assert code == 0 and written["mode"] == "oidc" and "not verified" in out, out
+    assert_fails_closed(code, written, out)
 
 
-def test_only_a_clean_exit_one_refuses(tmp_path, repo):
-    """The negative case for the two tests above: the same shim returning 1 does refuse."""
+def test_only_a_clean_exit_one_is_a_clean_not_an_ancestor_answer(tmp_path, repo):
+    """The same shim returning 1 is a clean refusal, with no "could not be verified" notice."""
     work, _, _, side_sha = repo
     shim = tmp_path / "shim"
     shim.mkdir()
@@ -516,3 +657,238 @@ def test_only_a_clean_exit_one_refuses(tmp_path, repo):
         tmp_path, GITHUB_WORKSPACE=str(work), GITHUB_SHA=side_sha, PATH=f"{shim}:{os.environ['PATH']}", **TAG
     )
     assert code == 0 and written["mode"] == "none" and written["untrusted-tag"] == "true", out
+    assert "could not be verified" not in out, out
+
+
+def test_only_a_clean_exit_zero_trusts_a_tag(tmp_path, repo):
+    """The trusted verdict: the same shim returning 0 trusts the tag, with no notice."""
+    work, _, _, side_sha = repo
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    real = subprocess.run(["which", "git"], capture_output=True, text=True, check=True).stdout.strip()
+    (shim / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = merge-base ] && exit 0; done\nexec {real} "$@"\n'
+    )
+    (shim / "git").chmod(0o755)
+    code, written, out = decide_outputs(
+        tmp_path, GITHUB_WORKSPACE=str(work), GITHUB_SHA=side_sha, PATH=f"{shim}:{os.environ['PATH']}", **TAG
+    )
+    assert code == 0 and written["mode"] == "oidc" and written["untrusted-tag"] == "false", out
+    assert "could not be verified" not in out, out
+
+
+# --- container-release.yml: plan computes tag ancestry for checkout-free merge (#458) -------------
+
+
+def container_release_doc() -> dict:
+    return yaml.safe_load((WORKFLOWS / "container-release.yml").read_text())
+
+
+def container_release_merge_decide(tmp_path: Path, **env: str | None) -> tuple[int, dict[str, str], str]:
+    """Run container-release.yml's merge Doppler decide step under bash."""
+    step = step_script("container-release.yml", "Decide how to authenticate to Doppler", job="merge")
+    output = tmp_path / "github_output"
+    output.write_text("")
+    base: dict[str, str] = {
+        "IDENTITY_ID": "00000000-0000-0000-0000-000000000000",
+        "TOKEN": "",
+        "PROJECT": "demo",
+        "CONFIG": "ci",
+        "REQUIRED": "false",
+        "TRUSTED_ONLY": "true",
+        "IS_FORK": "false",
+        "EVENT": "push",
+        "REF": "refs/tags/v1.2.3",
+        "DEFAULT_BRANCH": "main",
+        "GITHUB_OUTPUT": str(output),
+        "PATH": os.environ["PATH"],
+    }
+    for key, val in env.items():
+        if val is None:
+            base.pop(key, None)
+        else:
+            base[key] = val
+    proc = subprocess.run(["bash", "-c", step["run"]], env=base, capture_output=True, text=True)
+    written = dict(line.split("=", 1) for line in output.read_text().splitlines() if "=" in line)
+    return proc.returncode, written, proc.stdout + proc.stderr
+
+
+def container_release_plan_verdict(tmp_path: Path, **env: str) -> tuple[int, dict[str, str], str]:
+    """Run container-release.yml's plan tag-ancestry verdict step under bash."""
+    step = step_script("container-release.yml", "Compute tag ancestry verdict", job="plan")
+    return run_step(tmp_path, step, **env)
+
+
+def test_container_release_merge_stays_checkout_free():
+    doc = container_release_doc()
+    merge_steps = doc["jobs"]["merge"]["steps"]
+    assert not any(str(s.get("uses", "")).startswith("actions/checkout@") for s in merge_steps), (
+        "container-release.yml merge job must stay checkout-free (#458)"
+    )
+    decide_step = step_script("container-release.yml", "Decide how to authenticate to Doppler", job="merge")
+    assert "merge-base" not in decide_step["run"] and "git -C" not in decide_step["run"]
+    assert decide_step["env"]["TAG_ANCESTRY_VERDICT"] == "${{ needs.plan.outputs.tag-ancestry-verdict }}"
+
+
+def test_container_release_plan_wires_full_history_checkout_and_tag_ancestry_output():
+    doc = container_release_doc()
+    plan = doc["jobs"]["plan"]
+    assert plan["outputs"]["tag-ancestry-verdict"] == "${{ steps.tag-ancestry.outputs.verdict || 'unknown' }}"
+    cond = "steps.publish.outputs.publish == 'true' && inputs.dockerhub && startsWith(github.ref, 'refs/tags/')"
+    checkouts = [s for s in plan["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkouts) == 1
+    checkout = checkouts[0]
+    assert checkout.get("if") == cond
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+    verdict_step = step_script("container-release.yml", "Compute tag ancestry verdict", job="plan")
+    assert verdict_step["id"] == "tag-ancestry"
+    assert verdict_step.get("if") == cond
+    assert verdict_step["env"] == {"DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}"}
+    assert plan["steps"].index(checkout) < plan["steps"].index(verdict_step)
+
+
+def test_container_release_merge_trusts_release_tag_when_plan_verdict_is_in(tmp_path):
+    """Merge has no checkout; an exact `in` verdict from plan trusts a vN.N.N tag."""
+    code, written, out = container_release_merge_decide(
+        tmp_path,
+        TAG_ANCESTRY_VERDICT="in",
+        GITHUB_WORKSPACE=str(tmp_path / "no-checkout"),
+        GITHUB_SHA="a" * 40,
+    )
+    assert code == 0 and written["mode"] == "oidc" and written["untrusted-tag"] == "false", out
+    assert "could not be verified" not in out, out
+
+
+def test_container_release_merge_refuses_tag_when_plan_verdict_is_out(tmp_path):
+    code, written, out = container_release_merge_decide(tmp_path, TAG_ANCESTRY_VERDICT="out")
+    assert code == 0 and written["mode"] == "none" and written["untrusted-tag"] == "true", out
+    assert "trusted-refs-only" in out and "could not be verified" not in out, out
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    ["unknown", "", None, "in ", " in", "in\n", "IN", "In", "true", "0", "*", "in|out", "out "],
+)
+def test_container_release_merge_fails_closed_on_unknown_or_unexpected_verdict(tmp_path, verdict):
+    code, written, out = container_release_merge_decide(
+        tmp_path, TAG_ANCESTRY_VERDICT=verdict, BASHOPTS="nocasematch:nocaseglob"
+    )
+    assert_fails_closed(code, written, out)
+
+
+def test_container_release_merge_gate_off_still_ignores_verdict(tmp_path):
+    for verdict in ("out", "unknown", ""):
+        code, written, out = container_release_merge_decide(
+            tmp_path, TRUSTED_ONLY="false", TAG_ANCESTRY_VERDICT=verdict
+        )
+        assert code == 0 and written["mode"] == "oidc" and written["untrusted-tag"] == "false", out
+
+
+def test_container_release_plan_verdict_step_against_real_git_repo(tmp_path, repo):
+    work, main_sha, parent_sha, side_sha = repo
+    for sha in (main_sha, parent_sha):
+        code, written, out = container_release_plan_verdict(
+            tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=sha
+        )
+        assert code == 0 and written == {"verdict": "in"}, out
+
+    code, written, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=side_sha
+    )
+    assert code == 0 and written == {"verdict": "out"}, out
+
+    # Missing remote default-branch ref fails closed to unknown.
+    code, written, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="nonexistent", GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha
+    )
+    assert code == 0 and written == {"verdict": "unknown"}, out
+
+    # Missing checkout or empty inputs fail closed to unknown.
+    for env in (
+        {"DEFAULT_BRANCH": "main", "GITHUB_WORKSPACE": str(tmp_path / "missing"), "GITHUB_SHA": main_sha},
+        {"DEFAULT_BRANCH": "", "GITHUB_WORKSPACE": str(work), "GITHUB_SHA": main_sha},
+        {"DEFAULT_BRANCH": "main", "GITHUB_WORKSPACE": str(work), "GITHUB_SHA": ""},
+    ):
+        code, written, out = container_release_plan_verdict(tmp_path, **env)
+        assert code == 0 and written == {"verdict": "unknown"}, out
+
+    # Git error from merge-base fails closed to unknown.
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    real = subprocess.run(["which", "git"], capture_output=True, text=True, check=True).stdout.strip()
+    (shim / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = merge-base ] && exit 128; done\nexec {real} "$@"\n'
+    )
+    (shim / "git").chmod(0o755)
+    code, written, out = container_release_plan_verdict(
+        tmp_path,
+        DEFAULT_BRANCH="main",
+        GITHUB_WORKSPACE=str(work),
+        GITHUB_SHA=main_sha,
+        PATH=f"{shim}:{os.environ['PATH']}",
+    )
+    assert code == 0 and written == {"verdict": "unknown"}, out
+
+    # Shallow clone fails closed to unknown.
+    (work / ".git" / "shallow").write_text(main_sha + "\n")
+    code, written, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha
+    )
+    assert code == 0 and written == {"verdict": "unknown"}, out
+
+
+def test_container_release_plan_to_merge_end_to_end(tmp_path, repo):
+    """Verdict computed in plan feeds checkout-free merge end to end."""
+    work, main_sha, _, side_sha = repo
+    no_ws = str(tmp_path / "merge-has-no-checkout")
+
+    code, plan_out, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha
+    )
+    assert code == 0 and plan_out["verdict"] == "in", out
+    code, merge_out, out = container_release_merge_decide(
+        tmp_path, TAG_ANCESTRY_VERDICT=plan_out["verdict"], GITHUB_WORKSPACE=no_ws, GITHUB_SHA=main_sha
+    )
+    assert code == 0 and merge_out["mode"] == "oidc" and merge_out["untrusted-tag"] == "false", out
+
+    code, plan_out, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=side_sha
+    )
+    assert code == 0 and plan_out["verdict"] == "out", out
+    code, merge_out, out = container_release_merge_decide(
+        tmp_path, TAG_ANCESTRY_VERDICT=plan_out["verdict"], GITHUB_WORKSPACE=no_ws, GITHUB_SHA=side_sha
+    )
+    assert code == 0 and merge_out["mode"] == "none" and merge_out["untrusted-tag"] == "true", out
+
+    (work / ".git" / "shallow").write_text(main_sha + "\n")
+    code, plan_out, out = container_release_plan_verdict(
+        tmp_path, DEFAULT_BRANCH="main", GITHUB_WORKSPACE=str(work), GITHUB_SHA=main_sha
+    )
+    assert code == 0 and plan_out["verdict"] == "unknown", out
+    code, merge_out, out = container_release_merge_decide(
+        tmp_path, TAG_ANCESTRY_VERDICT=plan_out["verdict"], GITHUB_WORKSPACE=no_ws, GITHUB_SHA=main_sha
+    )
+    assert_fails_closed(code, merge_out, out)
+
+
+# --- workflows with inlined Doppler tag checks fetch full history before deciding (#458) ---------
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job"),
+    [
+        ("security.yml", "snyk"),
+        ("tofu-ci.yml", "plan"),
+    ],
+)
+def test_doppler_jobs_check_out_full_history_before_decide_step(workflow, job):
+    doc = yaml.safe_load((WORKFLOWS / workflow).read_text())
+    steps = doc["jobs"][job]["steps"]
+    checkouts = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkouts) == 1
+    checkout = checkouts[0]
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+    decide_step = step_script(workflow, "Decide how to authenticate to Doppler", job=job)
+    assert steps.index(checkout) < steps.index(decide_step)

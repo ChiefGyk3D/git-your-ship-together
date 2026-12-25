@@ -94,7 +94,7 @@ inputs:
     required: false
     default: ""
   required:
-    description: Fail when no authentication method is configured.
+    description: Fail when no authentication method is configured; must be true or false (any casing), anything else fails the job.
     required: false
     default: "false"
   trusted-refs-only:
@@ -121,7 +121,7 @@ outputs:
     description: Which path was taken - `oidc`, `token`, or `none`.
     value: ${{ steps.mode.outputs.mode }}
   untrusted-tag:
-    description: "`true` when the ref is a tag that is not a vMAJOR.MINOR.PATCH release tag and so was refused secrets; a caller that asked for a secret-backed feature should fail on it."
+    description: "`true` whenever a tag was refused secrets by the trusted-ref gate: an invalid shape (not vMAJOR.MINOR.PATCH), not an ancestor of the default branch, or ancestry unverifiable (for example a shallow or missing checkout); a caller that asked for a secret-backed feature should fail on it."
     value: ${{ steps.mode.outputs.untrusted-tag }}
   secrets:
     description: >-
@@ -171,17 +171,29 @@ runs:
             echo "::error title=Doppler::trusted-refs-only must be true or false"
             exit 1 ;;
         esac
+        # required is parsed strictly too: true or false in any casing, and anything else
+        # stops the job. A typo must never silently treat required as false.
+        REQUIRED=${REQUIRED:-}
+        case "${REQUIRED,,}" in
+          true) REQUIRED=true ;;
+          false) REQUIRED=false ;;
+          *)
+            echo "::error title=Doppler::required must be true or false"
+            exit 1 ;;
+        esac
         case "$EVENT" in
           schedule) trusted=true ;;
           push|workflow_dispatch)
             if [ -n "$DEFAULT_BRANCH" ] && [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
               trusted=true
             elif [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              trusted=true
-              # Best effort: refuse a tag only on a clean "not an ancestor" answer from a
-              # complete history. No checkout, a shallow clone, a missing remote ref or any
-              # git error cannot show where the tag points, so the name rule stands and a
-              # notice says the tag was not verified.
+              # Fail closed: a version tag is trusted only on one verdict, an exact "in" (a
+              # complete history that shows the tagged commit in the default branch). Every
+              # other outcome is untrusted: not an ancestor, no checkout, a shallow clone, a
+              # missing remote ref, any git error or exit status, or an empty or unexpected
+              # verdict. A notice says why an unverifiable tag got no secrets. With the gate
+              # off nothing is checked and the ref is not gated.
+              trusted=false
               if [ "$TRUSTED_ONLY" = "true" ]; then
                 verdict=unknown
                 if [ -n "$DEFAULT_BRANCH" ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -n "${GITHUB_SHA:-}" ] \
@@ -196,9 +208,14 @@ runs:
                   esac
                 fi
                 case "$verdict" in
+                  in) trusted=true ;;
                   out) trusted=false ;;
-                  unknown) echo "::notice title=Doppler::tag $REF not verified against the default branch history (no checkout, incomplete history or git error); only its name was checked" ;;
+                  *)
+                    trusted=false
+                    echo "::notice title=Doppler::tag $REF could not be verified against the default branch history (no checkout, incomplete history or git error), so it is untrusted and gets no secrets; fetch full history (fetch-depth: 0) or set trusted-refs-only to false" ;;
                 esac
+              else
+                trusted=true
               fi
             fi ;;
           *) trusted=false ;;
@@ -277,7 +294,7 @@ runs:
 
     - name: Fetch secrets via OIDC (Service Account Identity)
       if: steps.mode.outputs.mode == 'oidc' && inputs.export == 'env' && steps.validate.outputs.names == ''
-      uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+      uses: dopplerhq/secrets-fetch-action@b2b4eeeab4991d60546bcba16f46a189eda9e764 # v2.0.1
       with:
         auth-method: oidc
         doppler-identity-id: ${{ inputs.identity-id }}
@@ -287,7 +304,7 @@ runs:
 
     - name: Fetch secrets via Service Token
       if: steps.mode.outputs.mode == 'token' && inputs.export == 'env' && steps.validate.outputs.names == ''
-      uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+      uses: dopplerhq/secrets-fetch-action@b2b4eeeab4991d60546bcba16f46a189eda9e764 # v2.0.1
       with:
         doppler-token: ${{ inputs.token }}
         doppler-project: ${{ inputs.project }}
@@ -323,18 +340,198 @@ runs:
         # 4,000,000 bytes: the largest result this action accepts (500,000 UTF-16 units) is at most 1,000,000 UTF-8
         # bytes, the reply carries each value twice (raw and computed), and other secrets in the config ride along.
         reply_cap=4000000
-        # A private directory (umask 077: directory 700, files 600) holds the reply and the mask list; it is removed on
-        # every exit, including a failure.
+        # A private directory (umask 077: directory 700, files 600) holds the reply, headers, and mask list; it is
+        # removed on every exit, including a failure.
         work=$(mktemp -d)
         trap 'rm -rf "$work"' EXIT
+        hdr="$work/headers"
         raw="$work/reply"
         masks="$work/masks"
+        hdr_cap=1048576
+        err_cap=65536
         fail() {
-          echo "::error title=Doppler::$1"
+          local msg=$1
+          msg=${msg//$'\r'/ }
+          msg=${msg//$'\n'/ }
+          printf '::error title=Doppler::%s\n' "$msg"
           exit 1
         }
-        # --fail keeps an error body (which can echo a request) out of the log; credentials arrive on stdin.
-        call() { curl --disable --silent --show-error --fail --proto '=https' --tlsv1.2 --max-time 60 --retry 2 "$@"; }
+        # Credentials arrive on stdin; headers go to a private file so HTTP status is checked explicitly and error
+        # bodies are classified into fixed safe phrases instead of discarded by --fail. Retries happen around the
+        # pipeline with fresh files so a transient 5xx body can never concatenate onto a subsequent 200 response.
+        call() {
+          curl --disable --silent --show-error --proto '=https' --tlsv1.2 \
+            --max-time 60 --max-filesize "$reply_cap" --dump-header "$hdr" "$@"
+        }
+        read_http_status() {
+          local line code="" hdr_bytes
+          [ -r "$hdr" ] || return 0
+          hdr_bytes=$(wc -c <"$hdr" | tr -d ' ')
+          # Fail closed if the header dump exceeds the cap; never truncate mid-file and return an earlier status.
+          if [ "$hdr_bytes" -gt "$hdr_cap" ]; then
+            return 0
+          fi
+          while IFS= read -r line || [ -n "$line" ]; do
+            line=${line%$'\r'}
+            if [[ $line =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+200[[:space:]]+[Cc][Oo][Nn][Nn][Ee][Cc][Tt][Ii][Oo][Nn][[:space:]]+[Ee][Ss][Tt][Aa][Bb][Ll][Ii][Ss][Hh][Ee][Dd]([[:space:]]|$) ]]; then
+              continue
+            fi
+            if [[ $line =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+([0-9]{3})([[:space:]]|$) ]]; then
+              code=${BASH_REMATCH[2]}
+            fi
+          done < <(tr -d '\000' <"$hdr")
+          printf '%s' "$code"
+        }
+        # Map a bounded JSON error body to fixed repo-authored diagnostic phrases only; no raw bytes from an HTTP
+        # response body are ever printed to logs, so arbitrary secrets, tokens, or workflow commands cannot leak.
+        classify_http_error() {
+          [ -s "$raw" ] || return 0
+          (head -c "$err_cap" "$raw" | tr '\000' ' ' | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null || true) |
+            jq -Rrs '
+              def dedup: reduce .[] as $x ([]; if index($x) == null then . + [$x] else . end);
+              def classify_msg:
+                ascii_downcase as $m
+                | if ($m | test("oidc|actions_id_token|id_token"))
+                     or (($m | test("claim|subject|audience")) and ($m | test("identity|match|mismatch|invalid|oidc|token"))) then
+                    if ($m | test("claim|subject|audience|mismatch|does not match")) then
+                      "OIDC identity or claims mismatch"
+                    else
+                      "OIDC token error"
+                    end
+                  elif ($m | test("\\bproject\\b"))
+                       and ($m | test("not found|could not find|not visible|no access|do not have access|access|invalid|unknown|denied|forbidden")) then
+                    "requested project not found or not visible to this identity"
+                  elif ($m | test("\\bconfig\\b"))
+                       and ($m | test("not found|could not find|not visible|no access|do not have access|access|invalid|unknown|denied|forbidden")) then
+                    if ($m | test("not found|could not find|not visible|unknown")) then
+                      "requested config not found or not visible"
+                    else
+                      "access denied to requested config"
+                    end
+                  elif ($m | test("\\bsecret\\b")) and ($m | test("not found|could not find|unknown")) then
+                    "requested secret not found"
+                  elif ($m | test("rate limit|too many requests")) then
+                    "rate limit exceeded"
+                  elif ($m | test("forbidden|denied|permission|not allowed|insufficient|scope|do not have access|no access")) then
+                    "access denied or insufficient permissions"
+                  elif ($m | test("(invalid|rejected).*(auth|token|credential|key)|(auth|token|credential|key).*(invalid|rejected)|expired|revoked|unauthorized|authentication|auth token")) then
+                    "invalid or expired authentication token"
+                  elif ($m | test("internal server|bad gateway|service unavailable|gateway timeout|upstream")) then
+                    "upstream service error"
+                  elif ($m | test("bad request|invalid|malformed|missing")) then
+                    "bad request or invalid parameters"
+                  else
+                    empty
+                  end;
+              (try {ok: true, val: fromjson} catch {ok: false}) as $p
+              | if $p.ok and ($p.val | type) == "object"
+                   and ($p.val | has("secrets") | not)
+                   and ($p.val | has("token") | not)
+                   and ($p.val | has("value") | not) then
+                  ($p.val) as $j
+                  | [
+                      ($j.messages | if type == "array" then (.[] | select(type == "string")) elif type == "string" then . else empty end),
+                      ($j.message | select(type == "string")),
+                      ($j.error_description | select(type == "string")),
+                      ($j.error | if type == "string" then . elif type == "object" then (.message | select(type == "string")) else empty end),
+                      ($j.detail | select(type == "string"))
+                    ]
+                  | map(select(length > 0))
+                  | .[:10]
+                  | [ .[] | classify_msg ]
+                  | dedup
+                  | join("; ")
+                else
+                  ""
+                end
+            ' 2>/dev/null || true
+        }
+        http_status_reason() {
+          case "$1" in
+            30[12378]) printf '%s' "unexpected redirect" ;;
+            400) printf '%s' "bad request" ;;
+            401) printf '%s' "authentication rejected" ;;
+            403) printf '%s' "access denied" ;;
+            404) printf '%s' "resource not found" ;;
+            408) printf '%s' "request timed out" ;;
+            429) printf '%s' "rate limit exceeded" ;;
+            5*) printf '%s' "upstream server error" ;;
+            *) printf '%s' "" ;;
+          esac
+        }
+        format_http_error() {
+          local label=$1 code=$2 detail=""
+          detail=$(classify_http_error) || detail=""
+          if [ -z "$detail" ] && [ -n "$code" ]; then
+            detail=$(http_status_reason "$code")
+          fi
+          if [ -n "$code" ] && [ -n "$detail" ]; then
+            printf '%s (HTTP %s: %s)' "$label" "$code" "$detail"
+          elif [ -n "$code" ]; then
+            printf '%s (HTTP %s)' "$label" "$code"
+          else
+            printf '%s' "$label"
+          fi
+        }
+        # head -c stops reading one byte past the cap, so a body with no Content-Length (which --max-filesize cannot
+        # see) still cannot grow without bound. Every stage of the pipeline (0 request builder, 1 curl, 2 head) and
+        # the final HTTP status code are checked before any caller parses the body.
+        http_request() {
+          local label=$1 producer=$2 attempt status bytes
+          local -a statuses
+          shift 2
+          for attempt in 1 2 3; do
+            : >"$hdr"
+            : >"$raw"
+            set +e
+            "$producer" | call "$@" | head -c "$((reply_cap + 1))" >"$raw"
+            statuses=("${PIPESTATUS[@]}")
+            set -e
+            bytes=$(wc -c <"$raw" | tr -d ' ')
+            # Oversize: head read cap+1 bytes, or curl stopped on --max-filesize (exit 63).
+            if [ "$bytes" -gt "$reply_cap" ] || [ "${statuses[1]}" -eq 63 ]; then
+              status=$(read_http_status)
+              if [ -n "$status" ] && ! [[ $status =~ ^2[0-9][0-9]$ ]]; then
+                fail "$(format_http_error "$label" "$status")"
+              fi
+              fail "the Doppler reply is larger than $reply_cap bytes; not trusting it"
+            fi
+            if [ "${statuses[0]}" -ne 0 ]; then
+              fail "$label at the building the request stage"
+            fi
+            if [ "${statuses[2]}" -ne 0 ]; then
+              fail "$label at the head stage"
+            fi
+            status=$(read_http_status)
+            if [ "${statuses[1]}" -ne 0 ]; then
+              case "${statuses[1]}" in
+                6|7|28|52|56)
+                  if [ "$attempt" -lt 3 ]; then
+                    sleep "$attempt"
+                    continue
+                  fi ;;
+              esac
+              if [ -n "$status" ] && ! [[ $status =~ ^2[0-9][0-9]$ ]]; then
+                fail "$(format_http_error "$label" "$status")"
+              fi
+              fail "$label at the curl stage"
+            fi
+            if [[ $status =~ ^2[0-9][0-9]$ ]]; then
+              return 0
+            fi
+            case "$status" in
+              408|429|500|502|503|504)
+                if [ "$attempt" -lt 3 ]; then
+                  sleep "$attempt"
+                  continue
+                fi ;;
+            esac
+            if [ -n "$status" ]; then
+              fail "$(format_http_error "$label" "$status")"
+            fi
+            fail "$label (no HTTP status in response)"
+          done
+        }
         # The ONE place a mask command is printed. % CR and LF are escaped first (the runner unescapes them when it
         # reads the command), so a value can neither start another workflow command (an embedded newline followed by
         # a stop-commands command) nor change what is masked. tests/test_doppler_outputs.py proves it with hostile
@@ -368,15 +565,21 @@ runs:
             fail "the OIDC request token has an unexpected length"
           fi
           mask_token "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
-          reply=$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
-            call --header @- "$ACTIONS_ID_TOKEN_REQUEST_URL") || fail "could not get the job's OIDC token"
-          jwt=$(jq -r '.value // empty' <<<"$reply") || fail "the OIDC token reply was not JSON"
+          req_oidc_token() { printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"; }
+          http_request "could not get the job's OIDC token" req_oidc_token --header @- "$ACTIONS_ID_TOKEN_REQUEST_URL"
+          if ! iconv -f UTF-8 -t UTF-8 <"$raw" >/dev/null 2>&1; then
+            fail "the OIDC token reply is not valid UTF-8; not trusting it"
+          fi
+          jwt=$(jq -r '.value // empty' "$raw") || fail "the OIDC token reply was not JSON"
           [ -n "$jwt" ] || fail "the OIDC token reply held no token"
           mask_token "$jwt"
           # The token goes into curl's config on stdin as a JSON string; a JSON string is also a valid curl config string.
-          reply=$(JWT="$jwt" jq -n -r '"data = " + ({identity: env.IDENTITY_ID, token: env.JWT} | tojson | tojson)' |
-            call --config - --header 'Content-Type: application/json' "$api/v3/auth/oidc") || fail "Doppler refused the OIDC exchange"
-          dtoken=$(jq -r '.token // empty' <<<"$reply") || fail "the Doppler OIDC reply was not JSON"
+          req_oidc_exchange() { JWT="$jwt" jq -n -r '"data = " + ({identity: env.IDENTITY_ID, token: env.JWT} | tojson | tojson)'; }
+          http_request "Doppler refused the OIDC exchange" req_oidc_exchange --config - --header 'Content-Type: application/json' "$api/v3/auth/oidc"
+          if ! iconv -f UTF-8 -t UTF-8 <"$raw" >/dev/null 2>&1; then
+            fail "the Doppler OIDC reply is not valid UTF-8; not trusting it"
+          fi
+          dtoken=$(jq -r '.token // empty' "$raw") || fail "the Doppler OIDC reply was not JSON"
           [ -n "$dtoken" ] || fail "the Doppler OIDC reply held no token"
         else
           dtoken=$TOKEN
@@ -391,27 +594,8 @@ runs:
           dp.pt.* | dp.sa.* | dp.said.*)
             query="?$(jq -rn '"project=" + (env.PROJECT | @uri) + "&config=" + (env.CONFIG | @uri)')" ;;
         esac
-        # head -c stops reading one byte past the cap, so a body with no Content-Length (which --max-filesize cannot see)
-        # still cannot grow without bound. The body goes to a private file; nothing parses it until it is checked.
-        set +e # the statuses are read below; a curl failure or the head cut-off must reach fail, not end the script
-        printf 'Authorization: Basic %s\n' "$auth" |
-          call --max-filesize "$reply_cap" --header @- --header 'Accept: application/json' "$api/v3/configs/config/secrets$query" |
-          head -c "$((reply_cap + 1))" >"$raw"
-        statuses=("${PIPESTATUS[@]}")
-        set -e
-        # Every stage is checked. Stage 0 is the request builder (printf), 1 is curl, 2 is head.
-        #   oversize: head read the cap plus one byte (so the file is over the cap), or curl stopped on its own size
-        #     cap (exit 63) - curl may then fail with a write error (23) or SIGPIPE (141) as head stops reading. That
-        #     one path reports the oversize message whatever the other statuses were.
-        #   otherwise: stage 0, 1 and 2 must each be 0, or the job fails naming only the stage.
-        if [ "$(wc -c <"$raw" | tr -d ' ')" -gt "$reply_cap" ] || [ "${statuses[1]}" -eq 63 ]; then
-          fail "the Doppler reply is larger than $reply_cap bytes; not trusting it"
-        fi
-        for stage in 0:"building the request" 1:"curl" 2:"head"; do
-          if [ "${statuses[${stage%%:*}]}" -ne 0 ]; then
-            fail "reading the Doppler config failed at the ${stage#*:} stage"
-          fi
-        done
+        req_secrets() { printf 'Authorization: Basic %s\n' "$auth"; }
+        http_request "reading the Doppler config failed" req_secrets --header @- --header 'Accept: application/json' "$api/v3/configs/config/secrets$query"
         # jq 1.7 silently turns malformed UTF-8 into U+FFFD, which would change a credential, so the bytes are checked
         # first. iconv (glibc or libiconv, present on GitHub-hosted Linux, macOS and Windows runners) exits non-zero on
         # an invalid sequence.

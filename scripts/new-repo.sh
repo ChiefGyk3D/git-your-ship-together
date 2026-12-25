@@ -368,7 +368,7 @@ uses_line() {
 
 # The pinned harden-runner of the PyPI publish job below; keep it equal to the
 # pin in python-package-release.yml (tests/test_new_repo.py checks they agree).
-HARDEN_RUNNER="step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0"
+HARDEN_RUNNER="step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0"
 PYPI_HOSTS="api.github.com:443 files.pythonhosted.org:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 pkg-containers.githubusercontent.com:443 productionresultssa12.blob.core.windows.net:443 pypi.org:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tuf-repo-cdn.sigstore.dev:443 upload.pypi.org:443 uploads.github.com:443"
 
 write_ci() {
@@ -557,7 +557,7 @@ write_release() {
         echo "        with:"
         echo "          name: dist"
         echo "          path: dist/"
-        echo "      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2"
+        echo "      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3"
         echo "        with:"
         echo "          attestations: true"
       fi

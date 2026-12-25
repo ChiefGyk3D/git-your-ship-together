@@ -59,8 +59,9 @@ def test_every_job_starts_with_a_blocking_harden_runner_and_the_exact_allow_list
     audit_hosts = steps("audit")[0]["with"]["allowed-endpoints"]
     assert audit_hosts == ALLOW_LIST
     assert audit_hosts.split() == sorted(audit_hosts.split())
-    # the issue job never talks to Doppler
-    assert "api.doppler.com:443" not in steps("register-issues")[0]["with"]["allowed-endpoints"]
+    issues = steps("register-issues")[0]["with"]
+    assert issues["disable-sudo"] is True
+    assert issues["allowed-endpoints"] == ALLOW_LIST.removeprefix("api.doppler.com:443 ")
 
 
 def test_every_checkout_refuses_to_persist_credentials():
@@ -81,10 +82,12 @@ def test_the_doppler_decision_is_the_composite_actions_script_and_requires_a_sec
     assert env["IDENTITY_ID"] == "${{ vars.AUDIT_DOPPLER_IDENTITY_ID }}"
     fetch = [s for s in steps("audit") if str(s.get("uses", "")).startswith("dopplerhq/secrets-fetch-action@")]
     assert len(fetch) == 1
+    assert fetch[0]["id"] == "doppler-oidc"
     assert fetch[0]["if"] == "steps.doppler.outputs.mode == 'oidc'"
     assert fetch[0]["with"]["doppler-project"] == "audit"
     assert fetch[0]["with"]["doppler-config"] == "prd"
     assert fetch[0]["with"]["doppler-identity-id"] == "${{ vars.AUDIT_DOPPLER_IDENTITY_ID }}"
+    assert fetch[0]["with"]["inject-env-vars"] is False
 
 
 def mint_steps() -> list[dict]:
@@ -97,7 +100,7 @@ def test_one_installation_token_is_minted_per_owner_from_the_app_key_with_the_cl
     for owner, step in mints.items():
         assert step["with"]["client-id"] == "${{ vars.AUDIT_APP_CLIENT_ID }}"
         assert "app-id" not in step["with"], "app-id is deprecated (#92); client-id is the input"
-        assert step["with"]["private-key"] == "${{ env.AUDIT_APP_PRIVATE_KEY }}"
+        assert step["with"]["private-key"] == "${{ steps.doppler-oidc.outputs.AUDIT_APP_PRIVATE_KEY }}"
         assert "skip-token-revoke" not in step["with"], f"the {owner} token must be revoked when the job ends"
     # the pin is a commit, never a tag
     for step in mint_steps():
@@ -160,3 +163,13 @@ def test_the_issue_job_dedupes_on_the_title_and_asks_the_script_for_the_entries(
     assert "scripts/audit_baseline.py --expiring" in run
     assert 'title="Risk register: $id expires $date"' in run
     assert "gh issue list" in run and "gh issue create" in run
+
+
+def test_credential_reminders_run_separately_with_the_repository_token():
+    reminders = [s for s in steps("register-issues") if "credential_schedule.py" in s.get("run", "")]
+    assert len(reminders) == 1
+    step = reminders[0]
+    assert step["run"].strip() == "python scripts/credential_schedule.py"
+    assert step["env"] == {"GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.repository }}"}
+    assert not step.get("continue-on-error")
+    assert all("credential_schedule.py" not in s.get("run", "") for s in steps("audit"))

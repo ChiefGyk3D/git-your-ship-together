@@ -94,10 +94,11 @@ def test_there_is_no_checkout_and_the_steps_are_the_expected_ones():
     assert not [u for u in uses if u.startswith("actions/checkout@")], "nothing here needs the tree"
     assert [s.get("name") for s in JOB["steps"] if "name" in s] == [
         "Validate the egress policy inputs",
+        "Check that this event and ref may run",
         "Call the Lory pipeline scan API",
         "Judge the Lory response",
     ]
-    assert uses == ["step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c"]
+    assert uses == ["step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab"]
 
 
 def test_no_input_can_add_an_endpoint_or_change_where_the_job_may_connect():
@@ -113,7 +114,7 @@ def test_no_input_can_add_an_endpoint_or_change_where_the_job_may_connect():
     allowed = harden["with"]["allowed-endpoints"]
     assert "${{" not in allowed, "the allow-list is a literal"
     entries = allowed.split(" ")
-    assert entries == sorted(entries) and "lorikeetsecurity.com:443" in entries
+    assert entries == sorted(entries) and any(e == "lorikeetsecurity.com:443" for e in entries)
     assert all(re.fullmatch(r"[a-z0-9.-]+:\d+", e) for e in entries)
     assert set(entries) == {
         "api.github.com:443",
@@ -121,8 +122,44 @@ def test_no_input_can_add_an_endpoint_or_change_where_the_job_may_connect():
         "lorikeetsecurity.com:443",
         "results-receiver.actions.githubusercontent.com:443",
     }
+    assert harden["with"].get("disable-sudo") is True
     egress = CALL["inputs"]["egress-policy"]
-    assert egress["type"] == "string" and egress["default"] == "audit"
+    assert egress["type"] == "string" and egress["default"] == "block"
+
+
+@pytest.mark.parametrize(
+    "event,ref,default_branch,expected_rc",
+    [
+        ("schedule", "refs/heads/main", "main", 0),
+        ("workflow_dispatch", "refs/heads/main", "main", 0),
+        ("workflow_dispatch", "refs/heads/master", "master", 0),
+        ("pull_request", "refs/heads/main", "main", 1),
+        ("pull_request_target", "refs/heads/main", "main", 1),
+        ("push", "refs/heads/main", "main", 1),
+        ("workflow_dispatch", "refs/heads/feature", "main", 1),
+        ("schedule", "refs/tags/v1.0.0", "main", 1),
+        ("schedule", "refs/heads/main", "", 1),
+        ("schedule", "", "main", 1),
+    ],
+)
+def test_event_and_ref_gate_allows_only_scheduled_or_manual_runs_on_the_default_branch(
+    tmp_path, event, ref, default_branch, expected_rc
+):
+    gate = STEPS["Check that this event and ref may run"]
+    assert gate["env"] == {
+        "EVENT_NAME": "${{ github.event_name }}",
+        "REF": "${{ github.ref }}",
+        "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+    }
+    done = subprocess.run(
+        ["bash", "-c", script(gate)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        env={**os.environ, "EVENT_NAME": event, "REF": ref, "DEFAULT_BRANCH": default_branch},
+        cwd=tmp_path,
+    )
+    assert done.returncode == expected_rc, done.stdout + done.stderr
 
 
 def test_the_call_is_bounded_and_does_not_follow_redirects():

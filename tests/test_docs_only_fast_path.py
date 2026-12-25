@@ -524,7 +524,16 @@ def test_xdist_is_off_by_default_with_a_pinned_version():
 def test_xdist_reaches_pytest_through_the_environment_not_the_callers_command():
     job = python_ci()["jobs"]["test"]
     run = step_named(job, "Run tests")
-    assert run["run"] == 'bash -eo pipefail -c "$COMMAND"', "the caller's command must run exactly as written"
+    expected_run = (
+        'if [ "$IS_COVERAGE_LEG" = true ] && [ -n "$COVERAGE_TEST_COMMAND" ]; then\n'
+        "  COMMAND=$COVERAGE_TEST_COMMAND\n"
+        "fi\n"
+        'bash -eo pipefail -c "$COMMAND"'
+    )
+    assert run["run"].strip() == expected_run, "the caller's command must run exactly as written"
+    assert run["env"]["COMMAND"] == "${{ inputs.test-command }}"
+    assert run["env"]["COVERAGE_TEST_COMMAND"] == "${{ inputs.coverage-test-command }}"
+    assert "PYTEST_ADDOPTS" not in run["run"] and "xdist" not in run["run"]
     expr = run["env"]["PYTEST_ADDOPTS"]
     assert "inputs.xdist" in expr and "format('-n {0}', inputs.xdist-workers)" in expr and expr.endswith("|| '' }}")
     install = step_named(job, "Install pytest-xdist")
@@ -546,7 +555,8 @@ def test_xdist_accepts_a_worker_count_and_installs_only_from_the_hash_lock(tmp_p
     done = run_xdist_install(tmp_path, workers)
     assert done.returncode == 0
     assert "pip: -m pip install --require-hashes --no-deps --only-binary=:all: -r" in done.stdout
-    assert "pytest-xdist==3.8.0" in done.stdout and "execnet==" in done.stdout
+    pinned = (REPO / ".github" / "requirements" / "pytest-xdist.in").read_text().strip()
+    assert pinned in done.stdout and "execnet==" in done.stdout
 
 
 @pytest.mark.parametrize("workers", ["0", "auto --foo", "-n 4", "", "4;id", "$(id)"])
@@ -562,7 +572,9 @@ def test_xdist_is_installed_with_require_hashes_from_the_lock_and_no_input_reach
     assert "inputs." not in run and "VERSION" not in str(step["env"]) and "REQUESTED" not in str(step["env"])
     lock = (REPO / ".github" / "requirements" / "pytest-xdist.txt").read_text()
     assert step["env"]["REQUIREMENTS"] == lock, "run scripts/tool_locks.py"
-    assert (REPO / ".github" / "requirements" / "pytest-xdist.in").read_text().strip() == "pytest-xdist==3.8.0"
+    pinned = (REPO / ".github" / "requirements" / "pytest-xdist.in").read_text().strip()
+    assert re.fullmatch(r"pytest-xdist==\d+(\.\d+)+", pinned), f"unexpected pytest-xdist.in pin: {pinned!r}"
+    assert f"\n{pinned} \\\n" in "\n" + lock, f"pytest-xdist.txt does not lock {pinned}"
     entries = [e for e in re.split(r"\n(?=[A-Za-z0-9])", "\n".join(ln for ln in lock.splitlines() if ln[:1] != "#"))]
     assert {e.split("==")[0] for e in entries} == {"pytest-xdist", "execnet"}, "xdist and its one dependency, no pytest"
     for entry in entries:

@@ -353,7 +353,8 @@ def test_the_helper_hardening_bites_against_a_loopback_server(tmp_path, fetch_tl
         if os.environ.get("CI"):
             pytest.fail("CI must permit the loopback fixture")
         pytest.skip("this sandbox does not permit loopback sockets")
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(fetch_tls_cert / "cert.pem", fetch_tls_cert / "key.pem")
     server.socket = context.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -488,7 +489,11 @@ def test_the_copy_check_bites():
 # Jobs that follow `egress-policy-secretless` run harden-runner in audit, so they must hold no token at all
 # (tests/test_egress_policy.py). Only a job already kept in block may hand the job token to the helper; the
 # secretless ones download anonymously, with the same retries and the same mandatory hash.
-TOKEN_JOBS = {("python-package-release.yml", "build"), ("tofu-ci.yml", "plan")}
+TOKEN_JOBS = {
+    ("python-package-release.yml", "build"),
+    ("security.yml", "snyk"),
+    ("tofu-ci.yml", "plan"),
+}
 
 
 def test_only_download_steps_in_jobs_kept_in_block_hand_the_job_token_to_the_helper():
@@ -513,7 +518,11 @@ def test_only_download_steps_in_jobs_kept_in_block_hand_the_job_token_to_the_hel
             index = steps.index(step)
             for later in steps[index + 1 :]:
                 assert "FETCH_RELEASE_TOKEN" not in (later.get("env") or {}), (f, job, later.get("name"))
-            downloaded_tool = '"$syft"' if f == "python-package-release.yml" else '"$BINARY" version'
+            downloaded_tool = {
+                "python-package-release.yml": '"$syft"',
+                "security.yml": "snyk code test",
+                "tofu-ci.yml": '"$BINARY" version',
+            }[f]
             assert downloaded_tool not in step["run"], (f, job, "downloaded tool runs in the download step")
             assert any(downloaded_tool in str(later.get("run", "")) for later in steps[index + 1 :]), (f, job)
         else:
