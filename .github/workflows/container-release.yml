@@ -923,14 +923,14 @@ jobs:
         if: matrix.platform != 'linux/amd64' && matrix.platform != 'linux/arm64'
 
       # Pull BuildKit by digest from mirror.gcr.io (allowed), not Docker Hub: Docker Hub blob pulls can redirect to a shared
-
       # S3 host that is not allowed under block (issue 472). Digest = moby/buildkit:buildx-stable-1 index, 2026-11-29.
-
+      # Configure BuildKit to use mirror.gcr.io for Docker Hub base images (#428).
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
         with:
-
           driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Log in to GHCR
         if: needs.plan.outputs.publish == 'true'
@@ -994,11 +994,43 @@ jobs:
             fi
           }
 
+          docker_pull_transient() {
+            grep -Eqi '(^|[ :[(])(408|425|429|5[0-9]{2})( |]|\)|$)|context deadline exceeded|i/o timeout|timed out|failed to copy|download failed after attempts|connection reset|connection refused|temporarily unavailable|unexpected EOF|TLS handshake timeout|Client\.Timeout|broken pipe|temporary failure in name resolution|server misbehaving|toomanyrequests|INTERNAL_ERROR|stream error' <<< "$1"
+          }
+          docker_pull_retry() {
+            local max_attempts=4 base_delay="${DOCKER_PULL_BACKOFF_SECONDS:-5}" n=1 rc errf delay err
+            case "$base_delay" in '' | *[!0-9]*) base_delay=5 ;; esac
+            if [ "$base_delay" -gt 30 ]; then base_delay=30; fi
+            while :; do
+              rc=0
+              errf="$(mktemp "${RUNNER_TEMP:-/tmp}/docker-pull.XXXXXX")"
+              "$@" 2> "$errf" || rc=$?
+              err="$(< "$errf")"
+              rm -f "$errf"
+              if [ -n "$err" ]; then
+                printf '%s\n' "$err" >&2
+              fi
+              if [ "$rc" -eq 0 ]; then
+                return 0
+              fi
+              if docker_pull_transient "$err" && [ "$n" -lt "$max_attempts" ]; then
+                delay=$((base_delay * (1 << (n - 1))))
+                echo "::warning title=docker pull retry::attempt ${n} of ${max_attempts} failed with a transient error; retrying in ${delay}s" >&2
+                if [ "$delay" -gt 0 ]; then
+                  sleep "$delay"
+                fi
+                n=$((n + 1))
+                continue
+              fi
+              return "$rc"
+            done
+          }
+
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error title=digest::the push of $PLATFORM produced no valid digest"; exit 1; }
           ref="${GHCR}@${DIGEST}"
           # The checks below run against exactly the image that was pushed.
           verify_platform_image "$ref" "$PLATFORM"
-          docker pull --platform "$PLATFORM" "$ref"
+          docker_pull_retry docker pull --platform "$PLATFORM" "$ref"
           docker tag "$ref" release-candidate:local
 
       - name: Require a non-root user
@@ -1337,14 +1369,14 @@ jobs:
         if: matrix.platform != 'linux/amd64' && matrix.platform != 'linux/arm64'
 
       # Pull BuildKit by digest from mirror.gcr.io (allowed), not Docker Hub: Docker Hub blob pulls can redirect to a shared
-
       # S3 host that is not allowed under block (issue 472). Digest = moby/buildkit:buildx-stable-1 index, 2026-11-29.
-
+      # Configure BuildKit to use mirror.gcr.io for Docker Hub base images (#428).
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
         with:
-
           driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Image metadata
         id: meta

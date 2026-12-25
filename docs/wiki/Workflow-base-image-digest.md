@@ -57,8 +57,11 @@ wants a tracking issue adds a job with `needs: base-image` and `if: failure()` t
 
 ## Limits
 
-Public registries only: no credential is passed. One platform (`platform`). A registry that is not Docker Hub or GHCR needs its
-hosts in `extra-allowed-endpoints`. The comparison is by advisory ID and package.
+Public registries only: no credential is passed. One platform (`platform`). Docker Hub base images are resolved and scanned
+through `mirror.gcr.io` first (with bounded exponential backoff on transient failures and fallback to Docker Hub only on a
+mirror miss), so the shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is not in
+`allowed-endpoints`. A registry that is not Docker Hub or GHCR needs its hosts in `extra-allowed-endpoints`. The comparison
+is by advisory ID and package.
 
 <!-- inputs -->
 

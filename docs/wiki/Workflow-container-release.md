@@ -95,6 +95,10 @@ jobs:
 - **A red Trivy scan names what tripped it.** When the scan step fails, a following `Summarize a failed Trivy scan` step (`inputs.trivy && failure()`, 2 minutes at most, no network) prints, from the SARIF the scan already wrote, the totals by severity and one row per rule id and file path with its count, secret rules first. It never prints the matched text, a message or a snippet, and it always exits 0, so it never changes pass or fail. When every secret hit is under `site-packages`, it adds one line pointing at `skip-secret-scan-in-site-packages: true` (opt-in, left off by default; CVE scanning stays on). Source and tests: `scripts/trivy_sarif_summary.py`, `tests/test_trivy_sarif_summary.py`.
 - **Trivy's setuptools finding may be pip's.** pip vendors its own setuptools and msgpack under `pip/_vendor`, so upgrading
   setuptools in the image clears nothing; `pip uninstall -y pip` as the last build step does.
+- **Registry mirror and bounded pull retry (`#428`).** Both `build` and `build-local` configure BuildKit with
+  `[registry."docker.io"] mirrors = ["mirror.gcr.io"]` so Docker Hub base images route through `mirror.gcr.io` without adding
+  the shared S3 virtual host to `allowed-endpoints`. The `build` job's `docker pull` of the pushed platform digest retries
+  transient transport failures up to 4 attempts with exponential backoff (5, 10, 20 s).
 - **Temporary tags stay in GHCR** beside the index; delete them when you no longer need them.
 - **The signing certificate names the innermost workflow.** Verify with `--certificate-identity-regexp`
   (`^https://github.com/ChiefGyk3D/git-your-ship-together/`), which matches this file and the old name alike.
