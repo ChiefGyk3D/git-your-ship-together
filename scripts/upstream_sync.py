@@ -14,8 +14,10 @@ Subcommands, each configured through UPSYNC_* environment variables (the workflo
     recheck    resolve the tag again and fail if it no longer points at the planned SHA
     collect    copy only the pin file and the declared commit paths out of the build tree (the build job)
     apply      validate that output in a fresh checkout and copy it in (the publishing job)
-    open-prs   count the open pull requests of this repository's own bot for the branch
-    leftover   say whether an existing branch may be reused (no pull request uses it, the job created it)
+    open-prs       count the open pull requests of this repository's own bot for the branch
+    no-open-prs    fail if any open pull request of this repository uses the branch
+    leftover       say whether an existing branch may be reused (no pull request uses it, the job created it)
+    refresh-check  say whether a single stale open pull request of this job may be refreshed
 
 The hold is measured from when THIS job first saw a tag and commit pair, kept in `seen.json` on the branch
 `upstream-seen` as {tag: {"sha": ..., "first_seen": "YYYY-MM-DDTHH:MM:SSZ"}}. Git dates and the release date are
@@ -69,6 +71,9 @@ MAX_COMMAND = 4000
 MAX_FILTER = 200
 MAX_PATHS = 50
 MAX_RELEASE_PAGES = 30
+MAX_RULE_PAGES = 10
+MAX_OPEN_PRS = 100
+REQUIRED_RECORD_RULES = frozenset({"deletion", "non_fast_forward"})
 MAX_JSON_BYTES = 1 << 20
 MAX_API_BYTES = 8 << 20
 API_TIMEOUT = 30
@@ -124,6 +129,7 @@ class Config:
     runner: str
     dry_run: bool
     require_protected_record: bool
+    refresh_stale_pr: bool
 
 
 def safe_path(value: str) -> bool:
@@ -208,6 +214,10 @@ def parse_config(env: Mapping[str, str]) -> tuple[Config | None, list[str]]:
     if protected not in ("true", "false"):
         problems.append("require-protected-record must be exactly true or false")
 
+    refresh = get("REFRESH_STALE_PR")
+    if refresh not in ("true", "false"):
+        problems.append("refresh-stale-pr must be exactly true or false")
+
     if problems:
         return None, problems
     return (
@@ -225,6 +235,7 @@ def parse_config(env: Mapping[str, str]) -> tuple[Config | None, list[str]]:
             runner=runner,
             dry_run=dry == "true",
             require_protected_record=protected == "true",
+            refresh_stale_pr=refresh == "true",
         ),
         [],
     )
@@ -666,29 +677,63 @@ def write_pin(root: Path, name: str, repo: str, tag: str, sha: str) -> None:
     path.write_text(json.dumps(pin, indent=2) + "\n", encoding="utf-8")
 
 
-def record_branch_protected(api: ApiLike, repo: str) -> bool:
-    """Whether the record branch exists and GitHub reports it protected. A branch that does not exist yet is not
-    protected; any other answer that is not a plain true or false is an error."""
+def fetch_branch_rules(api: ApiLike, repo: str, branch: str) -> set[str]:
+    """Active branch ruleset rule types for `branch` via `GET /repos/{repo}/rules/branches/{branch}`, which works
+    with `contents: read`. Fails closed on any unexpected response or when pagination hits the cap."""
+    encoded = urllib.parse.quote(branch, safe="")
+    base = f"repos/{repo}/rules/branches/{encoded}?per_page=100"
+    types: set[str] = set()
+    for page in range(1, MAX_RULE_PAGES + 1):
+        batch = api.get(base if page == 1 else f"{base}&page={page}")
+        if not isinstance(batch, list):
+            raise SyncError("the branch rules answer is not a list")
+        for item in batch:
+            if not isinstance(item, dict) or not isinstance(item.get("type"), str) or not item["type"]:
+                raise SyncError("the branch rules answer has an unusable rule entry")
+            types.add(item["type"])
+        if len(batch) < 100:
+            return types
+    raise SyncError(f"branch {branch} has more than {MAX_RULE_PAGES * 100} active rules")
+
+
+def record_branch_protection_problem(api: ApiLike, repo: str) -> str | None:
+    """None when the record branch exists, GitHub reports it protected, and active branch rules enforce both
+    `deletion` and `non_fast_forward`. Otherwise a plain reason why it fails; unexpected API answers raise."""
     try:
         data = api.get(f"repos/{repo}/branches/{SEEN_BRANCH}")
     except NotFound:
-        return False
+        return "does not exist yet"
     if not isinstance(data, dict) or not isinstance(data.get("protected"), bool):
         raise SyncError("the record branch answer has no usable `protected` value")
-    return data["protected"]
+    if not data["protected"]:
+        return "is not protected"
+    rules = fetch_branch_rules(api, repo, SEEN_BRANCH)
+    missing = sorted(REQUIRED_RECORD_RULES - rules)
+    if missing:
+        return f"has no active branch ruleset enforcing {', '.join(missing)}"
+    return None
+
+
+def record_branch_protected(api: ApiLike, repo: str) -> bool:
+    """Whether the record branch exists, GitHub reports it protected, and active branch rules enforce deletion
+    and non-fast-forward protection."""
+    return record_branch_protection_problem(api, repo) is None
 
 
 def require_protected_record(plan: Plan, cfg: Config, api: ApiLike, repo: str) -> Plan:
-    """An update needs the record branch to be protected: the hold is only as good as the record it is measured
-    from. Otherwise the first sight is still recorded, and the plan stays a hold with a warning."""
+    """An update needs the record branch to be protected by active rules blocking deletion and force pushes:
+    the hold is only as good as the record it is measured from. Otherwise the first sight is still recorded,
+    and the plan stays a hold with a warning."""
     if plan.action != ACTION_UPDATE or not cfg.require_protected_record:
         return plan
-    if record_branch_protected(api, repo):
+    problem = record_branch_protection_problem(api, repo)
+    if problem is None:
         return plan
     warning = (
-        f"The {SEEN_BRANCH} branch does not exist yet or is not protected, so {plan.tag} is held even though its hold "
-        f"is over. Protect {SEEN_BRANCH} like the default branch (no force pushes, restrict who can push) and run "
-        f"again, or set require-protected-record to false (not recommended)."
+        f"The {SEEN_BRANCH} branch {problem}, so {plan.tag} is held even though its hold is over. "
+        f"Protect {SEEN_BRANCH} with an active branch ruleset enforcing deletion and non_fast_forward "
+        f"(no force pushes, no deletion; classic branch protection alone cannot be verified with contents: read) "
+        f"and run again, or set require-protected-record to false (not recommended)."
     )
     return replace(plan, action=ACTION_HOLD, warnings=(*plan.warnings, warning))
 
@@ -808,9 +853,11 @@ def same_repo_open_prs(api: ApiLike, repo: str, branch: str) -> list[dict[str, A
     """Open pull requests whose head is `branch` in THIS repository, whoever opened them. One from a fork is
     left out: its branch is not ours."""
     head = urllib.parse.quote(f"{repo.split('/')[0]}:{branch}", safe="")
-    pulls = api.get(f"repos/{repo}/pulls?state=open&head={head}&per_page=100")
+    pulls = api.get(f"repos/{repo}/pulls?state=open&head={head}&per_page={MAX_OPEN_PRS}")
     if not isinstance(pulls, list):
         raise SyncError("the pull request answer is not a list")
+    if len(pulls) >= MAX_OPEN_PRS:
+        raise SyncError("too many open pull requests for this branch")
     found = []
     for pr in pulls:
         if not isinstance(pr, dict):
@@ -824,43 +871,32 @@ def same_repo_open_prs(api: ApiLike, repo: str, branch: str) -> list[dict[str, A
     return found
 
 
+def is_own_pr(pr: Mapping[str, Any]) -> bool:
+    user = pr.get("user")
+    return isinstance(user, dict) and user.get("login") == BOT_LOGIN and user.get("type") == "Bot"
+
+
 def own_open_prs(api: ApiLike, repo: str, branch: str) -> list[dict[str, Any]]:
     """Open pull requests that count as ours: head branch `branch` in THIS repository, opened by the Actions bot.
     A pull request from a fork, or by anyone else, does not count."""
-    found = []
-    for pr in same_repo_open_prs(api, repo, branch):
-        user = pr.get("user")
-        if isinstance(user, dict) and user.get("login") == BOT_LOGIN and user.get("type") == "Bot":
-            found.append(pr)
-    return found
+    return [pr for pr in same_repo_open_prs(api, repo, branch) if is_own_pr(pr)]
 
 
 def count_own_open_prs(api: ApiLike, repo: str, branch: str) -> int:
     return len(own_open_prs(api, repo, branch))
 
 
-def refuse_stale_pr(prs: list[dict[str, Any]], tag: str, sha: str) -> None:
-    """Our pull request names the commit it pins. When the tag has moved since, an open one is for an older commit
-    and would hide the new one for good; fail with the way out instead of skipping silently."""
-    if prs and not any(sha in str(pr.get("body") or "") for pr in prs):
-        raise SyncError(
-            f"an open pull request of this job proposes an older commit of {tag}, which now points at {sha}; "
-            f"close it (the branch is reused) and the next run proposes the new commit"
-        )
+def pr_names_commit(pr: Mapping[str, Any], sha: str) -> bool:
+    return sha in str(pr.get("body") or "")
 
 
-def inspect_leftover(api: ApiLike, repo: str, branch: str) -> tuple[str | None, str]:
-    """(problem, tip). A leftover branch is reused only when no open pull request of this repository uses it
-    (whoever opened it) and its tip was created by the identity this job commits as; `tip` is the commit that was
-    inspected, so the push can insist on it."""
-    if same_repo_open_prs(api, repo, branch):
-        return "an open pull request uses this branch name; it is left as it is", ""
-    commit = api.get(f"repos/{repo}/commits/{urllib.parse.quote(branch, safe='')}")
+def bot_commit_sha(commit: object) -> str | None:
+    """The 40-character commit SHA when `commit` was created by this job's bot identity, else None."""
     info = commit.get("commit") if isinstance(commit, dict) else None
     author = info.get("author") if isinstance(info, dict) else None
     linked = commit.get("author") if isinstance(commit, dict) else None
     sha = commit.get("sha") if isinstance(commit, dict) else None
-    created = (
+    if (
         isinstance(author, dict)
         and author.get("email") == BOT_EMAIL
         and author.get("name") == BOT_LOGIN
@@ -868,10 +904,82 @@ def inspect_leftover(api: ApiLike, repo: str, branch: str) -> tuple[str | None, 
         and linked.get("login") == BOT_LOGIN
         and isinstance(sha, str)
         and bool(SHA_RE.fullmatch(sha))
-    )
-    if not created:
+    ):
+        return sha
+    return None
+
+
+def refuse_stale_pr(prs: list[dict[str, Any]], tag: str, sha: str) -> None:
+    """Our pull request names the commit it pins. When the tag has moved since, an open one is for an older commit
+    and would hide the new one for good; fail with the way out instead of skipping silently."""
+    if prs and not any(pr_names_commit(pr, sha) for pr in prs):
+        raise SyncError(
+            f"an open pull request of this job proposes an older commit of {tag}, which now points at {sha}; "
+            f"close it (the branch is reused) or set refresh-stale-pr to true so the next run updates it"
+        )
+
+
+def inspect_stale_pr(
+    api: ApiLike,
+    repo: str,
+    branch: str,
+    sha: str,
+    expected_pr: int | None = None,
+    expected_tip: str | None = None,
+) -> tuple[str, int | None, str]:
+    """Check whether a stale bot pull request on `branch` may be refreshed to `sha`.
+
+    Returns `(status, pr_number, tip_sha)`:
+      - `("current", None, "")` when an open bot PR already names `sha` (only if `expected_tip` is None)
+      - `("refresh", pr_number, tip_sha)` when exactly one same-repo open PR uses `branch`, it is owned by this
+        job's bot, it does not yet name `sha`, its number and tip match any expected values, and the branch tip
+        matches `pr.head.sha` and was created by this job's bot.
+    Raises SyncError on any other state (fail closed).
+    """
+    same_prs = same_repo_open_prs(api, repo, branch)
+    own_prs = [pr for pr in same_prs if is_own_pr(pr)]
+    if any(pr_names_commit(pr, sha) for pr in own_prs):
+        if expected_tip is not None:
+            raise SyncError("the pull request was already updated to this commit; not pushing")
+        return "current", None, ""
+    if not own_prs:
+        raise SyncError("no open pull request of this job uses this branch; not refreshing")
+    if len(same_prs) != 1 or len(own_prs) != 1:
+        raise SyncError("more than one open pull request of this repository uses this branch; leaving it alone")
+    pr = own_prs[0]
+    number = pr.get("number")
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        raise SyncError("the stale pull request answer has no usable number")
+    if expected_pr is not None and number != expected_pr:
+        raise SyncError("the open pull request number changed since it was inspected; not refreshing")
+    head_info = pr.get("head")
+    head_sha = head_info.get("sha") if isinstance(head_info, dict) else None
+    if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha):
+        raise SyncError("the stale pull request has no usable head commit")
+    commit = api.get(f"repos/{repo}/commits/{urllib.parse.quote(branch, safe='')}")
+    tip_sha = bot_commit_sha(commit)
+    if tip_sha is None:
+        raise SyncError("the branch tip was not created by this job; it is left as it is")
+    if tip_sha != head_sha:
+        raise SyncError("the branch tip does not match the pull request head; leaving it alone")
+    if expected_tip is not None and tip_sha != expected_tip:
+        raise SyncError("the branch tip moved since it was inspected; not pushing")
+    return "refresh", number, tip_sha
+
+
+def inspect_leftover(api: ApiLike, repo: str, branch: str, expected_tip: str | None = None) -> tuple[str | None, str]:
+    """(problem, tip). A leftover branch is reused only when no open pull request of this repository uses it
+    (whoever opened it) and its tip was created by the identity this job commits as; `tip` is the commit that was
+    inspected, so the push can insist on it."""
+    if same_repo_open_prs(api, repo, branch):
+        return "an open pull request uses this branch name; it is left as it is", ""
+    commit = api.get(f"repos/{repo}/commits/{urllib.parse.quote(branch, safe='')}")
+    sha = bot_commit_sha(commit)
+    if sha is None:
         return "the branch tip was not created by this job; it is left as it is", ""
-    return None, str(sha)
+    if expected_tip is not None and sha != expected_tip:
+        return "the branch tip moved since it was inspected; not pushing", ""
+    return None, sha
 
 
 def leftover_problem(api: ApiLike, repo: str, branch: str) -> str | None:
@@ -918,6 +1026,24 @@ def env_repository() -> str:
     return repo
 
 
+def env_optional_tip() -> str | None:
+    tip = os.environ.get("UPSYNC_EXPECT_TIP", "")
+    if not tip:
+        return None
+    if not SHA_RE.fullmatch(tip):
+        raise SyncError("UPSYNC_EXPECT_TIP is not a 40-character commit id")
+    return tip
+
+
+def env_optional_pr() -> int | None:
+    raw = os.environ.get("UPSYNC_REFRESH_PR", "")
+    if not raw:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", raw):
+        raise SyncError("UPSYNC_REFRESH_PR is not a positive pull request number")
+    return int(raw)
+
+
 def env_git() -> dict[str, str]:
     return git_env(os.environ.get("GH_TOKEN", ""), os.environ.get("GITHUB_SERVER_URL", "https://github.com"))
 
@@ -939,12 +1065,20 @@ def cmd_plan() -> int:
     plan = require_protected_record(plan, cfg, api, env_repository())
     branch = branch_name(cfg, plan.tag)
     opened = 0
+    refresh_pr = ""
     if plan.action == ACTION_UPDATE:
         prs = own_open_prs(api, env_repository(), branch)
-        refuse_stale_pr(prs, plan.tag, plan.sha)
+        if prs and not any(pr_names_commit(pr, plan.sha) for pr in prs):
+            if not cfg.refresh_stale_pr:
+                refuse_stale_pr(prs, plan.tag, plan.sha)
+            status, number, _ = inspect_stale_pr(api, env_repository(), branch, plan.sha)
+            if status == "refresh" and number is not None:
+                refresh_pr = str(number)
         opened = len(prs)
     # A dry run builds and checks whatever candidate there is (held or already proposed); it still writes nothing.
-    build = (plan.action == ACTION_UPDATE and opened == 0) or (cfg.dry_run and plan.action != ACTION_NONE)
+    build = (plan.action == ACTION_UPDATE and (opened == 0 or bool(refresh_pr))) or (
+        cfg.dry_run and plan.action != ACTION_NONE
+    )
     for message in plan.warnings:
         print(f"::warning title=upstream sync::{message}")
     for message in plan.notices:
@@ -963,6 +1097,7 @@ def cmd_plan() -> int:
             "title": render_title(cfg, plan.tag),
             "artifact": artifact_name(cfg.repo),
             "open": str(opened),
+            "refresh_pr": refresh_pr,
             "build": "true" if build else "false",
         }
     )
@@ -1015,15 +1150,52 @@ def cmd_open_prs() -> int:
     return 0
 
 
+def cmd_no_open_prs() -> int:
+    """Fail closed if any open pull request of this repository uses the target branch."""
+    cfg = load_config()
+    tag, _ = env_tag_sha()
+    if same_repo_open_prs(Api(os.environ.get("GH_TOKEN", "")), env_repository(), branch_name(cfg, tag)):
+        print("::error title=reserved branch::an open pull request uses this branch name; it is left as it is")
+        return 1
+    print("ok   no open pull request uses the branch")
+    return 0
+
+
 def cmd_leftover() -> int:
     """Exit 0 and print the inspected tip only when the existing branch may be reused; otherwise fail with a message."""
     cfg = load_config()
     tag, _ = env_tag_sha()
-    problem, tip = inspect_leftover(Api(os.environ.get("GH_TOKEN", "")), env_repository(), branch_name(cfg, tag))
+    problem, tip = inspect_leftover(
+        Api(os.environ.get("GH_TOKEN", "")),
+        env_repository(),
+        branch_name(cfg, tag),
+        expected_tip=env_optional_tip(),
+    )
     if problem:
         print(f"::error title=reserved branch::{problem}")
         return 1
     print(tip)  # the one line the workflow reads: the tip that was inspected
+    return 0
+
+
+def cmd_refresh_check() -> int:
+    """Verify that a stale open bot pull request may be refreshed, and print `current` or `<number> <tip>`."""
+    cfg = load_config()
+    if not cfg.refresh_stale_pr:
+        raise SyncError("refresh-stale-pr is false; refusing to refresh an open pull request")
+    tag, sha = env_tag_sha()
+    status, number, tip = inspect_stale_pr(
+        Api(os.environ.get("GH_TOKEN", "")),
+        env_repository(),
+        branch_name(cfg, tag),
+        sha,
+        expected_pr=env_optional_pr(),
+        expected_tip=env_optional_tip(),
+    )
+    if status == "current":
+        print("current")
+        return 0
+    print(f"{number} {tip}")
     return 0
 
 
@@ -1049,7 +1221,9 @@ COMMANDS = {
     "collect": cmd_collect,
     "apply": cmd_apply,
     "open-prs": cmd_open_prs,
+    "no-open-prs": cmd_no_open_prs,
     "leftover": cmd_leftover,
+    "refresh-check": cmd_refresh_check,
 }
 
 

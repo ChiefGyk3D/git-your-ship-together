@@ -47,6 +47,7 @@ GOOD_ENV = {
     "UPSYNC_RUNNER": "ubuntu-24.04",
     "UPSYNC_DRY_RUN": "false",
     "UPSYNC_REQUIRE_PROTECTED_RECORD": "true",
+    "UPSYNC_REFRESH_STALE_PR": "false",
 }
 
 
@@ -157,6 +158,9 @@ BAD_INPUTS = [
     ("UPSYNC_RUNNER", "my-runner-pool"),
     ("UPSYNC_REQUIRE_PROTECTED_RECORD", ""),
     ("UPSYNC_REQUIRE_PROTECTED_RECORD", "yes"),
+    ("UPSYNC_REFRESH_STALE_PR", ""),
+    ("UPSYNC_REFRESH_STALE_PR", "yes"),
+    ("UPSYNC_REFRESH_STALE_PR", "1"),
     ("UPSYNC_DRY_RUN", "1"),
     ("UPSYNC_DRY_RUN", ""),
 ]
@@ -733,6 +737,8 @@ def test_the_runner_labels_the_script_accepts_are_exactly_the_ones_the_workflow_
 
 PULLS_PATH = "repos/example/caller/pulls?state=open&head=example%3Aupstream%2F5.1.0&per_page=100"
 PROTECTED_PATH = "repos/example/caller/branches/upstream-seen"
+RULES_PATH = "repos/example/caller/rules/branches/upstream-seen?per_page=100"
+GOOD_RULES = [{"type": "deletion"}, {"type": "non_fast_forward"}]
 
 
 def run_plan(monkeypatch, work, tmp_path, api_answers, tag="5.1.0", current="5.0.0", env=None):
@@ -758,6 +764,7 @@ def answers(tag="5.1.0", sha=SHA_A, current="5.0.0"):
         f"repos/example/upstream/git/ref/tags/{tag}": lightweight(sha),
         PULLS_PATH: [],
         PROTECTED_PATH: {"protected": True},
+        RULES_PATH: list(GOOD_RULES),
     }
 
 
@@ -942,6 +949,8 @@ def test_every_input_reaches_the_script_as_an_upsync_variable_that_the_script_re
         "pr-title-template": "UPSYNC_TITLE_TEMPLATE",
         "runner": "UPSYNC_RUNNER",
         "dry-run": "UPSYNC_DRY_RUN",
+        "require-protected-record": "UPSYNC_REQUIRE_PROTECTED_RECORD",
+        "refresh-stale-pr": "UPSYNC_REFRESH_STALE_PR",
     }
     assert set(routed) <= declared
     script = SCRIPT.read_text()
@@ -1303,7 +1312,12 @@ def test_the_publish_job_runs_every_git_command_in_a_neutral_environment_with_th
 
 
 def test_the_record_and_the_pull_request_are_written_only_by_the_publish_job():
-    writes = (r"\bgh pr create\b", r"\b(safe_)?git\b[^\n]*\b(push|commit)\b", r'upstream_sync\.py" (record|apply)\b')
+    writes = (
+        r"\bgh pr create\b",
+        r"\bgh api --method PATCH\b",
+        r"\b(safe_)?git\b[^\n]*\b(push|commit)\b",
+        r'upstream_sync\.py" (record|apply|refresh-check|no-open-prs)\b',
+    )
     for name in ("plan", "build"):
         text = runs_of(name)
         for pattern in writes:
@@ -1664,29 +1678,79 @@ def test_ci_yml_no_longer_calls_it_so_a_pull_request_never_reaches_it_through_th
 # --- an update needs a protected record branch --------------------------------------------------------
 
 
-def update_plan(protected_answer, require=True, hold_over=True):
+_UNSET = object()
+
+
+def update_plan(protected_answer, rules_answer=_UNSET, require=True, hold_over=True):
     record = {"5.1.0": seen(SHA_A, 30 if hold_over else 1)}
     cfg = config(UPSYNC_REQUIRE_PROTECTED_RECORD="true" if require else "false")
-    api = FakeApi(
-        protected_answer
-        if isinstance(protected_answer, dict) and "repos/example/caller/branches/upstream-seen" in protected_answer
-        else {PROTECTED_PATH: protected_answer}
-    )
+    if isinstance(protected_answer, dict) and PROTECTED_PATH in protected_answer:
+        api_map = protected_answer
+    else:
+        api_map = {PROTECTED_PATH: protected_answer}
+        if rules_answer is not _UNSET:
+            api_map[RULES_PATH] = rules_answer
+    api = FakeApi(api_map)
     first = plan_for(record)
     assert first.action == "update"
     return us.require_protected_record(first, cfg, api, "example/caller"), api
 
 
 def test_an_unprotected_record_branch_holds_even_though_the_hold_has_elapsed_and_says_how_to_fix_it():
-    plan, _ = update_plan({"protected": False})
+    plan, api = update_plan({"protected": False})
     assert plan.action == "hold"
-    assert len(plan.warnings) == 1 and "Protect upstream-seen like the default branch" in plan.warnings[0]
+    assert api.calls == [PROTECTED_PATH]
+    assert len(plan.warnings) == 1 and "Protect upstream-seen" in plan.warnings[0]
     assert "no force pushes" in plan.warnings[0] and "run again" in plan.warnings[0]
 
 
-def test_a_protected_record_branch_lets_the_update_through():
-    plan, api = update_plan({"protected": True})
-    assert plan.action == "update" and plan.warnings == () and api.calls == [PROTECTED_PATH]
+def test_a_protected_record_branch_with_active_deletion_and_non_fast_forward_rules_lets_the_update_through():
+    plan, api = update_plan({"protected": True}, rules_answer=[*GOOD_RULES, {"type": "required_signatures"}])
+    assert plan.action == "update" and plan.warnings == () and api.calls == [PROTECTED_PATH, RULES_PATH]
+
+
+@pytest.mark.parametrize(
+    ("rules", "missing_word"),
+    [
+        ([], "deletion, non_fast_forward"),
+        ([{"type": "non_fast_forward"}], "deletion"),
+        ([{"type": "deletion"}], "non_fast_forward"),
+        ([{"type": "required_signatures"}], "deletion, non_fast_forward"),
+    ],
+)
+def test_a_record_branch_missing_required_active_ruleset_rules_holds_with_a_warning(rules, missing_word):
+    plan, api = update_plan({"protected": True}, rules_answer=rules)
+    assert plan.action == "hold"
+    assert api.calls == [PROTECTED_PATH, RULES_PATH]
+    assert len(plan.warnings) == 1 and missing_word in plan.warnings[0]
+    assert "active branch ruleset" in plan.warnings[0] and "contents: read" in plan.warnings[0]
+
+
+def test_active_record_branch_rules_are_read_across_pages():
+    page1 = [{"type": f"custom_{i}"} for i in range(100)]
+    page2 = list(GOOD_RULES)
+    api = FakeApi(
+        {
+            PROTECTED_PATH: {"protected": True},
+            RULES_PATH: page1,
+            f"{RULES_PATH}&page=2": page2,
+        }
+    )
+    first = plan_for({"5.1.0": seen(SHA_A, 30)})
+    plan = us.require_protected_record(first, config(), api, "example/caller")
+    assert plan.action == "update" and api.calls == [PROTECTED_PATH, RULES_PATH, f"{RULES_PATH}&page=2"]
+
+
+def test_more_branch_rule_pages_than_the_cap_fail_closed():
+    class EndlessRules:
+        def get(self, path):
+            if path == PROTECTED_PATH:
+                return {"protected": True}
+            return [{"type": "deletion"}] * 100
+
+    first = plan_for({"5.1.0": seen(SHA_A, 30)})
+    with pytest.raises(us.SyncError, match="active rules"):
+        us.require_protected_record(first, config(), EndlessRules(), "example/caller")
 
 
 def test_a_record_branch_that_does_not_exist_yet_is_a_hold():
@@ -1698,13 +1762,45 @@ def test_a_record_branch_that_does_not_exist_yet_is_a_hold():
 
     first = plan_for({"5.1.0": seen(SHA_A, 30)})
     plan = us.require_protected_record(first, config(), Missing(), "example/caller")
-    assert plan.action == "hold" and "does not exist yet or is not protected" in plan.warnings[0]
+    assert plan.action == "hold" and "does not exist yet" in plan.warnings[0]
 
 
 @pytest.mark.parametrize("answer", [{}, {"protected": "true"}, {"protected": None}, {"protected": 1}, [], "yes", None])
 def test_a_malformed_answer_about_the_record_branch_is_an_error(answer):
     with pytest.raises(us.SyncError):
         update_plan(answer)
+
+
+@pytest.mark.parametrize(
+    "rules_answer",
+    [
+        {},
+        "yes",
+        None,
+        ["deletion"],
+        [{"type": ""}],
+        [{"type": 1}],
+        [{"type": None}],
+        [{"rule": "deletion"}],
+        [*GOOD_RULES, "junk"],
+        [*GOOD_RULES, {"type": ""}],
+    ],
+)
+def test_a_malformed_answer_about_record_branch_rules_fails_closed(rules_answer):
+    with pytest.raises(us.SyncError):
+        update_plan({"protected": True}, rules_answer=rules_answer)
+
+
+def test_a_not_found_on_the_rules_endpoint_after_branch_exists_fails_closed():
+    class RulesMissing:
+        def get(self, path):
+            if path == PROTECTED_PATH:
+                return {"protected": True}
+            raise us.NotFound("the GitHub API answered 404")
+
+    first = plan_for({"5.1.0": seen(SHA_A, 30)})
+    with pytest.raises(us.SyncError):
+        us.require_protected_record(first, config(), RulesMissing(), "example/caller")
 
 
 def test_opting_out_lets_the_update_through_without_asking_the_api():
@@ -1726,7 +1822,10 @@ def test_a_plausible_backdated_entry_on_a_protected_branch_is_the_accepted_resid
     assert plan.action == "update" and plan.outcome == "same"
     assert (
         us.require_protected_record(
-            plan, config(), FakeApi({PROTECTED_PATH: {"protected": True}}), "example/caller"
+            plan,
+            config(),
+            FakeApi({PROTECTED_PATH: {"protected": True}, RULES_PATH: list(GOOD_RULES)}),
+            "example/caller",
         ).action
         == "update"
     )
@@ -1748,6 +1847,11 @@ def test_plan_command_holds_an_unprotected_update_and_passes_a_protected_one(clo
     assert code == 0 and out["action"] == "hold"
     assert "Protect upstream-seen" in capsys.readouterr().out
     api[PROTECTED_PATH] = {"protected": True}
+    api[RULES_PATH] = []
+    code, out = run_plan(monkeypatch, work, tmp_path, api)
+    assert code == 0 and out["action"] == "hold"
+    assert "deletion, non_fast_forward" in capsys.readouterr().out
+    api[RULES_PATH] = list(GOOD_RULES)
     code, out = run_plan(monkeypatch, work, tmp_path, api)
     assert code == 0 and out["action"] == "update"
 
@@ -1828,19 +1932,20 @@ def test_a_moved_pinned_tag_is_recorded_and_held_like_any_new_revision():
     assert moved_pin_plan({"5.0.0": seen(SHA_C, 30)}, SHA_A, SHA_B).outcome == "moved"
 
 
-def bot_pr(body):
+def bot_pr(body, number=42, head_sha=SHA_C):
     return {
+        "number": number,
         "user": {"login": us.BOT_LOGIN, "type": "Bot"},
-        "head": {"ref": "upstream/5.1.0", "repo": {"full_name": "example/caller"}},
+        "head": {"ref": "upstream/5.1.0", "sha": head_sha, "repo": {"full_name": "example/caller"}},
         "body": body,
     }
 
 
-def due(clones, monkeypatch, tmp_path, pulls, sha=SHA_A, **kw):
+def due(clones, monkeypatch, tmp_path, pulls, sha=SHA_A, extra_api=None, work_name="w1", **kw):
     origin, clone = clones
-    work = clone("w1")
+    work = clone(work_name)
     us.publish_seen(env_for(), work, "5.1.0", sha, datetime.now(UTC) - timedelta(days=9))
-    return run_plan(monkeypatch, work, tmp_path, {**answers(sha=sha), PULLS_PATH: pulls}, **kw)
+    return run_plan(monkeypatch, work, tmp_path, {**answers(sha=sha), PULLS_PATH: pulls, **(extra_api or {})}, **kw)
 
 
 def test_an_open_pull_request_for_the_planned_commit_suppresses_the_build(clones, monkeypatch, tmp_path):
@@ -1896,3 +2001,390 @@ def test_a_record_branch_whose_file_is_missing_is_an_error_not_an_empty_record(c
         us.fetch_seen(env_for(), work)
     with pytest.raises(us.SyncError):
         us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW)
+
+
+# --- issue #486: final pre-push open-PR recheck and opt-in stale-PR refresh ---------------------------
+
+
+def test_same_repo_open_prs_fails_closed_at_the_page_cap():
+    full_page = [pull(repo="someone/fork")] * us.MAX_OPEN_PRS
+    with pytest.raises(us.SyncError, match="too many open pull requests"):
+        us.same_repo_open_prs(FakeApi({PULLS_PATH: full_page}), "example/caller", BRANCH)
+
+
+def test_leftover_recheck_enforces_the_expected_tip_and_rejects_a_newly_opened_pr(monkeypatch, capsys):
+    for key, value in GOOD_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("UPSYNC_TAG", "5.1.0")
+    monkeypatch.setenv("UPSYNC_SHA", SHA_A)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/caller")
+
+    # Positive twin: expected tip matches and no open PR uses the branch.
+    monkeypatch.setenv("UPSYNC_EXPECT_TIP", SHA_C)
+    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip()}))
+    assert us.main(["leftover"]) == 0
+    assert capsys.readouterr().out == SHA_C + "\n"
+
+    # Negative: branch tip moved since first inspection.
+    monkeypatch.setenv("UPSYNC_EXPECT_TIP", SHA_B)
+    assert us.main(["leftover"]) == 1
+    assert "moved since it was inspected" in capsys.readouterr().out
+
+    # Negative: an open PR appeared on the branch without moving the tip commit.
+    monkeypatch.setenv("UPSYNC_EXPECT_TIP", SHA_C)
+    monkeypatch.setattr(
+        us, "Api", lambda token="": FakeApi({PULLS_PATH: [pull(login="someone", kind="User")], COMMIT_PATH: tip()})
+    )
+    assert us.main(["leftover"]) == 1
+    assert "an open pull request uses this branch name" in capsys.readouterr().out
+
+    # Negative: malformed UPSYNC_EXPECT_TIP fails closed before any API call.
+    monkeypatch.setenv("UPSYNC_EXPECT_TIP", "not-a-sha")
+    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({}))
+    assert us.main(["leftover"]) == 1
+    assert "UPSYNC_EXPECT_TIP" in capsys.readouterr().out
+
+
+def test_no_open_prs_subcommand_blocks_same_repo_prs_and_ignores_forks(monkeypatch, capsys):
+    for key, value in GOOD_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("UPSYNC_TAG", "5.1.0")
+    monkeypatch.setenv("UPSYNC_SHA", SHA_A)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/caller")
+
+    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [pull(repo="someone/fork")]}))
+    assert us.main(["no-open-prs"]) == 0
+    capsys.readouterr()
+
+    for blocker in (pull(login="someone", kind="User"), pull()):
+        monkeypatch.setattr(us, "Api", lambda token="", b=blocker: FakeApi({PULLS_PATH: [b]}))
+        assert us.main(["no-open-prs"]) == 1
+        assert "an open pull request uses this branch name" in capsys.readouterr().out
+
+
+def test_publish_rechecks_open_prs_and_tip_after_commit_and_immediately_before_every_push():
+    run = publish_run()
+    commit_at = run.index('commit --quiet --message "$TITLE"')
+    final_refresh = run.index('UPSYNC_REFRESH_PR="$refresh_pr" UPSYNC_EXPECT_TIP="$tip"')
+    final_leftover = run.index('UPSYNC_EXPECT_TIP="$tip" python3 -I "$RUNNER_TEMP/upstream_sync.py" leftover')
+    lease_push = run.index('safe_git push --force-with-lease="refs/heads/$BRANCH:$tip"')
+    final_no_open = run.index('python3 -I "$RUNNER_TEMP/upstream_sync.py" no-open-prs')
+    plain_push = run.index('safe_git push origin "refs/heads/$BRANCH:refs/heads/$BRANCH"')
+    assert commit_at < final_refresh < final_leftover < lease_push < final_no_open < plain_push
+
+
+def test_stale_pr_refresh_is_off_by_default_in_workflow_and_script():
+    inputs = (workflow_doc().get("on") or workflow_doc().get(True))["workflow_call"]["inputs"]
+    assert inputs["refresh-stale-pr"]["type"] == "boolean"
+    assert inputs["refresh-stale-pr"]["default"] is False
+    assert config().refresh_stale_pr is False
+
+
+def test_plan_opt_in_refresh_stale_pr_selects_the_single_stale_bot_pr_and_builds(clones, monkeypatch, tmp_path):
+    stale = bot_pr(f"Bumps x (commit {SHA_B}).", number=77, head_sha=SHA_C)
+    code, out = due(
+        clones,
+        monkeypatch,
+        tmp_path,
+        [stale, pull(repo="someone/fork", login="someone", kind="User")],
+        extra_api={COMMIT_PATH: tip()},
+        env={"UPSYNC_REFRESH_STALE_PR": "true"},
+    )
+    assert code == 0 and out["action"] == "update" and out["open"] == "1"
+    assert out["refresh_pr"] == "77" and out["build"] == "true"
+
+
+def test_plan_opt_in_refresh_stale_pr_does_not_rebuild_when_pr_is_already_current(clones, monkeypatch, tmp_path):
+    current = bot_pr(f"Bumps x (commit {SHA_A}).", number=77, head_sha=SHA_C)
+    code, out = due(
+        clones,
+        monkeypatch,
+        tmp_path,
+        [current],
+        env={"UPSYNC_REFRESH_STALE_PR": "true"},
+    )
+    assert code == 0 and out["action"] == "update" and out["open"] == "1"
+    assert out["refresh_pr"] == "" and out["build"] == "false"
+
+
+def test_plan_opt_in_refresh_stale_pr_refuses_human_commits_or_extra_same_repo_prs(
+    clones, monkeypatch, tmp_path, capsys
+):
+    stale = bot_pr(f"Bumps x (commit {SHA_B}).", number=77, head_sha=SHA_C)
+    code, _ = due(
+        clones,
+        monkeypatch,
+        tmp_path,
+        [stale],
+        extra_api={COMMIT_PATH: tip(login="human")},
+        env={"UPSYNC_REFRESH_STALE_PR": "true"},
+    )
+    assert code == 1 and "not created by this job" in capsys.readouterr().out
+
+    code, _ = due(
+        clones,
+        monkeypatch,
+        tmp_path,
+        [stale, pull(login="human", kind="User")],
+        extra_api={COMMIT_PATH: tip()},
+        work_name="w2",
+        env={"UPSYNC_REFRESH_STALE_PR": "true"},
+    )
+    assert code == 1 and "more than one open pull request" in capsys.readouterr().out
+
+
+def test_inspect_stale_pr_covers_positive_and_all_fail_closed_cases():
+    stale = bot_pr(f"Bumps x (commit {SHA_B}).", number=19, head_sha=SHA_C)
+    ok_api = FakeApi({PULLS_PATH: [stale], COMMIT_PATH: tip()})
+    assert us.inspect_stale_pr(ok_api, "example/caller", BRANCH, SHA_A, expected_pr=19, expected_tip=SHA_C) == (
+        "refresh",
+        19,
+        SHA_C,
+    )
+
+    # Already current returns ("current", None, "") on initial check, but fails closed when expected_tip is set.
+    current_api = FakeApi({PULLS_PATH: [bot_pr(f"(commit {SHA_A})", number=19, head_sha=SHA_C)]})
+    assert us.inspect_stale_pr(current_api, "example/caller", BRANCH, SHA_A) == ("current", None, "")
+    with pytest.raises(us.SyncError, match="already updated"):
+        us.inspect_stale_pr(current_api, "example/caller", BRANCH, SHA_A, expected_pr=19, expected_tip=SHA_C)
+
+    # Fail-closed cases: no PR, multiple PRs, bad number, mismatched PR number, bad head SHA, tip mismatch,
+    # non-bot tip, moved tip.
+    cases = [
+        ([], tip(), None, None, "no open pull request"),
+        ([stale, bot_pr(f"(commit {SHA_B})", number=20)], tip(), None, None, "more than one"),
+        ([stale, pull(login="human", kind="User")], tip(), None, None, "more than one"),
+        ([{**stale, "number": True}], tip(), None, None, "no usable number"),
+        ([{**stale, "number": 0}], tip(), None, None, "no usable number"),
+        ([{**stale, "number": "19"}], tip(), None, None, "no usable number"),
+        ([stale], tip(), 20, None, "number changed"),
+        ([bot_pr(f"(commit {SHA_B})", number=19, head_sha="bad")], tip(), None, None, "no usable head commit"),
+        ([stale], tip(login="human"), None, None, "not created by this job"),
+        ([bot_pr(f"(commit {SHA_B})", number=19, head_sha=SHA_B)], tip(), None, None, "does not match"),
+        ([stale], tip(), 19, SHA_B, "moved since it was inspected"),
+    ]
+    for pulls, commit_ans, exp_pr, exp_tip, match in cases:
+        with pytest.raises(us.SyncError, match=match):
+            us.inspect_stale_pr(
+                FakeApi({PULLS_PATH: pulls, COMMIT_PATH: commit_ans}),
+                "example/caller",
+                BRANCH,
+                SHA_A,
+                expected_pr=exp_pr,
+                expected_tip=exp_tip,
+            )
+
+
+def test_refresh_check_subcommand_requires_opt_in_and_validates_env(monkeypatch, capsys):
+    for key, value in GOOD_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("UPSYNC_TAG", "5.1.0")
+    monkeypatch.setenv("UPSYNC_SHA", SHA_A)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/caller")
+
+    # Refused when refresh-stale-pr is false (default), without touching the API.
+    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({}))
+    assert us.main(["refresh-check"]) == 1
+    assert "refresh-stale-pr is false" in capsys.readouterr().out
+
+    # Enabled: prints "<number> <tip>" on stale PR and "current" when already current.
+    monkeypatch.setenv("UPSYNC_REFRESH_STALE_PR", "true")
+    monkeypatch.setenv("UPSYNC_REFRESH_PR", "19")
+    monkeypatch.setattr(
+        us,
+        "Api",
+        lambda token="": FakeApi({PULLS_PATH: [bot_pr(f"(commit {SHA_B})", number=19)], COMMIT_PATH: tip()}),
+    )
+    assert us.main(["refresh-check"]) == 0
+    assert capsys.readouterr().out == f"19 {SHA_C}\n"
+
+    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [bot_pr(f"(commit {SHA_A})", number=19)]}))
+    assert us.main(["refresh-check"]) == 0
+    assert capsys.readouterr().out == "current\n"
+
+    # Malformed UPSYNC_REFRESH_PR fails closed.
+    monkeypatch.setenv("UPSYNC_REFRESH_PR", "0")
+    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({}))
+    assert us.main(["refresh-check"]) == 1
+    assert "UPSYNC_REFRESH_PR" in capsys.readouterr().out
+
+
+def test_publish_only_refreshes_when_opted_in_and_planned_and_updates_pr_via_patch():
+    run = publish_run()
+    assert 'if [ "$UPSYNC_REFRESH_STALE_PR" != "true" ] || [ -z "$PLANNED_REFRESH_PR" ]; then' in run
+    assert 'gh api --method PATCH --silent "repos/$GH_REPO/pulls/$refresh_pr"' in run
+    assert workflow_doc()["jobs"]["plan"]["outputs"]["refresh_pr"] == "${{ steps.plan.outputs.refresh_pr }}"
+
+
+def run_publish_step(tmp_path, work, runner_temp, fake_bin, extra_env=None):
+    """Run the workflow's real `Open the pull request` bash step against a real bare origin and stubbed gh/python."""
+    env = {
+        **GOOD_ENV,
+        "PATH": f"{fake_bin}:{us.SAFE_PATH_ENV}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GH_TOKEN": "tok-test",
+        "GH_REPO": "example/caller",
+        "GITHUB_REPOSITORY": "example/caller",
+        "SERVER_URL": "https://github.com",
+        "BRANCH": BRANCH,
+        "TITLE": "Update example/upstream to 5.1.0",
+        "CURRENT": "5.0.0",
+        "FIRST_SEEN": "2026-12-01T00:00:00Z",
+        "PLANNED_REFRESH_PR": "",
+        "HOLD_DAYS": "7",
+        "PIN_FILE": "upstream.json",
+        "COMMIT_PATHS": "",
+        "UPSTREAM_REPO": "example/upstream",
+        "UPSYNC_TAG": "5.1.0",
+        "UPSYNC_SHA": SHA_A,
+        **(extra_env or {}),
+    }
+    # The publish step resets PATH to SAFE_PATH_ENV; point `gh` through a wrapper via PATH override after stripping
+    # only the fixed-PATH export line in this isolated harness so stubbed `gh` is invoked without touching the logic.
+    script = publish_run().replace(f"export PATH={us.SAFE_PATH_ENV}", f'export PATH="{fake_bin}:{us.SAFE_PATH_ENV}"')
+    return subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True, timeout=30)
+
+
+def make_publish_harness(tmp_path, clones, branch_exists=True):
+    origin, clone = clones
+    seed_work = clone("seed_branch")
+    old_tip = ""
+    if branch_exists:
+        sh("checkout", "-q", "-b", BRANCH, cwd=seed_work)
+        (seed_work / "upstream.json").write_text(json.dumps({"repo": "example/upstream", "tag": "5.0.0"}))
+        sh("add", "upstream.json", cwd=seed_work)
+        sh(
+            "-c",
+            f"user.name={us.BOT_LOGIN}",
+            "-c",
+            f"user.email={us.BOT_EMAIL}",
+            "commit",
+            "-q",
+            "-m",
+            "old",
+            cwd=seed_work,
+        )
+        sh("push", "-q", "origin", f"{BRANCH}:refs/heads/{BRANCH}", cwd=seed_work)
+        old_tip = sh("rev-parse", BRANCH, cwd=origin)
+    work = clone("pub_work")
+    (work / "upstream.json").write_text(json.dumps({"repo": "example/upstream", "tag": "5.1.0", "sha": SHA_A}) + "\n")
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir(exist_ok=True)
+    gh_log = tmp_path / "gh.log"
+    gh_script = fake_bin / "gh"
+    gh_script.write_text(
+        f'#!/usr/bin/env bash\nif [ "$1" = "repo" ]; then echo main; exit 0; fi\nprintf "%s\\n" "$*" >> "{gh_log}"\n'
+    )
+    gh_script.chmod(0o755)
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir(exist_ok=True)
+    return origin, work, old_tip, runner_temp, fake_bin, gh_log
+
+
+def test_publish_step_aborts_leased_push_when_final_leftover_recheck_detects_new_pr(clones, tmp_path):
+    origin, work, old_tip, runner_temp, fake_bin, gh_log = make_publish_harness(tmp_path, clones, branch_exists=True)
+    stub = runner_temp / "upstream_sync.py"
+    stub.write_text(
+        "import os, sys\n"
+        "cmd = sys.argv[1]\n"
+        "if cmd == 'recheck': sys.exit(0)\n"
+        "if cmd == 'open-prs': print('0'); sys.exit(0)\n"
+        "if cmd == 'leftover':\n"
+        "    if os.environ.get('UPSYNC_EXPECT_TIP'):\n"
+        "        print('::error title=reserved branch::an open pull request uses this branch name')\n"
+        "        sys.exit(1)\n"
+        f"    print('{old_tip}')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    done = run_publish_step(tmp_path, work, runner_temp, fake_bin)
+    assert done.returncode == 1
+    assert "an open pull request uses this branch name" in done.stdout
+    assert sh("rev-parse", BRANCH, cwd=origin) == old_tip, "leased push must not run after failed final recheck"
+    assert not gh_log.exists()
+
+
+def test_publish_step_refreshes_stale_pr_and_patches_pr_body_when_opted_in(clones, tmp_path):
+    origin, work, old_tip, runner_temp, fake_bin, gh_log = make_publish_harness(tmp_path, clones, branch_exists=True)
+    calls_log = tmp_path / "py_calls.log"
+    stub = runner_temp / "upstream_sync.py"
+    stub.write_text(
+        "import os, sys\n"
+        "cmd = sys.argv[1]\n"
+        "pr = os.environ.get('UPSYNC_REFRESH_PR', '')\n"
+        "tip = os.environ.get('UPSYNC_EXPECT_TIP', '')\n"
+        f"open({str(calls_log)!r}, 'a').write(f'{{cmd}}|{{pr}}|{{tip}}\\n')\n"
+        "if cmd == 'recheck': sys.exit(0)\n"
+        "if cmd == 'open-prs': print('1'); sys.exit(0)\n"
+        "if cmd == 'refresh-check':\n"
+        "    assert pr == '77'\n"
+        f"    print('77 {old_tip}')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    done = run_publish_step(
+        tmp_path,
+        work,
+        runner_temp,
+        fake_bin,
+        extra_env={"UPSYNC_REFRESH_STALE_PR": "true", "PLANNED_REFRESH_PR": "77"},
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sh("rev-parse", BRANCH, cwd=origin) != old_tip, "branch must be updated via leased push"
+    calls = calls_log.read_text().splitlines()
+    assert f"refresh-check|77|{old_tip}" in calls, "final pre-push refresh-check with expected tip must run"
+    gh_calls = gh_log.read_text()
+    assert "api --method PATCH --silent repos/example/caller/pulls/77" in gh_calls
+    assert "pr create" not in gh_calls
+
+
+def test_publish_step_aborts_stale_pr_refresh_if_final_recheck_fails(clones, tmp_path):
+    origin, work, old_tip, runner_temp, fake_bin, gh_log = make_publish_harness(tmp_path, clones, branch_exists=True)
+    stub = runner_temp / "upstream_sync.py"
+    stub.write_text(
+        "import os, sys\n"
+        "cmd = sys.argv[1]\n"
+        "if cmd == 'recheck': sys.exit(0)\n"
+        "if cmd == 'open-prs': print('1'); sys.exit(0)\n"
+        "if cmd == 'refresh-check':\n"
+        "    if os.environ.get('UPSYNC_EXPECT_TIP'):\n"
+        "        print('::error title=upstream sync::the branch tip moved since it was inspected; not pushing')\n"
+        "        sys.exit(1)\n"
+        f"    print('77 {old_tip}')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    done = run_publish_step(
+        tmp_path,
+        work,
+        runner_temp,
+        fake_bin,
+        extra_env={"UPSYNC_REFRESH_STALE_PR": "true", "PLANNED_REFRESH_PR": "77"},
+    )
+    assert done.returncode == 1
+    assert "moved since it was inspected" in done.stdout
+    assert sh("rev-parse", BRANCH, cwd=origin) == old_tip
+    assert not gh_log.exists()
+
+
+def test_publish_step_leaves_unplanned_open_pr_alone_even_when_refresh_opted_in(clones, tmp_path):
+    origin, work, old_tip, runner_temp, fake_bin, gh_log = make_publish_harness(tmp_path, clones, branch_exists=True)
+    stub = runner_temp / "upstream_sync.py"
+    stub.write_text(
+        "import sys\n"
+        "cmd = sys.argv[1]\n"
+        "if cmd == 'recheck': sys.exit(0)\n"
+        "if cmd == 'open-prs': print('1'); sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    done = run_publish_step(
+        tmp_path,
+        work,
+        runner_temp,
+        fake_bin,
+        extra_env={"UPSYNC_REFRESH_STALE_PR": "true", "PLANNED_REFRESH_PR": ""},
+    )
+    assert done.returncode == 0
+    assert "leaving it alone" in done.stdout
+    assert sh("rev-parse", BRANCH, cwd=origin) == old_tip
+    assert not gh_log.exists()
