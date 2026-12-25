@@ -442,6 +442,7 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
         *,
         fail_drop: bool = False,
         plant_root_symlink: bool = False,
+        existing_nss: bool = False,
     ) -> None:
         state["events"].clear()
         fake_env = {
@@ -456,6 +457,8 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
         class FakeGrp:
             @staticmethod
             def getgrgid(_gid):
+                if existing_nss and _gid == 127:
+                    return type("Grp", (), {"gr_name": "ci"})()
                 raise KeyError(_gid)
 
             @staticmethod
@@ -465,6 +468,8 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
         class FakePwd:
             @staticmethod
             def getpwuid(_uid):
+                if existing_nss and _uid == 1001:
+                    return type("Pwd", (), {"pw_name": "ci"})()
                 raise KeyError(_uid)
 
             @staticmethod
@@ -555,11 +560,16 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
     with pytest.raises(SystemExit, match="already running as 2000:2000"):
         run_drop({})
 
-    # 4. Non-root container already running as exact requested UID:GID succeeds cleanly.
+    # 4. Non-root container already running as exact requested UID:GID succeeds when NSS entries exist.
     state.update(uid=1001, euid=1001, gid=127, egid=127)
-    run_drop({})
+    run_drop({}, existing_nss=True)
     assert any(e[0] == "execv" for e in state["events"])
     assert not any(e[0] == "setresuid" for e in state["events"])
+
+    # 4b. Non-root container matching UID:GID but lacking /etc/passwd or /etc/group entries fails closed.
+    with pytest.raises(SystemExit, match="without required /etc/passwd and /etc/group entries"):
+        run_drop({}, existing_nss=False)
+    assert not any(e[0] == "execv" for e in state["events"])
 
     # 5. R1 TOCTOU regression: symlink replacing temp root is refused by O_NOFOLLOW | O_DIRECTORY before fchown/execv.
     state.update(uid=0, euid=0, gid=0, egid=0)
@@ -693,73 +703,15 @@ def test_non_group_writable_python_rejects_missing_relative_and_writable_homes(t
         assert sym.returncode != 0 and "refusing non-directory or symlink" in sym.stdout
 
 
-def test_non_group_writable_python_prepares_verified_venv_from_clean_interpreter(tmp_path):
-    base = _pick_clean_base_dir()
-    with tempfile.TemporaryDirectory(prefix=".pytest-clean-py-", dir=base) as raw_root:
-        root = Path(raw_root)
-        root.chmod(0o700)
-        home = root / "home"
-        home.mkdir()
-        home.chmod(0o700)
-        gh_path = tmp_path / "github_path"
-        gh_env = tmp_path / "github_env"
-        ver = f"{sys.version_info.major}.{sys.version_info.minor}"
-
-        proc = _run_clean_python_step(
-            home=str(home),
-            expected_version=ver,
-            gh_path=gh_path,
-            gh_env=gh_env,
-        )
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert "clean python ready:" in proc.stdout
-
-        bin_dir = Path(gh_path.read_text(encoding="utf-8").strip())
-        assert bin_dir.is_dir()
-        assert (bin_dir / "python").exists()
-        assert _clean_chain_ok(bin_dir / "python")
-        assert str(bin_dir).startswith(str(home / ".gyst-clean-python"))
-        # Clean system prefix (/usr) must not be duplicated into work_dir/python.
-        assert not (bin_dir.parent.parent / "python").exists()
-
-        env_lines = dict(line.split("=", 1) for line in gh_env.read_text(encoding="utf-8").splitlines())
-        assert env_lines["VIRTUAL_ENV"] == str(bin_dir.parent)
-        assert "pythonLocation" in env_lines
-
-        # Version mismatch must fail closed.
-        bad_ver = _run_clean_python_step(home=str(home), expected_version="3.99")
-        assert bad_ver.returncode != 0
-        assert "expected 3.99" in bad_ver.stdout
-
-
-def test_non_group_writable_python_copies_group_writable_toolcache_and_refuses_fifo(tmp_path):
-    """Simulate a group-writable hosted toolcache prefix (0775) and verify copying + chmod go-w + FIFO refusal."""
-    base = _pick_clean_base_dir()
-    with tempfile.TemporaryDirectory(prefix=".pytest-clean-py-", dir=base) as raw_root:
-        root = Path(raw_root)
-        root.chmod(0o700)
-        home = root / "home"
-        home.mkdir()
-        home.chmod(0o700)
-
-        # Build a synthetic group-writable toolcache directory (0775) with a self-reporting wrapper interpreter.
-        toolcache = root / "hostedtoolcache"
-        toolcache.mkdir()
-        toolcache.chmod(0o775)
-        prefix = toolcache / "Python" / "3.x" / "x64"
-        (prefix / "bin").mkdir(parents=True)
-        (prefix / "lib" / "pkgconfig").mkdir(parents=True)
-        for d in (toolcache / "Python", toolcache / "Python" / "3.x", prefix, prefix / "bin", prefix / "lib"):
-            d.chmod(0o775)
-        (prefix / "lib" / "dummy.so").write_text("placeholder", encoding="utf-8")
-        (prefix / "lib" / "dummy.so").chmod(0o664)
-        # Internal absolute symlink pointing inside the toolcache prefix must be rewritten to the clean copy.
-        (prefix / "lib" / "dummy-link.so").symlink_to(prefix / "lib" / "dummy.so")
-
-        real_sys_py = os.path.realpath(sys.executable)
-        wrapper = prefix / "bin" / "python3.real"
-        wrapper.write_text(
-            f"""#!{real_sys_py}
+def _write_fake_python_prefix(prefix: Path, *, mode: int) -> None:
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "lib" / "pkgconfig").mkdir(parents=True)
+    for d in (prefix, prefix / "bin", prefix / "lib", prefix / "lib" / "pkgconfig"):
+        d.chmod(mode)
+    real_sys_py = os.path.realpath(sys.executable)
+    wrapper = prefix / "bin" / "python3.real"
+    wrapper.write_text(
+        f"""#!{real_sys_py}
 import os, sys, subprocess
 from pathlib import Path
 
@@ -790,11 +742,81 @@ if "-c" in sys.argv:
         sys.exit(0)
 sys.exit(subprocess.call(["{real_sys_py}", *sys.argv[1:]]))
 """,
-            encoding="utf-8",
+        encoding="utf-8",
+    )
+    wrapper.chmod(mode)
+    (prefix / "bin" / "python").symlink_to("python3.real")
+    (prefix / "bin" / "python3").symlink_to("python3.real")
+
+
+def test_non_group_writable_python_prepares_verified_venv_from_clean_interpreter(tmp_path):
+    base = _pick_clean_base_dir()
+    with tempfile.TemporaryDirectory(prefix=".pytest-clean-py-", dir=base) as raw_root:
+        root = Path(raw_root)
+        root.chmod(0o700)
+        home = root / "home"
+        home.mkdir()
+        home.chmod(0o700)
+        clean_prefix = root / "clean-python"
+        _write_fake_python_prefix(clean_prefix, mode=0o700)
+        gh_path = tmp_path / "github_path"
+        gh_env = tmp_path / "github_env"
+        ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+
+        proc = _run_clean_python_step(
+            home=str(home),
+            expected_version=ver,
+            path_prefix=str(clean_prefix / "bin"),
+            gh_path=gh_path,
+            gh_env=gh_env,
         )
-        wrapper.chmod(0o775)
-        (prefix / "bin" / "python").symlink_to("python3.real")
-        (prefix / "bin" / "python3").symlink_to("python3.real")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "clean python ready:" in proc.stdout
+
+        bin_dir = Path(gh_path.read_text(encoding="utf-8").strip())
+        assert bin_dir.is_dir()
+        assert (bin_dir / "python").exists()
+        assert _clean_chain_ok(bin_dir / "python")
+        assert str(bin_dir).startswith(str(home / ".gyst-clean-python"))
+        # Already-clean prefix must be used in-place rather than copied into work_dir/python.
+        assert not (bin_dir.parent.parent / "python").exists()
+
+        env_lines = dict(line.split("=", 1) for line in gh_env.read_text(encoding="utf-8").splitlines())
+        assert env_lines["VIRTUAL_ENV"] == str(bin_dir.parent)
+        assert env_lines["pythonLocation"] == str(clean_prefix)
+
+        # Version mismatch must fail closed before copying anything.
+        bad_ver = _run_clean_python_step(
+            home=str(home),
+            expected_version="3.99",
+            path_prefix=str(clean_prefix / "bin"),
+        )
+        assert bad_ver.returncode != 0
+        assert "expected 3.99" in bad_ver.stdout
+
+
+def test_non_group_writable_python_copies_group_writable_toolcache_and_refuses_fifo(tmp_path):
+    """Simulate a group-writable hosted toolcache prefix (0775) and verify copying + chmod go-w + FIFO refusal."""
+    base = _pick_clean_base_dir()
+    with tempfile.TemporaryDirectory(prefix=".pytest-clean-py-", dir=base) as raw_root:
+        root = Path(raw_root)
+        root.chmod(0o700)
+        home = root / "home"
+        home.mkdir()
+        home.chmod(0o700)
+
+        # Build a synthetic group-writable toolcache directory (0775) with a self-reporting wrapper interpreter.
+        toolcache = root / "hostedtoolcache"
+        toolcache.mkdir()
+        toolcache.chmod(0o775)
+        prefix = toolcache / "Python" / "3.x" / "x64"
+        _write_fake_python_prefix(prefix, mode=0o775)
+        for d in (toolcache / "Python", toolcache / "Python" / "3.x"):
+            d.chmod(0o775)
+        (prefix / "lib" / "dummy.so").write_text("placeholder", encoding="utf-8")
+        (prefix / "lib" / "dummy.so").chmod(0o664)
+        # Internal absolute symlink pointing inside the toolcache prefix must be rewritten to the clean copy.
+        (prefix / "lib" / "dummy-link.so").symlink_to(prefix / "lib" / "dummy.so")
 
         gh_path = tmp_path / "github_path"
         gh_env = tmp_path / "github_env"
@@ -854,6 +876,16 @@ sys.exit(subprocess.call(["{real_sys_py}", *sys.argv[1:]]))
         esc_file.unlink()
         assert esc_file_proc.returncode != 0
         assert "unsafe mode" in esc_file_proc.stdout
+
+        # Escaping symlink pointing to a non-regular file (FIFO under a clean directory) must fail closed.
+        clean_fifo = clean_ext / "ext.fifo"
+        os.mkfifo(clean_fifo, 0o600)
+        esc_fifo = prefix / "lib" / "escape-fifo"
+        esc_fifo.symlink_to(clean_fifo)
+        esc_fifo_proc = _run_clean_python_step(home=str(home), expected_version=ver, path_prefix=str(prefix / "bin"))
+        esc_fifo.unlink()
+        assert esc_fifo_proc.returncode != 0
+        assert "refusing escaping non-regular symlink" in esc_fifo_proc.stdout
 
         # R2 regression: broken escaping symlink must fail closed.
         esc_broken = prefix / "lib" / "escape-broken"

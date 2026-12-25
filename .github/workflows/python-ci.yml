@@ -1179,8 +1179,11 @@ jobs:
               if is_dir_entry:
                   fail(f"refusing escaping directory symlink {src_entry} -> {raw_target}")
               verified_target = check_chain(external_entry, f"escaping symlink {src_entry}")
-              if os.path.isdir(verified_target):
+              target_st = os.lstat(verified_target)
+              if stat.S_ISDIR(target_st.st_mode):
                   fail(f"refusing escaping directory symlink {src_entry} -> {raw_target}")
+              if not stat.S_ISREG(target_st.st_mode):
+                  fail(f"refusing escaping non-regular symlink {src_entry} -> {raw_target}")
               os.symlink(str(verified_target), dst_entry)
 
           def copy_clean_prefix(src: Path, dst: Path) -> None:
@@ -1287,6 +1290,15 @@ jobs:
           if probe.returncode != 0:
               fail(f"active Python probe failed: {probe.stderr.strip()[:200]}")
           info = json.loads(probe.stdout)
+          expected = os.environ.get("EXPECTED_PYTHON_VERSION", "").strip()
+          ver_match = re.match(r"^(\d+)\.(\d+)", expected)
+          if ver_match:
+              want = [int(ver_match.group(1)), int(ver_match.group(2))]
+              if info["version"] != want:
+                  fail(
+                      f"active interpreter is Python {info['version'][0]}.{info['version'][1]}, "
+                      f"expected {want[0]}.{want[1]}"
+                  )
           real_exe = Path(info["real_executable"])
           real_base = Path(info["real_base_prefix"])
 
@@ -1749,9 +1761,13 @@ jobs:
 
           if not is_root:
               try:
+                  grp.getgrgid(gid)
                   uname = pwd.getpwuid(uid).pw_name
-              except KeyError:
-                  uname = f"ci-u{uid}"
+              except KeyError as exc:
+                  raise SystemExit(
+                      f"::error title=distro-user::container is already running as non-root {uid}:{gid} "
+                      f"without required /etc/passwd and /etc/group entries"
+                  ) from exc
           else:
               try:
                   grp.getgrgid(gid)
