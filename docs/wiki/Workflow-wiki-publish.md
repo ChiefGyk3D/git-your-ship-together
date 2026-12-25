@@ -17,8 +17,11 @@ split into two jobs so the write token is never beside the generator. This wiki 
 
 The wiki checkout is the one checkout in the repository that keeps its credentials, deliberately: the token reaches git through the clone's
 own config, never a shell variable, an argument or a URL. The commit names the source commit; nothing is pushed when the tree is unchanged.
-When `expected-sha` is set, `publish` uses the same git credential path to query the default branch's live head right before pushing and
-refuses to push if the branch has moved on. Callers that omit `expected-sha` keep the default behavior.
+When `expected-sha` is set, `publish` uses the same git credential path to query the default branch's live head before mutating the clone
+and again immediately after `git commit` and before `git push`, refusing to push if the branch has moved on. Because GitHub provides no
+atomic cross-repository compare-and-swap between the main repository's default branch and `.wiki.git`, `expected-sha` is a best-effort
+freshness guard; callers needing strict freshness should serialize or re-run on concurrent pushes. Callers that omit `expected-sha` keep
+the default behavior.
 
 ## Tree validation
 

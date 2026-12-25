@@ -67,7 +67,7 @@ on:
         type: boolean
         default: true
       expected-sha:
-        description: Optional 40-character lowercase hexadecimal commit SHA to match against the default branch's current head just before pushing. When set, publish fails closed if the value is malformed, if the live head cannot be read, or if the default branch has moved on. Empty (the default) skips the check.
+        description: Optional 40-character lowercase hexadecimal commit SHA to match against the default branch's current head before modifying the clone and again immediately after commit and before pushing. Because GitHub provides no atomic cross-repository compare-and-swap between the main repository's default branch and `.wiki.git`, this is a best-effort freshness guard (callers needing strict freshness should serialize or re-run on concurrent pushes). When set, publish fails closed if the value is malformed, if the live head cannot be read, or if the default branch has moved on. Empty (the default) skips the check.
         type: string
         default: ""
       egress-policy:
@@ -719,6 +719,26 @@ jobs:
                   f"got {len(verified_files)} file(s) with digest {actual_digest})"
               )
 
+          def verify_expected_head(expected: str, srv_url: str, repository: str, branch: str) -> None:
+              ref = f"refs/heads/{branch}"
+              remote_url = f"{srv_url.rstrip('/')}/{repository}.git"
+              ls_proc = run_git(["ls-remote", "--exit-code", "--heads", "--", remote_url, ref])
+              if ls_proc.returncode != 0:
+                  fail(f"failed to read live head of {ref} before pushing (git ls-remote exit {ls_proc.returncode})")
+              lines = [line for line in ls_proc.stdout.splitlines() if line.strip()]
+              if len(lines) != 1:
+                  fail(f"expected one ref line for {ref}, got {len(lines)}")
+              parts = lines[0].split("\t")
+              if len(parts) != 2 or parts[1] != ref or not SHA40.fullmatch(parts[0]):
+                  fail(f"unexpected git ls-remote output for {ref}")
+              live_sha = parts[0]
+              if not hmac.compare_digest(live_sha, expected):
+                  fail(
+                      f"default branch {branch} head is {live_sha}, expected {expected}; "
+                      "refusing to push stale wiki"
+                  )
+
+
           try:
               wiki_fd = os.open("wiki", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
           except OSError as exc:
@@ -729,6 +749,10 @@ jobs:
                   os.close(git_meta_fd)
               except OSError as exc:
                   fail(f"wiki clone git metadata is missing or unsafe ({exc.strerror})")
+
+              # Fail fast before mutating the clone if the default branch already moved.
+              if expected_sha != "":
+                  verify_expected_head(expected_sha, server_url, repo, default_branch)
 
               # Remove every tracked page, then write only the validated files: a page
               # the generator no longer writes disappears from the wiki.
@@ -752,25 +776,6 @@ jobs:
           if diff_proc.returncode != 1:
               fail(f"git diff --cached failed with exit code {diff_proc.returncode}")
 
-          if expected_sha != "":
-              ref = f"refs/heads/{default_branch}"
-              remote_url = f"{server_url.rstrip('/')}/{repo}.git"
-              ls_proc = run_git(["ls-remote", "--exit-code", "--heads", "--", remote_url, ref])
-              if ls_proc.returncode != 0:
-                  fail(f"failed to read live head of {ref} before pushing (git ls-remote exit {ls_proc.returncode})")
-              lines = [line for line in ls_proc.stdout.splitlines() if line.strip()]
-              if len(lines) != 1:
-                  fail(f"expected one ref line for {ref}, got {len(lines)}")
-              parts = lines[0].split("\t")
-              if len(parts) != 2 or parts[1] != ref or not SHA40.fullmatch(parts[0]):
-                  fail(f"unexpected git ls-remote output for {ref}")
-              live_sha = parts[0]
-              if not hmac.compare_digest(live_sha, expected_sha):
-                  fail(
-                      f"default branch {default_branch} head is {live_sha}, expected {expected_sha}; "
-                      "refusing to push stale wiki"
-                  )
-
           commit_proc = run_git([
               "-c", "user.name=github-actions[bot]",
               "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
@@ -778,6 +783,13 @@ jobs:
           ])
           if commit_proc.returncode != 0:
               fail(f"git commit failed with exit code {commit_proc.returncode}")
+
+          # Re-check immediately after commit and before push to narrow the window.
+          # GitHub offers no atomic cross-repository compare-and-swap between the
+          # main repository's default branch and .wiki.git, so this is a best-effort
+          # freshness guard.
+          if expected_sha != "":
+              verify_expected_head(expected_sha, server_url, repo, default_branch)
 
           push_proc = run_git(["push", "--quiet", "origin", "HEAD"], timeout=120)
           if push_proc.returncode != 0:

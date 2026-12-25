@@ -2282,11 +2282,16 @@ jobs:
   never from a pull request. The commit is by `github-actions[bot]` and names
   the source commit. Nothing is pushed when the tree is unchanged. When
   `expected-sha` is set, `publish` checks it strictly as a 40-character
-  lowercase hex SHA and compares it against the default branch's live head just
-  before pushing, failing closed on any mismatch or lookup error so an older
-  run cannot overwrite a newer commit. Callers that omit `expected-sha` keep
-  the default behavior. The fixed concurrency group `wiki` runs one publish at
-  a time and never cancels one halfway through a push.
+  lowercase hex SHA and compares it against the default branch's live head
+  before mutating the clone and again immediately after `git commit` and before
+  `git push`, failing closed on any mismatch or lookup error so an older run
+  cannot overwrite a newer commit. Because GitHub provides no atomic
+  cross-repository compare-and-swap between the main repository's default
+  branch and `.wiki.git`, `expected-sha` is a best-effort freshness guard;
+  callers needing strict freshness should serialize or re-run on concurrent
+  pushes. Callers that omit `expected-sha` keep the default behavior. The fixed
+  concurrency group `wiki` runs one publish at a time and never cancels one
+  halfway through a push.
 - **The repository owner does one thing once, and GitHub offers it only in the
   UI:** a wiki's git repository does not exist until its first page is made.
   Open `<repository url>/wiki`, create any page, then re-run. Until then
@@ -2300,7 +2305,7 @@ jobs:
 | `python-version` | `3.11` | Python the install and generate commands run on |
 | `install-command` | empty (installs nothing) | Run before the generator |
 | `publish` | `true` | Push to the wiki. `false` generates and keeps the tree only |
-| `expected-sha` | empty | Optional 40-char lowercase hex commit SHA compared against the default branch's live head just before pushing; fails closed on malformed value, lookup error, or mismatch |
+| `expected-sha` | empty | Optional 40-char lowercase hex commit SHA compared against the default branch's live head before modifying the clone and immediately before pushing (best-effort freshness guard; GitHub has no atomic cross-repo CAS between the main repo and `.wiki.git`); fails closed on malformed value, lookup error, or mismatch |
 | `egress-policy` | `audit` | harden-runner on every job |
 | `allowed-endpoints` | `api.github.com`, `files.pythonhosted.org`, `github.com`, `pypi.org` | The allow-list for `block`; not yet measured against a caller |
 | `extra-allowed-endpoints` | empty | Appended to the list |

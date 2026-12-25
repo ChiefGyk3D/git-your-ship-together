@@ -310,6 +310,7 @@ def wiki_env(tmp_path: Path):
         server_url: str = "https://example.invalid",
         repo_name: str = "owner/repo",
         map_source_remote: bool = True,
+        post_commit_hook: str | None = None,
     ):
         subprocess.run(["rm", "-rf", str(workspace)], check=True)
         workspace.mkdir()
@@ -317,6 +318,10 @@ def wiki_env(tmp_path: Path):
             subprocess.run(
                 ["git", "clone", "-q", str(remote), str(workspace / "wiki")], env=GIT_ISOLATED_ENV, check=True
             )
+            if post_commit_hook is not None:
+                hook = workspace / "wiki" / ".git" / "hooks" / "post-commit"
+                hook.write_text(post_commit_hook, encoding="utf-8")
+                hook.chmod(0o755)
 
         target_tree = tree_path if tree_path is not None else tree
         if tree_digest is None or file_count is None:
@@ -639,6 +644,44 @@ def test_publish_fails_closed_when_default_branch_moved_past_expected_sha(wiki_e
     assert res.returncode != 0
     assert stale_sha in res.stdout and newer_sha in res.stdout and "refusing to push stale wiki" in res.stdout
     assert remote_files(wiki_env["remote"]) == before
+
+
+def test_publish_rechecks_expected_sha_after_commit_and_immediately_before_push(wiki_env):
+    publish_run = step(load("wiki-publish.yml")["jobs"]["publish"], "Replace the wiki")["run"]
+    commit_pos = publish_run.index('"commit", "--quiet"')
+    final_check_pos = publish_run.rindex("verify_expected_head(")
+    push_pos = publish_run.index('"push", "--quiet"')
+    assert commit_pos < final_check_pos < push_pos, "final expected-sha check must run after commit and before push"
+
+    val, outputs = wiki_env["run_validate"]()
+    assert val.returncode == 0
+    stale_sha = wiki_env["source_head"]
+    source_seed = wiki_env["source_seed"]
+    source_remote = wiki_env["source_remote"]
+
+    # Advance the source repository's default branch inside wiki/.git/hooks/post-commit,
+    # right after `git commit` completes and right before `git push` runs.
+    hook = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY\n"
+        "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\n"
+        f"printf 'v-race\\n' > {str(source_seed / 'README.md')!r}\n"
+        f"git -C {str(source_seed)!r} -c user.name=t -c user.email=t@example.invalid add -A\n"
+        f"git -C {str(source_seed)!r} -c user.name=t -c user.email=t@example.invalid commit -qm 'race advance'\n"
+        f"git -C {str(source_seed)!r} push -q {str(source_remote)!r} main\n"
+    )
+    before = remote_files(wiki_env["remote"])
+    res = wiki_env["run"](
+        stale_sha,
+        tree_digest=outputs["tree-digest"],
+        file_count=outputs["file-count"],
+        expected_sha=stale_sha,
+        post_commit_hook=hook,
+    )
+    assert res.returncode != 0
+    assert stale_sha in res.stdout and "refusing to push stale wiki" in res.stdout
+    assert remote_files(wiki_env["remote"]) == before, "a branch advance between commit and push must abort push"
 
 
 def test_publish_omitting_expected_sha_skips_live_head_lookup(wiki_env):
