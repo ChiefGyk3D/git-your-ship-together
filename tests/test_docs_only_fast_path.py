@@ -891,3 +891,13 @@ def test_area_skip_subprocess_end_to_end_and_workflow_command_escaping():
     )
     assert inj.returncode == 1
     assert not any(line.startswith("::add-mask::") for line in inj.stdout.splitlines())
+
+
+def test_ci_gate_action_wires_optional_area_skippable_jobs_input_via_env():
+    doc = load(REPO / ".github" / "actions" / "ci-gate" / "action.yml")
+    spec = doc["inputs"]["area-skippable-jobs"]
+    assert spec["required"] is False and spec["default"] == ""
+    assert "${{" not in spec["description"]
+    (step,) = doc["runs"]["steps"]
+    assert step["env"]["GATE_AREA_SKIPPABLE"] == "${{ inputs.area-skippable-jobs }}"
+    assert "${{" not in step["run"]
