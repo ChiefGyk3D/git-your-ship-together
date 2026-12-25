@@ -123,16 +123,17 @@ jobs:
           advanced-security: false
 
   test:
-    name: Test the workflows (shard ${{ matrix.shard }}/4)
+    name: Test the workflows (shard ${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
-    # tests/test_wait_ci.py alone is about 540 process-bound scenarios; sharding 4 ways across runners with
-    # pytest-xdist on each shard cuts the ~12.5 min p50 (~16.2 min p95) down to ~3.5 min per shard (issue #539).
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    # tests/test_wait_ci.py alone is about 580 process-bound scenarios; sharding 8 ways across runners with
+    # file-balanced SHA-256 stride partitioning in tests/conftest.py and pytest-xdist on each shard cuts
+    # shard wall time to ~1.5-2 min with minimal skew (issues #539, #547).
     # A hung scenario still fails on its own: every run of the script under test has a 60 second subprocess timeout.
-    # normal: ~3.5 min per shard (4 parallel shards)
+    # normal: ~2 min per shard (8 parallel shards)
     timeout-minutes: 15
     permissions:
       contents: read
@@ -163,14 +164,14 @@ jobs:
       - name: Require jq
         run: command -v jq >/dev/null || sudo apt-get install -y --no-install-recommends jq
 
-      # pytest-xdist (requirements-dev.txt): one worker per CPU, combined with deterministic 4-way sharding in
-      # tests/conftest.py (issue #539). The tests share no port, fixed path or working directory (each scenario builds
-      # its own tmp_path and binds port 0), so the suite asserts the same things in a fraction of the wall time.
+      # pytest-xdist (requirements-dev.txt): one worker per CPU, combined with deterministic 8-way sharding in
+      # tests/conftest.py (issues #539, #547). The tests share no port, fixed path or working directory (each scenario
+      # builds its own tmp_path and binds port 0), so the suite asserts the same things in a fraction of the wall time.
       # -n is in the command, not in pyproject.toml, so a local `pytest` stays serial and unsharded.
       - name: Run the tests
         env:
           GYST_SHARD_INDEX: ${{ matrix.shard }}
-          GYST_SHARD_TOTAL: "4"
+          GYST_SHARD_TOTAL: "8"
         run: pytest -q -n auto
 
   # The fixture project (fixture/README.md) through python-ci.yml at this ref.
@@ -878,11 +879,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: baseline-and-api
+          - group: baseline-core
             tests: >-
               test_live_a_page_with_its_headers_passes_at_low
               test_live_the_same_page_without_its_headers_fails_at_medium_and_passes_at_high
               test_live_baseline_passes_the_vulnerable_page_because_nothing_in_its_headers_is_wrong
+          - group: api-and-baseline-auth
+            tests: >-
               test_live_the_api_scan_imports_the_repository_definition_and_scans_the_loopback_service
               test_live_the_baseline_spider_signs_in_too_which_is_why_it_is_not_refused_the_context
           - group: full-unauth
@@ -890,17 +893,21 @@ jobs:
               test_live_the_full_scan_fails_the_vulnerable_page_at_high_naming_the_xss
               test_live_the_full_scan_passes_the_same_page_when_it_escapes_at_medium
               test_live_a_context_with_no_effective_login_method_fails_before_the_scan
-          - group: full-auth-and-https
+          - group: full-auth
             tests: >-
               test_live_the_anonymous_full_scan_passes_a_hole_that_only_a_signed_in_session_reaches
               test_live_the_authenticated_full_scan_fails_the_same_service_at_high_naming_the_xss
+          - group: https-auth
+            tests: >-
               test_live_an_https_target_is_verified_signed_in_as_the_user_and_not_anonymously
               test_live_an_https_login_whose_session_the_protected_page_rejects_still_fails
-          - group: auth-failures
+          - group: auth-never-signs-in
             tests: >-
               test_live_a_scan_that_never_signs_in_fails_and_is_not_reported_as_authenticated
+          - group: auth-rejected-session
+            tests: >-
               test_live_a_login_that_redirects_as_expected_but_whose_session_the_protected_page_rejects_fails
-    # normal: ~3.5 min per group (4 parallel groups replacing ~8.6 min p50 / 9.2 min p95; issue #539)
+    # normal: ~2 min per group (7 parallel groups replacing 4 groups where full-auth-and-https took 206s; issue #547)
     timeout-minutes: 15
     permissions:
       contents: read
