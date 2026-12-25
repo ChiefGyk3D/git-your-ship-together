@@ -615,3 +615,350 @@ def test_the_ci_gate_needs_input_has_no_default_and_no_expression():
     spec = doc["inputs"]["needs"]
     assert spec["required"] is True and "default" not in spec
     assert "${{" not in spec["description"]
+
+
+# --- per-area conditional skip support in scripts/ci_gate.py (#554) -------------------------------------------
+
+
+def area_needs(classifier_result: str = "success", outputs: object = None, **jobs: str) -> dict:
+    out: dict = {"changes": {"result": classifier_result, "outputs": {} if outputs is None else outputs}}
+    for name, result in jobs.items():
+        out[name] = {"result": result, "outputs": {}}
+    return out
+
+
+def test_area_skip_unchanged_area_allows_mapped_job_and_emits_notice():
+    n = area_needs(outputs={"docs-only": "false", "tofu": "false", "python": "true"}, tofu="skipped", py="success")
+    problems, notes = ci_gate.verdict(
+        n,
+        required=["changes", "tofu", "py"],
+        skippable=[],
+        classifier="changes",
+        area_skippable=["tofu:tofu", "py:python"],
+    )
+    assert problems == []
+    assert notes == ["tofu: skipped on purpose (area tofu unchanged)"]
+
+
+def test_area_skip_multiple_jobs_can_share_one_area_output_key():
+    n = area_needs(outputs={"dast": "false"}, fixture_dast="skipped", dast_live="skipped", test="success")
+    problems, notes = ci_gate.verdict(
+        n,
+        required=["changes", "fixture_dast", "dast_live", "test"],
+        skippable=[],
+        classifier="changes",
+        area_skippable=["fixture_dast:dast", "dast_live:dast"],
+    )
+    assert problems == []
+    assert notes == [
+        "fixture_dast: skipped on purpose (area dast unchanged)",
+        "dast_live: skipped on purpose (area dast unchanged)",
+    ]
+
+
+def test_area_skip_mapped_job_that_runs_and_succeeds_is_green_without_skip_notice():
+    n = area_needs(outputs={"tofu": "false"}, tofu="success")
+    problems, notes = ci_gate.verdict(n, ["changes", "tofu"], [], "changes", area_skippable=["tofu:tofu"])
+    assert problems == [] and notes == []
+
+
+def test_area_skip_accepts_valid_gha_identifiers_with_hyphens_underscores_and_digits():
+    n = area_needs(outputs={"Area_2-b": "false"}, **{"_Job_1-a": "skipped"})
+    problems, notes = ci_gate.verdict(n, [], [], "changes", area_skippable=["_Job_1-a:Area_2-b"])
+    assert problems == [] and notes == ["_Job_1-a: skipped on purpose (area Area_2-b unchanged)"]
+
+
+@pytest.mark.parametrize(
+    "bad_val",
+    ["true", "", "False", "FALSE", "false ", " false", "0", "no", None, False, 0, ["false"], {}],
+)
+def test_area_skip_requires_exact_string_false_and_fails_closed_otherwise(bad_val):
+    n = area_needs(outputs={"tofu": bad_val}, tofu="skipped")
+    problems, notes = ci_gate.verdict(n, [], [], "changes", area_skippable=["tofu:tofu"])
+    assert problems == ["tofu: skipped"] and notes == []
+
+
+def test_area_skip_fails_closed_when_output_key_is_missing():
+    n = area_needs(outputs={"python": "false"}, tofu="skipped")
+    problems, notes = ci_gate.verdict(n, [], [], "changes", area_skippable=["tofu:tofu"])
+    assert problems == ["tofu: skipped"] and notes == []
+
+
+@pytest.mark.parametrize("bad_outputs", ["false", ["false"], 123, None])
+def test_area_skip_fails_closed_on_non_dict_classifier_outputs_without_traceback(bad_outputs):
+    n = {"changes": {"result": "success", "outputs": bad_outputs}, "tofu": {"result": "skipped", "outputs": {}}}
+    problems, notes = ci_gate.verdict(n, [], [], "changes", area_skippable=["tofu:tofu"])
+    assert problems == ["tofu: skipped"] and notes == []
+
+
+@pytest.mark.parametrize("cls_result", ["failure", "skipped", "cancelled"])
+def test_area_skip_fails_closed_when_classifier_did_not_succeed(cls_result):
+    n = area_needs(classifier_result=cls_result, outputs={"tofu": "false"}, tofu="skipped")
+    problems, notes = ci_gate.verdict(n, [], [], "changes", area_skippable=["tofu:tofu"])
+    assert f"changes: {cls_result}" in problems and "tofu: skipped" in problems and notes == []
+
+
+def test_area_skip_requires_classifier_in_needs_even_when_all_jobs_succeed():
+    n = {"tofu": {"result": "success", "outputs": {}}}
+    assert ci_gate.verdict(n, [], [], "", area_skippable=["tofu:tofu"])[0]
+    assert ci_gate.verdict(n, [], [], "changes", area_skippable=["tofu:tofu"])[0]
+
+
+@pytest.mark.parametrize("mapping", ["changes:tofu", "Changes:tofu"])
+def test_area_skip_classifier_cannot_skip_itself(mapping):
+    n_skipped = area_needs(classifier_result="skipped", outputs={"tofu": "false"})
+    problems_skipped, notes_skipped = ci_gate.verdict(n_skipped, [], [], "changes", area_skippable=[mapping])
+    assert any("cannot skip itself" in p for p in problems_skipped) and notes_skipped == []
+
+    # Even if the classifier succeeded, mapping it in area_skippable is a configuration error.
+    n_ok = area_needs(outputs={"tofu": "false"}, tofu="skipped")
+    problems_ok, notes_ok = ci_gate.verdict(n_ok, [], [], "changes", area_skippable=[mapping, "tofu:tofu"])
+    assert any("cannot skip itself" in p for p in problems_ok) and notes_ok == []
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "",
+        "no-colon",
+        "a:b:c",
+        ":key",
+        "job:",
+        ":",
+        "::",
+        "1job:key",
+        "-job:key",
+        "job:1key",
+        "job:-key",
+        "job.a:key",
+        "job:key.a",
+        "job/a:key",
+        "job:key/a",
+        "job$a:key",
+        "job:key;id",
+        "job:key\x00",
+        "job:key\n::notice::injected",
+        "job:key\x0b",
+        "job:key\u00a0",
+        "job:docs-only",
+        "job:DOCS-ONLY",
+        f"{'a' * 129}:key",
+        f"job:{'k' * 129}",
+    ],
+)
+def test_area_skip_rejects_malformed_and_unsafe_tokens(bad_token):
+    # Fails closed even when every job succeeded (config errors are never silently ignored).
+    n = area_needs(outputs={"tofu": "false"}, tofu="success")
+    problems, notes = ci_gate.verdict(n, [], [], "changes", area_skippable=[bad_token])
+    assert problems and notes == []
+
+
+def test_area_skip_invalid_token_beside_valid_token_still_fails_and_emits_no_notice():
+    n = area_needs(outputs={"tofu": "false"}, tofu="skipped")
+    problems, notes = ci_gate.verdict(n, [], [], "changes", area_skippable=["tofu:tofu", "badtoken"])
+    assert any("invalid token" in p for p in problems)
+    assert "tofu: skipped" in problems
+    assert notes == []
+
+
+@pytest.mark.parametrize(
+    "dup_tokens",
+    [
+        ["tofu:tofu", "tofu:tofu"],
+        ["tofu:tofu", "tofu:python"],
+        ["tofu:tofu", "TOFU:python"],
+    ],
+)
+def test_area_skip_rejects_duplicate_job_mappings(dup_tokens):
+    n = area_needs(outputs={"tofu": "false", "python": "false"}, tofu="skipped")
+    problems, notes = ci_gate.verdict(n, [], [], "changes", area_skippable=dup_tokens)
+    assert any("duplicate mapping" in p for p in problems)
+    assert notes == []
+
+
+def test_area_skip_rejects_excessive_mapping_count_and_non_string_or_non_list_inputs():
+    n = area_needs(outputs={"a": "false"}, job_0="success")
+    too_many = [f"job_{i}:a" for i in range(ci_gate._MAX_AREA_MAPPINGS + 1)]
+    assert any("too many entries" in p for p in ci_gate.verdict(n, [], [], "changes", area_skippable=too_many)[0])
+    bad_items: list = [123]
+    bad_str: object = "job_0:a"
+    assert ci_gate.verdict(n, [], [], "changes", area_skippable=bad_items)[0]
+    assert ci_gate.parse_area_skippable(bad_str)[2]
+    assert ci_gate.verdict(n, [], [], "changes", area_skippable=bad_str)[0]
+
+
+@pytest.mark.parametrize("bad_result", ["failure", "cancelled"])
+def test_area_skip_never_excuses_failure_or_cancellation(bad_result):
+    n = area_needs(outputs={"tofu": "false"}, tofu=bad_result)
+    problems, notes = ci_gate.verdict(n, ["changes", "tofu"], [], "changes", area_skippable=["tofu:tofu"])
+    assert problems == [f"tofu: {bad_result}"] and notes == []
+
+
+def test_area_skip_never_excuses_a_missing_required_job():
+    n = area_needs(outputs={"tofu": "false"})
+    problems, _ = ci_gate.verdict(n, ["changes", "tofu"], [], "changes", area_skippable=["tofu:tofu"])
+    assert problems == ["tofu: required but not in needs"]
+
+
+def test_area_skip_never_excuses_unmapped_or_case_mismatched_job():
+    n = area_needs(outputs={"tofu": "false"}, other="skipped", tofu="skipped")
+    problems, notes = ci_gate.verdict(n, [], [], "changes", area_skippable=["Tofu:tofu"])
+    assert "other: skipped" in problems and "tofu: skipped" in problems and notes == []
+
+
+def test_area_skip_preserves_docs_only_and_fork_skip_semantics():
+    # Non-fork, not docs-only: dast=true fails unless fork_pr=True; tofu=false skips via area.
+    n = area_needs(outputs={"docs-only": "false", "tofu": "false", "dast": "true"}, tofu="skipped", dast="skipped")
+    problems, _ = ci_gate.verdict(
+        n,
+        required=["changes", "tofu", "dast"],
+        skippable=["tofu", "dast"],
+        classifier="changes",
+        fork_skippable=["dast"],
+        fork_pr=False,
+        area_skippable=["tofu:tofu", "dast:dast"],
+    )
+    assert problems == ["dast: skipped"]
+
+    # Same inputs on a fork PR: dast is excused by fork_skippable, tofu by area_skippable.
+    problems_fork, notes_fork = ci_gate.verdict(
+        n,
+        required=["changes", "tofu", "dast"],
+        skippable=["tofu", "dast"],
+        classifier="changes",
+        fork_skippable=["dast"],
+        fork_pr=True,
+        area_skippable=["tofu:tofu", "dast:dast"],
+    )
+    assert problems_fork == []
+    assert any("tofu: skipped on purpose (area tofu unchanged)" in note for note in notes_fork)
+    assert any("dast: skipped on purpose (a pull request from a fork" in note for note in notes_fork)
+
+    # Docs-only PR still excuses skippable jobs even when area output is "true".
+    n_docs = area_needs(
+        outputs={"docs-only": "true", "reason": "docs only", "dast": "true"},
+        dast="skipped",
+    )
+    problems_docs, notes_docs = ci_gate.verdict(
+        n_docs,
+        required=["changes", "dast"],
+        skippable=["dast"],
+        classifier="changes",
+        area_skippable=["dast:dast"],
+    )
+    assert problems_docs == []
+    assert any("docs only" in note for note in notes_docs)
+
+
+def test_area_skip_unset_or_blank_env_is_backward_compatible():
+    plain = {"a": {"result": "success", "outputs": {}}, "b": {"result": "success", "outputs": {}}}
+    for env_val in ("", "   \n\t  "):
+        done = run_gate(plain, GATE_AREA_SKIPPABLE=env_val)
+        assert done.returncode == 0
+    skipped = {"a": {"result": "success", "outputs": {}}, "b": {"result": "skipped", "outputs": {}}}
+    assert run_gate(skipped, GATE_AREA_SKIPPABLE="").returncode == 1
+
+
+def test_area_skip_subprocess_end_to_end_and_workflow_command_escaping():
+    n_ok = area_needs(
+        outputs={"docs-only": "false", "tofu": "false", "arduino": "true"},
+        **{"fixture-tofu": "skipped", "fixture-arduino": "success"},
+    )
+    ok = run_gate(
+        n_ok,
+        GATE_REQUIRED="changes fixture-tofu fixture-arduino",
+        GATE_CLASSIFIER="changes",
+        GATE_AREA_SKIPPABLE="  fixture-tofu:tofu\n\tfixture-arduino:arduino  ",
+    )
+    assert ok.returncode == 0
+    assert "::notice title=ci-gate::fixture-tofu: skipped on purpose (area tofu unchanged)" in ok.stdout
+
+    # Changed area skipped -> fails closed.
+    n_bad = area_needs(outputs={"tofu": "true"}, **{"fixture-tofu": "skipped"})
+    bad = run_gate(n_bad, GATE_CLASSIFIER="changes", GATE_AREA_SKIPPABLE="fixture-tofu:tofu")
+    assert bad.returncode == 1 and "::error title=ci-gate::" in bad.stdout and "fixture-tofu: skipped" in bad.stdout
+
+    # Exotic whitespace in GATE_AREA_SKIPPABLE fails closed.
+    for exotic in ("\x0b", "\u00a0", "fixture-tofu:tofu\x0bfixture-arduino:arduino"):
+        res = run_gate(n_ok, GATE_CLASSIFIER="changes", GATE_AREA_SKIPPABLE=exotic)
+        assert res.returncode == 1 and "::error title=ci-gate::" in res.stdout
+
+    # Malformed token with workflow-command injection payload cannot break out onto its own command line.
+    inj = run_gate(
+        n_ok,
+        GATE_CLASSIFIER="changes",
+        GATE_AREA_SKIPPABLE="bad\n::add-mask::secret",
+    )
+    assert inj.returncode == 1
+    assert not any(line.startswith("::add-mask::") for line in inj.stdout.splitlines())
+
+
+def test_ci_gate_action_wires_optional_area_skippable_jobs_input_via_env():
+    doc = load(REPO / ".github" / "actions" / "ci-gate" / "action.yml")
+    spec = doc["inputs"]["area-skippable-jobs"]
+    assert spec["required"] is False and spec["default"] == ""
+    assert "${{" not in spec["description"]
+    (step,) = doc["runs"]["steps"]
+    assert step["env"]["GATE_AREA_SKIPPABLE"] == "${{ inputs.area-skippable-jobs }}"
+    assert "${{" not in step["run"]
+
+
+def test_classifier_cannot_skip_itself_via_fork_skippable_or_excuse_docs_only_when_skipped():
+    # Regression for R1: classifier skipped with docs-only="true" and named in fork_skippable
+    # on a fork PR must fail closed for both the classifier and the dependent skipped job.
+    n = area_needs(classifier_result="skipped", outputs={"docs-only": "true", "tofu": "false"}, build="skipped")
+    problems, notes = ci_gate.verdict(
+        n,
+        required=["changes", "build"],
+        skippable=["build"],
+        classifier="changes",
+        fork_skippable=["changes"],
+        fork_pr=True,
+    )
+    assert any("cannot skip itself" in p for p in problems)
+    assert "changes: skipped" in problems
+    assert "build: skipped" in problems
+    assert notes == []
+
+    # Same overlap with area_skippable instead of docs-only skippable also fails closed.
+    problems_area, notes_area = ci_gate.verdict(
+        n,
+        required=["changes", "build"],
+        skippable=[],
+        classifier="changes",
+        fork_skippable=["changes"],
+        fork_pr=True,
+        area_skippable=["build:tofu"],
+    )
+    assert any("cannot skip itself" in p for p in problems_area)
+    assert "changes: skipped" in problems_area
+    assert "build: skipped" in problems_area
+    assert notes_area == []
+
+    # Naming the classifier in fork_skippable fails closed even if all other jobs succeeded.
+    n_ok = area_needs(classifier_result="skipped", outputs={}, build="success")
+    problems_fork_only, notes_fork_only = ci_gate.verdict(
+        n_ok,
+        required=["changes", "build"],
+        skippable=[],
+        classifier="changes",
+        fork_skippable=["changes"],
+        fork_pr=True,
+    )
+    assert any("cannot skip itself" in p for p in problems_fork_only)
+    assert "changes: skipped" in problems_fork_only
+    assert notes_fork_only == []
+
+    # Case-folded classifier in fork_skippable also fails closed even on a non-fork PR.
+    n_non_fork = area_needs(classifier_result="success", outputs={"docs-only": "true"}, build="skipped")
+    problems_case, notes_case = ci_gate.verdict(
+        n_non_fork,
+        required=["changes", "build"],
+        skippable=["build"],
+        classifier="changes",
+        fork_skippable=["Changes"],
+        fork_pr=False,
+    )
+    assert any("cannot skip itself" in p for p in problems_case)
+    assert "build: skipped" in problems_case
+    assert notes_case == []
