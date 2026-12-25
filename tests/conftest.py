@@ -1,4 +1,9 @@
-"""Deterministic, fail-closed test sharding for CI (issues #539, #547).
+"""Pytest hooks for host gitconfig isolation and deterministic CI sharding (issues #539, #547, #555).
+
+Host git configuration is isolated unconditionally at pytest startup (`GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_GLOBAL=<devnull>`, `GIT_CONFIG_SYSTEM=<devnull>`, and inherited `GIT_CONFIG*` overrides
+removed) so developer `~/.gitconfig` settings such as SSH commit signing or global hooks never leak
+into `git` subprocesses spawned by tests.
 
 Local `pytest` runs with neither GYST_SHARD_INDEX nor GYST_SHARD_TOTAL set and executes 100% of the
 suite untouched. In `.github/workflows/ci.yml`, the `test` job fans out across shards `0..N-1` by
@@ -17,12 +22,33 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import MutableMapping
 
 import pytest
 
 SHARD_INDEX_ENV = "GYST_SHARD_INDEX"
 SHARD_TOTAL_ENV = "GYST_SHARD_TOTAL"
 _PLAIN_UINT = re.compile(r"(?:0|[1-9][0-9]*)")
+_GIT_CONFIG_STRIP_EXACT = frozenset({"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"})
+_GIT_CONFIG_STRIP_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+
+
+def isolate_git_config(environ: MutableMapping[str, str] | None = None) -> None:
+    """Isolate git subprocesses from host and system git configuration (issue #555).
+
+    Sets ``GIT_CONFIG_NOSYSTEM=1``, ``GIT_CONFIG_GLOBAL=<devnull>``, and
+    ``GIT_CONFIG_SYSTEM=<devnull>`` unconditionally, and strips any inherited
+    ``GIT_CONFIG`` / ``GIT_CONFIG_PARAMETERS`` / ``GIT_CONFIG_COUNT`` /
+    ``GIT_CONFIG_KEY_*`` / ``GIT_CONFIG_VALUE_*`` overrides so host commit
+    signing, hooks, or aliases never leak into tests.
+    """
+    env = os.environ if environ is None else environ
+    for key in list(env):
+        if key in _GIT_CONFIG_STRIP_EXACT or key.startswith(_GIT_CONFIG_STRIP_PREFIXES):
+            del env[key]
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
 
 
 def shard_sort_key(nodeid: str) -> tuple[str, bytes, str]:
@@ -60,6 +86,8 @@ def parse_shard_env(environ: dict[str, str] | os._Environ[str] | None = None) ->
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    # Isolate host/system git configuration before collection or fixtures spawn git.
+    isolate_git_config()
     # Validate early so bad env vars fail closed before xdist spawns workers.
     parse_shard_env()
 
