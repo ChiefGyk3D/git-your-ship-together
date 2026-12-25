@@ -1,15 +1,17 @@
-"""Fail-closed coverage and sharding guards for ci.yml's parallel `test` and `dast-live` matrices (issue #539).
+"""Fail-closed coverage and sharding guards for ci.yml's parallel `test` and `dast-live` matrices (issues #539, #547).
 
 Zero coverage may be dropped silently when sharding the unit suite or partitioning the live ZAP
 scans across runners:
-* `tests/conftest.py` shards deterministically by `item.nodeid` so shards `0..N-1` form an exact
-  disjoint partition of 100% of collected items (and `pytest-xdist` workers agree on the exact
-  slice), while invalid or partial env vars fail closed with `pytest.UsageError`.
-* `ci.yml`'s `test` job declares a contiguous `0..N-1` shard matrix matching `GYST_SHARD_TOTAL`,
+* `tests/conftest.py` shards deterministically by `(file_path, sha256(nodeid), nodeid)` so shards
+  `0..N-1` form an exact disjoint partition of 100% of collected items (balanced within +/-1 both
+  globally and per test file, immune to periodic parametrize aliasing and `PYTHONHASHSEED`, and
+  identical across `pytest-xdist` workers), while invalid or partial env vars fail closed with
+  `pytest.UsageError`.
+* `ci.yml`'s `test` job declares a contiguous `0..7` 8-shard matrix matching `GYST_SHARD_TOTAL`,
   with `fail-fast: false` and zero `${{ }}` expression interpolation in `run:`.
-* `ci.yml`'s `dast-live` job partitions 100% of `live` tests in `tests/test_dast.py` with zero
-  omissions, zero duplicates, and zero nonexistent names, and validates `DAST_LIVE_TESTS` in bash
-  before invoking pytest.
+* `ci.yml`'s `dast-live` job partitions 100% of `live` tests in `tests/test_dast.py` across 7
+  balanced groups with zero omissions, zero duplicates, and zero nonexistent names, and validates
+  `DAST_LIVE_TESTS` in bash before invoking pytest.
 """
 
 from __future__ import annotations
@@ -72,21 +74,22 @@ def _collected_nodeids(stdout: str) -> list[str]:
 # --- Part A: tests/conftest.py sharding semantics & xdist compatibility ----------------------------------------
 
 
-def test_sharding_is_an_exact_disjoint_partition_of_100_percent_of_items(tmp_path: Path):
-    suite = _sample_suite(tmp_path, count=13)
+@pytest.mark.parametrize("total", [4, 8])
+def test_sharding_is_an_exact_disjoint_partition_of_100_percent_of_items(tmp_path: Path, total: int):
+    suite = _sample_suite(tmp_path, count=19)
     full = _run_pytest(suite, "--collect-only", "-q", env=_clean_env())
     assert full.returncode == 0, full.stdout + full.stderr
     expected = sorted(_collected_nodeids(full.stdout))
-    assert len(expected) == 13, expected
+    assert len(expected) == 19, expected
 
     seen: list[str] = []
     per_shard: list[list[str]] = []
-    for idx in range(4):
+    for idx in range(total):
         res = _run_pytest(
             suite,
             "--collect-only",
             "-q",
-            env=_clean_env(GYST_SHARD_INDEX=str(idx), GYST_SHARD_TOTAL="4"),
+            env=_clean_env(GYST_SHARD_INDEX=str(idx), GYST_SHARD_TOTAL=str(total)),
         )
         assert res.returncode == 0, res.stdout + res.stderr
         shard_items = _collected_nodeids(res.stdout)
@@ -97,8 +100,63 @@ def test_sharding_is_an_exact_disjoint_partition_of_100_percent_of_items(tmp_pat
     # Disjointness and complete union
     assert len(seen) == len(set(seen)), f"duplicate items across shards: {per_shard}"
     assert sorted(seen) == expected
-    # Balanced split: 13 items across 4 shards -> sizes 4, 3, 3, 3
-    assert sorted(len(s) for s in per_shard) == [3, 3, 3, 4]
+    # Balanced split: max size difference across shards is at most 1
+    sizes = [len(s) for s in per_shard]
+    assert max(sizes) - min(sizes) <= 1, sizes
+
+
+def test_sharding_balances_each_file_breaks_periodic_aliasing_and_ignores_pythonhashseed(tmp_path: Path):
+    """Heavy files spread evenly across all 8 shards, periodic fast/slow pairs do not alias, and
+    different PYTHONHASHSEED values yield identical shard membership and order."""
+    suite = tmp_path / "multi"
+    suite.mkdir()
+    shutil.copy2(CONFTEST, suite / "conftest.py")
+    (suite / "test_heavy_a.py").write_text(
+        "import pytest\n"
+        '@pytest.mark.parametrize("speed", ["fast", "slow"])\n'
+        '@pytest.mark.parametrize("idx", [f"{i:02d}" for i in range(16)])\n'
+        "def test_pair(idx, speed):\n"
+        "    assert speed\n"
+    )
+    (suite / "test_heavy_b.py").write_text("\n".join(f"def test_b_{i:02d}():\n    assert True\n" for i in range(17)))
+
+    per_shard_a: list[int] = []
+    per_shard_b: list[int] = []
+    slow_per_shard: list[int] = []
+    all_a_nodeids: list[str] = []
+    for idx in range(8):
+        res_a = _run_pytest(
+            suite,
+            "--collect-only",
+            "-q",
+            env=_clean_env(GYST_SHARD_INDEX=str(idx), GYST_SHARD_TOTAL="8", PYTHONHASHSEED="1"),
+        )
+        res_b = _run_pytest(
+            suite,
+            "--collect-only",
+            "-q",
+            env=_clean_env(GYST_SHARD_INDEX=str(idx), GYST_SHARD_TOTAL="8", PYTHONHASHSEED="99999"),
+        )
+        assert res_a.returncode == 0 and res_b.returncode == 0
+        items_a = _collected_nodeids(res_a.stdout)
+        items_b = _collected_nodeids(res_b.stdout)
+        assert items_a == items_b, f"shard {idx} varied with PYTHONHASHSEED"
+        a_items = [n for n in items_a if n.startswith("test_heavy_a.py::")]
+        all_a_nodeids.extend(a_items)
+        per_shard_a.append(len(a_items))
+        per_shard_b.append(sum(1 for n in items_a if n.startswith("test_heavy_b.py::")))
+        slow_per_shard.append(sum(1 for n in a_items if "-slow]" in n))
+
+    # 32 items in test_heavy_a.py -> exactly 4 per shard; 17 items in test_heavy_b.py -> 2 or 3 per shard.
+    assert per_shard_a == [4] * 8, per_shard_a
+    assert sorted(per_shard_b) == [2, 2, 2, 2, 2, 2, 2, 3], per_shard_b
+    # Negative proof: plain lexicographic stride aliases all 16 slow cases onto odd shards (0 on even shards).
+    lex_ordered = sorted(all_a_nodeids)
+    lex_even_slow = sum(1 for pos, n in enumerate(lex_ordered) if pos % 2 == 0 and "-slow]" in n)
+    assert lex_even_slow == 0
+    # SHA-256 permutation breaks that parity aliasing so both even and odd shards carry slow cases.
+    assert sum(slow_per_shard) == 16
+    assert sum(slow_per_shard[0::2]) > 0 and sum(slow_per_shard[1::2]) > 0, slow_per_shard
 
 
 def test_sharding_noop_when_both_env_vars_are_empty_strings(tmp_path: Path):
@@ -175,21 +233,21 @@ def test_sharding_works_cleanly_under_pytest_xdist(tmp_path: Path):
         if os.environ.get("CI"):
             pytest.fail("pytest-xdist must be installed in CI (requirements-dev.txt)")
         pytest.skip("pytest-xdist is not installed in this local venv")
-    suite = _sample_suite(tmp_path, count=12)
+    suite = _sample_suite(tmp_path, count=20)
     ran_total = 0
-    for idx in range(4):
+    for idx in range(8):
         res = _run_pytest(
             suite,
             "-q",
             "-n",
             "2",
-            env=_clean_env(GYST_SHARD_INDEX=str(idx), GYST_SHARD_TOTAL="4"),
+            env=_clean_env(GYST_SHARD_INDEX=str(idx), GYST_SHARD_TOTAL="8"),
         )
         assert res.returncode == 0, f"shard {idx} failed under xdist:\n{res.stdout}\n{res.stderr}"
         m = re.search(r"(\d+) passed", res.stdout)
         assert m, res.stdout
         ran_total += int(m.group(1))
-    assert ran_total == 12
+    assert ran_total == 20
 
 
 # --- Part B: ci.yml `test` job matrix invariants ---------------------------------------------------------------
@@ -201,9 +259,10 @@ def test_ci_test_matrix_has_contiguous_shards_matching_total_and_no_run_interpol
     strategy = test_job["strategy"]
     assert strategy["fail-fast"] is False
     shards = strategy["matrix"]["shard"]
-    assert isinstance(shards, list) and len(shards) >= 2
+    assert isinstance(shards, list) and len(shards) == 8
     assert all(isinstance(s, int) and not isinstance(s, bool) for s in shards)
     assert shards == list(range(len(shards))), f"shards must be contiguous 0..N-1, got {shards!r}"
+    assert f"/{len(shards)})" in str(test_job.get("name", ""))
 
     run_step = next(s for s in steps_of(test_job) if s.get("name") == "Run the tests")
     env = run_step.get("env") or {}
@@ -300,7 +359,10 @@ def dast_live_matrix_problems(doc: dict, live_functions: list[str]) -> list[str]
 def test_ci_dast_live_matrix_covers_100_percent_of_live_tests_in_test_dast():
     live_functions = _live_functions_in_test_dast()
     assert len(live_functions) >= 14, f"collected too few live tests: {live_functions}"
-    assert dast_live_matrix_problems(load(CI_YML), live_functions) == []
+    doc = load(CI_YML)
+    entries = jobs(doc)["dast-live"]["strategy"]["matrix"]["include"]
+    assert len(entries) >= 6, f"expected >= 6 balanced dast-live groups, got {len(entries)}"
+    assert dast_live_matrix_problems(doc, live_functions) == []
 
 
 def test_ci_dast_live_matrix_collected_nodeids_match_pytest_k_live():
@@ -328,7 +390,11 @@ def test_ci_dast_live_matrix_collected_nodeids_match_pytest_k_live():
         targets = [f"tests/test_dast.py::{name}" for name in entry["tests"].split()]
         res = _run_pytest(REPO, "-o", "addopts=", "--collect-only", "-q", *targets, env=_clean_env())
         assert res.returncode == 0, f"group {entry['group']} failed collection:\n{res.stdout}\n{res.stderr}"
-        collected.extend(_collected_nodeids(res.stdout))
+        group_items = _collected_nodeids(res.stdout)
+        assert 1 <= len(group_items) <= 3, (
+            f"group {entry['group']} should stay balanced (1-3 items), collected {len(group_items)}: {group_items}"
+        )
+        collected.extend(group_items)
 
     assert len(collected) == len(set(collected)), "duplicate parametrized live items across groups"
     assert sorted(collected) == expected
