@@ -2578,12 +2578,13 @@ jobs:
 
 #### A security-only repository still needs a `CI green` gate
 
-`security.yml` has no gate job of its own, so a repository whose only GYST caller is the one above produces no single
-check that branch protection can require, and a merge there is not gated. Keep the `gate` job in the example: it calls
-[`ci-gate.yml`](#ci-gate) over `security`, and the check run is named `gate / CI green`. `if: always()` is what makes it
-run, and fail, when `security` failed; without it a red scan leaves the gate skipped, which branch protection reads as
-passed. A repository that also calls `python-ci.yml` or `bash-ci.yml` already has `ci / CI green`; list `security` in the
-`needs` of one gate job (`ci-gate.yml`) instead of adding a second gate, or require both checks.
+`security.yml` includes its own internal `security-gate` (`Security green`) job that never skips and fails closed,
+including on the `skip-docs-only` fast path. A repository whose only GYST caller is the one above still keeps the outer
+`gate` job in the example: it calls [`ci-gate.yml`](#ci-gate) over `security` and produces the uniform `gate / CI green`
+check that the weekly baseline audit expects in branch protection. `if: always()` is what makes it run, and fail, when
+`security` failed; without it a red scan leaves the gate skipped, which branch protection reads as passed. A repository
+that also calls `python-ci.yml` or `bash-ci.yml` already has `ci / CI green`; list `security` in the `needs` of one gate
+job (`ci-gate.yml`) instead of adding a second gate, or require both checks.
 
 Then require it. Default-branch protection with the required check `gate / CI green` is a repository settings write, so it
 is a separate, approved step for each repository, not part of adding the caller. `scripts/audit_baseline.py` (the weekly
