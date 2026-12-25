@@ -1,17 +1,20 @@
-"""Deterministic, fail-closed test sharding for CI (issue #539).
+"""Deterministic, fail-closed test sharding for CI (issues #539, #547).
 
 Local `pytest` runs with neither GYST_SHARD_INDEX nor GYST_SHARD_TOTAL set and executes 100% of the
 suite untouched. In `.github/workflows/ci.yml`, the `test` job fans out across shards `0..N-1` by
 setting both variables via step `env:`.
 
 Every invalid or partial configuration fails closed with `pytest.UsageError` rather than silently
-running the wrong subset or skipping tests. Sorting collected items by `item.nodeid` before
-selecting `position % total == index` guarantees every `pytest-xdist` worker computes the exact
-same shard slice in the exact same order.
+running the wrong subset or skipping tests. Sorting collected items by
+`(file_path, sha256(nodeid), nodeid)` before selecting `position % total == index` guarantees every
+`pytest-xdist` worker computes the exact same shard slice in the exact same order, spreads every
+test file evenly across all shards (at most +/-1 item skew per file and globally), and prevents
+periodic parametrized fast/slow patterns from aliasing onto the same shard.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 
@@ -20,6 +23,13 @@ import pytest
 SHARD_INDEX_ENV = "GYST_SHARD_INDEX"
 SHARD_TOTAL_ENV = "GYST_SHARD_TOTAL"
 _PLAIN_UINT = re.compile(r"(?:0|[1-9][0-9]*)")
+
+
+def shard_sort_key(nodeid: str) -> tuple[str, bytes, str]:
+    """Canonical cross-process sort key: group by file, permute by SHA-256, break ties by nodeid."""
+    file_part = nodeid.split("::", 1)[0]
+    digest = hashlib.sha256(nodeid.encode("utf-8", "surrogatepass")).digest()
+    return file_part, digest, nodeid
 
 
 def parse_shard_env(environ: dict[str, str] | os._Environ[str] | None = None) -> tuple[int, int] | None:
@@ -60,7 +70,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if shard is None:
         return
     index, total = shard
-    ordered = sorted(items, key=lambda item: item.nodeid)
+    ordered = sorted(items, key=lambda item: shard_sort_key(item.nodeid))
     selected: list[pytest.Item] = []
     deselected: list[pytest.Item] = []
     for position, item in enumerate(ordered):
