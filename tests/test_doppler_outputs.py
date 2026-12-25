@@ -12,6 +12,7 @@ is covered by test_doppler_gate.py and test_workflows.py and is deliberately unt
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import select
@@ -20,7 +21,7 @@ import stat
 import subprocess
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import pytest
 import yaml
@@ -52,15 +53,60 @@ STUB = r"""#!/usr/bin/env bash
 stdin=""
 if [ ! -t 0 ]; then stdin=$(cat); fi
 printf 'STDIN:%s\n' "$stdin" >>"$FAKE_LOG"
+hdr_file=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [ "${args[i]}" = "--dump-header" ] || [ "${args[i]}" = "-D" ]; then
+    hdr_file="${args[i + 1]:-}"
+  fi
+done
+write_hdr() {
+  local code=$1
+  [ -n "$hdr_file" ] || return 0
+  if [ -n "${FAKE_RAW_HEADERS_FILE:-}" ]; then
+    cat "$FAKE_RAW_HEADERS_FILE" >"$hdr_file"
+  elif [ -z "${FAKE_OMIT_HEADERS:-}" ]; then
+    printf 'HTTP/2 %s\r\nContent-Type: application/json\r\n\r\n' "$code" >"$hdr_file"
+  fi
+}
 # NOTE: this stub ignores --max-filesize; the argument's presence is asserted separately, and the real cap is the
 # `head -c` in the action, which the oversize tests exercise.
 [ -z "${FAKE_MARK:-}" ] || echo "CURL_CALLED" >&2
 if [ -n "${TMPDIR:-}" ]; then find "$TMPDIR" -mindepth 1 -printf 'TMP %m %y\n' >>"$FAKE_LOG" 2>/dev/null; fi
 if [ -n "${FAKE_CURL_FAIL:-}" ]; then echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; fi
 case "$*" in
-  *githubusercontent.com*) printf '{"count":1,"value":"fake.jwt.token"}\n' ;;
-  *auth/oidc*) printf '{"success":true,"token":"dp.sa.fakeexchange"}\n' ;;
-  *config/secrets*) cat "$FAKE_SECRETS"; [ -z "${FAKE_CURL_EXIT_AFTER_BODY:-}" ] || exit "$FAKE_CURL_EXIT_AFTER_BODY" ;;
+  *githubusercontent.com*)
+    write_hdr "${FAKE_OIDC_TOKEN_STATUS:-200}"
+    if [ -n "${FAKE_OIDC_TOKEN_BODY_FILE:-}" ]; then
+      cat "$FAKE_OIDC_TOKEN_BODY_FILE"
+    else
+      printf '{"count":1,"value":"fake.jwt.token"}\n'
+    fi ;;
+  *auth/oidc*)
+    write_hdr "${FAKE_OIDC_EXCHANGE_STATUS:-200}"
+    if [ -n "${FAKE_OIDC_EXCHANGE_BODY_FILE:-}" ]; then
+      cat "$FAKE_OIDC_EXCHANGE_BODY_FILE"
+    else
+      printf '{"success":true,"token":"dp.sa.fakeexchange"}\n'
+    fi ;;
+  *config/secrets*)
+    if [ -n "${FAKE_SECRETS_SEQUENCE_DIR:-}" ]; then
+      n=0
+      [ -f "$FAKE_SECRETS_SEQUENCE_DIR/count" ] && n=$(cat "$FAKE_SECRETS_SEQUENCE_DIR/count")
+      n=$((n + 1))
+      printf '%s\n' "$n" >"$FAKE_SECRETS_SEQUENCE_DIR/count"
+      code=$(cat "$FAKE_SECRETS_SEQUENCE_DIR/status.$n")
+      write_hdr "$code"
+      cat "$FAKE_SECRETS_SEQUENCE_DIR/body.$n"
+    else
+      write_hdr "${FAKE_SECRETS_STATUS:-200}"
+      if [ -n "${FAKE_SECRETS_BODY_FILE:-}" ]; then
+        cat "$FAKE_SECRETS_BODY_FILE"
+      else
+        cat "$FAKE_SECRETS"
+      fi
+    fi
+    [ -z "${FAKE_CURL_EXIT_AFTER_BODY:-}" ] || exit "$FAKE_CURL_EXIT_AFTER_BODY" ;;
   *) echo "unexpected curl call: $*" >&2; exit 99 ;;
 esac
 """
@@ -1015,3 +1061,370 @@ def test_the_work_directory_is_private_and_removed_even_on_failure(tmp_path):
     proc = _run_select(h2, {"TMPDIR": str(tmpdir)})
     assert proc.returncode == 1
     assert list(tmpdir.iterdir()) == [], "a failure left the reply on disk"
+
+
+# --- HTTP status and redacted error body diagnostics (issue #427) ------------------------------------------------
+
+
+def _error_lines(proc: subprocess.CompletedProcess) -> list[str]:
+    return [ln for ln in (proc.stdout + proc.stderr).splitlines() if ln.startswith("::error title=Doppler::")]
+
+
+def _non_mask_lines(proc: subprocess.CompletedProcess) -> list[str]:
+    return [ln for ln in (proc.stdout + proc.stderr).splitlines() if not ln.startswith("::add-mask::")]
+
+
+def test_curl_captures_headers_instead_of_discarding_bodies_with_fail(h):
+    proc = h.fetch("outputs", "PROD_TOKEN")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    args = [ln for ln in h.log.read_text().splitlines() if ln.startswith("ARGS:")]
+    assert args
+    for ln in args:
+        tokens = shlex.split(ln.removeprefix("ARGS:"))
+        assert "--fail" not in tokens and "-f" not in tokens and "--fail-with-body" not in tokens
+        assert "--dump-header" in tokens
+        assert "--max-filesize" in tokens
+
+
+@pytest.mark.parametrize(
+    "status, body, expected",
+    [
+        ("401", '{"messages":["Invalid Auth token"],"success":false}', "Invalid Auth token"),
+        (
+            "403",
+            '{"messages":["You do not have access to this config"],"success":false}',
+            "You do not have access to this config",
+        ),
+        (
+            "404",
+            '{"messages":["Could not find requested project \'reach-around\'"],"success":false}',
+            "Could not find requested project 'reach-around'",
+        ),
+        ("500", '{"messages":["Internal server error"],"success":false}', "Internal server error"),
+        (
+            "400",
+            '{"messages":["First error","Second error","First error"],"success":false}',
+            "First error; Second error",
+        ),
+    ],
+    ids=["401-auth", "403-scope", "404-project", "500-server", "400-multi-message"],
+)
+def test_http_errors_report_status_and_doppler_message(tmp_path, status, body, expected):
+    h2 = Harness(tmp_path)
+    err_body = tmp_path / "err.json"
+    err_body.write_text(body)
+    proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS=status, FAKE_SECRETS_BODY_FILE=str(err_body))
+    assert proc.returncode == 1
+    assert h2.out.read_text() == "" and h2.env_file.read_text() == ""
+    errs = _error_lines(proc)
+    assert len(errs) == 1, _non_mask_lines(proc)
+    assert f"HTTP {status}: {expected}" in errs[0]
+    calls = [ln for ln in h2.log.read_text().splitlines() if ln.startswith("ARGS:") and "config/secrets" in ln]
+    if status in ("400", "401", "403", "404"):
+        assert len(calls) == 1, "non-transient 4xx should not be retried"
+    else:
+        assert len(calls) == 3, "transient 500 should retry twice before failing"
+
+
+def test_transient_503_retry_succeeds_without_concatenating_error_body(tmp_path):
+    """Without --fail, letting curl retry on a stdout pipe would concatenate the 503 body onto the 200 JSON."""
+    h2 = Harness(tmp_path)
+    seq = tmp_path / "seq"
+    seq.mkdir()
+    (seq / "status.1").write_text("503")
+    (seq / "body.1").write_text("Service Unavailable")
+    (seq / "status.2").write_text("200")
+    (seq / "body.2").write_bytes(h2.secrets_file.read_bytes())
+    proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_SEQUENCE_DIR=str(seq))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(h2.outputs()["secrets"]) == {"PROD_TOKEN": "prod-synthetic-value-111"}
+    assert (seq / "count").read_text().strip() == "2"
+
+
+def test_oidc_exchange_subject_mismatch_prints_status_and_message_without_leaking_jwt(tmp_path):
+    h2 = Harness(tmp_path)
+    err_body = tmp_path / "oidc_err.json"
+    err_body.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    'Invalid OIDC token: claim "sub" does not match identity auth config (got fake.jwt.token)'
+                ],
+                "success": False,
+            }
+        )
+    )
+    proc = h2.fetch(
+        "outputs",
+        "PROD_TOKEN",
+        MODE="oidc",
+        IDENTITY_ID="00000000-0000-0000-0000-000000000000",
+        TOKEN="",
+        FAKE_OIDC_EXCHANGE_STATUS="401",
+        FAKE_OIDC_EXCHANGE_BODY_FILE=str(err_body),
+    )
+    assert proc.returncode == 1
+    assert h2.out.read_text() == ""
+    errs = _error_lines(proc)
+    assert len(errs) == 1
+    assert "Doppler refused the OIDC exchange (HTTP 401:" in errs[0]
+    assert 'claim "sub" does not match identity auth config' in errs[0]
+    assert "[REDACTED]" in errs[0]
+    assert "fake.jwt.token" not in errs[0]
+    assert "synthetic-request-token" not in errs[0]
+
+
+def test_oidc_token_request_error_prints_status_and_redacts_request_token(tmp_path):
+    h2 = Harness(tmp_path)
+    err_body = tmp_path / "gh_oidc_err.json"
+    err_body.write_text('{"message":"Denied for Bearer synthetic-request-token"}')
+    proc = h2.fetch(
+        "outputs",
+        "PROD_TOKEN",
+        MODE="oidc",
+        IDENTITY_ID="00000000-0000-0000-0000-000000000000",
+        TOKEN="",
+        FAKE_OIDC_TOKEN_STATUS="403",
+        FAKE_OIDC_TOKEN_BODY_FILE=str(err_body),
+    )
+    assert proc.returncode == 1
+    errs = _error_lines(proc)
+    assert len(errs) == 1
+    assert "could not get the job's OIDC token (HTTP 403:" in errs[0]
+    assert "Bearer [REDACTED]" in errs[0]
+    assert "synthetic-request-token" not in errs[0]
+
+
+def _fake_jwt(parts: int = 3) -> str:
+    hdr = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').decode().rstrip("=")
+    body = base64.urlsafe_b64encode(b'{"sub":"repo:owner/repo"}').decode().rstrip("=")
+    sig = base64.urlsafe_b64encode(b"synthetic-signature-bytes").decode().rstrip("=")
+    return ".".join((hdr, body, sig)[:parts])
+
+
+@pytest.mark.parametrize(
+    "secret_text, expected_marker",
+    [
+        ("dp" + ".st.prd.abcd1234efgh5678", "[REDACTED]"),
+        ("dp" + ".pt.personal12345678", "[REDACTED]"),
+        ("dp" + ".ct.cli1234567890", "[REDACTED]"),
+        ("dp" + ".sa.serviceacct1234", "[REDACTED]"),
+        ("dp" + ".said.identity12345", "[REDACTED]"),
+        ("dp" + ".audit.audit1234567", "[REDACTED]"),
+        ("dp" + ".scim.scim123456789", "[REDACTED]"),
+        ("DP" + ".ST.UPPER1234567890", "[REDACTED]"),
+        ("Bearer " + "raw-bearer-secret-999", "Bearer [REDACTED]"),
+        ('bearer "' + 'quoted:bearer-secret"', "bearer [REDACTED]"),
+        ("Basic " + base64.b64encode(b"user:synthetic").decode(), "Basic [REDACTED]"),
+        ("basic '" + base64.b64encode(b"other:synthetic").decode() + "'", "basic [REDACTED]"),
+        (_fake_jwt(3), "[REDACTED]"),
+        (_fake_jwt(2), "[REDACTED]"),
+        (_fake_jwt(1), "[REDACTED]"),
+        ("ghp_" + "a1b2c3d4e5f6" * 2, "[REDACTED]"),
+        ("github_pat_" + "a1b2c3d4e5f6" * 2, "[REDACTED]"),
+    ],
+    ids=[
+        "dp.st",
+        "dp.pt",
+        "dp.ct",
+        "dp.sa",
+        "dp.said",
+        "dp.audit",
+        "dp.scim",
+        "dp.st-upper",
+        "bearer",
+        "bearer-quoted",
+        "basic",
+        "basic-quoted",
+        "jwt-3part",
+        "jwt-2part",
+        "jwt-1part",
+        "ghp",
+        "github_pat",
+    ],
+)
+def test_token_like_strings_in_error_bodies_are_redacted(tmp_path, secret_text, expected_marker):
+    h2 = Harness(tmp_path)
+    err_body = tmp_path / "tok_err.json"
+    err_body.write_text(json.dumps({"messages": [f"Auth rejected credential {secret_text} for config ci"]}))
+    proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="401", FAKE_SECRETS_BODY_FILE=str(err_body))
+    assert proc.returncode == 1
+    errs = _error_lines(proc)
+    assert len(errs) == 1
+    assert "HTTP 401:" in errs[0]
+    assert expected_marker in errs[0]
+    # Check the sensitive portion itself never appears in the error line.
+    raw_value = secret_text.split(" ", 1)[-1].strip("\"'")
+    assert raw_value not in errs[0]
+
+
+def test_active_credentials_and_uri_encoded_forms_are_redacted_without_scheme_prefix(tmp_path):
+    h2 = Harness(tmp_path)
+    tok = "custom-active-token+with/plus=="
+    auth_b64 = base64.b64encode(f"{tok}:".encode()).decode()
+    err_body = tmp_path / "active_err.json"
+    err_body.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    f"Rejected raw={tok} encoded={quote(tok, safe='')} header={auth_b64}",
+                ]
+            }
+        )
+    )
+    proc = h2.fetch("outputs", "PROD_TOKEN", TOKEN=tok, FAKE_SECRETS_STATUS="403", FAKE_SECRETS_BODY_FILE=str(err_body))
+    assert proc.returncode == 1
+    errs = _error_lines(proc)
+    assert len(errs) == 1
+    assert "HTTP 403:" in errs[0]
+    assert tok not in errs[0]
+    assert quote(tok, safe="") not in errs[0]
+    assert auth_b64 not in errs[0]
+    assert errs[0].count("[REDACTED]") >= 3
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"}}}',
+        '{"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"',
+    ],
+    ids=["valid-json-secrets", "truncated-json-secrets"],
+)
+def test_error_response_carrying_secrets_payload_never_leaks_secret_values(tmp_path, payload):
+    h2 = Harness(tmp_path)
+    err_body = tmp_path / "secrets_err.json"
+    err_body.write_text(payload)
+    proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="403", FAKE_SECRETS_BODY_FILE=str(err_body))
+    assert proc.returncode == 1
+    out = proc.stdout + proc.stderr
+    assert "prod-synthetic-value-111" not in out
+    errs = _error_lines(proc)
+    assert len(errs) == 1 and errs[0] == "::error title=Doppler::reading the Doppler config failed (HTTP 403)"
+
+
+def test_workflow_commands_and_control_characters_in_error_body_are_neutralized(tmp_path):
+    h2 = Harness(tmp_path)
+    hostile = (
+        "\x1b[31mDenied\x1b[0m\n"
+        "::error::forged\r"
+        "::stop-commands::end\n"
+        "::::add-mask::evil\n"
+        "%0A::warning::pct-newline%0D::notice::pct-cr\n"
+        "\x1b]8;;https://evil.example\x07click\x1b\\\n"
+        "\u0085\u009b31m\u2028::set-output name=a::b\u2029\u202eBIDI\u202c"
+    )
+    err_body = tmp_path / "hostile_err.json"
+    err_body.write_text(json.dumps({"messages": [hostile]}))
+    proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="403", FAKE_SECRETS_BODY_FILE=str(err_body))
+    assert proc.returncode == 1
+    non_mask = _non_mask_lines(proc)
+    assert len(non_mask) == 1, f"hostile error body forged extra output lines: {non_mask!r}"
+    line = non_mask[0]
+    assert line.startswith("::error title=Doppler::")
+    payload = line.removeprefix("::error title=Doppler::")
+    assert "::" not in payload, f"un-neutralized :: survived in error payload: {payload!r}"
+    assert "\x1b" not in payload
+    assert "%0A" not in payload and "%0D" not in payload and "%0a" not in payload and "%0d" not in payload
+    for ch in payload:
+        cp = ord(ch)
+        assert cp >= 32 and not (127 <= cp <= 159), f"control char U+{cp:04X} survived in {payload!r}"
+        assert cp not in (0x2028, 0x2029, 0x202E, 0x202C, 0x200E, 0x200F, 0x061C)
+    assert "HTTP 403:" in payload and "Denied" in payload and "click" in payload and "BIDI" in payload
+
+
+def test_oversized_and_non_json_error_bodies_are_bounded_and_redacted_before_truncation(tmp_path):
+    h2 = Harness(tmp_path)
+    jwt = _fake_jwt(3)
+    # Place the JWT right across the 300-char truncation boundary inside a large non-JSON HTML error body.
+    err_body = tmp_path / "big_err.html"
+    err_body.write_text(f"<html><body>{'A' * 270} {jwt} {'B' * 80_000}</body></html>")
+    proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="502", FAKE_SECRETS_BODY_FILE=str(err_body))
+    assert proc.returncode == 1
+    errs = _error_lines(proc)
+    assert len(errs) == 1
+    payload = errs[0].removeprefix("::error title=Doppler::")
+    assert payload.startswith("reading the Doppler config failed (HTTP 502: ")
+    assert payload.endswith("...)")
+    assert len(payload) <= 360
+    assert jwt[:16] not in payload
+    assert jwt[-16:] not in payload
+    assert "[REDACTED]" in payload
+
+
+def test_oversize_over_reply_cap_error_body_still_fails_closed_with_status_and_cleans_up(tmp_path):
+    h2 = Harness(tmp_path)
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    tok = "dp" + ".st.prd.secret999"
+    err_body = tmp_path / "huge_err.txt"
+    err_body.write_bytes(f"Gateway error {tok} ".encode() + b"X" * 4_100_000)
+    proc = h2.fetch(
+        "outputs",
+        "PROD_TOKEN",
+        TMPDIR=str(tmpdir),
+        FAKE_SECRETS_STATUS="500",
+        FAKE_SECRETS_BODY_FILE=str(err_body),
+    )
+    assert proc.returncode == 1
+    assert list(tmpdir.iterdir()) == [], "temp files leaked after oversized HTTP error"
+    errs = _error_lines(proc)
+    assert len(errs) == 1
+    assert "HTTP 500: Gateway error [REDACTED]" in errs[0]
+    assert tok not in errs[0]
+    assert errs[0].endswith("...)")
+
+
+def test_invalid_utf8_and_nul_bytes_in_error_body_do_not_crash_diagnostics(tmp_path):
+    h2 = Harness(tmp_path)
+    tok = "dp" + ".sa.secret12345"
+    err_body = tmp_path / "bin_err.bin"
+    err_body.write_bytes(b"Broken\x00gateway\xff\xfe reply with " + tok.encode())
+    proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="502", FAKE_SECRETS_BODY_FILE=str(err_body))
+    assert proc.returncode == 1
+    errs = _error_lines(proc)
+    assert len(errs) == 1
+    assert "HTTP 502: Broken gateway reply with [REDACTED]" in errs[0]
+    assert tok not in errs[0]
+
+
+def test_empty_error_body_prints_status_without_dangling_colon(tmp_path):
+    h2 = Harness(tmp_path)
+    err_body = tmp_path / "empty.txt"
+    err_body.write_text("")
+    proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="403", FAKE_SECRETS_BODY_FILE=str(err_body))
+    assert proc.returncode == 1
+    assert _error_lines(proc) == ["::error title=Doppler::reading the Doppler config failed (HTTP 403)"]
+
+
+def test_http_100_continue_uses_final_status_code(tmp_path):
+    h2 = Harness(tmp_path)
+    hdrs = tmp_path / "raw_hdrs.txt"
+    hdrs.write_bytes(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n")
+    err_body = tmp_path / "err.json"
+    err_body.write_text('{"messages":["Access denied to config"]}')
+    proc = h2.fetch(
+        "outputs",
+        "PROD_TOKEN",
+        FAKE_RAW_HEADERS_FILE=str(hdrs),
+        FAKE_SECRETS_BODY_FILE=str(err_body),
+    )
+    assert proc.returncode == 1
+    assert _error_lines(proc) == [
+        "::error title=Doppler::reading the Doppler config failed (HTTP 403: Access denied to config)"
+    ]
+
+
+def test_redirect_and_missing_http_status_fail_closed(tmp_path):
+    h2 = Harness(tmp_path)
+    err_body = tmp_path / "redir.txt"
+    err_body.write_text("Moved")
+    redir = h2.fetch("outputs", "PROD_TOKEN", FAKE_SECRETS_STATUS="302", FAKE_SECRETS_BODY_FILE=str(err_body))
+    assert redir.returncode == 1
+    assert "HTTP 302: Moved" in _error_lines(redir)[0]
+    assert h2.out.read_text() == ""
+
+    missing = h2.fetch("outputs", "PROD_TOKEN", FAKE_OMIT_HEADERS="1")
+    assert missing.returncode == 1
+    assert "no HTTP status in response" in _error_lines(missing)[0]
+    assert h2.out.read_text() == ""

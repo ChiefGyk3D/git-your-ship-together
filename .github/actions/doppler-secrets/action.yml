@@ -330,18 +330,189 @@ runs:
         # 4,000,000 bytes: the largest result this action accepts (500,000 UTF-16 units) is at most 1,000,000 UTF-8
         # bytes, the reply carries each value twice (raw and computed), and other secrets in the config ride along.
         reply_cap=4000000
-        # A private directory (umask 077: directory 700, files 600) holds the reply and the mask list; it is removed on
-        # every exit, including a failure.
+        # A private directory (umask 077: directory 700, files 600) holds the reply, headers, and mask list; it is
+        # removed on every exit, including a failure.
         work=$(mktemp -d)
         trap 'rm -rf "$work"' EXIT
+        hdr="$work/headers"
         raw="$work/reply"
         masks="$work/masks"
+        err_cap=65536
+        err_out_cap=300
         fail() {
-          echo "::error title=Doppler::$1"
+          local msg=$1
+          msg=${msg//$'\r'/ }
+          msg=${msg//$'\n'/ }
+          printf '::error title=Doppler::%s\n' "$msg"
           exit 1
         }
-        # --fail keeps an error body (which can echo a request) out of the log; credentials arrive on stdin.
-        call() { curl --disable --silent --show-error --fail --proto '=https' --tlsv1.2 --max-time 60 --retry 2 "$@"; }
+        # Credentials arrive on stdin; headers go to a private file so HTTP status is checked explicitly and error
+        # bodies can be sanitized instead of discarded by --fail. Retries happen around the pipeline with fresh files
+        # so a transient 5xx body can never concatenate onto a subsequent 200 response.
+        call() {
+          curl --disable --silent --show-error --proto '=https' --tlsv1.2 \
+            --max-time 60 --max-filesize "$reply_cap" --dump-header "$hdr" "$@"
+        }
+        read_http_status() {
+          local line code="" n=0
+          [ -r "$hdr" ] || return 0
+          while [ "$n" -lt 256 ] && { IFS= read -r line || [ -n "$line" ]; }; do
+            n=$((n + 1))
+            line=${line%$'\r'}
+            if [[ $line =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+([0-9]{3})([[:space:]]|$) ]]; then
+              code=${BASH_REMATCH[2]}
+            fi
+          done < <(tr -d '\000' <"$hdr")
+          printf '%s' "$code"
+        }
+        sanitize_error_body() {
+          [ -s "$raw" ] || return 0
+          (head -c "$err_cap" "$raw" | tr '\000' ' ' | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null || true) |
+            S1="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
+            S2="${jwt:-}" \
+            S3="${dtoken:-}" \
+            S4="${auth:-}" \
+            S5="${TOKEN:-}" \
+            jq -Rrs --argjson max "$err_out_cap" '
+              def dedup: reduce .[] as $x ([]; if index($x) == null then . + [$x] else . end);
+              def extract:
+                (try {ok: true, val: fromjson} catch {ok: false}) as $p
+                | if $p.ok then
+                    ($p.val) as $j
+                    | if ($j | type) == "object" then
+                        [
+                          ($j.messages | if type == "array" then (.[] | select(type == "string")) elif type == "string" then . else empty end),
+                          ($j.message | select(type == "string")),
+                          ($j.error_description | select(type == "string")),
+                          ($j.error | if type == "string" then . elif type == "object" then (.message | select(type == "string")) else empty end),
+                          ($j.detail | select(type == "string"))
+                        ]
+                        | map(select(length > 0))
+                        | dedup
+                        | join("; ")
+                      elif ($j | type) == "string" then
+                        $j
+                      elif ($j | type) == "array" and ($j | all(type == "string")) then
+                        $j | map(select(length > 0)) | dedup | join("; ")
+                      else
+                        ""
+                      end
+                  else
+                    if test("\"secrets\"\\s*:"; "i") and test("\"(computed|raw)\"\\s*:"; "i") then ""
+                    else .
+                    end
+                  end;
+              def strip_controls:
+                gsub("\u001b\\[[0-9;?]*[ -/]*[@-~]"; "")
+                | gsub("\u009b[0-9;?]*[ -/]*[@-~]"; "")
+                | gsub("\u001b\\][^\u0007\u001b]*(\u0007|\u001b\\\\)"; "")
+                | gsub("%0[ad]"; " "; "i")
+                | explode
+                | map(
+                    if . == 9 or . == 10 or . == 13 or . == 133 or . == 8232 or . == 8233 then 32
+                    elif . < 32 or (. >= 127 and . <= 159) or . == 1564 or . == 8206 or . == 8207
+                         or (. >= 8234 and . <= 8238) or (. >= 8294 and . <= 8297) then empty
+                    else .
+                    end
+                  )
+                | implode;
+              def redact_env:
+                ([env.S1, env.S2, env.S3, env.S4, env.S5]
+                 | map(select(type == "string" and length >= 4))
+                 | map(., @uri)
+                 | unique
+                 | sort_by(-(length))) as $secrets
+                | reduce $secrets[] as $s (.; split($s) | join("[REDACTED]"));
+              def redact_patterns:
+                gsub("(?<![A-Za-z0-9_])dp\\.[a-z][a-z0-9_-]*\\.[A-Za-z0-9._~+/=-]+"; "[REDACTED]"; "i")
+                | gsub("(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_=-]+\\.[A-Za-z0-9_=-]*\\.[A-Za-z0-9_=-]*"; "[REDACTED]")
+                | gsub("(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_=-]{6,}\\.[A-Za-z0-9_=-]{6,}"; "[REDACTED]")
+                | gsub("(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_=-]{20,}"; "[REDACTED]")
+                | gsub("(?<![A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})"; "[REDACTED]")
+                | gsub("(?<![A-Za-z0-9_])(?<s>Bearer|Basic)([[:space:]]+|[:=][[:space:]]*)[\u0027\"]?[^[:space:]\u0027\",;}\\[\\])]+[\u0027\"]?"; "\(.s) [REDACTED]"; "i");
+              extract
+              | strip_controls
+              | redact_env
+              | redact_patterns
+              | gsub(":(?=:)"; ": ")
+              | gsub("[[:space:]]+"; " ")
+              | sub("^ "; "")
+              | sub(" $"; "")
+              | if length > $max then .[0:$max] + "..." else . end
+            ' 2>/dev/null || true
+        }
+        format_http_error() {
+          local label=$1 code=$2 detail=""
+          detail=$(sanitize_error_body) || detail=""
+          if [ -n "$code" ] && [ -n "$detail" ]; then
+            printf '%s (HTTP %s: %s)' "$label" "$code" "$detail"
+          elif [ -n "$code" ]; then
+            printf '%s (HTTP %s)' "$label" "$code"
+          elif [ -n "$detail" ]; then
+            printf '%s (%s)' "$label" "$detail"
+          else
+            printf '%s' "$label"
+          fi
+        }
+        # head -c stops reading one byte past the cap, so a body with no Content-Length (which --max-filesize cannot
+        # see) still cannot grow without bound. Every stage of the pipeline (0 request builder, 1 curl, 2 head) and
+        # the final HTTP status code are checked before any caller parses the body.
+        http_request() {
+          local label=$1 producer=$2 attempt status bytes
+          local -a statuses
+          shift 2
+          for attempt in 1 2 3; do
+            : >"$hdr"
+            : >"$raw"
+            set +e
+            "$producer" | call "$@" | head -c "$((reply_cap + 1))" >"$raw"
+            statuses=("${PIPESTATUS[@]}")
+            set -e
+            bytes=$(wc -c <"$raw" | tr -d ' ')
+            # Oversize: head read cap+1 bytes, or curl stopped on --max-filesize (exit 63).
+            if [ "$bytes" -gt "$reply_cap" ] || [ "${statuses[1]}" -eq 63 ]; then
+              status=$(read_http_status)
+              if [ -n "$status" ] && ! [[ $status =~ ^2[0-9][0-9]$ ]]; then
+                fail "$(format_http_error "$label" "$status")"
+              fi
+              fail "the Doppler reply is larger than $reply_cap bytes; not trusting it"
+            fi
+            if [ "${statuses[0]}" -ne 0 ]; then
+              fail "$label at the building the request stage"
+            fi
+            if [ "${statuses[2]}" -ne 0 ]; then
+              fail "$label at the head stage"
+            fi
+            status=$(read_http_status)
+            if [ "${statuses[1]}" -ne 0 ]; then
+              case "${statuses[1]}" in
+                6|7|28|52|56)
+                  if [ "$attempt" -lt 3 ]; then
+                    sleep "$attempt"
+                    continue
+                  fi ;;
+              esac
+              if [ -n "$status" ] && ! [[ $status =~ ^2[0-9][0-9]$ ]]; then
+                fail "$(format_http_error "$label" "$status")"
+              fi
+              fail "$label at the curl stage"
+            fi
+            if [[ $status =~ ^2[0-9][0-9]$ ]]; then
+              return 0
+            fi
+            case "$status" in
+              408|429|500|502|503|504)
+                if [ "$attempt" -lt 3 ]; then
+                  sleep "$attempt"
+                  continue
+                fi ;;
+            esac
+            if [ -n "$status" ]; then
+              fail "$(format_http_error "$label" "$status")"
+            fi
+            fail "$label (no HTTP status in response)"
+          done
+        }
         # The ONE place a mask command is printed. % CR and LF are escaped first (the runner unescapes them when it
         # reads the command), so a value can neither start another workflow command (an embedded newline followed by
         # a stop-commands command) nor change what is masked. tests/test_doppler_outputs.py proves it with hostile
@@ -375,15 +546,21 @@ runs:
             fail "the OIDC request token has an unexpected length"
           fi
           mask_token "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
-          reply=$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
-            call --header @- "$ACTIONS_ID_TOKEN_REQUEST_URL") || fail "could not get the job's OIDC token"
-          jwt=$(jq -r '.value // empty' <<<"$reply") || fail "the OIDC token reply was not JSON"
+          req_oidc_token() { printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"; }
+          http_request "could not get the job's OIDC token" req_oidc_token --header @- "$ACTIONS_ID_TOKEN_REQUEST_URL"
+          if ! iconv -f UTF-8 -t UTF-8 <"$raw" >/dev/null 2>&1; then
+            fail "the OIDC token reply is not valid UTF-8; not trusting it"
+          fi
+          jwt=$(jq -r '.value // empty' "$raw") || fail "the OIDC token reply was not JSON"
           [ -n "$jwt" ] || fail "the OIDC token reply held no token"
           mask_token "$jwt"
           # The token goes into curl's config on stdin as a JSON string; a JSON string is also a valid curl config string.
-          reply=$(JWT="$jwt" jq -n -r '"data = " + ({identity: env.IDENTITY_ID, token: env.JWT} | tojson | tojson)' |
-            call --config - --header 'Content-Type: application/json' "$api/v3/auth/oidc") || fail "Doppler refused the OIDC exchange"
-          dtoken=$(jq -r '.token // empty' <<<"$reply") || fail "the Doppler OIDC reply was not JSON"
+          req_oidc_exchange() { JWT="$jwt" jq -n -r '"data = " + ({identity: env.IDENTITY_ID, token: env.JWT} | tojson | tojson)'; }
+          http_request "Doppler refused the OIDC exchange" req_oidc_exchange --config - --header 'Content-Type: application/json' "$api/v3/auth/oidc"
+          if ! iconv -f UTF-8 -t UTF-8 <"$raw" >/dev/null 2>&1; then
+            fail "the Doppler OIDC reply is not valid UTF-8; not trusting it"
+          fi
+          dtoken=$(jq -r '.token // empty' "$raw") || fail "the Doppler OIDC reply was not JSON"
           [ -n "$dtoken" ] || fail "the Doppler OIDC reply held no token"
         else
           dtoken=$TOKEN
@@ -398,27 +575,8 @@ runs:
           dp.pt.* | dp.sa.* | dp.said.*)
             query="?$(jq -rn '"project=" + (env.PROJECT | @uri) + "&config=" + (env.CONFIG | @uri)')" ;;
         esac
-        # head -c stops reading one byte past the cap, so a body with no Content-Length (which --max-filesize cannot see)
-        # still cannot grow without bound. The body goes to a private file; nothing parses it until it is checked.
-        set +e # the statuses are read below; a curl failure or the head cut-off must reach fail, not end the script
-        printf 'Authorization: Basic %s\n' "$auth" |
-          call --max-filesize "$reply_cap" --header @- --header 'Accept: application/json' "$api/v3/configs/config/secrets$query" |
-          head -c "$((reply_cap + 1))" >"$raw"
-        statuses=("${PIPESTATUS[@]}")
-        set -e
-        # Every stage is checked. Stage 0 is the request builder (printf), 1 is curl, 2 is head.
-        #   oversize: head read the cap plus one byte (so the file is over the cap), or curl stopped on its own size
-        #     cap (exit 63) - curl may then fail with a write error (23) or SIGPIPE (141) as head stops reading. That
-        #     one path reports the oversize message whatever the other statuses were.
-        #   otherwise: stage 0, 1 and 2 must each be 0, or the job fails naming only the stage.
-        if [ "$(wc -c <"$raw" | tr -d ' ')" -gt "$reply_cap" ] || [ "${statuses[1]}" -eq 63 ]; then
-          fail "the Doppler reply is larger than $reply_cap bytes; not trusting it"
-        fi
-        for stage in 0:"building the request" 1:"curl" 2:"head"; do
-          if [ "${statuses[${stage%%:*}]}" -ne 0 ]; then
-            fail "reading the Doppler config failed at the ${stage#*:} stage"
-          fi
-        done
+        req_secrets() { printf 'Authorization: Basic %s\n' "$auth"; }
+        http_request "reading the Doppler config failed" req_secrets --header @- --header 'Accept: application/json' "$api/v3/configs/config/secrets$query"
         # jq 1.7 silently turns malformed UTF-8 into U+FFFD, which would change a credential, so the bytes are checked
         # first. iconv (glibc or libiconv, present on GitHub-hosted Linux, macOS and Windows runners) exits non-zero on
         # an invalid sequence.
