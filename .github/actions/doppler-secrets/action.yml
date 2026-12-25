@@ -284,7 +284,7 @@ runs:
 
     - name: Fetch secrets via OIDC (Service Account Identity)
       if: steps.mode.outputs.mode == 'oidc' && inputs.export == 'env' && steps.validate.outputs.names == ''
-      uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+      uses: dopplerhq/secrets-fetch-action@b2b4eeeab4991d60546bcba16f46a189eda9e764 # v2.0.1
       with:
         auth-method: oidc
         doppler-identity-id: ${{ inputs.identity-id }}
@@ -294,7 +294,7 @@ runs:
 
     - name: Fetch secrets via Service Token
       if: steps.mode.outputs.mode == 'token' && inputs.export == 'env' && steps.validate.outputs.names == ''
-      uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+      uses: dopplerhq/secrets-fetch-action@b2b4eeeab4991d60546bcba16f46a189eda9e764 # v2.0.1
       with:
         doppler-token: ${{ inputs.token }}
         doppler-project: ${{ inputs.project }}
