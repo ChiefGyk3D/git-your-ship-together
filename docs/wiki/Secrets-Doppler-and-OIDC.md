@@ -68,7 +68,8 @@ because GitHub mints no OIDC token for it and the step refuses it.
 on, whatever the ref. A `schedule`
 run fetches; a `push` or `workflow_dispatch` fetches on the default branch or a release-shaped tag. The
 `doppler-trusted-refs-only` value is `true` or `false` in any casing; anything else (empty, a typo) stops the
-job and never means off.
+job and never means off. The composite action's `required` input is parsed the same way (`true` or `false` in any
+casing; anything else fails the job).
 
 **Tags, and failing closed.** A tag is trusted only when it is named `vN.N.N` and the job has a checkout with the
 default branch's remote ref and a complete (not shallow) history that shows the tagged commit in that history. Every

@@ -25,11 +25,11 @@ def script() -> str:
     return doc["runs"]["steps"][0]["run"]
 
 
-def decide_outputs(tmp_path: Path, **env: str) -> tuple[int, dict[str, str], str]:
+def decide_outputs(tmp_path: Path, **env: str | None) -> tuple[int, dict[str, str], str]:
     """Run the decide step; return (exit code, every GITHUB_OUTPUT pair, combined output)."""
     output = tmp_path / "github_output"
     output.write_text("")
-    base = {
+    base: dict[str, str] = {
         "IDENTITY_ID": "00000000-0000-0000-0000-000000000000",
         "TOKEN": "",
         "PROJECT": "demo",
@@ -43,13 +43,17 @@ def decide_outputs(tmp_path: Path, **env: str) -> tuple[int, dict[str, str], str
         "GITHUB_OUTPUT": str(output),
         "PATH": os.environ["PATH"],
     }
-    base.update(env)
+    for key, val in env.items():
+        if val is None:
+            base.pop(key, None)
+        else:
+            base[key] = val
     proc = subprocess.run(["bash", "-c", script()], env=base, capture_output=True, text=True)
     written = dict(line.split("=", 1) for line in output.read_text().splitlines() if "=" in line)
     return proc.returncode, written, proc.stdout + proc.stderr
 
 
-def decide(tmp_path: Path, **env: str) -> tuple[int, str, str]:
+def decide(tmp_path: Path, **env: str | None) -> tuple[int, str, str]:
     """Run the decide step; return (exit code, mode written to GITHUB_OUTPUT, combined output)."""
     code, written, out = decide_outputs(tmp_path, **env)
     return code, written.get("mode", ""), out
@@ -412,6 +416,92 @@ def test_any_other_gate_value_stops_the_job_and_never_means_off(tmp_path, value,
 def test_a_bad_gate_value_stops_a_fork_pull_request_too(tmp_path):
     code, _, out = decide(tmp_path, TRUSTED_ONLY="TRU", IS_FORK="true", EVENT="pull_request", REF="refs/pull/7/merge")
     assert code == 1, out
+
+
+# --- required is parsed strictly (#436) -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "True", "tRuE"])
+def test_required_fails_when_unconfigured_for_any_casing_of_true(tmp_path, value):
+    code, written, out = decide_outputs(tmp_path, IDENTITY_ID="", TOKEN="", REQUIRED=value)
+    assert code == 1 and "mode" not in written and "untrusted-tag" not in written, out
+    assert "::error title=Doppler::no identity-id and no DOPPLER_TOKEN" in out, out
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "True", "tRuE"])
+def test_required_allows_configured_fetch_for_any_casing_of_true(tmp_path, value):
+    code, mode, out = decide(tmp_path, REQUIRED=value)
+    assert code == 0 and mode == "oidc", out
+
+
+@pytest.mark.parametrize("value", ["false", "FALSE", "False", "fAlSe"])
+def test_required_continues_when_unconfigured_for_any_casing_of_false(tmp_path, value):
+    code, mode, out = decide(tmp_path, IDENTITY_ID="", TOKEN="", REQUIRED=value)
+    assert code == 0 and mode == "none" and "not configured" in out, out
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        None,
+        "ture",
+        "flase",
+        "yes",
+        "1",
+        "0",
+        "on",
+        "off",
+        " true",
+        "true ",
+        "true\n",
+        "false\n",
+        "no",
+        "null",
+        "*",
+        "t*",
+    ],
+)
+@pytest.mark.parametrize("event", ["push", "pull_request"])
+def test_any_other_required_value_stops_the_job_and_never_means_false(tmp_path, value, event):
+    code, written, out = decide_outputs(
+        tmp_path,
+        IDENTITY_ID="",
+        TOKEN="",
+        REQUIRED=value,
+        EVENT=event,
+        REF="refs/heads/main",
+        BASHOPTS="nocasematch:nocaseglob",
+    )
+    assert code == 1 and "mode" not in written and "untrusted-tag" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
+
+
+def test_a_bad_required_value_stops_even_when_auth_is_configured(tmp_path):
+    code, written, out = decide_outputs(tmp_path, REQUIRED="ture")
+    assert code == 1 and "mode" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
+
+
+def test_a_bad_required_value_stops_a_fork_pull_request_too(tmp_path):
+    code, written, out = decide_outputs(
+        tmp_path, REQUIRED="TRU", IS_FORK="true", EVENT="pull_request", REF="refs/pull/7/merge"
+    )
+    assert code == 1 and "mode" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
+
+
+def test_a_bad_required_value_is_not_echoed_into_workflow_commands(tmp_path):
+    code, written, out = decide_outputs(tmp_path, REQUIRED="bad\n::warning::injected")
+    assert code == 1 and "mode" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
+    assert "::warning::injected" not in out, out
+
+
+def test_container_release_merge_rejects_malformed_required(tmp_path):
+    code, written, out = container_release_merge_decide(tmp_path, REQUIRED="ture", TAG_ANCESTRY_VERDICT="in")
+    assert code == 1 and "mode" not in written, out
+    assert "::error title=Doppler::required must be true or false" in out, out
 
 
 # --- a release tag must be on the default branch's history, when the job can show it -----------------

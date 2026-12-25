@@ -2021,6 +2021,16 @@ jobs:
               echo "::error title=Doppler::trusted-refs-only must be true or false"
               exit 1 ;;
           esac
+          # required is parsed strictly too: true or false in any casing, and anything else
+          # stops the job. A typo must never silently treat required as false.
+          REQUIRED=${REQUIRED:-}
+          case "${REQUIRED,,}" in
+            true) REQUIRED=true ;;
+            false) REQUIRED=false ;;
+            *)
+              echo "::error title=Doppler::required must be true or false"
+              exit 1 ;;
+          esac
           case "$EVENT" in
             schedule) trusted=true ;;
             push|workflow_dispatch)
