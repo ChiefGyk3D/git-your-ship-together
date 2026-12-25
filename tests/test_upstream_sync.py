@@ -1336,6 +1336,7 @@ def test_the_dry_run_input_keeps_the_publish_job_from_running():
 # --- a leftover branch is reused only when nothing else uses it and the job created it ----------------
 
 COMMIT_PATH = "repos/example/caller/commits/upstream%2F5.1.0"
+ACTIVITY_PATH = "repos/example/caller/activity?ref=upstream%2F5.1.0&per_page=100"
 
 
 def tip(
@@ -1350,8 +1351,32 @@ def tip(
     }
 
 
-def leftover_with(pulls, commit):
-    api = FakeApi({PULLS_PATH: pulls, COMMIT_PATH: commit})
+def activity(
+    after=SHA_C,
+    login="github-actions[bot]",
+    kind="Bot",
+    activity_type="branch_creation",
+    ref=f"refs/heads/{BRANCH}",
+):
+    return {
+        "ref": ref,
+        "after": after,
+        "activity_type": activity_type,
+        "actor": None if login is None else {"login": login, "type": kind},
+    }
+
+
+_UNSET = object()
+
+
+def leftover_with(pulls, commit, activities=_UNSET):
+    api = FakeApi(
+        {
+            PULLS_PATH: pulls,
+            COMMIT_PATH: commit,
+            ACTIVITY_PATH: [activity()] if activities is _UNSET else activities,
+        }
+    )
     return us.inspect_leftover(api, "example/caller", BRANCH)
 
 
@@ -1401,7 +1426,9 @@ def test_the_leftover_command_fails_with_a_plain_message_and_otherwise_prints_on
     monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip(login="someone")}))
     assert us.main(["leftover"]) == 1
     capsys.readouterr()
-    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip()}))
+    monkeypatch.setattr(
+        us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip(), ACTIVITY_PATH: [activity()]})
+    )
     assert us.main(["leftover"]) == 0
     assert capsys.readouterr().out == SHA_C + "\n"
 
@@ -1676,9 +1703,6 @@ def test_ci_yml_no_longer_calls_it_so_a_pull_request_never_reaches_it_through_th
 
 
 # --- an update needs a protected record branch --------------------------------------------------------
-
-
-_UNSET = object()
 
 
 def update_plan(protected_answer, rules_answer=_UNSET, require=True, hold_over=True):
@@ -2019,9 +2043,11 @@ def test_leftover_recheck_enforces_the_expected_tip_and_rejects_a_newly_opened_p
     monkeypatch.setenv("UPSYNC_SHA", SHA_A)
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/caller")
 
-    # Positive twin: expected tip matches and no open PR uses the branch.
+    # Positive twin: expected tip matches, no open PR uses the branch, and bot pushed the tip.
     monkeypatch.setenv("UPSYNC_EXPECT_TIP", SHA_C)
-    monkeypatch.setattr(us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip()}))
+    monkeypatch.setattr(
+        us, "Api", lambda token="": FakeApi({PULLS_PATH: [], COMMIT_PATH: tip(), ACTIVITY_PATH: [activity()]})
+    )
     assert us.main(["leftover"]) == 0
     assert capsys.readouterr().out == SHA_C + "\n"
 
@@ -2033,10 +2059,25 @@ def test_leftover_recheck_enforces_the_expected_tip_and_rejects_a_newly_opened_p
     # Negative: an open PR appeared on the branch without moving the tip commit.
     monkeypatch.setenv("UPSYNC_EXPECT_TIP", SHA_C)
     monkeypatch.setattr(
-        us, "Api", lambda token="": FakeApi({PULLS_PATH: [pull(login="someone", kind="User")], COMMIT_PATH: tip()})
+        us,
+        "Api",
+        lambda token="": FakeApi(
+            {PULLS_PATH: [pull(login="someone", kind="User")], COMMIT_PATH: tip(), ACTIVITY_PATH: [activity()]}
+        ),
     )
     assert us.main(["leftover"]) == 1
     assert "an open pull request uses this branch name" in capsys.readouterr().out
+
+    # Negative: human pushed with spoofed github-actions[bot] commit author on leftover branch.
+    monkeypatch.setattr(
+        us,
+        "Api",
+        lambda token="": FakeApi(
+            {PULLS_PATH: [], COMMIT_PATH: tip(), ACTIVITY_PATH: [activity(login="evil-writer", kind="User")]}
+        ),
+    )
+    assert us.main(["leftover"]) == 1
+    assert "not pushed by this job" in capsys.readouterr().out
 
     # Negative: malformed UPSYNC_EXPECT_TIP fails closed before any API call.
     monkeypatch.setenv("UPSYNC_EXPECT_TIP", "not-a-sha")
@@ -2087,7 +2128,7 @@ def test_plan_opt_in_refresh_stale_pr_selects_the_single_stale_bot_pr_and_builds
         monkeypatch,
         tmp_path,
         [stale, pull(repo="someone/fork", login="someone", kind="User")],
-        extra_api={COMMIT_PATH: tip()},
+        extra_api={COMMIT_PATH: tip(), ACTIVITY_PATH: [activity(activity_type="push")]},
         env={"UPSYNC_REFRESH_STALE_PR": "true"},
     )
     assert code == 0 and out["action"] == "update" and out["open"] == "1"
@@ -2116,7 +2157,7 @@ def test_plan_opt_in_refresh_stale_pr_refuses_human_commits_or_extra_same_repo_p
         monkeypatch,
         tmp_path,
         [stale],
-        extra_api={COMMIT_PATH: tip(login="human")},
+        extra_api={COMMIT_PATH: tip(login="human"), ACTIVITY_PATH: [activity()]},
         env={"UPSYNC_REFRESH_STALE_PR": "true"},
     )
     assert code == 1 and "not created by this job" in capsys.readouterr().out
@@ -2126,21 +2167,43 @@ def test_plan_opt_in_refresh_stale_pr_refuses_human_commits_or_extra_same_repo_p
         monkeypatch,
         tmp_path,
         [stale, pull(login="human", kind="User")],
-        extra_api={COMMIT_PATH: tip()},
+        extra_api={COMMIT_PATH: tip(), ACTIVITY_PATH: [activity()]},
         work_name="w2",
         env={"UPSYNC_REFRESH_STALE_PR": "true"},
     )
     assert code == 1 and "more than one open pull request" in capsys.readouterr().out
 
+    # Spoofed commit author metadata pushed by a human writer fails closed via authenticated /activity.
+    code, _ = due(
+        clones,
+        monkeypatch,
+        tmp_path,
+        [stale],
+        extra_api={COMMIT_PATH: tip(), ACTIVITY_PATH: [activity(login="human", kind="User", activity_type="push")]},
+        work_name="w3",
+        env={"UPSYNC_REFRESH_STALE_PR": "true"},
+    )
+    assert code == 1 and "not pushed by this job" in capsys.readouterr().out
+
 
 def test_inspect_stale_pr_covers_positive_and_all_fail_closed_cases():
     stale = bot_pr(f"Bumps x (commit {SHA_B}).", number=19, head_sha=SHA_C)
-    ok_api = FakeApi({PULLS_PATH: [stale], COMMIT_PATH: tip()})
-    assert us.inspect_stale_pr(ok_api, "example/caller", BRANCH, SHA_A, expected_pr=19, expected_tip=SHA_C) == (
-        "refresh",
-        19,
-        SHA_C,
-    )
+    for kind in ("branch_creation", "push", "force_push"):
+        ok_api = FakeApi(
+            {
+                PULLS_PATH: [stale],
+                COMMIT_PATH: tip(),
+                ACTIVITY_PATH: [
+                    activity(ref="refs/heads/other", login="human", kind="User"),
+                    activity(activity_type=kind),
+                ],
+            }
+        )
+        assert us.inspect_stale_pr(ok_api, "example/caller", BRANCH, SHA_A, expected_pr=19, expected_tip=SHA_C) == (
+            "refresh",
+            19,
+            SHA_C,
+        )
 
     # Already current returns ("current", None, "") on initial check, but fails closed when expected_tip is set.
     current_api = FakeApi({PULLS_PATH: [bot_pr(f"(commit {SHA_A})", number=19, head_sha=SHA_C)]})
@@ -2149,30 +2212,76 @@ def test_inspect_stale_pr_covers_positive_and_all_fail_closed_cases():
         us.inspect_stale_pr(current_api, "example/caller", BRANCH, SHA_A, expected_pr=19, expected_tip=SHA_C)
 
     # Fail-closed cases: no PR, multiple PRs, bad number, mismatched PR number, bad head SHA, tip mismatch,
-    # non-bot tip, moved tip.
+    # non-bot tip, moved tip, spoofed bot author pushed by human, missing/stale/malformed/overflow activity.
     cases = [
-        ([], tip(), None, None, "no open pull request"),
-        ([stale, bot_pr(f"(commit {SHA_B})", number=20)], tip(), None, None, "more than one"),
-        ([stale, pull(login="human", kind="User")], tip(), None, None, "more than one"),
-        ([{**stale, "number": True}], tip(), None, None, "no usable number"),
-        ([{**stale, "number": 0}], tip(), None, None, "no usable number"),
-        ([{**stale, "number": "19"}], tip(), None, None, "no usable number"),
-        ([stale], tip(), 20, None, "number changed"),
-        ([bot_pr(f"(commit {SHA_B})", number=19, head_sha="bad")], tip(), None, None, "no usable head commit"),
-        ([stale], tip(login="human"), None, None, "not created by this job"),
-        ([bot_pr(f"(commit {SHA_B})", number=19, head_sha=SHA_B)], tip(), None, None, "does not match"),
-        ([stale], tip(), 19, SHA_B, "moved since it was inspected"),
+        ([], tip(), [activity()], None, None, "no open pull request"),
+        ([stale, bot_pr(f"(commit {SHA_B})", number=20)], tip(), [activity()], None, None, "more than one"),
+        ([stale, pull(login="human", kind="User")], tip(), [activity()], None, None, "more than one"),
+        ([{**stale, "number": True}], tip(), [activity()], None, None, "no usable number"),
+        ([{**stale, "number": 0}], tip(), [activity()], None, None, "no usable number"),
+        ([{**stale, "number": "19"}], tip(), [activity()], None, None, "no usable number"),
+        ([stale], tip(), [activity()], 20, None, "number changed"),
+        ([bot_pr(f"(commit {SHA_B})", number=19, head_sha="bad")], tip(), [activity()], None, None, "no usable head"),
+        ([stale], tip(login="human"), [activity()], None, None, "not created by this job"),
+        ([bot_pr(f"(commit {SHA_B})", number=19, head_sha=SHA_B)], tip(), [activity()], None, None, "does not match"),
+        ([stale], tip(), [activity()], 19, SHA_B, "moved since it was inspected"),
+        ([stale], tip(), [activity(login="evil-writer", kind="User")], 19, SHA_C, "not pushed by this job"),
+        ([stale], tip(), [activity(login="github-actions[bot]", kind="User")], 19, SHA_C, "not pushed by this job"),
+        ([stale], tip(), [activity(login=None)], 19, SHA_C, "not pushed by this job"),
+        ([stale], tip(), [activity(after=SHA_B)], 19, SHA_C, "not pushed by this job"),
+        ([stale], tip(), [activity(activity_type="pr_merge")], 19, SHA_C, "not pushed by this job"),
+        ([stale], tip(), [activity(activity_type="branch_deletion")], 19, SHA_C, "not pushed by this job"),
+        (
+            [stale],
+            tip(),
+            [activity(login="human", kind="User", activity_type="force_push"), activity()],
+            19,
+            SHA_C,
+            "not pushed by this job",
+        ),
+        ([stale], tip(), [], 19, SHA_C, "no authenticated push activity"),
+        ([stale], tip(), [activity(ref="refs/heads/other")], 19, SHA_C, "no authenticated push activity"),
+        ([stale], tip(), [activity()] * us.MAX_ACTIVITY_ITEMS, 19, SHA_C, "too many activity records"),
+        ([stale], tip(), {"message": "bad"}, 19, SHA_C, "not a list"),
+        ([stale], tip(), [activity(), "junk"], 19, SHA_C, "unusable entry"),
+        ([stale], tip(), [{"ref": 1, "after": SHA_C, "activity_type": "push"}], 19, SHA_C, "unusable entry"),
     ]
-    for pulls, commit_ans, exp_pr, exp_tip, match in cases:
+    for pulls, commit_ans, act_ans, exp_pr, exp_tip, match in cases:
         with pytest.raises(us.SyncError, match=match):
             us.inspect_stale_pr(
-                FakeApi({PULLS_PATH: pulls, COMMIT_PATH: commit_ans}),
+                FakeApi({PULLS_PATH: pulls, COMMIT_PATH: commit_ans, ACTIVITY_PATH: act_ans}),
                 "example/caller",
                 BRANCH,
                 SHA_A,
                 expected_pr=exp_pr,
                 expected_tip=exp_tip,
             )
+
+
+def test_bot_push_activity_rejects_spoofed_author_and_malformed_activity_on_leftover_branches():
+    # Positive twin: authenticated github-actions[bot] push passes leftover inspection.
+    assert leftover_with([], tip(), [activity(activity_type="force_push")]) == (None, SHA_C)
+
+    # Human writer pushes a commit with spoofed github-actions[bot] author metadata.
+    problem, sha = leftover_with([], tip(), [activity(login="evil-writer", kind="User", activity_type="push")])
+    assert "not pushed by this job" in problem and sha == ""
+
+    # Newer human force-push back to an earlier bot SHA still fails closed.
+    problem, sha = leftover_with(
+        [],
+        tip(),
+        [activity(login="evil-writer", kind="User", activity_type="force_push"), activity()],
+    )
+    assert "not pushed by this job" in problem and sha == ""
+
+    # Missing activity history fails closed.
+    problem, sha = leftover_with([], tip(), [])
+    assert "no authenticated push activity" in problem and sha == ""
+
+    # Malformed or overflowing activity raises SyncError (fails closed).
+    for bad in (None, {}, ["junk"], [activity()] * us.MAX_ACTIVITY_ITEMS):
+        with pytest.raises(us.SyncError):
+            leftover_with([], tip(), bad)
 
 
 def test_refresh_check_subcommand_requires_opt_in_and_validates_env(monkeypatch, capsys):
@@ -2193,7 +2302,9 @@ def test_refresh_check_subcommand_requires_opt_in_and_validates_env(monkeypatch,
     monkeypatch.setattr(
         us,
         "Api",
-        lambda token="": FakeApi({PULLS_PATH: [bot_pr(f"(commit {SHA_B})", number=19)], COMMIT_PATH: tip()}),
+        lambda token="": FakeApi(
+            {PULLS_PATH: [bot_pr(f"(commit {SHA_B})", number=19)], COMMIT_PATH: tip(), ACTIVITY_PATH: [activity()]}
+        ),
     )
     assert us.main(["refresh-check"]) == 0
     assert capsys.readouterr().out == f"19 {SHA_C}\n"

@@ -59,17 +59,25 @@ and `sha` and leaves everything else as it was. Your build command reads the pin
 The record is written only by `publish`, so a build that fails still leaves the first sight on record. Only the pull
 request of this repository's own Actions bot for the branch counts as already open; one from a fork or by another author does
 not suppress an update. A branch left by an earlier run is reused, never removed: only when no pull request of this repository uses
-it, whoever opened it, and only when its tip was created by the job, it is rechecked immediately before the push (confirming no
-open pull request appeared and the tip has not moved) and updated with a lease on that inspected tip (`--force-with-lease`), so a
-branch that moved or gained a pull request in the meantime fails instead of being overwritten. New branch pushes also run a final
-open-pull-request recheck immediately before `git push`. In every other case the job fails with a plain message and changes
-nothing. If an open pull request of this job proposes an older commit for a moved tag, the plan fails closed by default once the
-new commit's hold has ended and an update is planned (not on the run that first records the move), and tells you to close it so
-the next run can propose the new commit. Setting `refresh-stale-pr: true` (default `false`) opts in to refreshing that stale
-pull request after the new commit's hold ends, and only when a single open pull request of this repository uses the branch, it
-was opened by this job, its head matches the branch tip, and that tip was created by this job (any human commit or second open
-pull request fails closed). Before the leased push, `publish` rechecks those exact conditions against the planned pull request
-number and inspected tip, pushes with `--force-with-lease`, and updates the pull request title and body with `PATCH`.
+it, whoever opened it, its tip was authored by this job's bot identity, and the latest authenticated repository activity
+(`GET /repos/{owner}/{repo}/activity?ref=<branch>&per_page=100`, readable with `contents: read`) confirms `github-actions[bot]`
+pushed that exact commit SHA (blocking spoofed commit author metadata), it is rechecked immediately before the push (confirming no
+open pull request appeared, the tip has not moved, and authenticated bot push ownership still holds) and updated with a lease on
+that inspected tip (`--force-with-lease`), so a branch that moved or gained a pull request in the meantime fails instead of being
+overwritten. New branch pushes also run a final open-pull-request recheck immediately before `git push`. Because GitHub does not
+provide an atomic server-side "push only if no pull request exists for this head" check (`--force-with-lease` locks only the ref
+SHA), a narrow race window still exists if someone manually opens a pull request on a bot-pushed leftover branch between the final
+API check and the push; keep `branch-prefix` (default `upstream/`) strictly reserved for this job, use a caller `concurrency`
+group (`cancel-in-progress: false`), and optionally restrict human pushes or branch creation under `<branch-prefix>*` with a
+repository branch ruleset. In every other case the job fails with a plain message and changes nothing. If an open pull request of
+this job proposes an older commit for a moved tag, the plan fails closed by default once the new commit's hold has ended and an
+update is planned (not on the run that first records the move), and tells you to close it so the next run can propose the new
+commit. Setting `refresh-stale-pr: true` (default `false`) opts in to refreshing that stale pull request after the new commit's
+hold ends, and only when a single open pull request of this repository uses the branch, it was opened by this job, its head
+matches the branch tip, that tip was authored by this job, and the latest authenticated repository activity confirms
+`github-actions[bot]` pushed that exact tip SHA (any human commit, spoofed bot author, or second open pull request fails closed).
+Before the leased push, `publish` rechecks those exact conditions against the planned pull request number and inspected tip,
+pushes with `--force-with-lease`, and updates the pull request title and body with `PATCH`.
 
 Only the build job follows your `egress-policy`, `allowed-endpoints` and `extra-allowed-endpoints`: list the hosts your build
 reaches there. The `plan` and `publish` jobs hold tokens, so they are always `block` with a fixed list (`api.github.com`,

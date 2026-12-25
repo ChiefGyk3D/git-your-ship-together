@@ -73,7 +73,9 @@ MAX_PATHS = 50
 MAX_RELEASE_PAGES = 30
 MAX_RULE_PAGES = 10
 MAX_OPEN_PRS = 100
+MAX_ACTIVITY_ITEMS = 100
 REQUIRED_RECORD_RULES = frozenset({"deletion", "non_fast_forward"})
+BOT_PUSH_ACTIVITIES = frozenset({"branch_creation", "push", "force_push"})
 MAX_JSON_BYTES = 1 << 20
 MAX_API_BYTES = 8 << 20
 API_TIMEOUT = 30
@@ -909,6 +911,43 @@ def bot_commit_sha(commit: object) -> str | None:
     return None
 
 
+def bot_push_activity_problem(api: ApiLike, repo: str, branch: str, tip_sha: str) -> str | None:
+    """None when the latest authenticated repository activity on `refs/heads/{branch}` pushed `tip_sha` as
+    `github-actions[bot]` (`Bot`). Returns a plain problem string when activity is absent or non-bot; raises
+    SyncError on malformed payloads or pagination overflow (fail closed)."""
+    encoded = urllib.parse.quote(branch, safe="")
+    activities = api.get(f"repos/{repo}/activity?ref={encoded}&per_page={MAX_ACTIVITY_ITEMS}")
+    if not isinstance(activities, list):
+        raise SyncError("the branch activity answer is not a list")
+    if len(activities) >= MAX_ACTIVITY_ITEMS:
+        raise SyncError("too many activity records for this branch")
+    target_ref = f"refs/heads/{branch}"
+    latest: dict[str, Any] | None = None
+    for item in activities:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("ref"), str)
+            or not isinstance(item.get("after"), str)
+            or not isinstance(item.get("activity_type"), str)
+        ):
+            raise SyncError("the branch activity answer has an unusable entry")
+        if latest is None and item["ref"] == target_ref:
+            latest = item
+    if latest is None:
+        return "no authenticated push activity found for this branch; it is left as it is"
+    actor = latest.get("actor")
+    pushed_by_bot = (
+        latest["after"] == tip_sha
+        and latest["activity_type"] in BOT_PUSH_ACTIVITIES
+        and isinstance(actor, dict)
+        and actor.get("login") == BOT_LOGIN
+        and actor.get("type") == "Bot"
+    )
+    if not pushed_by_bot:
+        return "the branch tip was not pushed by this job; it is left as it is"
+    return None
+
+
 def refuse_stale_pr(prs: list[dict[str, Any]], tag: str, sha: str) -> None:
     """Our pull request names the commit it pins. When the tag has moved since, an open one is for an older commit
     and would hide the new one for good; fail with the way out instead of skipping silently."""
@@ -964,13 +1003,17 @@ def inspect_stale_pr(
         raise SyncError("the branch tip does not match the pull request head; leaving it alone")
     if expected_tip is not None and tip_sha != expected_tip:
         raise SyncError("the branch tip moved since it was inspected; not pushing")
+    activity_problem = bot_push_activity_problem(api, repo, branch, tip_sha)
+    if activity_problem is not None:
+        raise SyncError(activity_problem)
     return "refresh", number, tip_sha
 
 
 def inspect_leftover(api: ApiLike, repo: str, branch: str, expected_tip: str | None = None) -> tuple[str | None, str]:
     """(problem, tip). A leftover branch is reused only when no open pull request of this repository uses it
-    (whoever opened it) and its tip was created by the identity this job commits as; `tip` is the commit that was
-    inspected, so the push can insist on it."""
+    (whoever opened it), its tip was authored by this job's bot identity, and the latest authenticated repository
+    activity confirms this job's bot pushed that tip; `tip` is the commit that was inspected, so the push can
+    insist on it."""
     if same_repo_open_prs(api, repo, branch):
         return "an open pull request uses this branch name; it is left as it is", ""
     commit = api.get(f"repos/{repo}/commits/{urllib.parse.quote(branch, safe='')}")
@@ -979,6 +1022,9 @@ def inspect_leftover(api: ApiLike, repo: str, branch: str, expected_tip: str | N
         return "the branch tip was not created by this job; it is left as it is", ""
     if expected_tip is not None and sha != expected_tip:
         return "the branch tip moved since it was inspected; not pushing", ""
+    activity_problem = bot_push_activity_problem(api, repo, branch, sha)
+    if activity_problem is not None:
+        return activity_problem, ""
     return None, sha
 
 
