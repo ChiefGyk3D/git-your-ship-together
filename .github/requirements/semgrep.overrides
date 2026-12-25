@@ -9,6 +9,7 @@ opentelemetry-exporter-otlp-proto-common==1.45.2
 opentelemetry-proto==1.45.2
 opentelemetry-semantic-conventions==0.66b2
 opentelemetry-instrumentation==0.66b2
+opentelemetry-instrumentation-logging==0.66b2
 opentelemetry-instrumentation-requests==0.66b2
 opentelemetry-instrumentation-threading==0.66b2
 opentelemetry-util-http==0.66b2

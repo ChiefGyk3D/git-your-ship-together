@@ -94,8 +94,8 @@ opentelemetry-exporter-otlp-proto-http==1.45.2 \
     --hash=sha256:6e4d025138829d0ee57946930c2ccad6491ad4d92a958e9c7eea69278fe60cfc
 opentelemetry-instrumentation==0.66b2 \
     --hash=sha256:fa9ccfdab147a14af8107d19ef0a7b5015675273c5adced7a1fc38f28b42ec4c
-opentelemetry-instrumentation-logging==0.67b2 \
-    --hash=sha256:577bb56e3ecd180300a548ee3865f00cea8688ff22f01263615ab129a38076dc
+opentelemetry-instrumentation-logging==0.66b2 \
+    --hash=sha256:6141bc09a7868235172748e8a2cd9806549d742b4f5019ce2a571e8c157e5e7d
 opentelemetry-instrumentation-requests==0.66b2 \
     --hash=sha256:b0ba903a0bd7ebb234c8b32d3d957efc4061ba8571916558dc3f3dcdabb5e5e1
 opentelemetry-instrumentation-threading==0.66b2 \
