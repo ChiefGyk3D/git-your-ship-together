@@ -700,6 +700,8 @@ jobs:
           CC_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CC_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CC_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          CC_PATTERNS: ${{ inputs.docs-only-patterns }}
+          CC_NEVER_SKIP: ${{ inputs.never-skip-patterns }}
           BASE_BEFORE_OK: ${{ steps.verify-base-before.outputs.ok }}
           BASE_BEFORE_REASON: ${{ steps.verify-base-before.outputs.reason }}
           RAW_DOCS_ONLY: ${{ steps.classify.outputs.docs-only }}
@@ -715,6 +717,53 @@ jobs:
 
           SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
           REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+          COMPARE_FILE_LIMIT = 300
+          COMPARE_COMMIT_LIMIT = 250
+          ALWAYS_RUN = (".github/**",)
+
+
+          class UsageError(Exception):
+              pass
+
+
+          def glob_to_regex(pattern: str) -> re.Pattern[str]:
+              out: list[str] = []
+              i = 0
+              while i < len(pattern):
+                  c = pattern[i]
+                  if pattern.startswith("**/", i):
+                      out.append("(?:[^/]+/)*")
+                      i += 3
+                  elif pattern.startswith("**", i):
+                      out.append(".*")
+                      i += 2
+                  elif c == "*":
+                      out.append("[^/]*")
+                      i += 1
+                  elif c == "?":
+                      out.append("[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(c))
+                      i += 1
+              return re.compile("".join(out), re.DOTALL)
+
+
+          def compile_patterns(text: str, what: str, reject_catch_all: bool) -> list[re.Pattern[str]]:
+              compiled: list[re.Pattern[str]] = []
+              for raw in text.splitlines():
+                  pattern = raw.strip()
+                  if not pattern:
+                      continue
+                  if pattern.startswith(("/", "!", "#")) or ".." in pattern.split("/"):
+                      raise UsageError(
+                          f"{what}: {pattern!r} must be a path glob relative to the root (no leading / ! #, no ..)"
+                      )
+                  rx = glob_to_regex(pattern)
+                  if reject_catch_all and (rx.fullmatch("x") or rx.fullmatch("a/b/c.tf")):
+                      raise UsageError(f"{what}: {pattern!r} matches every path; name the directories or files instead")
+                  compiled.append(rx)
+              return compiled
 
 
           def emit(docs_only: bool, reason: str) -> int:
@@ -728,75 +777,145 @@ jobs:
               return 0
 
 
+          def fail_closed(reason: str) -> int:
+              reason = " ".join(reason.split())
+              print(f"::warning title=classify-changes::running every job: {reason}")
+              return emit(False, reason)
+
+
+          def gh_api_json(endpoint: str) -> object:
+              done = subprocess.run(
+                  ["gh", "api", endpoint],
+                  capture_output=True,
+                  text=True,
+                  timeout=60,
+                  check=False,
+              )
+              if done.returncode != 0:
+                  raise RuntimeError(f"gh api {endpoint} failed")
+              return json.loads(done.stdout)
+
+
+          def verify_compare(
+              repo: str,
+              base_sha: str,
+              head_sha: str,
+              expected_changed: int,
+              patterns: list[re.Pattern[str]],
+              never: list[re.Pattern[str]],
+          ) -> tuple[bool, str]:
+              """Verify changed paths against the immutable commit-to-commit compare endpoint."""
+              cmp_data = gh_api_json(f"repos/{repo}/compare/{base_sha}...{head_sha}?per_page=100")
+              if not isinstance(cmp_data, dict):
+                  return False, "immutable compare response is not an object"
+              if cmp_data.get("status") not in ("ahead", "diverged"):
+                  return False, f"immutable compare status {cmp_data.get('status')!r} is not ahead or diverged"
+              base_commit = cmp_data.get("base_commit")
+              if not isinstance(base_commit, dict) or base_commit.get("sha") != base_sha:
+                  return False, "immutable compare base_commit SHA did not match event base.sha"
+              total_commits = cmp_data.get("total_commits")
+              if isinstance(total_commits, bool) or not isinstance(total_commits, int):
+                  return False, "immutable compare total_commits is missing or invalid"
+              if total_commits <= 0 or total_commits >= COMPARE_COMMIT_LIMIT:
+                  return False, f"immutable compare commit count ({total_commits}) is empty or at the API limit"
+              commits = cmp_data.get("commits")
+              if not isinstance(commits, list) or not commits:
+                  return False, "immutable compare commits list is missing or empty"
+              if len(commits) == total_commits:
+                  last = commits[-1]
+                  if not isinstance(last, dict) or last.get("sha") != head_sha:
+                      return False, "immutable compare head commit SHA did not match event head.sha"
+              files = cmp_data.get("files")
+              if not isinstance(files, list) or not files:
+                  return False, "immutable compare listed no changed files"
+              if len(files) >= COMPARE_FILE_LIMIT:
+                  return False, "immutable compare file list reached the 300-file API truncation limit"
+              if len(files) != expected_changed:
+                  return False, (
+                      f"immutable compare file count ({len(files)}) disagreed with event ({expected_changed})"
+                  )
+              if not patterns:
+                  return False, "no docs-only patterns were given"
+              paths: set[str] = set()
+              for entry in files:
+                  if not isinstance(entry, dict):
+                      return False, "immutable compare file entry is not an object"
+                  filename = entry.get("filename")
+                  if not isinstance(filename, str) or not filename:
+                      return False, "immutable compare file entry is missing filename"
+                  paths.add(filename)
+                  prev = entry.get("previous_filename")
+                  if entry.get("status") == "renamed" and (not isinstance(prev, str) or not prev):
+                      return False, f"renamed file {filename!r} is missing previous_filename"
+                  if prev is not None:
+                      if not isinstance(prev, str) or not prev:
+                          return False, f"file {filename!r} has invalid previous_filename"
+                      paths.add(prev)
+              always = [glob_to_regex(p) for p in ALWAYS_RUN]
+              for path in sorted(paths):
+                  if path.startswith("/") or {"", ".", ".."} & set(path.split("/")):
+                      return False, f"{path!r} is not a normal repository path"
+                  if any(rx.fullmatch(path) for rx in always) or any(rx.fullmatch(path) for rx in never):
+                      return False, f"{path!r} is a path that always runs every job"
+                  if not any(rx.fullmatch(path) for rx in patterns):
+                      return False, f"{path!r} is not on the docs-only list"
+              return True, "every changed path is on the docs-only list"
+
+
           def main() -> int:
               env = os.environ
+              try:
+                  patterns = compile_patterns(env.get("CC_PATTERNS", ""), "patterns", True)
+                  never = compile_patterns(env.get("CC_NEVER_SKIP", ""), "never-skip", False)
+              except UsageError as err:
+                  print(f"::error title=classify-changes::{err}")
+                  return 1
               raw_docs_only = env.get("RAW_DOCS_ONLY", "")
               raw_reason = env.get("RAW_REASON", "") or "the changed files did not qualify as docs-only"
               if raw_docs_only != "true":
                   return emit(False, raw_reason)
               if env.get("CC_EVENT_NAME") != "pull_request":
-                  print("::warning title=classify-changes::running every job: event is not pull_request")
-                  return emit(False, "event is not pull_request")
+                  return fail_closed("event is not pull_request")
               if env.get("BASE_BEFORE_OK") != "true":
                   reason = (
                       env.get("BASE_BEFORE_REASON", "")
                       or "the pull request base commit was not confirmed before classification"
                   )
-                  print(f"::warning title=classify-changes::running every job: {reason}")
-                  return emit(False, reason)
+                  return fail_closed(reason)
               repo = env.get("CC_REPO", "")
               pr = env.get("CC_PR", "")
               base_sha = env.get("CC_BASE_SHA", "")
               head_sha = env.get("CC_HEAD_SHA", "")
               changed = env.get("CC_CHANGED_FILES", "")
               if not REPO_RE.fullmatch(repo):
-                  reason = "repository name from event is invalid"
-                  print(f"::warning title=classify-changes::running every job: {reason}")
-                  return emit(False, reason)
+                  return fail_closed("repository name from event is invalid")
               if (
                   not SHA_RE.fullmatch(base_sha)
                   or not SHA_RE.fullmatch(head_sha)
                   or not pr.isdigit()
                   or not changed.isdigit()
               ):
-                  reason = "pull request base/head SHA or metadata from event is missing or malformed"
-                  print(f"::warning title=classify-changes::running every job: {reason}")
-                  return emit(False, reason)
+                  return fail_closed("pull request base/head SHA or metadata from event is missing or malformed")
               try:
-                  done = subprocess.run(
-                      ["gh", "api", f"repos/{repo}/pulls/{pr}"],
-                      capture_output=True,
-                      text=True,
-                      timeout=60,
-                      check=False,
-                  )
-                  if done.returncode != 0:
-                      reason = f"gh api pulls/{pr} failed after classification"
-                      print(f"::warning title=classify-changes::running every job: {reason}")
-                      return emit(False, reason)
-                  meta = json.loads(done.stdout)
-              except (OSError, ValueError, subprocess.SubprocessError):
-                  reason = "could not read pull request metadata after classification"
-                  print(f"::warning title=classify-changes::running every job: {reason}")
-                  return emit(False, reason)
+                  meta = gh_api_json(f"repos/{repo}/pulls/{pr}")
+              except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                  return fail_closed("could not read pull request metadata after classification")
               if not isinstance(meta, dict):
-                  reason = "pull request metadata is not an object"
-                  print(f"::warning title=classify-changes::running every job: {reason}")
-                  return emit(False, reason)
+                  return fail_closed("pull request metadata is not an object")
               live_base = (meta.get("base") or {}).get("sha") if isinstance(meta.get("base"), dict) else None
               live_head = (meta.get("head") or {}).get("sha") if isinstance(meta.get("head"), dict) else None
               if live_base != base_sha:
-                  reason = "the pull request base branch moved during classification"
-                  print(f"::warning title=classify-changes::running every job: {reason}")
-                  return emit(False, reason)
+                  return fail_closed("the pull request base branch moved during classification")
               if live_head != head_sha:
-                  reason = "the pull request head moved during classification"
-                  print(f"::warning title=classify-changes::running every job: {reason}")
-                  return emit(False, reason)
+                  return fail_closed("the pull request head moved during classification")
               if meta.get("changed_files") != int(changed):
-                  reason = "the pull request changed_files count disagreed after classification"
-                  print(f"::warning title=classify-changes::running every job: {reason}")
-                  return emit(False, reason)
+                  return fail_closed("the pull request changed_files count disagreed after classification")
+              try:
+                  ok, cmp_reason = verify_compare(repo, base_sha, head_sha, int(changed), patterns, never)
+              except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                  return fail_closed("could not verify immutable commit compare diff")
+              if not ok:
+                  return fail_closed(cmp_reason)
               return emit(True, raw_reason)
 
 

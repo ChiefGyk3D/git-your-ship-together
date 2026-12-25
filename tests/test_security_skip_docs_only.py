@@ -188,22 +188,48 @@ def test_classify_job_embeds_exact_classifier_and_is_least_privilege():
     }
 
 
+def _compare_payload(
+    base_sha: str,
+    head_sha: str,
+    files: list[dict[str, object]],
+    *,
+    status: str = "ahead",
+    total_commits: int = 1,
+    commits: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
+    return {
+        "status": status,
+        "base_commit": {"sha": base_sha},
+        "total_commits": total_commits,
+        "commits": commits if commits is not None else [{"sha": head_sha}],
+        "files": files,
+    }
+
+
 def _run_classify_pipeline(
     tmp_path: Path,
     *,
     event_base: str,
     event_head: str,
-    listing: list[dict[str, str]],
+    listing: list[dict[str, object]],
     meta_sequence: list[dict[str, object]],
+    compare_response: dict[str, object] | None = None,
+    compare_fail: bool = False,
     event_changed: int | None = None,
     event_name: str = "pull_request",
     fail_on_calls: set[int] | None = None,
+    never_skip: str | None = None,
 ) -> tuple[dict[str, str], str]:
     """Execute the real verify-base-before -> classify -> bind-base steps with a fake gh."""
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
+    cmp_data = (
+        compare_response if compare_response is not None else _compare_payload(event_base, event_head, list(listing))
+    )
     (tmp_path / "meta_seq.json").write_text(json.dumps(meta_sequence), encoding="utf-8")
     (tmp_path / "files.json").write_text(json.dumps([listing]), encoding="utf-8")
+    (tmp_path / "compare.json").write_text(json.dumps(cmp_data), encoding="utf-8")
+    (tmp_path / "compare_fail.txt").write_text("1" if compare_fail else "0", encoding="utf-8")
     (tmp_path / "fail_calls.json").write_text(json.dumps(sorted(fail_on_calls or set())), encoding="utf-8")
     count_file = tmp_path / "meta.count"
     count_file.write_text("0", encoding="utf-8")
@@ -214,6 +240,13 @@ def _run_classify_pipeline(
         "import json, os, pathlib, sys\n"
         "args = sys.argv[1:]\n"
         "root = pathlib.Path(os.environ['FAKE_DIR'])\n"
+        "endpoint = args[-1] if args else ''\n"
+        "if '/compare/' in endpoint:\n"
+        "    if (root / 'compare_fail.txt').read_text(encoding='utf-8').strip() == '1':\n"
+        "        sys.stderr.write('compare api error\\n')\n"
+        "        sys.exit(1)\n"
+        "    print((root / 'compare.json').read_text(encoding='utf-8'))\n"
+        "    sys.exit(0)\n"
         "if '--slurp' in args:\n"
         "    print((root / 'files.json').read_text(encoding='utf-8'))\n"
         "    sys.exit(0)\n"
@@ -241,7 +274,7 @@ def _run_classify_pipeline(
         "CC_HEAD_SHA": event_head,
         "CC_CHANGED_FILES": str(len(listing) if event_changed is None else event_changed),
         "CC_PATTERNS": INPUTS["docs-only-patterns"]["default"],
-        "CC_NEVER_SKIP": INPUTS["never-skip-patterns"]["default"],
+        "CC_NEVER_SKIP": INPUTS["never-skip-patterns"]["default"] if never_skip is None else never_skip,
     }
 
     def run_step(step_id: str, extra_env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
@@ -307,9 +340,6 @@ def test_classify_fails_closed_when_base_moves_during_classification(tmp_path):
     ]
     ok_meta = {"base": {"sha": base_event}, "head": {"sha": head}, "changed_files": 2}
     moved_meta = {"base": {"sha": base_moved}, "head": {"sha": head}, "changed_files": 2}
-    # Call 0: verify-base-before -> ok_meta
-    # Calls 1, 2: classify_changes.py read_meta before/after files -> ok_meta
-    # Call 3: bind-base post-check -> moved_meta
     out, logs = _run_classify_pipeline(
         tmp_path,
         event_base=base_event,
@@ -319,6 +349,120 @@ def test_classify_fails_closed_when_base_moves_during_classification(tmp_path):
     )
     assert out["docs-only"] == "false"
     assert "base" in out["reason"].lower() and "::warning" in logs
+
+
+def test_classify_closes_a_b_a_ref_bounce_via_immutable_compare(tmp_path):
+    """Regression for Daybreak 462-1-R2: base bounces A -> B -> A while /pulls/{pr}/files runs.
+    Both /pulls/{pr} metadata checks see base A and count 2, /pulls/{pr}/files returns 2 docs-only files
+    from B, but immutable /compare/{base_sha}...{head_sha} returns 1 docs file + 1 code file -> MUST fail closed."""
+    base_a = "1" * 40
+    head = "a" * 40
+    bounced_pr_files = [
+        {"filename": "docs/a.md", "status": "modified"},
+        {"filename": "docs/b.md", "status": "modified"},
+    ]
+    immutable_compare_files = [
+        {"filename": "docs/a.md", "status": "modified"},
+        {"filename": "src/app.py", "status": "modified"},
+    ]
+    meta_a = {"base": {"sha": base_a}, "head": {"sha": head}, "changed_files": 2}
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=base_a,
+        event_head=head,
+        listing=bounced_pr_files,
+        meta_sequence=[meta_a],
+        compare_response=_compare_payload(base_a, head, immutable_compare_files),
+    )
+    assert out["docs-only"] == "false"
+    assert "src/app.py" in out["reason"] and "::warning" in logs
+
+
+def test_classify_compare_fails_closed_on_300_file_truncation_limit(tmp_path):
+    base = "1" * 40
+    head = "a" * 40
+    files_300 = [{"filename": f"docs/f{i}.md", "status": "modified"} for i in range(300)]
+    meta = {"base": {"sha": base}, "head": {"sha": head}, "changed_files": 300}
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=base,
+        event_head=head,
+        listing=files_300,
+        meta_sequence=[meta],
+        compare_response=_compare_payload(base, head, files_300),
+    )
+    assert out["docs-only"] == "false"
+    assert "300-file" in out["reason"] and "::warning" in logs
+
+
+def test_classify_compare_fails_closed_on_250_commit_truncation_limit(tmp_path):
+    base = "1" * 40
+    head = "a" * 40
+    listing = [{"filename": "docs/a.md", "status": "modified"}]
+    meta = {"base": {"sha": base}, "head": {"sha": head}, "changed_files": 1}
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=base,
+        event_head=head,
+        listing=listing,
+        meta_sequence=[meta],
+        compare_response=_compare_payload(base, head, listing, total_commits=250),
+    )
+    assert out["docs-only"] == "false"
+    assert "commit count" in out["reason"] and "::warning" in logs
+
+
+def test_classify_compare_fails_closed_on_rename_from_code_to_docs(tmp_path):
+    base = "1" * 40
+    head = "a" * 40
+    bounced_pr_files = [{"filename": "docs/moved.md", "status": "modified"}]
+    compare_renamed = [{"filename": "docs/moved.md", "previous_filename": "src/secret.py", "status": "renamed"}]
+    meta = {"base": {"sha": base}, "head": {"sha": head}, "changed_files": 1}
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=base,
+        event_head=head,
+        listing=bounced_pr_files,
+        meta_sequence=[meta],
+        compare_response=_compare_payload(base, head, compare_renamed),
+    )
+    assert out["docs-only"] == "false"
+    assert "src/secret.py" in out["reason"] and "::warning" in logs
+
+
+def test_classify_compare_fails_closed_on_compare_api_error(tmp_path):
+    base = "1" * 40
+    head = "a" * 40
+    listing = [{"filename": "docs/a.md", "status": "modified"}]
+    meta = {"base": {"sha": base}, "head": {"sha": head}, "changed_files": 1}
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=base,
+        event_head=head,
+        listing=listing,
+        meta_sequence=[meta],
+        compare_fail=True,
+    )
+    assert out["docs-only"] == "false"
+    assert "compare" in out["reason"].lower() and "::warning" in logs
+
+
+def test_classify_compare_fails_closed_on_github_dir_or_never_skip(tmp_path):
+    base = "1" * 40
+    head = "a" * 40
+    bounced_pr_files = [{"filename": "docs/a.md", "status": "modified"}]
+    compare_github = [{"filename": ".github/workflows/security.yml", "status": "modified"}]
+    meta = {"base": {"sha": base}, "head": {"sha": head}, "changed_files": 1}
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=base,
+        event_head=head,
+        listing=bounced_pr_files,
+        meta_sequence=[meta],
+        compare_response=_compare_payload(base, head, compare_github),
+    )
+    assert out["docs-only"] == "false"
+    assert ".github/workflows/security.yml" in out["reason"] and "::warning" in logs
 
 
 @pytest.mark.parametrize("bad_base", ["", "HEAD", "1" * 39, "A" * 40, "$(id)"])
