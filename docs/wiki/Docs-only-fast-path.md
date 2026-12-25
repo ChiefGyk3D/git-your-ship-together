@@ -144,7 +144,29 @@ the `test` and `distro` jobs leave a markdown-only pull request. The decision ru
 - **Egress.** `classify` stays in `block` mode like the other jobs that hand the job token to the GitHub API
   (`api.github.com:443` is in the default allow-list), and runs the same self-hosted-runner guard as every job.
 - **Not covered here.** `container-release` and `artifact-release` keep their own shape: they build on tags and pushes, where
-  there is no pull request to classify. `tofu-ci` takes the same inputs (see [tofu-ci](Workflow-tofu-ci.md#skipping-the-tests-on-a-docs-only-pull-request)).
+  there is no pull request to classify. `tofu-ci` takes the same inputs (see [tofu-ci](Workflow-tofu-ci.md#skipping-the-tests-on-a-docs-only-pull-request)). `security.yml` has its own opt-in `skip-docs-only` fast path below.
+
+## `skip-docs-only` in `security.yml` (issue #462)
+
+`security.yml` takes the same three opt-in inputs (`skip-docs-only` default `false`, `docs-only-patterns` default
+`*.md` and `docs/**/*.md`, `never-skip-patterns` default empty) and embeds the same byte-identical copy of
+`scripts/classify_changes.py`. Callers already grant `pull-requests: write` for `dependency-review`, which covers
+`classify`'s read-only `pull-requests: read` permission with no caller permission change.
+
+- **What skips.** Only the four heavy code and dependency scans (`codeql`, `dependency-audit`, `dependency-review`,
+  `semgrep`), and only when `inputs.skip-docs-only` is true, `github.event_name == 'pull_request'`, `classify` succeeds
+  and `needs.classify.outputs.docs-only == 'true'`.
+- **What never skips.** `gitleaks` (secret scan) and `advanced-security-check` never skip on docs-only pull requests
+  because markdown changes can still leak credentials. Non-pull-request events (`push`, `schedule`, `workflow_dispatch`)
+  never skip.
+- **Explicit gate (`Security green`).** `security-gate` (`if: always()`, `permissions: {}`) waits on every other job,
+  reports an explicit pass with the recorded `docs-only` reason in both `::notice` and `$GITHUB_STEP_SUMMARY` when heavy
+  scans were skipped, and fails closed on any failure, cancellation, classifier failure or unexpected skip. Tested in
+  `tests/test_security_skip_docs_only.py`.
+- **Measured savings.** Across 8 recent pull request runs of GYST's `Security` workflow (`2026-12-25`), the four heavy
+  scans used ~181.5 s median runner time (~5 billed private-repo minutes). Skipping them while running `classify`,
+  `gitleaks`, `advanced-security-check` and `security-gate` saves ~2.5-2.7 min of runner time (~3 billed minutes on
+  private repositories) per docs-only pull request push.
 
 **`pr-python-versions`.** Its default stays `""`. A reduced matrix changes what a pull request proves, and an existing caller
 that re-pins must not get a thinner matrix without choosing it. Set `pr-python-versions: '["3.11", "3.15"]'` (oldest and
