@@ -915,13 +915,13 @@ def bot_push_activity_problem(api: ApiLike, repo: str, branch: str, tip_sha: str
     """None when the latest authenticated repository activity on `refs/heads/{branch}` pushed `tip_sha` as
     `github-actions[bot]` (`Bot`). Returns a plain problem string when activity is absent or non-bot; raises
     SyncError on malformed payloads or pagination overflow (fail closed)."""
-    encoded = urllib.parse.quote(branch, safe="")
+    target_ref = f"refs/heads/{branch}"
+    encoded = urllib.parse.quote(target_ref, safe="")
     activities = api.get(f"repos/{repo}/activity?ref={encoded}&per_page={MAX_ACTIVITY_ITEMS}")
     if not isinstance(activities, list):
         raise SyncError("the branch activity answer is not a list")
     if len(activities) >= MAX_ACTIVITY_ITEMS:
         raise SyncError("too many activity records for this branch")
-    target_ref = f"refs/heads/{branch}"
     latest: dict[str, Any] | None = None
     for item in activities:
         if (

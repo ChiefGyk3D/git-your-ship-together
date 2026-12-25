@@ -60,7 +60,7 @@ The record is written only by `publish`, so a build that fails still leaves the 
 request of this repository's own Actions bot for the branch counts as already open; one from a fork or by another author does
 not suppress an update. A branch left by an earlier run is reused, never removed: only when no pull request of this repository uses
 it, whoever opened it, its tip was authored by this job's bot identity, and the latest authenticated repository activity
-(`GET /repos/{owner}/{repo}/activity?ref=<branch>&per_page=100`, readable with `contents: read`) confirms `github-actions[bot]`
+(`GET /repos/{owner}/{repo}/activity?ref=refs/heads/<branch>&per_page=100`, readable with `contents: read`) confirms `github-actions[bot]`
 pushed that exact commit SHA (blocking spoofed commit author metadata), it is rechecked immediately before the push (confirming no
 open pull request appeared, the tip has not moved, and authenticated bot push ownership still holds) and updated with a lease on
 that inspected tip (`--force-with-lease`), so a branch that moved or gained a pull request in the meantime fails instead of being

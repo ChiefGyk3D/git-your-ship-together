@@ -1178,13 +1178,13 @@ jobs:
               """None when the latest authenticated repository activity on `refs/heads/{branch}` pushed `tip_sha` as
               `github-actions[bot]` (`Bot`). Returns a plain problem string when activity is absent or non-bot; raises
               SyncError on malformed payloads or pagination overflow (fail closed)."""
-              encoded = urllib.parse.quote(branch, safe="")
+              target_ref = f"refs/heads/{branch}"
+              encoded = urllib.parse.quote(target_ref, safe="")
               activities = api.get(f"repos/{repo}/activity?ref={encoded}&per_page={MAX_ACTIVITY_ITEMS}")
               if not isinstance(activities, list):
                   raise SyncError("the branch activity answer is not a list")
               if len(activities) >= MAX_ACTIVITY_ITEMS:
                   raise SyncError("too many activity records for this branch")
-              target_ref = f"refs/heads/{branch}"
               latest: dict[str, Any] | None = None
               for item in activities:
                   if (
@@ -2547,13 +2547,13 @@ jobs:
               """None when the latest authenticated repository activity on `refs/heads/{branch}` pushed `tip_sha` as
               `github-actions[bot]` (`Bot`). Returns a plain problem string when activity is absent or non-bot; raises
               SyncError on malformed payloads or pagination overflow (fail closed)."""
-              encoded = urllib.parse.quote(branch, safe="")
+              target_ref = f"refs/heads/{branch}"
+              encoded = urllib.parse.quote(target_ref, safe="")
               activities = api.get(f"repos/{repo}/activity?ref={encoded}&per_page={MAX_ACTIVITY_ITEMS}")
               if not isinstance(activities, list):
                   raise SyncError("the branch activity answer is not a list")
               if len(activities) >= MAX_ACTIVITY_ITEMS:
                   raise SyncError("too many activity records for this branch")
-              target_ref = f"refs/heads/{branch}"
               latest: dict[str, Any] | None = None
               for item in activities:
                   if (
@@ -3938,13 +3938,13 @@ jobs:
               """None when the latest authenticated repository activity on `refs/heads/{branch}` pushed `tip_sha` as
               `github-actions[bot]` (`Bot`). Returns a plain problem string when activity is absent or non-bot; raises
               SyncError on malformed payloads or pagination overflow (fail closed)."""
-              encoded = urllib.parse.quote(branch, safe="")
+              target_ref = f"refs/heads/{branch}"
+              encoded = urllib.parse.quote(target_ref, safe="")
               activities = api.get(f"repos/{repo}/activity?ref={encoded}&per_page={MAX_ACTIVITY_ITEMS}")
               if not isinstance(activities, list):
                   raise SyncError("the branch activity answer is not a list")
               if len(activities) >= MAX_ACTIVITY_ITEMS:
                   raise SyncError("too many activity records for this branch")
-              target_ref = f"refs/heads/{branch}"
               latest: dict[str, Any] | None = None
               for item in activities:
                   if (
@@ -4382,7 +4382,9 @@ jobs:
           # Only this repository's own bot counts; a pull request from a fork or by anyone else does not.
           tip=""
           refresh_pr=""
-          if [ "$(python3 -I "$RUNNER_TEMP/upstream_sync.py" open-prs)" != "0" ]; then
+          open_prs="$(python3 -I "$RUNNER_TEMP/upstream_sync.py" open-prs)" || { printf '%s\n' "$open_prs"; exit 1; }
+          [[ "$open_prs" =~ ^[0-9]+$ ]] || { echo "::error::unexpected answer from the open-prs check"; exit 1; }
+          if [ "$open_prs" != "0" ]; then
             if [ "$UPSYNC_REFRESH_STALE_PR" != "true" ] || [ -z "$PLANNED_REFRESH_PR" ]; then
               echo "::notice::An open pull request of this job uses $BRANCH; leaving it alone."
               exit 0

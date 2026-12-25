@@ -1336,7 +1336,7 @@ def test_the_dry_run_input_keeps_the_publish_job_from_running():
 # --- a leftover branch is reused only when nothing else uses it and the job created it ----------------
 
 COMMIT_PATH = "repos/example/caller/commits/upstream%2F5.1.0"
-ACTIVITY_PATH = "repos/example/caller/activity?ref=upstream%2F5.1.0&per_page=100"
+ACTIVITY_PATH = "repos/example/caller/activity?ref=refs%2Fheads%2Fupstream%2F5.1.0&per_page=100"
 
 
 def tip(
@@ -2497,5 +2497,28 @@ def test_publish_step_leaves_unplanned_open_pr_alone_even_when_refresh_opted_in(
     )
     assert done.returncode == 0
     assert "leaving it alone" in done.stdout
+    assert sh("rev-parse", BRANCH, cwd=origin) == old_tip
+    assert not gh_log.exists()
+
+
+@pytest.mark.parametrize(
+    ("stub_body", "expected"),
+    [
+        ("print('::error title=upstream sync::the GitHub API lookup failed (HTTP 500)')\nsys.exit(1)\n", "HTTP 500"),
+        ("print('not-a-number')\nsys.exit(0)\n", "unexpected answer from the open-prs check"),
+    ],
+)
+def test_publish_step_fails_closed_when_open_prs_exits_nonzero_or_prints_junk(clones, tmp_path, stub_body, expected):
+    origin, work, old_tip, runner_temp, fake_bin, gh_log = make_publish_harness(tmp_path, clones, branch_exists=True)
+    stub = runner_temp / "upstream_sync.py"
+    stub.write_text(
+        "import sys\n"
+        "cmd = sys.argv[1]\n"
+        "if cmd == 'recheck': sys.exit(0)\n"
+        "if cmd == 'open-prs':\n" + "".join(f"    {line}\n" for line in stub_body.splitlines()) + "sys.exit(2)\n"
+    )
+    done = run_publish_step(tmp_path, work, runner_temp, fake_bin)
+    assert done.returncode == 1
+    assert expected in done.stdout
     assert sh("rev-parse", BRANCH, cwd=origin) == old_tip
     assert not gh_log.exists()
