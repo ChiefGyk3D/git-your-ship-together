@@ -92,10 +92,11 @@ row, and a test checks that the example grants every permission the workflow dec
 - **Non-root distro container tests (`distro-user`).** Official distribution images start as root so `distro-setup-command`
   can install packages with `apt-get` or `dnf`. A test suite that checks POSIX `chmod 000` errors or enforces a non-root
   guard can set `distro-user: runner` (matches the host runner's non-zero UID:GID so `/src` stays owned by that user) or a
-  numeric `uid:gid` (both IDs in `1..2147483647`). After setup completes, the container creates `0700` `HOME`, `TMPDIR`, and
-  `/tmp/venv` directories owned by that user, ensures `/etc/passwd` and `/etc/group` entries exist, and drops privileges
-  irreversibly before creating the virtual environment and running `install-command` and `test-command`. Empty (the default)
-  preserves root execution for backwards compatibility; `0` or any malformed value fails closed before `docker run`.
+  numeric `uid:gid` (both IDs in `1..2147483647`). After setup completes, the container creates an atomic `0700` directory
+  under `/tmp` with private `0700` `home`, `tmp`, and `venv` subdirectories owned by that user (using `O_NOFOLLOW`
+  descriptors), ensures `/etc/passwd` and `/etc/group` entries exist, and drops privileges irreversibly before creating the
+  virtual environment and running `install-command` and `test-command`. Empty (the default) preserves root execution for
+  backwards compatibility; `0` or any malformed value fails closed before `docker run`.
 - **Non-group-writable Python path (`non-group-writable-python`).** Hosted runner toolcache directories can sit under a
   group-writable parent, which causes strict child-process path checks to refuse the interpreter. Set
   `non-group-writable-python: true` (off by default) to prepare a verified interpreter and virtual environment under a `0700`

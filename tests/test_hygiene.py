@@ -406,6 +406,12 @@ def _extract_distro_container_python(tmp_path: Path) -> str:
 
 def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_closed(tmp_path, monkeypatch):
     py_body = _extract_distro_container_python(tmp_path)
+    # R1 regression guard: directory setup must use atomic mkdtemp + O_NOFOLLOW + fchown/fchmod (no path chown/chmod).
+    assert "os.O_NOFOLLOW" in py_body and "os.O_DIRECTORY" in py_body
+    assert "os.fchown(" in py_body and "os.fchmod(" in py_body
+    assert "dir_fd=" in py_body
+    assert "os.chown(" not in py_body and "os.chmod(" not in py_body
+
     etc_dir = tmp_path / "etc"
     etc_dir.mkdir()
     passwd_file = etc_dir / "passwd"
@@ -420,22 +426,23 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
         mapping = {
             "/etc/passwd": str(passwd_file),
             "/etc/group": str(group_file),
-            "/tmp/ci-home": str(tmp_root / "ci-home"),
-            "/tmp/ci-tmp": str(tmp_root / "ci-tmp"),
-            "/tmp/venv": str(tmp_root / "venv"),
         }
         return mapping.get(path, path)
 
     real_open = open
     real_exists = os.path.exists
     real_getsize = os.path.getsize
-    real_islink = os.path.islink
-    real_makedirs = os.makedirs
-    real_chmod = os.chmod
+    real_mkdtemp = tempfile.mkdtemp
+    real_os_open = os.open
 
-    state = {"uid": 0, "euid": 0, "gid": 0, "egid": 0, "events": []}
+    state = {"uid": 0, "euid": 0, "gid": 0, "egid": 0, "events": [], "last_env": {}, "last_root": ""}
 
-    def run_drop(env_overrides: dict[str, str], *, fail_drop: bool = False) -> None:
+    def run_drop(
+        env_overrides: dict[str, str],
+        *,
+        fail_drop: bool = False,
+        plant_root_symlink: bool = False,
+    ) -> None:
         state["events"].clear()
         fake_env = {
             "PATH": os.environ["PATH"],
@@ -444,6 +451,7 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
             "POST_SETUP": "echo ok",
             **env_overrides,
         }
+        state["last_env"] = fake_env
 
         class FakeGrp:
             @staticmethod
@@ -463,6 +471,16 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
             def getpwall():
                 return []
 
+        def fake_mkdtemp(prefix="", dir=None):
+            created = real_mkdtemp(prefix=prefix, dir=str(tmp_root))
+            state["last_root"] = created
+            if plant_root_symlink:
+                target = tmp_root / "symlink-target"
+                target.mkdir(exist_ok=True)
+                os.rmdir(created)
+                os.symlink(target, created)
+            return created
+
         monkeypatch.setattr(os, "environ", fake_env)
         monkeypatch.setattr(os, "getuid", lambda: state["uid"])
         monkeypatch.setattr(os, "geteuid", lambda: state["euid"])
@@ -470,14 +488,9 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
         monkeypatch.setattr(os, "getegid", lambda: state["egid"])
         monkeypatch.setattr(os.path, "exists", lambda p: real_exists(remap(str(p))))
         monkeypatch.setattr(os.path, "getsize", lambda p: real_getsize(remap(str(p))))
-        monkeypatch.setattr(os.path, "islink", lambda p: real_islink(remap(str(p))))
-        monkeypatch.setattr(
-            os,
-            "makedirs",
-            lambda p, mode=0o777, exist_ok=False: real_makedirs(remap(str(p)), mode=mode, exist_ok=exist_ok),
-        )
-        monkeypatch.setattr(os, "chmod", lambda p, mode: real_chmod(remap(str(p)), mode))
-        monkeypatch.setattr(os, "chown", lambda p, u, g: state["events"].append(("chown", p, u, g)))
+        monkeypatch.setattr(tempfile, "mkdtemp", fake_mkdtemp)
+        monkeypatch.setattr(os, "open", real_os_open)
+        monkeypatch.setattr(os, "fchown", lambda fd, u, g: state["events"].append(("fchown", fd, u, g)))
         monkeypatch.setattr(os, "setgroups", lambda groups: state["events"].append(("setgroups", list(groups))))
 
         def fake_setresgid(r, e, s):
@@ -505,16 +518,24 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
         ns = {"__builtins__": {**__builtins__, "open": lambda p, *a, **k: real_open(remap(str(p)), *a, **k)}}
         exec(compile(py_body, "<distro-drop>", "exec"), ns)
 
-    # 1. Root -> non-root drop succeeds, prepares 0700 dirs, appends passwd/group, drops groups/gid/uid in order.
+    # 1. Root -> non-root drop succeeds, prepares atomic 0700 dirs via fchown/fchmod, appends passwd/group, drops privs.
     run_drop({})
     assert state["uid"] == 1001 and state["gid"] == 127
-    assert "ci:x:1001:127:CI User:/tmp/ci-home:/bin/bash\n" in passwd_file.read_text(encoding="utf-8")
+    created_root = Path(state["last_root"])
+    expected_home = str(created_root / "home")
+    assert f"ci:x:1001:127:CI User:{expected_home}:/bin/bash\n" in passwd_file.read_text(encoding="utf-8")
     assert "ci:x:127:\n" in group_file.read_text(encoding="utf-8")
-    for sub in ("ci-home", "ci-tmp", "venv"):
-        assert stat.S_IMODE((tmp_root / sub).stat().st_mode) == 0o700
+    assert stat.S_IMODE(created_root.stat().st_mode) == 0o700
+    for sub in ("home", "tmp", "venv"):
+        assert stat.S_IMODE((created_root / sub).stat().st_mode) == 0o700
+    assert state["last_env"]["HOME"] == expected_home
+    assert state["last_env"]["TMPDIR"] == str(created_root / "tmp")
+    assert state["last_env"]["DISTRO_VENV"] == str(created_root / "venv")
+    assert sum(1 for e in state["events"] if e[0] == "fchown" and e[2:] == (1001, 127)) == 4
     event_names = [e[0] for e in state["events"]]
     assert (
-        event_names.index("setgroups")
+        event_names.index("fchown")
+        < event_names.index("setgroups")
         < event_names.index("setresgid")
         < event_names.index("setresuid")
         < event_names.index("execv")
@@ -540,12 +561,11 @@ def test_distro_container_privilege_drop_handles_root_passwd_dirs_and_fail_close
     assert any(e[0] == "execv" for e in state["events"])
     assert not any(e[0] == "setresuid" for e in state["events"])
 
-    # 5. Symlink planted at /tmp/ci-home is refused.
+    # 5. R1 TOCTOU regression: symlink replacing temp root is refused by O_NOFOLLOW | O_DIRECTORY before fchown/execv.
     state.update(uid=0, euid=0, gid=0, egid=0)
-    (tmp_root / "ci-home").rmdir()
-    (tmp_root / "ci-home").symlink_to(tmp_root / "ci-tmp")
-    with pytest.raises(SystemExit, match="refusing symlink"):
-        run_drop({})
+    with pytest.raises(SystemExit, match="refusing unsafe container temp dir"):
+        run_drop({}, plant_root_symlink=True)
+    assert not any(e[0] in ("fchown", "execv") for e in state["events"])
 
     # 6. Partial / invalid IDs fail closed inside container.
     with pytest.raises(SystemExit, match="invalid DISTRO_GID"):
@@ -780,6 +800,15 @@ sys.exit(subprocess.call(["{real_sys_py}", *sys.argv[1:]]))
         gh_env = tmp_path / "github_env"
         ver = f"{sys.version_info.major}.{sys.version_info.minor}"
 
+        # Clean external file symlink (non-group-writable chain) is verified and rewritten to its absolute path.
+        clean_ext = root / "clean-ext"
+        clean_ext.mkdir()
+        clean_ext.chmod(0o700)
+        clean_cert = clean_ext / "cert.pem"
+        clean_cert.write_text("cert", encoding="utf-8")
+        clean_cert.chmod(0o644)
+        (prefix / "lib" / "cert-link.pem").symlink_to(clean_cert)
+
         proc = _run_clean_python_step(
             home=str(home),
             expected_version=ver,
@@ -796,12 +825,43 @@ sys.exit(subprocess.call(["{real_sys_py}", *sys.argv[1:]]))
         assert copied_prefix.is_dir(), "dirty toolcache prefix must be copied into $HOME/.gyst-clean-python"
         assert not (os.lstat(copied_prefix / "lib" / "dummy.so").st_mode & 0o022)
         assert os.readlink(copied_prefix / "lib" / "dummy-link.so") == str(copied_prefix / "lib" / "dummy.so")
+        assert os.readlink(copied_prefix / "lib" / "cert-link.pem") == str(clean_cert)
         assert _clean_chain_ok(bin_dir / "python")
 
         env_lines = dict(line.split("=", 1) for line in gh_env.read_text(encoding="utf-8").splitlines())
         assert env_lines["pythonLocation"] == str(copied_prefix)
         assert env_lines["LD_LIBRARY_PATH"] == f"{copied_prefix / 'lib'}:/other/lib"
         assert env_lines["PKG_CONFIG_PATH"] == str(copied_prefix / "lib" / "pkgconfig")
+
+        # R2 regression: escaping directory symlink pointing to a group-writable external directory must fail closed.
+        ext_gw_dir = root / "external-gw"
+        ext_gw_dir.mkdir()
+        ext_gw_dir.chmod(0o775)
+        (ext_gw_dir / "secret.txt").write_text("x", encoding="utf-8")
+        (ext_gw_dir / "secret.txt").chmod(0o644)
+
+        esc_dir = prefix / "lib" / "escape-dir"
+        esc_dir.symlink_to(ext_gw_dir)
+        esc_dir_proc = _run_clean_python_step(home=str(home), expected_version=ver, path_prefix=str(prefix / "bin"))
+        esc_dir.unlink()
+        assert esc_dir_proc.returncode != 0
+        assert "refusing escaping directory symlink" in esc_dir_proc.stdout
+
+        # R2 regression: escaping file symlink to a group-writable external ancestor must fail closed.
+        esc_file = prefix / "lib" / "escape-file"
+        esc_file.symlink_to(ext_gw_dir / "secret.txt")
+        esc_file_proc = _run_clean_python_step(home=str(home), expected_version=ver, path_prefix=str(prefix / "bin"))
+        esc_file.unlink()
+        assert esc_file_proc.returncode != 0
+        assert "unsafe mode" in esc_file_proc.stdout
+
+        # R2 regression: broken escaping symlink must fail closed.
+        esc_broken = prefix / "lib" / "escape-broken"
+        esc_broken.symlink_to(root / "does-not-exist")
+        esc_broken_proc = _run_clean_python_step(home=str(home), expected_version=ver, path_prefix=str(prefix / "bin"))
+        esc_broken.unlink()
+        assert esc_broken_proc.returncode != 0
+        assert "::error title=non-group-writable-python::" in esc_broken_proc.stdout
 
         # Planting a FIFO inside the dirty prefix must fail closed.
         os.mkfifo(prefix / "lib" / "trap.fifo")
