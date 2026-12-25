@@ -57,11 +57,16 @@ wants a tracking issue adds a job with `needs: base-image` and `if: failure()` t
 
 ## Limits
 
-Public registries only: no credential is passed. One platform (`platform`). Docker Hub base images are resolved and scanned
-through `mirror.gcr.io` first (with bounded exponential backoff on transient failures and fallback to Docker Hub only on a
-mirror miss), so the shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is not in
-`allowed-endpoints`. A registry that is not Docker Hub or GHCR needs its hosts in `extra-allowed-endpoints`. The comparison
-is by advisory ID and package.
+Public registries only: no credential is passed. One platform (`platform`). Tag digest resolution
+(`docker buildx imagetools inspect`) always queries the authoritative upstream registry directly (metadata-only, no layer or S3
+blob transfer) with bounded exponential-backoff retry so a yanked or updated upstream tag is never masked by a stale mirror
+cache. Digest-pinned Trivy layer scans (`@sha256:...`) pull Docker Hub images through `mirror.gcr.io` first (`mirror.gcr.io:443`
+serves blobs directly), falling back to Docker Hub (`registry-1.docker.io`, `auth.docker.io`, `production.cloudfront.docker.com`)
+only on a mirror miss. The shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally
+excluded from `allowed-endpoints` (`#474`); if an uncached Docker Hub fallback redirects to legacy S3 under `block`, the step
+fails with a diagnostic pointing callers to mirror the image to `ghcr.io` (preferred) or opt in via `extra-allowed-endpoints`.
+A registry that is not Docker Hub or GHCR needs its hosts in `extra-allowed-endpoints`. The comparison is by advisory ID and
+package.
 
 <!-- inputs -->
 

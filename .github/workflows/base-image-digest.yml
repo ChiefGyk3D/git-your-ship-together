@@ -90,7 +90,7 @@ on:
         type: string
         default: block
       allowed-endpoints:
-        description: harden-runner allow-list for `block`, space-separated host:port entries. The default covers the Trivy download and database, GitHub, `mirror.gcr.io` (tried first for Docker Hub base images), Docker Hub registry/auth/CDN fallback (without the shared S3 virtual host), and GHCR; wildcards are not supported.
+        description: harden-runner allow-list for `block`, space-separated host:port entries. The default covers the Trivy download and database, GitHub, `mirror.gcr.io` (used for digest-pinned layer scans; serves blobs directly on `mirror.gcr.io:443`), Docker Hub registry/auth/CloudFront CDN (used for authoritative upstream tag resolution and fallback without the shared S3 virtual host `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, excluded under #474), and GHCR; wildcards are not supported.
         type: string
         default: "api.github.com:443 auth.docker.io:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 index.docker.io:443 mirror.gcr.io:443 pkg-containers.githubusercontent.com:443 production.cloudfront.docker.com:443 raw.githubusercontent.com:443 registry-1.docker.io:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tmaproduction.blob.core.windows.net:443 tuf-repo-cdn.sigstore.dev:443"
       extra-allowed-endpoints:
@@ -589,6 +589,9 @@ jobs:
               echo "::notice title=registry mirror::${preferred_repo}@${digest} not cached on mirror.gcr.io; falling back to ${orig_repo}@${digest}"
               rc=0
               docker_pull_retry "$trivy" image "${common[@]}" --output "$out_file" "${orig_repo}@${digest}" || rc=$?
+              if [ "$rc" -ne 0 ] && { docker_pull_transient "$PULL_ERR" || grep -Eqi 'domain not allowed|docker-images-prod\.s3|no such host|operation not permitted' <<< "$PULL_ERR"; }; then
+                echo "::error title=docker hub egress::fallback scan of ${orig_repo}@${digest} failed after mirror.gcr.io miss; docker-images-prod.s3.dualstack.us-east-1.amazonaws.com is intentionally excluded from the default block allow-list (#474). Mirror the image to ghcr.io (preferred) or opt in via extra-allowed-endpoints."
+              fi
             fi
             return "$rc"
           }
@@ -606,7 +609,6 @@ jobs:
           for i in $(seq 0 $((count - 1))); do
             image="$(jq -r ".[$i].image" "$out/pins.json")"
             repo="$(jq -r ".[$i].repo" "$out/pins.json")"
-            tag="$(jq -r ".[$i].tag" "$out/pins.json")"
             pinned="$(jq -r ".[$i].digest" "$out/pins.json")"
             echo "::group::$image"
             if ! mirrored_repo="$(mirror_dockerhub_ref "$repo")"; then
@@ -615,16 +617,11 @@ jobs:
               status=1
               continue
             fi
-            mirrored_image="${mirrored_repo}:${tag}"
-            scan_repo="$mirrored_repo"
+            # Resolve the tracked tag directly from the authoritative upstream registry (metadata-only,
+            # no layer/S3 blob download) so a yanked or updated upstream tag is never masked by a stale
+            # mirror cache entry. Use mirror.gcr.io only for digest-pinned layer scans below.
             inspect_rc=0
-            docker_pull_retry docker buildx imagetools inspect "$mirrored_image" --format '{{json .Manifest}}' || inspect_rc=$?
-            if [ "$inspect_rc" -ne 0 ] && [ "$mirrored_repo" != "$repo" ] && ! docker_pull_transient "$PULL_ERR" && docker_mirror_not_found "$PULL_ERR"; then
-              echo "::notice title=registry mirror::$mirrored_image not cached on mirror.gcr.io; falling back to $image"
-              scan_repo="$repo"
-              inspect_rc=0
-              docker_pull_retry docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' || inspect_rc=$?
-            fi
+            docker_pull_retry docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' || inspect_rc=$?
             current=""
             if [ "$inspect_rc" -eq 0 ]; then
               if parsed="$(printf '%s\n' "$PULL_OUT" | jq -r '.digest // empty' 2>/dev/null)"; then
@@ -644,8 +641,8 @@ jobs:
             fi
             echo "$image: the tag moved from $pinned to $current"
             ok=1
-            scan_digest_with_fallback "$out/pinned-$i.json" "$scan_repo" "$repo" "$pinned" || ok=0
-            scan_digest_with_fallback "$out/current-$i.json" "$scan_repo" "$repo" "$current" || ok=0
+            scan_digest_with_fallback "$out/pinned-$i.json" "$mirrored_repo" "$repo" "$pinned" || ok=0
+            scan_digest_with_fallback "$out/current-$i.json" "$mirrored_repo" "$repo" "$current" || ok=0
             if [ "$ok" -ne 1 ]; then
               echo "::endgroup::"
               echo "::error title=base image::Trivy failed on $image, so nothing was compared"

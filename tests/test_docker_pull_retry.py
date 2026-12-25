@@ -277,6 +277,37 @@ exit 1
     ]
     assert sleeps == []
     assert outputs == {}
+    assert "docker hub egress" not in proc.stdout
+
+
+@pytest.mark.parametrize("workflow", ["python-ci.yml", "bash-ci.yml"])
+@pytest.mark.parametrize(
+    "fallback_err",
+    [
+        "failed to copy: i/o timeout",
+        "domain not allowed: docker-images-prod.s3.dualstack.us-east-1.amazonaws.com",
+    ],
+)
+def test_distro_pull_fallback_emits_actionable_s3_egress_diagnostic(tmp_path, workflow, fallback_err):
+    docker_body = f"""
+echo "$*" >> "$DOCKER_LOG"
+if [[ "$2" == mirror.gcr.io/* ]]; then
+  echo "Error response from daemon: manifest for $2 not found: manifest unknown" >&2
+  exit 1
+fi
+echo '{fallback_err}' >&2
+exit 1
+"""
+    proc, pulls, _sleeps, outputs = run_distro_pull(tmp_path, workflow, "uncached-org/legacy-s3:1", docker_body)
+    assert proc.returncode != 0
+    assert pulls[0] == "pull mirror.gcr.io/uncached-org/legacy-s3:1"
+    assert pulls[1] == "pull uncached-org/legacy-s3:1"
+    assert outputs == {}
+    assert "::error title=docker hub egress::" in proc.stdout
+    assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com" in proc.stdout
+    assert "#474" in proc.stdout
+    assert "ghcr.io" in proc.stdout
+    assert "extra-allowed-endpoints" in proc.stdout
 
 
 # --- base-image-digest.yml mirror & retry behavior ---------------------------
@@ -344,7 +375,7 @@ def run_base_image_compare(
     return proc, dlog, tlog, slog, sum_text
 
 
-def test_base_image_digest_routes_docker_hub_through_mirror_and_retries_transient_failures(tmp_path):
+def test_base_image_digest_resolves_tag_upstream_and_scans_digests_through_mirror(tmp_path):
     vuln = {
         "VulnerabilityID": "CVE-2026-9999",
         "PkgName": "openssl",
@@ -362,7 +393,7 @@ n=0
 n=$((n + 1))
 echo "$n" > "$STATE_DIR/d_n"
 if [ "$n" -eq 1 ]; then
-  echo "i/o timeout contacting mirror.gcr.io" >&2
+  echo "i/o timeout contacting registry-1.docker.io" >&2
   exit 1
 fi
 echo '{{"digest": "{D2}"}}'
@@ -398,17 +429,73 @@ fi
         trivy_body,
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
+    # Tag resolution MUST query authoritative upstream directly, never mirror.gcr.io (Daybreak F2)
     assert dlog == [
-        "buildx imagetools inspect mirror.gcr.io/library/python:3.14-slim --format {{json .Manifest}}",
-        "buildx imagetools inspect mirror.gcr.io/library/python:3.14-slim --format {{json .Manifest}}",
+        "buildx imagetools inspect python:3.14-slim --format {{json .Manifest}}",
+        "buildx imagetools inspect python:3.14-slim --format {{json .Manifest}}",
     ]
-    # Pinned digest evicted on mirror -> falls back to python@D1; current digest retried on mirror.gcr.io
+    assert not any("mirror.gcr.io" in line for line in dlog)
+    # Digest-pinned Trivy scans use mirror.gcr.io first, falling back to python@D1 if mirror evicted it
     assert any(line.endswith(f"mirror.gcr.io/library/python@{D1}") for line in tlog)
     assert any(line.endswith(f"python@{D1}") for line in tlog)
     assert sum(line.endswith(f"mirror.gcr.io/library/python@{D2}") for line in tlog) == 2
     assert slog == ["5", "5"]
     # Summary still suggests the caller's original repo spelling
     assert f"Change the pin to `python:3.14-slim@{D2}`." in summary
+
+
+def test_base_image_digest_fails_when_upstream_yanks_tag_even_if_mirror_retains_cache(tmp_path):
+    """Daybreak F2 regression guard: a yanked upstream tag must fail, never return a stale mirror digest."""
+    docker_body = f"""
+echo "$*" >> "$DOCKER_LOG"
+if [[ "$*" == *"mirror.gcr.io"* ]]; then
+  echo '{{"digest": "{D1}"}}'
+  exit 0
+fi
+echo "ERROR: python:3.14-slim: not found: manifest unknown" >&2
+exit 1
+"""
+    trivy_body = 'echo "$*" >> "$TRIVY_LOG"\nexit 0\n'
+    proc, dlog, tlog, slog, _ = run_base_image_compare(
+        tmp_path,
+        f"FROM python:3.14-slim@{D1}\n",
+        docker_body,
+        trivy_body,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert dlog == ["buildx imagetools inspect python:3.14-slim --format {{json .Manifest}}"]
+    assert tlog == []
+    assert slog == []
+    assert "could not resolve today's digest of python:3.14-slim" in proc.stdout
+
+
+def test_base_image_digest_fallback_emits_actionable_s3_egress_diagnostic(tmp_path):
+    """Daybreak F1 regression guard: blocked legacy S3 fallback scan emits actionable diagnostic."""
+    docker_body = f'echo "$*" >> "$DOCKER_LOG"\necho \'{{"digest": "{D2}"}}\'\n'
+    trivy_body = """
+echo "$*" >> "$TRIVY_LOG"
+ref="${@: -1}"
+if [[ "$ref" == mirror.gcr.io/* ]]; then
+  echo "FATAL image scan error: manifest unknown (404)" >&2
+  exit 1
+fi
+echo "domain not allowed: docker-images-prod.s3.dualstack.us-east-1.amazonaws.com" >&2
+exit 1
+"""
+    proc, _dlog, tlog, _slog, _ = run_base_image_compare(
+        tmp_path,
+        f"FROM uncached-org/legacy-s3:1@{D1}\n",
+        docker_body,
+        trivy_body,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert any(line.endswith(f"mirror.gcr.io/uncached-org/legacy-s3@{D1}") for line in tlog)
+    assert any(line.endswith(f"uncached-org/legacy-s3@{D1}") for line in tlog)
+    assert "::error title=docker hub egress::" in proc.stdout
+    assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com" in proc.stdout
+    assert "#474" in proc.stdout
+    assert "ghcr.io" in proc.stdout
+    assert "extra-allowed-endpoints" in proc.stdout
 
 
 def test_base_image_digest_leaves_non_docker_hub_registries_untouched(tmp_path):

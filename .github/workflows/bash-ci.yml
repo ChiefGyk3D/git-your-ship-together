@@ -213,7 +213,7 @@ on:
         type: string
         default: block
       distro-allowed-endpoints:
-        description: harden-runner allow-list for the `distro` job in `block`, space-separated host:port entries. The default covers `mirror.gcr.io` (tried first for Docker Hub images), Docker Hub's registry, auth and CDN fallback (without the shared S3 virtual host), and the package mirrors of the Debian, Ubuntu, Kali and Parrot images. A distribution not named here (Fedora, whose metalink mirrors vary by run) needs its hosts in `extra-allowed-endpoints`, or `distro-egress-policy` set to `audit`. Wildcards are not supported and a newline-separated list matches nothing.
+        description: harden-runner allow-list for the `distro` job in `block`, space-separated host:port entries. The default covers `mirror.gcr.io` (tried first for Docker Hub images; serves blobs directly on `mirror.gcr.io:443`), Docker Hub's registry, auth and CloudFront CDN fallback (without the shared S3 virtual host `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, intentionally excluded under #474; uncached images that redirect to legacy S3 must mirror to `ghcr.io` or opt in via `extra-allowed-endpoints`), and the package mirrors of the Debian, Ubuntu, Kali and Parrot images. A distribution not named here (Fedora, whose metalink mirrors vary by run) needs its hosts in `extra-allowed-endpoints`, or `distro-egress-policy` set to `audit`. Wildcards are not supported and a newline-separated list matches nothing.
         type: string
         default: "archive.ubuntu.com:80 auth.docker.io:443 deb.debian.org:80 deb.parrot.sh:443 kali.download:80 mirror.gcr.io:443 ports.ubuntu.com:80 production.cloudfront.docker.com:443 registry-1.docker.io:443 security.ubuntu.com:80"
       distro-continue-on-error:
@@ -1269,7 +1269,14 @@ jobs:
             if [ "$mirrored" != "$IMAGE" ] && ! docker_pull_transient "$PULL_ERR" && docker_mirror_not_found "$PULL_ERR"; then
               echo "::notice title=registry mirror::image not cached on mirror.gcr.io; falling back to $IMAGE"
               pulled="$IMAGE"
-              docker_pull_retry docker pull "$IMAGE"
+              fb_rc=0
+              docker_pull_retry docker pull "$IMAGE" || fb_rc=$?
+              if [ "$fb_rc" -ne 0 ]; then
+                if docker_pull_transient "$PULL_ERR" || grep -Eqi 'domain not allowed|docker-images-prod\.s3|no such host|operation not permitted' <<< "$PULL_ERR"; then
+                  echo "::error title=docker hub egress::fallback pull of $IMAGE failed after mirror.gcr.io miss; docker-images-prod.s3.dualstack.us-east-1.amazonaws.com is intentionally excluded from the default block allow-list (#474). Mirror the image to ghcr.io (preferred) or opt in via extra-allowed-endpoints."
+                fi
+                exit "$fb_rc"
+              fi
             else
               exit "$rc"
             fi
