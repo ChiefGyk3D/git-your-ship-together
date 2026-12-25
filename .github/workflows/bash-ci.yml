@@ -213,9 +213,9 @@ on:
         type: string
         default: block
       distro-allowed-endpoints:
-        description: harden-runner allow-list for the `distro` job in `block`, space-separated host:port entries. The default is Docker Hub's image pull (registry, auth, CDN and the S3 host layer blobs redirect to), the package mirrors of the Debian, Ubuntu, Kali and Parrot images. A distribution not named here (Fedora, whose metalink mirrors vary by run) needs its hosts in `extra-allowed-endpoints`, or `distro-egress-policy` set to `audit`. Wildcards are not supported and a newline-separated list matches nothing.
+        description: harden-runner allow-list for the `distro` job in `block`, space-separated host:port entries. Under default `block` egress, Docker Hub pulls are guaranteed only for images served through `mirror.gcr.io` (`mirror.gcr.io:443`) or Docker Hub's CloudFront CDN (`production.cloudfront.docker.com:443` via `registry-1.docker.io:443` and `auth.docker.io:443`). The retargetable shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally excluded (#474); legacy S3-redirected uncached Docker Hub blobs are outside the default `block` guarantee and require mirroring to `ghcr.io` (with `ghcr.io:443 pkg-containers.githubusercontent.com:443` in `extra-allowed-endpoints`) or explicit caller opt-in via `extra-allowed-endpoints`. Also covers the Debian, Ubuntu, Kali and Parrot package mirrors. A distribution not named here (Fedora, whose metalink mirrors vary by run) needs its hosts in `extra-allowed-endpoints`, or `distro-egress-policy` set to `audit`. Wildcards are not supported and a newline-separated list matches nothing.
         type: string
-        default: "archive.ubuntu.com:80 auth.docker.io:443 deb.debian.org:80 deb.parrot.sh:443 docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443 kali.download:80 ports.ubuntu.com:80 production.cloudfront.docker.com:443 registry-1.docker.io:443 security.ubuntu.com:80"
+        default: "archive.ubuntu.com:80 auth.docker.io:443 deb.debian.org:80 deb.parrot.sh:443 kali.download:80 mirror.gcr.io:443 ports.ubuntu.com:80 production.cloudfront.docker.com:443 registry-1.docker.io:443 security.ubuntu.com:80"
       distro-continue-on-error:
         description: Let a failing distro run leave the gate green. For a suite that assumes a non-root user or a newer Python than the distribution ships; the result stays visible on the job.
         type: boolean
@@ -1169,13 +1169,127 @@ jobs:
         with:
           persist-credentials: false
 
+      # Pull Docker Hub images through mirror.gcr.io first (avoiding Docker Hub
+      # rate limits and shared-S3 blob redirects) with bounded exponential
+      # backoff on transient errors, falling back to Docker Hub only when an
+      # image is not cached on the mirror. Explicit non-Docker-Hub registries
+      # and digest pins are preserved verbatim.
+      - name: Pull the distro image
+        id: pull
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          shopt -u nocasematch
+          if [ -z "$IMAGE" ] || [[ "$IMAGE" == -* ]] || [[ "$IMAGE" =~ [[:space:][:cntrl:]] ]]; then
+            echo "::error title=distro image::refusing invalid container image reference"
+            exit 1
+          fi
+          mirror_dockerhub_ref() {
+            local ref=$1 name_and_tag digest_part first rest first_lower
+            name_and_tag="${ref%%@*}"
+            digest_part=""
+            if [[ "$ref" == *@* ]]; then
+              digest_part="@${ref#*@}"
+            fi
+            if [ -z "$name_and_tag" ] || [[ "$name_and_tag" == */ ]] || [[ "$name_and_tag" == *//* ]]; then
+              return 1
+            fi
+            if [[ "$name_and_tag" != */* ]]; then
+              printf '%s\n' "mirror.gcr.io/library/${name_and_tag}${digest_part}"
+              return 0
+            fi
+            first="${name_and_tag%%/*}"
+            rest="${name_and_tag#*/}"
+            if [ -z "$first" ] || [ -z "$rest" ]; then
+              return 1
+            fi
+            first_lower="$(printf '%s' "$first" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$first" != *.* ]] && [[ "$first" != *:* ]] && [ "$first_lower" != "localhost" ]; then
+              printf '%s\n' "mirror.gcr.io/${first}/${rest}${digest_part}"
+              return 0
+            fi
+            case "$first_lower" in
+              docker.io | index.docker.io | registry-1.docker.io)
+                if [[ "$rest" != */* ]]; then
+                  printf '%s\n' "mirror.gcr.io/library/${rest}${digest_part}"
+                else
+                  printf '%s\n' "mirror.gcr.io/${rest}${digest_part}"
+                fi
+                ;;
+              *)
+                printf '%s\n' "$ref"
+                ;;
+            esac
+          }
+          docker_pull_transient() {
+            grep -Eqi '(^|[ :[(])(408|425|429|5[0-9]{2})( |]|\)|$)|context deadline exceeded|i/o timeout|timed out|failed to copy|download failed after attempts|connection reset|connection refused|temporarily unavailable|unexpected EOF|TLS handshake timeout|Client\.Timeout|broken pipe|temporary failure in name resolution|server misbehaving|toomanyrequests|INTERNAL_ERROR|stream error' <<< "$1"
+          }
+          docker_mirror_not_found() {
+            grep -Eqi 'manifest unknown|not found|name unknown|pull access denied|requested access to the resource is denied|(^|[ :[(])404( |]|\)|$)' <<< "$1"
+          }
+          PULL_ERR=""
+          docker_pull_retry() {
+            local max_attempts=4 base_delay="${DOCKER_PULL_BACKOFF_SECONDS:-5}" n=1 rc errf delay
+            case "$base_delay" in '' | *[!0-9]*) base_delay=5 ;; esac
+            if [ "$base_delay" -gt 30 ]; then base_delay=30; fi
+            while :; do
+              rc=0
+              errf="$(mktemp "${RUNNER_TEMP:-/tmp}/docker-pull.XXXXXX")"
+              "$@" 2> "$errf" || rc=$?
+              PULL_ERR="$(< "$errf")"
+              rm -f "$errf"
+              if [ -n "$PULL_ERR" ]; then
+                printf '%s\n' "$PULL_ERR" >&2
+              fi
+              if [ "$rc" -eq 0 ]; then
+                return 0
+              fi
+              if docker_pull_transient "$PULL_ERR" && [ "$n" -lt "$max_attempts" ]; then
+                delay=$((base_delay * (1 << (n - 1))))
+                echo "::warning title=docker pull retry::attempt ${n} of ${max_attempts} failed with a transient error; retrying in ${delay}s" >&2
+                if [ "$delay" -gt 0 ]; then
+                  sleep "$delay"
+                fi
+                n=$((n + 1))
+                continue
+              fi
+              return "$rc"
+            done
+          }
+          if ! mirrored="$(mirror_dockerhub_ref "$IMAGE")"; then
+            echo "::error title=distro image::refusing malformed container image reference"
+            exit 1
+          fi
+          pulled="$mirrored"
+          rc=0
+          docker_pull_retry docker pull "$mirrored" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            if [ "$mirrored" != "$IMAGE" ] && ! docker_pull_transient "$PULL_ERR" && docker_mirror_not_found "$PULL_ERR"; then
+              echo "::notice title=registry mirror::image not cached on mirror.gcr.io; falling back to $IMAGE"
+              pulled="$IMAGE"
+              fb_rc=0
+              docker_pull_retry docker pull "$IMAGE" || fb_rc=$?
+              if [ "$fb_rc" -ne 0 ]; then
+                if docker_pull_transient "$PULL_ERR" || grep -Eqi 'domain not allowed|docker-images-prod\.s3|no such host|operation not permitted' <<< "$PULL_ERR"; then
+                  echo "::error title=docker hub egress::fallback pull of $IMAGE failed after mirror.gcr.io miss; default block egress guarantees pulls via mirror.gcr.io or production.cloudfront.docker.com and intentionally excludes docker-images-prod.s3.dualstack.us-east-1.amazonaws.com (#474). Mirror the image to ghcr.io and add ghcr.io:443 pkg-containers.githubusercontent.com:443 to extra-allowed-endpoints (preferred), or opt in to legacy S3 via extra-allowed-endpoints."
+                fi
+                exit "$fb_rc"
+              fi
+            else
+              exit "$rc"
+            fi
+          fi
+          printf 'image=%s\n' "$pulled" >> "$GITHUB_OUTPUT"
+
       # The checkout belongs to the runner's user and the image runs as root,
       # so git inside it refuses the directory until it is marked safe; a
       # test that shells out to git (ls-files, describe) would fail with 128.
       - name: Run the tests in the image
         continue-on-error: ${{ inputs.distro-continue-on-error }}
         env:
-          IMAGE: ${{ matrix.image }}
+          IMAGE: ${{ steps.pull.outputs.image }}
           SETUP: ${{ inputs.distro-setup-command }}
           INSTALL: ${{ inputs.test-install-command }}
           TEST: ${{ inputs.test-command }}

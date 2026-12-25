@@ -1548,16 +1548,15 @@ def test_python_ci_installs_a_pinned_ruff_by_default():
     assert re.search(r"ruff==\d+\.\d+\.\d+", default), default
 
 
-# `docker pull` fetches layer blobs from Docker's registry (registry-1.docker.io), then from the CDN or S3 host
-# the registry redirects to. hammunition-bunker PR 54 (issue #282) failed the distro pull under block with
-# `domain not allowed: docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`. Docker's Desktop allowlist page
-# (docs.docker.com/desktop/setup/allow-list/, modified 2026-09-29) names the first three but not the S3 host, so
-# that one rests on the measured log.
+# `distro` pulls Docker Hub images through `mirror.gcr.io` first, with Docker Hub registry/auth/CDN as fallback
+# for un-mirrored non-official images (#428, #474). The shared S3 virtual host
+# (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally excluded because a virtual-hosted
+# S3 endpoint allows any bucket to be addressed via the HTTP `Host` header.
 DOCKER_PULL_HOSTS = {
+    "mirror.gcr.io:443",
     "auth.docker.io:443",
     "registry-1.docker.io:443",
     "production.cloudfront.docker.com:443",
-    "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443",
 }
 
 
@@ -1567,6 +1566,9 @@ def test_the_distro_default_allows_every_host_a_docker_pull_reaches(name):
         "default"
     ].split()
     assert DOCKER_PULL_HOSTS <= set(endpoints), f"{name}: the distro image pull is blocked under block"
+    assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443" not in set(endpoints), (
+        f"{name}: shared S3 virtual host must not be in default distro-allowed-endpoints"
+    )
     assert not any("*" in e for e in endpoints), f"{name}: allow-list has a wildcard"
 
 
@@ -1910,13 +1912,9 @@ def test_the_dependabot_pin_file_carries_the_approved_digest():
     assert entry[0]["schedule"]["interval"] == "weekly"
 
 
-# Lists that already carried the S3 host before issue 472 (issue 282's distro pull, base-image-digest). They share the
-# Host-header risk and are tracked apart; any other list must not grow one.
-AWS_EXCEPTIONS = {
-    ("base-image-digest.yml", "allowed-endpoints"),
-    ("bash-ci.yml", "distro-allowed-endpoints"),
-    ("python-ci.yml", "distro-allowed-endpoints"),
-}
+# All shared S3 virtual-host entries were removed (#474) once Docker Hub pulls routed through mirror.gcr.io (#428).
+# No default allow-list in any workflow may carry an amazonaws virtual host.
+AWS_EXCEPTIONS: set[tuple[str, str]] = set()
 
 
 def test_no_other_default_allow_list_names_an_amazonaws_host():
@@ -1931,4 +1929,4 @@ def test_no_other_default_allow_list_names_an_amazonaws_host():
                 if "amazonaws" in spec["default"]:
                     with_aws.add((path.name, key))
     assert seen, "no endpoint default collected"
-    assert with_aws == AWS_EXCEPTIONS, f"unexpected or stale amazonaws entries: {with_aws ^ AWS_EXCEPTIONS}"
+    assert with_aws == AWS_EXCEPTIONS, f"unexpected amazonaws entries: {with_aws ^ AWS_EXCEPTIONS}"

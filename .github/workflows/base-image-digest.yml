@@ -90,9 +90,9 @@ on:
         type: string
         default: block
       allowed-endpoints:
-        description: harden-runner allow-list for `block`, space-separated host:port entries. The default covers the Trivy download and database, GitHub, Docker Hub and GHCR; wildcards are not supported.
+        description: harden-runner allow-list for `block`, space-separated host:port entries. Covers the Trivy download and database, GitHub, GHCR (`ghcr.io:443` and `pkg-containers.githubusercontent.com:443`), `mirror.gcr.io:443` (used for digest-pinned layer scans), and Docker Hub registry/auth/CloudFront CDN (`registry-1.docker.io:443`, `auth.docker.io:443`, `production.cloudfront.docker.com:443`). Under default `block` egress, Docker Hub layer pulls are guaranteed only for images served through `mirror.gcr.io` or `production.cloudfront.docker.com`; the retargetable shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally excluded (#474) and legacy S3-redirected uncached blobs require mirroring to `ghcr.io` (already allowed by default) or explicit caller opt-in via `extra-allowed-endpoints`. Wildcards are not supported.
         type: string
-        default: "api.github.com:443 auth.docker.io:443 docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 index.docker.io:443 mirror.gcr.io:443 pkg-containers.githubusercontent.com:443 production.cloudfront.docker.com:443 raw.githubusercontent.com:443 registry-1.docker.io:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tmaproduction.blob.core.windows.net:443 tuf-repo-cdn.sigstore.dev:443"
+        default: "api.github.com:443 auth.docker.io:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 index.docker.io:443 mirror.gcr.io:443 pkg-containers.githubusercontent.com:443 production.cloudfront.docker.com:443 raw.githubusercontent.com:443 registry-1.docker.io:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tmaproduction.blob.core.windows.net:443 tuf-repo-cdn.sigstore.dev:443"
       extra-allowed-endpoints:
         description: Appended to `allowed-endpoints`, for the registry of a base image that is not on Docker Hub or GHCR (`quay.io:443`, `cdn01.quay.io:443`). Same format.
         type: string
@@ -497,6 +497,7 @@ jobs:
         run: |
           set -u +e
           set -o pipefail
+          shopt -u nocasematch
           helper="$RUNNER_TEMP/base_image_digest.py"
           trivy="$RUNNER_TEMP/trivy-bin/trivy"
           out="$RUNNER_TEMP/base-image"
@@ -507,6 +508,93 @@ jobs:
           if [ -n "$TRIVYIGNORES" ]; then common+=(--ignorefile "$GITHUB_WORKSPACE/$TRIVYIGNORES"); fi
           status=0
           bump=0
+
+          mirror_dockerhub_ref() {
+            local ref=$1 name_and_tag digest_part first rest first_lower
+            name_and_tag="${ref%%@*}"
+            digest_part=""
+            if [[ "$ref" == *@* ]]; then
+              digest_part="@${ref#*@}"
+            fi
+            if [ -z "$name_and_tag" ] || [[ "$name_and_tag" == */ ]] || [[ "$name_and_tag" == *//* ]]; then
+              return 1
+            fi
+            if [[ "$name_and_tag" != */* ]]; then
+              printf '%s\n' "mirror.gcr.io/library/${name_and_tag}${digest_part}"
+              return 0
+            fi
+            first="${name_and_tag%%/*}"
+            rest="${name_and_tag#*/}"
+            if [ -z "$first" ] || [ -z "$rest" ]; then
+              return 1
+            fi
+            first_lower="$(printf '%s' "$first" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$first" != *.* ]] && [[ "$first" != *:* ]] && [ "$first_lower" != "localhost" ]; then
+              printf '%s\n' "mirror.gcr.io/${first}/${rest}${digest_part}"
+              return 0
+            fi
+            case "$first_lower" in
+              docker.io | index.docker.io | registry-1.docker.io)
+                if [[ "$rest" != */* ]]; then
+                  printf '%s\n' "mirror.gcr.io/library/${rest}${digest_part}"
+                else
+                  printf '%s\n' "mirror.gcr.io/${rest}${digest_part}"
+                fi
+                ;;
+              *)
+                printf '%s\n' "$ref"
+                ;;
+            esac
+          }
+          docker_pull_transient() {
+            grep -Eqi '(^|[ :[(])(408|425|429|5[0-9]{2})( |]|\)|$)|context deadline exceeded|i/o timeout|timed out|failed to copy|download failed after attempts|connection reset|connection refused|temporarily unavailable|unexpected EOF|TLS handshake timeout|Client\.Timeout|broken pipe|temporary failure in name resolution|server misbehaving|toomanyrequests|INTERNAL_ERROR|stream error' <<< "$1"
+          }
+          docker_mirror_not_found() {
+            grep -Eqi 'manifest unknown|not found|name unknown|pull access denied|requested access to the resource is denied|(^|[ :[(])404( |]|\)|$)' <<< "$1"
+          }
+          PULL_OUT=""
+          PULL_ERR=""
+          docker_pull_retry() {
+            local max_attempts=4 base_delay="${DOCKER_PULL_BACKOFF_SECONDS:-5}" n=1 rc errf delay
+            case "$base_delay" in '' | *[!0-9]*) base_delay=5 ;; esac
+            if [ "$base_delay" -gt 30 ]; then base_delay=30; fi
+            while :; do
+              rc=0
+              errf="$(mktemp "${RUNNER_TEMP:-/tmp}/docker-pull.XXXXXX")"
+              PULL_OUT="$("$@" 2> "$errf")" || rc=$?
+              PULL_ERR="$(< "$errf")"
+              rm -f "$errf"
+              if [ -n "$PULL_ERR" ]; then
+                printf '%s\n' "$PULL_ERR" >&2
+              fi
+              if [ "$rc" -eq 0 ]; then
+                return 0
+              fi
+              if docker_pull_transient "$PULL_ERR" && [ "$n" -lt "$max_attempts" ]; then
+                delay=$((base_delay * (1 << (n - 1))))
+                echo "::warning title=docker pull retry::attempt ${n} of ${max_attempts} failed with a transient error; retrying in ${delay}s" >&2
+                if [ "$delay" -gt 0 ]; then
+                  sleep "$delay"
+                fi
+                n=$((n + 1))
+                continue
+              fi
+              return "$rc"
+            done
+          }
+          scan_digest_with_fallback() {
+            local out_file=$1 preferred_repo=$2 orig_repo=$3 digest=$4 rc=0
+            docker_pull_retry "$trivy" image "${common[@]}" --output "$out_file" "${preferred_repo}@${digest}" || rc=$?
+            if [ "$rc" -ne 0 ] && [ "$preferred_repo" != "$orig_repo" ] && ! docker_pull_transient "$PULL_ERR" && docker_mirror_not_found "$PULL_ERR"; then
+              echo "::notice title=registry mirror::${preferred_repo}@${digest} not cached on mirror.gcr.io; falling back to ${orig_repo}@${digest}"
+              rc=0
+              docker_pull_retry "$trivy" image "${common[@]}" --output "$out_file" "${orig_repo}@${digest}" || rc=$?
+              if [ "$rc" -ne 0 ] && { docker_pull_transient "$PULL_ERR" || grep -Eqi 'domain not allowed|docker-images-prod\.s3|no such host|operation not permitted' <<< "$PULL_ERR"; }; then
+                echo "::error title=docker hub egress::fallback scan of ${orig_repo}@${digest} failed after mirror.gcr.io miss; default block egress guarantees pulls via mirror.gcr.io or production.cloudfront.docker.com and intentionally excludes docker-images-prod.s3.dualstack.us-east-1.amazonaws.com (#474). Mirror the image to ghcr.io (already allowed by default, preferred) or opt in to legacy S3 via extra-allowed-endpoints."
+              fi
+            fi
+            return "$rc"
+          }
 
           flags=(list "$GITHUB_WORKSPACE/$DOCKERFILE")
           if [ "$ALLOW_UNPINNED" = "true" ]; then flags+=(--allow-unpinned); fi
@@ -523,7 +611,23 @@ jobs:
             repo="$(jq -r ".[$i].repo" "$out/pins.json")"
             pinned="$(jq -r ".[$i].digest" "$out/pins.json")"
             echo "::group::$image"
-            current="$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r '.digest')"
+            if ! mirrored_repo="$(mirror_dockerhub_ref "$repo")"; then
+              echo "::endgroup::"
+              echo "::error title=base image::refusing malformed image repository $repo"
+              status=1
+              continue
+            fi
+            # Resolve the tracked tag directly from the authoritative upstream registry (metadata-only,
+            # no layer/S3 blob download) so a yanked or updated upstream tag is never masked by a stale
+            # mirror cache entry. Use mirror.gcr.io only for digest-pinned layer scans below.
+            inspect_rc=0
+            docker_pull_retry docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' || inspect_rc=$?
+            current=""
+            if [ "$inspect_rc" -eq 0 ]; then
+              if parsed="$(printf '%s\n' "$PULL_OUT" | jq -r '.digest // empty' 2>/dev/null)"; then
+                current="$parsed"
+              fi
+            fi
             if ! [[ "$current" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "::endgroup::"
               echo "::error title=base image::could not resolve today's digest of $image"
@@ -537,8 +641,8 @@ jobs:
             fi
             echo "$image: the tag moved from $pinned to $current"
             ok=1
-            "$trivy" image "${common[@]}" --output "$out/pinned-$i.json" "$repo@$pinned" || ok=0
-            "$trivy" image "${common[@]}" --output "$out/current-$i.json" "$repo@$current" || ok=0
+            scan_digest_with_fallback "$out/pinned-$i.json" "$mirrored_repo" "$repo" "$pinned" || ok=0
+            scan_digest_with_fallback "$out/current-$i.json" "$mirrored_repo" "$repo" "$current" || ok=0
             if [ "$ok" -ne 1 ]; then
               echo "::endgroup::"
               echo "::error title=base image::Trivy failed on $image, so nothing was compared"
