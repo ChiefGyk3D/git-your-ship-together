@@ -2264,19 +2264,29 @@ jobs:
 ```
 
 - Two jobs. `generate` has `contents: read`, runs `install-command` and
-  `generate-command` and keeps the tree as an artifact; it runs on pull requests
-  too, so a broken generator fails the review. `publish` has `contents: write`,
-  checks nothing out and runs none of your commands, so the write token never
-  sits beside your code. The token reaches git as a one-command header, never
-  in a remote URL.
-- The generator writes pages as flat files into `$OUT_DIR` (the `out-dir`
-  input, inside the repository) and may read `$SOURCE_SHA`. An empty tree is
-  refused, because publishing it would empty the wiki.
+  `generate-command`, validates every file in the generated tree, computes a
+  canonical SHA-256 digest over the file manifest, and keeps the tree as a
+  per-run artifact (`wiki-tree-<run_id>-<run_attempt>`); it runs on pull
+  requests too, so a broken generator fails the review. `publish` has
+  `contents: write`, checks out only the wiki and runs none of your commands,
+  so the write token never sits beside your code. Before touching the wiki
+  clone, `publish` re-validates every entry (regular non-hidden wiki pages or
+  images only, no symlinks, no `.git` or other dot-paths, no path escapes, no
+  case-insensitive collisions, bounded count, depth and size) and verifies the
+  tree digest against `generate`'s output.
+- The generator writes pages into `$OUT_DIR` (the `out-dir` input, a relative
+  directory inside the repository) and may read `$SOURCE_SHA`. An empty tree,
+  hidden files, symlinks, non-regular files, unexpected binaries, or files with
+  disallowed extensions are refused in both jobs.
 - `publish` runs only from the default branch, whatever started the run, and
   never from a pull request. The commit is by `github-actions[bot]` and names
-  the source commit. Nothing is pushed when the tree is unchanged. The fixed
-  concurrency group `wiki` runs one publish at a time and never cancels one
-  halfway through a push.
+  the source commit. Nothing is pushed when the tree is unchanged. When
+  `expected-sha` is set, `publish` checks it strictly as a 40-character
+  lowercase hex SHA and compares it against the default branch's live head just
+  before pushing, failing closed on any mismatch or lookup error so an older
+  run cannot overwrite a newer commit. Callers that omit `expected-sha` keep
+  the default behavior. The fixed concurrency group `wiki` runs one publish at
+  a time and never cancels one halfway through a push.
 - **The repository owner does one thing once, and GitHub offers it only in the
   UI:** a wiki's git repository does not exist until its first page is made.
   Open `<repository url>/wiki`, create any page, then re-run. Until then
@@ -2290,6 +2300,7 @@ jobs:
 | `python-version` | `3.11` | Python the install and generate commands run on |
 | `install-command` | empty (installs nothing) | Run before the generator |
 | `publish` | `true` | Push to the wiki. `false` generates and keeps the tree only |
+| `expected-sha` | empty | Optional 40-char lowercase hex commit SHA compared against the default branch's live head just before pushing; fails closed on malformed value, lookup error, or mismatch |
 | `egress-policy` | `audit` | harden-runner on every job |
 | `allowed-endpoints` | `api.github.com`, `files.pythonhosted.org`, `github.com`, `pypi.org` | The allow-list for `block`; not yet measured against a caller |
 | `extra-allowed-endpoints` | empty | Appended to the list |

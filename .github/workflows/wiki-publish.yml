@@ -21,11 +21,15 @@
 #         generate-command: python scripts/gen_wiki.py --out "$OUT_DIR" --commit "$SOURCE_SHA"
 #
 # Two jobs, so the caller's code never runs beside a write token: `generate`
-# has `contents: read`, runs the caller's commands and uploads the tree as an
-# artifact; `publish` has `contents: write`, runs none of the caller's code,
-# and sends the tree to the wiki. The wiki is checked out with
-# actions/checkout, which stores the token for git itself, so the credential
-# never passes through a shell variable, an argument or a URL.
+# has `contents: read`, runs the caller's commands, validates every file in the
+# generated tree, computes a canonical SHA-256 digest over its file manifest,
+# and uploads the tree under a per-run artifact name; `publish` has
+# `contents: write`, runs none of the caller's code, re-validates every entry
+# against the digest and file rules, optionally verifies `expected-sha` against
+# the default branch's live head just before pushing, and sends the tree to the
+# wiki. The wiki is checked out with actions/checkout, which stores the token
+# for git itself, so the credential never passes through a shell variable, an
+# argument or a URL.
 #
 # It generates on every run, a pull request included, so a broken generator
 # fails the review; it publishes only from a run on the default branch,
@@ -43,7 +47,7 @@ on:
   workflow_call:
     inputs:
       generate-command:
-        description: Shell that writes the wiki tree (pages as files, flat, the way a wiki stores them) into `$OUT_DIR`. `$SOURCE_SHA` holds the commit being published. The tree must be non-empty; an empty one is refused rather than published as an empty wiki.
+        description: Shell that writes the wiki tree (pages as files, flat, the way a wiki stores them) into `$OUT_DIR`. `$SOURCE_SHA` holds the commit being published. The tree must be non-empty and contain only allowed wiki pages or images as regular non-hidden files; anything else is refused.
         type: string
         required: true
       out-dir:
@@ -62,6 +66,10 @@ on:
         description: Push the tree to the wiki. `false` generates and uploads it without publishing, for a repository that is trying the workflow.
         type: boolean
         default: true
+      expected-sha:
+        description: Optional 40-character lowercase hexadecimal commit SHA to match against the default branch's current head just before pushing. When set, publish fails closed if the value is malformed, if the live head cannot be read, or if the default branch has moved on. Empty (the default) skips the check.
+        type: string
+        default: ""
       egress-policy:
         description: harden-runner egress policy for every job - `audit` logs outbound connections, `block` allows only `allowed-endpoints`.
         type: string
@@ -90,6 +98,9 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: read  # no write token here: this job runs the caller's own code
+    outputs:
+      tree-digest: ${{ steps.validate.outputs.tree-digest }}
+      file-count: ${{ steps.validate.outputs.file-count }}
     steps:
       - name: Validate the egress policy inputs
         timeout-minutes: 1
@@ -112,7 +123,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -144,22 +155,206 @@ jobs:
         run: |
           set -euo pipefail
           case "$OUT_DIR" in
-            /* | ".." | ../* | */.. | */../*)
-              echo "::error title=Wiki publish::out-dir must be a directory inside the repository, not '$OUT_DIR'"
+            "" | /* | -* | . | .. | .* | */.* | *"\\"* | *"//"* | *$'\n'* | *$'\r'*)
+              echo "::error title=Wiki publish::out-dir must be a normalized relative directory inside the repository"
               exit 1 ;;
           esac
           bash -eo pipefail -c "$COMMAND"
-          if [ ! -d "$OUT_DIR" ] || [ -z "$(ls -A "$OUT_DIR")" ]; then
-            echo "::error title=Wiki publish::generate-command wrote nothing to '$OUT_DIR'; publishing it would empty the wiki"
-            exit 1
-          fi
+
+      - name: Validate and hash the generated tree
+        id: validate
+        env:
+          OUT_DIR: ${{ inputs.out-dir }}
+        run: |
+          python3 -I - <<'PY'
+          import codecs
+          import hashlib
+          import os
+          import stat
+          import sys
+
+          MAX_DEPTH = 10
+          MAX_FILES = 5000
+          MAX_FILE_BYTES = 10 * 1024 * 1024
+          MAX_TOTAL_BYTES = 50 * 1024 * 1024
+          TEXT_EXTS = frozenset({
+              ".md", ".markdown", ".mdown", ".mkdn", ".mkd",
+              ".asciidoc", ".adoc", ".rst", ".org", ".mediawiki",
+              ".textile", ".creole", ".pod", ".rdoc", ".txt", ".svg",
+          })
+          RASTER_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+          ALLOWED_EXTS = TEXT_EXTS | RASTER_EXTS
+
+
+          def sanitize(text: str) -> str:
+              return "".join("?" if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in text)
+
+
+          def fail(msg: str) -> None:
+              print(f"::error title=Wiki publish::{sanitize(msg)}")
+              sys.exit(1)
+
+
+          def has_ctrl(text: str) -> bool:
+              return any(ord(c) < 0x20 or ord(c) == 0x7F for c in text)
+
+
+          def valid_raster_header(ext: str, header: bytes) -> bool:
+              if ext == ".png":
+                  return header.startswith(b"\x89PNG\r\n\x1a\n")
+              if ext in (".jpg", ".jpeg"):
+                  return header.startswith(b"\xff\xd8\xff")
+              if ext == ".gif":
+                  return header.startswith((b"GIF87a", b"GIF89a"))
+              if ext == ".webp":
+                  return len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+              return False
+
+
+          def open_out_dir(raw_out_dir: str) -> int:
+              if not raw_out_dir or has_ctrl(raw_out_dir) or "\\" in raw_out_dir:
+                  fail("out-dir must be a normalized relative directory inside the repository")
+              if raw_out_dir.startswith("/") or raw_out_dir.startswith("-") or "//" in raw_out_dir:
+                  fail("out-dir must be a normalized relative directory inside the repository")
+              trimmed = raw_out_dir[:-1] if raw_out_dir.endswith("/") else raw_out_dir
+              parts = trimmed.split("/")
+              if not parts or any(not p or p.startswith(".") for p in parts):
+                  fail("out-dir must be a normalized relative directory inside the repository")
+              cur_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+              for part in parts:
+                  try:
+                      next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                  except OSError as exc:
+                      os.close(cur_fd)
+                      fail(f"out-dir cannot be opened safely as a real directory ({exc.strerror})")
+                  os.close(cur_fd)
+                  cur_fd = next_fd
+              return cur_fd
+
+
+          def walk_and_hash(root_fd: int) -> tuple[str, int]:
+              entries: list[tuple[str, str]] = []
+              seen_folded: set[str] = set()
+              total_bytes = 0
+
+              def walk(dir_fd: int, prefix: str, depth: int) -> None:
+                  nonlocal total_bytes
+                  if depth > MAX_DEPTH:
+                      fail(f"wiki tree exceeds maximum directory depth ({MAX_DEPTH})")
+                  names = sorted(os.listdir(dir_fd))
+                  if not names:
+                      if depth == 0:
+                          fail("generate-command wrote nothing; publishing an empty tree would empty the wiki")
+                      fail(f"empty directory is not allowed in wiki tree: {prefix}")
+                  for name in names:
+                      if not name or "/" in name or "\\" in name or has_ctrl(name):
+                          fail(f"invalid path component in wiki tree: {ascii(name)}")
+                      if name.startswith("."):
+                          fail(f"hidden or metadata path is not allowed in wiki tree: {ascii(name)}")
+                      rel = f"{prefix}/{name}" if prefix else name
+                      folded = rel.casefold()
+                      if folded in seen_folded:
+                          fail(f"case-insensitive path collision in wiki tree: {ascii(rel)}")
+                      seen_folded.add(folded)
+
+                      st = os.lstat(name, dir_fd=dir_fd)
+                      if stat.S_ISLNK(st.st_mode):
+                          fail(f"symlink is not allowed in wiki tree: {ascii(rel)}")
+                      if stat.S_ISDIR(st.st_mode):
+                          try:
+                              sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                          except OSError as exc:
+                              fail(f"directory cannot be opened safely: {ascii(rel)} ({exc.strerror})")
+                          try:
+                              if not stat.S_ISDIR(os.fstat(sub_fd).st_mode):
+                                  fail(f"expected directory in wiki tree: {ascii(rel)}")
+                              walk(sub_fd, rel, depth + 1)
+                          finally:
+                              os.close(sub_fd)
+                          continue
+                      if not stat.S_ISREG(st.st_mode):
+                          fail(f"non-regular file is not allowed in wiki tree: {ascii(rel)}")
+
+                      ext = os.path.splitext(name)[1].lower()
+                      if ext not in ALLOWED_EXTS:
+                          fail(f"disallowed file type in wiki tree: {ascii(rel)}")
+                      if len(entries) >= MAX_FILES:
+                          fail(f"wiki tree exceeds maximum file count ({MAX_FILES})")
+
+                      try:
+                          fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                      except OSError as exc:
+                          fail(f"file cannot be opened safely: {ascii(rel)} ({exc.strerror})")
+                      try:
+                          fst = os.fstat(fd)
+                          if not stat.S_ISREG(fst.st_mode):
+                              fail(f"non-regular file is not allowed in wiki tree: {ascii(rel)}")
+                          if fst.st_size > MAX_FILE_BYTES:
+                              fail(f"file exceeds size limit ({MAX_FILE_BYTES} bytes): {ascii(rel)}")
+                          hasher = hashlib.sha256()
+                          decoder = codecs.getincrementaldecoder("utf-8")("strict") if ext in TEXT_EXTS else None
+                          header = bytearray()
+                          file_bytes = 0
+                          while True:
+                              chunk = os.read(fd, 65536)
+                              if not chunk:
+                                  break
+                              file_bytes += len(chunk)
+                              total_bytes += len(chunk)
+                              if file_bytes > MAX_FILE_BYTES:
+                                  fail(f"file exceeds size limit ({MAX_FILE_BYTES} bytes): {ascii(rel)}")
+                              if total_bytes > MAX_TOTAL_BYTES:
+                                  fail(f"wiki tree exceeds total size limit ({MAX_TOTAL_BYTES} bytes)")
+                              hasher.update(chunk)
+                              if decoder is not None:
+                                  if b"\x00" in chunk:
+                                      fail(f"NUL byte is not allowed in text wiki file: {ascii(rel)}")
+                                  try:
+                                      decoder.decode(chunk, final=False)
+                                  except UnicodeDecodeError:
+                                      fail(f"non-UTF-8 content is not allowed in text wiki file: {ascii(rel)}")
+                              elif len(header) < 16:
+                                  header.extend(chunk[: 16 - len(header)])
+                          if decoder is not None:
+                              try:
+                                  decoder.decode(b"", final=True)
+                              except UnicodeDecodeError:
+                                  fail(f"non-UTF-8 content is not allowed in text wiki file: {ascii(rel)}")
+                          elif not valid_raster_header(ext, bytes(header)):
+                              fail(f"image header does not match file extension: {ascii(rel)}")
+                          entries.append((rel, hasher.hexdigest()))
+                      finally:
+                          os.close(fd)
+
+              walk(root_fd, "", 0)
+              if not entries:
+                  fail("generate-command wrote nothing; publishing an empty tree would empty the wiki")
+              entries.sort(key=lambda item: item[0].encode("utf-8"))
+              manifest = "".join(f"{digest}  {rel}\n" for rel, digest in entries).encode("utf-8")
+              return hashlib.sha256(manifest).hexdigest(), len(entries)
+
+
+          root_fd = open_out_dir(os.environ.get("OUT_DIR", ""))
+          try:
+              tree_digest, file_count = walk_and_hash(root_fd)
+          finally:
+              os.close(root_fd)
+
+          output_path = os.environ.get("GITHUB_OUTPUT", "")
+          if not output_path:
+              fail("GITHUB_OUTPUT is not set")
+          with open(output_path, "a", encoding="utf-8") as fh:
+              fh.write(f"tree-digest={tree_digest}\n")
+              fh.write(f"file-count={file_count}\n")
+          print(f"Validated {file_count} wiki file(s), tree digest {tree_digest}.")
+          PY
 
       - name: Keep the tree for the publish job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wiki-tree
+          name: wiki-tree-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ inputs.out-dir }}
-          include-hidden-files: true
+          include-hidden-files: false
           if-no-files-found: error
           retention-days: 1
 
@@ -198,7 +393,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
@@ -210,7 +405,7 @@ jobs:
       - name: Download the generated tree
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: wiki-tree
+          name: wiki-tree-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/wiki-tree
 
       # The wiki is a git repository of this one. The one checkout in this
@@ -244,24 +439,347 @@ jobs:
       - name: Replace the wiki's contents and push if anything changed
         env:
           REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SOURCE_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ inputs.expected-sha }}
           TREE: ${{ runner.temp }}/wiki-tree
+          TREE_DIGEST: ${{ needs.generate.outputs.tree-digest }}
+          FILE_COUNT: ${{ needs.generate.outputs.file-count }}
         run: |
-          set -euo pipefail
-          if [ -z "$(ls -A "$TREE")" ]; then
-            echo "::error title=Wiki publish::the generated tree is empty; publishing it would empty the wiki"
-            exit 1
-          fi
-          # Remove every tracked page, then write the generated tree: a page
-          # the generator no longer writes disappears from the wiki.
-          git -C wiki rm -rq --ignore-unmatch .
-          cp -a "$TREE"/. wiki/
-          git -C wiki add -A
-          if git -C wiki diff --cached --quiet; then
-            echo "The wiki is already current."
-            exit 0
-          fi
-          git -C wiki -c user.name="github-actions[bot]" \
-            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit --quiet -m "Regenerate the wiki from $REPO at $SOURCE_SHA"
-          git -C wiki push --quiet origin HEAD
+          python3 -I - <<'PY'
+          import codecs
+          import hashlib
+          import hmac
+          import os
+          import re
+          import stat
+          import subprocess
+          import sys
+
+          MAX_DEPTH = 10
+          MAX_FILES = 5000
+          MAX_FILE_BYTES = 10 * 1024 * 1024
+          MAX_TOTAL_BYTES = 50 * 1024 * 1024
+          TEXT_EXTS = frozenset({
+              ".md", ".markdown", ".mdown", ".mkdn", ".mkd",
+              ".asciidoc", ".adoc", ".rst", ".org", ".mediawiki",
+              ".textile", ".creole", ".pod", ".rdoc", ".txt", ".svg",
+          })
+          RASTER_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+          ALLOWED_EXTS = TEXT_EXTS | RASTER_EXTS
+          SHA40 = re.compile(r"^[0-9a-f]{40}$")
+          SHA64 = re.compile(r"^[0-9a-f]{64}$")
+          COUNT_RE = re.compile(r"^[1-9][0-9]*$")
+          REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+          def sanitize(text: str) -> str:
+              return "".join("?" if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in text)
+
+
+          def fail(msg: str) -> None:
+              print(f"::error title=Wiki publish::{sanitize(msg)}")
+              sys.exit(1)
+
+
+          def has_ctrl(text: str) -> bool:
+              return any(ord(c) < 0x20 or ord(c) == 0x7F for c in text)
+
+
+          def valid_raster_header(ext: str, header: bytes) -> bool:
+              if ext == ".png":
+                  return header.startswith(b"\x89PNG\r\n\x1a\n")
+              if ext in (".jpg", ".jpeg"):
+                  return header.startswith(b"\xff\xd8\xff")
+              if ext == ".gif":
+                  return header.startswith((b"GIF87a", b"GIF89a"))
+              if ext == ".webp":
+                  return len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+              return False
+
+
+          def validate_branch(branch: str) -> None:
+              if not branch or has_ctrl(branch) or any(c.isspace() for c in branch):
+                  fail("default branch name is missing or invalid")
+              if branch.startswith(("-", "/")) or branch.endswith(("/", ".lock")):
+                  fail("default branch name is invalid")
+              for bad in ("..", "//", "@{", "\\", "*", "?", "[", "]", "~", "^", ":"):
+                  if bad in branch:
+                      fail("default branch name is invalid")
+
+
+          def run_git(args: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
+              env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+              try:
+                  return subprocess.run(
+                      ["git", "-C", "wiki", *args],
+                      env=env,
+                      stdin=subprocess.DEVNULL,
+                      capture_output=True,
+                      text=True,
+                      timeout=timeout,
+                      check=False,
+                  )
+              except subprocess.TimeoutExpired:
+                  fail(f"git {args[0]} timed out after {timeout}s")
+              except OSError as exc:
+                  fail(f"git {args[0]} could not run ({exc.strerror})")
+
+
+          def walk_and_collect(root_fd: int) -> tuple[str, list[tuple[str, bytes]]]:
+              entries: list[tuple[str, str, bytes]] = []
+              seen_folded: set[str] = set()
+              total_bytes = 0
+
+              def walk(dir_fd: int, prefix: str, depth: int) -> None:
+                  nonlocal total_bytes
+                  if depth > MAX_DEPTH:
+                      fail(f"wiki tree exceeds maximum directory depth ({MAX_DEPTH})")
+                  names = sorted(os.listdir(dir_fd))
+                  if not names:
+                      if depth == 0:
+                          fail("the generated tree is empty; publishing it would empty the wiki")
+                      fail(f"empty directory is not allowed in wiki tree: {prefix}")
+                  for name in names:
+                      if not name or "/" in name or "\\" in name or has_ctrl(name):
+                          fail(f"invalid path component in wiki tree: {ascii(name)}")
+                      if name.startswith("."):
+                          fail(f"hidden or metadata path is not allowed in wiki tree: {ascii(name)}")
+                      rel = f"{prefix}/{name}" if prefix else name
+                      folded = rel.casefold()
+                      if folded in seen_folded:
+                          fail(f"case-insensitive path collision in wiki tree: {ascii(rel)}")
+                      seen_folded.add(folded)
+
+                      st = os.lstat(name, dir_fd=dir_fd)
+                      if stat.S_ISLNK(st.st_mode):
+                          fail(f"symlink is not allowed in wiki tree: {ascii(rel)}")
+                      if stat.S_ISDIR(st.st_mode):
+                          try:
+                              sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                          except OSError as exc:
+                              fail(f"directory cannot be opened safely: {ascii(rel)} ({exc.strerror})")
+                          try:
+                              if not stat.S_ISDIR(os.fstat(sub_fd).st_mode):
+                                  fail(f"expected directory in wiki tree: {ascii(rel)}")
+                              walk(sub_fd, rel, depth + 1)
+                          finally:
+                              os.close(sub_fd)
+                          continue
+                      if not stat.S_ISREG(st.st_mode):
+                          fail(f"non-regular file is not allowed in wiki tree: {ascii(rel)}")
+
+                      ext = os.path.splitext(name)[1].lower()
+                      if ext not in ALLOWED_EXTS:
+                          fail(f"disallowed file type in wiki tree: {ascii(rel)}")
+                      if len(entries) >= MAX_FILES:
+                          fail(f"wiki tree exceeds maximum file count ({MAX_FILES})")
+
+                      try:
+                          fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                      except OSError as exc:
+                          fail(f"file cannot be opened safely: {ascii(rel)} ({exc.strerror})")
+                      try:
+                          fst = os.fstat(fd)
+                          if not stat.S_ISREG(fst.st_mode):
+                              fail(f"non-regular file is not allowed in wiki tree: {ascii(rel)}")
+                          if fst.st_size > MAX_FILE_BYTES:
+                              fail(f"file exceeds size limit ({MAX_FILE_BYTES} bytes): {ascii(rel)}")
+                          hasher = hashlib.sha256()
+                          decoder = codecs.getincrementaldecoder("utf-8")("strict") if ext in TEXT_EXTS else None
+                          header = bytearray()
+                          chunks: list[bytes] = []
+                          file_bytes = 0
+                          while True:
+                              chunk = os.read(fd, 65536)
+                              if not chunk:
+                                  break
+                              file_bytes += len(chunk)
+                              total_bytes += len(chunk)
+                              if file_bytes > MAX_FILE_BYTES:
+                                  fail(f"file exceeds size limit ({MAX_FILE_BYTES} bytes): {ascii(rel)}")
+                              if total_bytes > MAX_TOTAL_BYTES:
+                                  fail(f"wiki tree exceeds total size limit ({MAX_TOTAL_BYTES} bytes)")
+                              hasher.update(chunk)
+                              chunks.append(chunk)
+                              if decoder is not None:
+                                  if b"\x00" in chunk:
+                                      fail(f"NUL byte is not allowed in text wiki file: {ascii(rel)}")
+                                  try:
+                                      decoder.decode(chunk, final=False)
+                                  except UnicodeDecodeError:
+                                      fail(f"non-UTF-8 content is not allowed in text wiki file: {ascii(rel)}")
+                              elif len(header) < 16:
+                                  header.extend(chunk[: 16 - len(header)])
+                          if decoder is not None:
+                              try:
+                                  decoder.decode(b"", final=True)
+                              except UnicodeDecodeError:
+                                  fail(f"non-UTF-8 content is not allowed in text wiki file: {ascii(rel)}")
+                          elif not valid_raster_header(ext, bytes(header)):
+                              fail(f"image header does not match file extension: {ascii(rel)}")
+                          entries.append((rel, hasher.hexdigest(), b"".join(chunks)))
+                      finally:
+                          os.close(fd)
+
+              walk(root_fd, "", 0)
+              if not entries:
+                  fail("the generated tree is empty; publishing it would empty the wiki")
+              entries.sort(key=lambda item: item[0].encode("utf-8"))
+              manifest = "".join(f"{digest}  {rel}\n" for rel, digest, _ in entries).encode("utf-8")
+              return hashlib.sha256(manifest).hexdigest(), [(rel, data) for rel, _, data in entries]
+
+
+          def write_file_nofollow(wiki_fd: int, rel: str, data: bytes) -> None:
+              parts = rel.split("/")
+              if not parts or any(not p or p.startswith(".") for p in parts):
+                  fail(f"refusing to write unsafe destination path: {ascii(rel)}")
+              opened: list[int] = []
+              cur_fd = wiki_fd
+              try:
+                  for part in parts[:-1]:
+                      try:
+                          os.mkdir(part, 0o755, dir_fd=cur_fd)
+                      except FileExistsError:
+                          pass
+                      next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                      opened.append(next_fd)
+                      cur_fd = next_fd
+                  fd = os.open(
+                      parts[-1],
+                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                      0o644,
+                      dir_fd=cur_fd,
+                  )
+                  try:
+                      view = memoryview(data)
+                      written = 0
+                      while written < len(view):
+                          written += os.write(fd, view[written:])
+                  finally:
+                      os.close(fd)
+              except OSError as exc:
+                  fail(f"could not write wiki file safely: {ascii(rel)} ({exc.strerror})")
+              finally:
+                  for d in reversed(opened):
+                      os.close(d)
+
+
+          repo = os.environ.get("REPO", "")
+          server_url = os.environ.get("SERVER_URL", "")
+          default_branch = os.environ.get("DEFAULT_BRANCH", "")
+          source_sha = os.environ.get("SOURCE_SHA", "")
+          expected_sha = os.environ.get("EXPECTED_SHA", "")
+          tree_path = os.environ.get("TREE", "")
+          expected_digest = os.environ.get("TREE_DIGEST", "")
+          expected_count_raw = os.environ.get("FILE_COUNT", "")
+
+          if not repo or has_ctrl(repo) or not REPO_RE.fullmatch(repo):
+              fail("repository name is missing or invalid")
+          owner_part, repo_part = repo.split("/", 1)
+          if owner_part in (".", "..") or repo_part in (".", ".."):
+              fail("repository name is invalid")
+          if not source_sha or has_ctrl(source_sha):
+              fail("SOURCE_SHA is missing or invalid")
+          if expected_sha != "":
+              if not SHA40.fullmatch(expected_sha):
+                  fail(
+                      f"expected-sha must be a 40-character lowercase hex commit SHA (got {len(expected_sha)} characters)"
+                  )
+              if (
+                  not server_url.startswith("https://")
+                  or len(server_url) <= len("https://")
+                  or has_ctrl(server_url)
+                  or any(c.isspace() for c in server_url)
+              ):
+                  fail("SERVER_URL must be an https:// URL when expected-sha is set")
+              validate_branch(default_branch)
+
+          if not SHA64.fullmatch(expected_digest):
+              fail("missing or invalid tree-digest from generate job")
+          if not COUNT_RE.fullmatch(expected_count_raw) or int(expected_count_raw) > MAX_FILES:
+              fail("missing or invalid file-count from generate job")
+          expected_count = int(expected_count_raw)
+
+          if not tree_path or has_ctrl(tree_path):
+              fail("TREE path is missing or invalid")
+          try:
+              tree_fd = os.open(tree_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          except OSError as exc:
+              fail(f"generated tree directory cannot be opened safely ({exc.strerror})")
+          try:
+              actual_digest, verified_files = walk_and_collect(tree_fd)
+          finally:
+              os.close(tree_fd)
+
+          if len(verified_files) != expected_count or not hmac.compare_digest(actual_digest, expected_digest):
+              fail(
+                  f"generated tree digest mismatch (expected {expected_count} file(s) with digest {expected_digest}, "
+                  f"got {len(verified_files)} file(s) with digest {actual_digest})"
+              )
+
+          try:
+              wiki_fd = os.open("wiki", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          except OSError as exc:
+              fail(f"wiki clone directory cannot be opened safely ({exc.strerror})")
+          try:
+              try:
+                  git_meta_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=wiki_fd)
+                  os.close(git_meta_fd)
+              except OSError as exc:
+                  fail(f"wiki clone git metadata is missing or unsafe ({exc.strerror})")
+
+              # Remove every tracked page, then write only the validated files: a page
+              # the generator no longer writes disappears from the wiki.
+              rm_proc = run_git(["rm", "-rq", "--ignore-unmatch", "--", "."])
+              if rm_proc.returncode != 0:
+                  fail(f"git rm failed with exit code {rm_proc.returncode}")
+
+              for rel, data in verified_files:
+                  write_file_nofollow(wiki_fd, rel, data)
+          finally:
+              os.close(wiki_fd)
+
+          add_proc = run_git(["add", "-A"])
+          if add_proc.returncode != 0:
+              fail(f"git add failed with exit code {add_proc.returncode}")
+
+          diff_proc = run_git(["diff", "--cached", "--quiet"])
+          if diff_proc.returncode == 0:
+              print("The wiki is already current.")
+              sys.exit(0)
+          if diff_proc.returncode != 1:
+              fail(f"git diff --cached failed with exit code {diff_proc.returncode}")
+
+          if expected_sha != "":
+              ref = f"refs/heads/{default_branch}"
+              remote_url = f"{server_url.rstrip('/')}/{repo}.git"
+              ls_proc = run_git(["ls-remote", "--exit-code", "--heads", "--", remote_url, ref])
+              if ls_proc.returncode != 0:
+                  fail(f"failed to read live head of {ref} before pushing (git ls-remote exit {ls_proc.returncode})")
+              lines = [line for line in ls_proc.stdout.splitlines() if line.strip()]
+              if len(lines) != 1:
+                  fail(f"expected one ref line for {ref}, got {len(lines)}")
+              parts = lines[0].split("\t")
+              if len(parts) != 2 or parts[1] != ref or not SHA40.fullmatch(parts[0]):
+                  fail(f"unexpected git ls-remote output for {ref}")
+              live_sha = parts[0]
+              if not hmac.compare_digest(live_sha, expected_sha):
+                  fail(
+                      f"default branch {default_branch} head is {live_sha}, expected {expected_sha}; "
+                      "refusing to push stale wiki"
+                  )
+
+          commit_proc = run_git([
+              "-c", "user.name=github-actions[bot]",
+              "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+              "commit", "--quiet", "-m", f"Regenerate the wiki from {repo} at {source_sha}",
+          ])
+          if commit_proc.returncode != 0:
+              fail(f"git commit failed with exit code {commit_proc.returncode}")
+
+          push_proc = run_git(["push", "--quiet", "origin", "HEAD"], timeout=120)
+          if push_proc.returncode != 0:
+              fail(f"git push failed with exit code {push_proc.returncode}")
+          PY
