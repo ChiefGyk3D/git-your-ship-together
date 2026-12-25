@@ -152,8 +152,8 @@ def test_classify_job_embeds_exact_classifier_and_is_least_privilege():
     assert job["if"] == "github.event_name == 'pull_request' && inputs.skip-docs-only"
     assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert job["outputs"] == {
-        "docs-only": "${{ steps.classify.outputs.docs-only }}",
-        "reason": "${{ steps.classify.outputs.reason }}",
+        "docs-only": "${{ steps.bind-base.outputs.docs-only }}",
+        "reason": "${{ steps.bind-base.outputs.reason }}",
     }
     assert "repository.private" not in (WORKFLOWS / "security.yml").read_text()
 
@@ -163,6 +163,16 @@ def test_classify_job_embeds_exact_classifier_and_is_least_privilege():
         "${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}"
     )
     assert hr["with"]["disable-sudo"] is True
+
+    names = [s.get("id") for s in steps_of(job)]
+    assert names.index("verify-base-before") < names.index("classify") < names.index("bind-base")
+
+    for step_id in ("verify-base-before", "bind-base"):
+        bstep = next(s for s in steps_of(job) if s.get("id") == step_id)
+        assert "${{" not in bstep["run"]
+        assert bstep["env"]["CC_BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+        assert bstep["env"]["CC_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+        assert bstep["env"]["CC_CHANGED_FILES"] == "${{ github.event.pull_request.changed_files }}"
 
     step = next(s for s in steps_of(job) if s.get("id") == "classify")
     assert "${{" not in step["run"]
@@ -176,6 +186,187 @@ def test_classify_job_embeds_exact_classifier_and_is_least_privilege():
         "CC_PATTERNS",
         "CC_NEVER_SKIP",
     }
+
+
+def _run_classify_pipeline(
+    tmp_path: Path,
+    *,
+    event_base: str,
+    event_head: str,
+    listing: list[dict[str, str]],
+    meta_sequence: list[dict[str, object]],
+    event_changed: int | None = None,
+    event_name: str = "pull_request",
+    fail_on_calls: set[int] | None = None,
+) -> tuple[dict[str, str], str]:
+    """Execute the real verify-base-before -> classify -> bind-base steps with a fake gh."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    (tmp_path / "meta_seq.json").write_text(json.dumps(meta_sequence), encoding="utf-8")
+    (tmp_path / "files.json").write_text(json.dumps([listing]), encoding="utf-8")
+    (tmp_path / "fail_calls.json").write_text(json.dumps(sorted(fail_on_calls or set())), encoding="utf-8")
+    count_file = tmp_path / "meta.count"
+    count_file.write_text("0", encoding="utf-8")
+
+    gh = bindir / "gh"
+    gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "root = pathlib.Path(os.environ['FAKE_DIR'])\n"
+        "if '--slurp' in args:\n"
+        "    print((root / 'files.json').read_text(encoding='utf-8'))\n"
+        "    sys.exit(0)\n"
+        "cnt_path = root / 'meta.count'\n"
+        "idx = int(cnt_path.read_text(encoding='utf-8').strip())\n"
+        "cnt_path.write_text(str(idx + 1), encoding='utf-8')\n"
+        "if idx in json.loads((root / 'fail_calls.json').read_text(encoding='utf-8')):\n"
+        "    sys.stderr.write('api error\\n')\n"
+        "    sys.exit(1)\n"
+        "seq = json.loads((root / 'meta_seq.json').read_text(encoding='utf-8'))\n"
+        "print(json.dumps(seq[min(idx, len(seq) - 1)]))\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+
+    steps = {s.get("id"): s for s in steps_of(JOBS["classify"]) if s.get("id")}
+    base_env = {
+        "PATH": f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "FAKE_DIR": str(tmp_path),
+        "GH_TOKEN": "fake-token",
+        "CC_EVENT_NAME": event_name,
+        "CC_REPO": "ChiefGyk3D/example",
+        "CC_PR": "42",
+        "CC_BASE_SHA": event_base,
+        "CC_HEAD_SHA": event_head,
+        "CC_CHANGED_FILES": str(len(listing) if event_changed is None else event_changed),
+        "CC_PATTERNS": INPUTS["docs-only-patterns"]["default"],
+        "CC_NEVER_SKIP": INPUTS["never-skip-patterns"]["default"],
+    }
+
+    def run_step(step_id: str, extra_env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+        out_file = tmp_path / f"out-{step_id}"
+        out_file.write_text("", encoding="utf-8")
+        done = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", steps[step_id]["run"]],
+            env={**base_env, **extra_env, "GITHUB_OUTPUT": str(out_file)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        parsed = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines() if "=" in line)
+        return done, parsed
+
+    r_before, out_before = run_step("verify-base-before", {})
+    assert r_before.returncode == 0, r_before.stdout + r_before.stderr
+    r_cls, out_cls = run_step("classify", {})
+    assert r_cls.returncode == 0, r_cls.stdout + r_cls.stderr
+    r_after, out_after = run_step(
+        "bind-base",
+        {
+            "BASE_BEFORE_OK": out_before.get("ok", ""),
+            "BASE_BEFORE_REASON": out_before.get("reason", ""),
+            "RAW_DOCS_ONLY": out_cls.get("docs-only", ""),
+            "RAW_REASON": out_cls.get("reason", ""),
+        },
+    )
+    assert r_after.returncode == 0, r_after.stdout + r_after.stderr
+    return out_after, r_before.stdout + r_cls.stdout + r_after.stdout
+
+
+def test_classify_binds_base_sha_and_fails_closed_when_base_moves_with_same_file_count(tmp_path):
+    """Regression for Daybreak 462-1: base advances before classification so live listing has the same count
+    (2 markdown files instead of 1 code + 1 markdown). Must fail closed to docs-only=false."""
+    base_event = "1" * 40
+    base_moved = "2" * 40
+    head = "a" * 40
+    listing = [
+        {"filename": "docs/a.md", "status": "modified"},
+        {"filename": "docs/b.md", "status": "modified"},
+    ]
+    moved_meta = {"base": {"sha": base_moved}, "head": {"sha": head}, "changed_files": 2}
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=base_event,
+        event_head=head,
+        listing=listing,
+        meta_sequence=[moved_meta],
+    )
+    assert out["docs-only"] == "false"
+    assert "base" in out["reason"].lower() and "::warning" in logs
+
+
+def test_classify_fails_closed_when_base_moves_during_classification(tmp_path):
+    """TOCTOU regression for 462-1: base matches before classification, then moves before post-check."""
+    base_event = "1" * 40
+    base_moved = "2" * 40
+    head = "a" * 40
+    listing = [
+        {"filename": "docs/a.md", "status": "modified"},
+        {"filename": "docs/b.md", "status": "modified"},
+    ]
+    ok_meta = {"base": {"sha": base_event}, "head": {"sha": head}, "changed_files": 2}
+    moved_meta = {"base": {"sha": base_moved}, "head": {"sha": head}, "changed_files": 2}
+    # Call 0: verify-base-before -> ok_meta
+    # Calls 1, 2: classify_changes.py read_meta before/after files -> ok_meta
+    # Call 3: bind-base post-check -> moved_meta
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=base_event,
+        event_head=head,
+        listing=listing,
+        meta_sequence=[ok_meta, ok_meta, ok_meta, moved_meta],
+    )
+    assert out["docs-only"] == "false"
+    assert "base" in out["reason"].lower() and "::warning" in logs
+
+
+@pytest.mark.parametrize("bad_base", ["", "HEAD", "1" * 39, "A" * 40, "$(id)"])
+def test_classify_fails_closed_when_event_base_sha_is_missing_or_malformed(tmp_path, bad_base):
+    head = "a" * 40
+    listing = [{"filename": "docs/a.md", "status": "modified"}]
+    meta = {"base": {"sha": bad_base}, "head": {"sha": head}, "changed_files": 1}
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=bad_base,
+        event_head=head,
+        listing=listing,
+        meta_sequence=[meta],
+    )
+    assert out["docs-only"] == "false"
+    assert "uid=" not in logs
+
+
+def test_classify_passes_when_base_and_head_stay_pinned_on_docs_only_pr(tmp_path):
+    base = "1" * 40
+    head = "a" * 40
+    listing = [{"filename": "README.md", "status": "modified"}, {"filename": "docs/a.md", "status": "modified"}]
+    meta = {"base": {"sha": base}, "head": {"sha": head}, "changed_files": 2}
+    out, _ = _run_classify_pipeline(
+        tmp_path,
+        event_base=base,
+        event_head=head,
+        listing=listing,
+        meta_sequence=[meta],
+    )
+    assert out["docs-only"] == "true"
+    assert out["reason"] == "every changed path is on the docs-only list"
+
+
+def test_classify_fails_closed_on_api_error_during_base_verification(tmp_path):
+    base = "1" * 40
+    head = "a" * 40
+    listing = [{"filename": "docs/a.md", "status": "modified"}]
+    meta = {"base": {"sha": base}, "head": {"sha": head}, "changed_files": 1}
+    out, logs = _run_classify_pipeline(
+        tmp_path,
+        event_base=base,
+        event_head=head,
+        listing=listing,
+        meta_sequence=[meta],
+        fail_on_calls={3},  # post-check API failure
+    )
+    assert out["docs-only"] == "false" and "::warning" in logs
 
 
 # --- scan job gating --------------------------------------------------------------------------------------------

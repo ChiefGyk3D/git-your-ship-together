@@ -73,9 +73,10 @@ shared classifier rules and threat notes.
 
 - **What skips vs. what always runs.** Only `codeql`, `dependency-audit`, `dependency-review` and `semgrep` skip, and
   only when `inputs.skip-docs-only` is true, `github.event_name == 'pull_request'`, `classify` succeeds and
-  `needs.classify.outputs.docs-only == 'true'`. `gitleaks` (secret scan) and `advanced-security-check` never skip
-  because documentation edits can still leak credentials. Push to the default branch, schedules and `workflow_dispatch`
-  never skip.
+  `needs.classify.outputs.docs-only == 'true'`. `classify` binds the decision to both `base.sha` and `head.sha` (and
+  `changed_files`) before and after listing files, failing closed if the base branch or head moved. `gitleaks` (secret
+  scan) and `advanced-security-check` never skip because documentation edits can still leak credentials. Push to the
+  default branch, schedules and `workflow_dispatch` never skip.
 - **Explicit gate (`security-gate` / `Security green`).** Runs with `if: always()` and `permissions: {}` over every
   other job. When heavy scans were deliberately skipped on a verified docs-only pull request, it succeeds with an
   explicit `::notice` and job summary recording the skipped scans, the checks that ran, and the classifier reason. Any

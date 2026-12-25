@@ -155,7 +155,9 @@ the `test` and `distro` jobs leave a markdown-only pull request. The decision ru
 
 - **What skips.** Only the four heavy code and dependency scans (`codeql`, `dependency-audit`, `dependency-review`,
   `semgrep`), and only when `inputs.skip-docs-only` is true, `github.event_name == 'pull_request'`, `classify` succeeds
-  and `needs.classify.outputs.docs-only == 'true'`.
+  and `needs.classify.outputs.docs-only == 'true'`. `classify` confirms both `base.sha` and `head.sha` (plus
+  `changed_files`) against the live pull request before and after listing files, failing closed if the base branch
+  moved.
 - **What never skips.** `gitleaks` (secret scan) and `advanced-security-check` never skip on docs-only pull requests
   because markdown changes can still leak credentials. Non-pull-request events (`push`, `schedule`, `workflow_dispatch`)
   never skip.

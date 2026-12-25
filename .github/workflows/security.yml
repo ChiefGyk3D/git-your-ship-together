@@ -326,8 +326,8 @@ jobs:
       contents: read
       pull-requests: read  # the classifier reads the changed-file list through the pull requests API; read-only
     outputs:
-      docs-only: ${{ steps.classify.outputs.docs-only }}
-      reason: ${{ steps.classify.outputs.reason }}
+      docs-only: ${{ steps.bind-base.outputs.docs-only }}
+      reason: ${{ steps.bind-base.outputs.reason }}
     steps:
       - name: Validate the egress policy inputs
         timeout-minutes: 1
@@ -402,6 +402,88 @@ jobs:
             echo "::error title=self-hosted runner::a self-hosted runner needs allow-self-hosted: true, which attests that it is ephemeral, one job per VM, and isolated from secrets and the network"
             exit 1
           fi
+
+      - name: Confirm pull request base before classification
+        id: verify-base-before
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CC_EVENT_NAME: ${{ github.event_name }}
+          CC_REPO: ${{ github.repository }}
+          CC_PR: ${{ github.event.pull_request.number }}
+          CC_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CC_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CC_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+          REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+          def emit(ok: bool, reason: str) -> int:
+              reason = " ".join(reason.split())
+              out = os.environ.get("GITHUB_OUTPUT")
+              line = f"ok={'true' if ok else 'false'}\nreason={reason}\n"
+              if out:
+                  with open(out, "a", encoding="utf-8") as fh:
+                      fh.write(line)
+              if not ok:
+                  print(f"::warning title=classify-changes::running every job: {reason}")
+              return 0
+
+
+          def main() -> int:
+              env = os.environ
+              if env.get("CC_EVENT_NAME") != "pull_request":
+                  return emit(False, "event is not pull_request")
+              repo = env.get("CC_REPO", "")
+              pr = env.get("CC_PR", "")
+              base_sha = env.get("CC_BASE_SHA", "")
+              head_sha = env.get("CC_HEAD_SHA", "")
+              changed = env.get("CC_CHANGED_FILES", "")
+              if not REPO_RE.fullmatch(repo):
+                  return emit(False, "repository name from event is invalid")
+              if not SHA_RE.fullmatch(base_sha) or not SHA_RE.fullmatch(head_sha):
+                  return emit(False, "pull request base or head SHA from event is missing or malformed")
+              if not pr.isdigit() or not changed.isdigit():
+                  return emit(False, "pull request number or changed_files count from event is invalid")
+              try:
+                  done = subprocess.run(
+                      ["gh", "api", f"repos/{repo}/pulls/{pr}"],
+                      capture_output=True,
+                      text=True,
+                      timeout=60,
+                      check=False,
+                  )
+                  if done.returncode != 0:
+                      return emit(False, f"gh api pulls/{pr} failed before classification")
+                  meta = json.loads(done.stdout)
+              except (OSError, ValueError, subprocess.SubprocessError):
+                  return emit(False, "could not read pull request metadata before classification")
+              if not isinstance(meta, dict):
+                  return emit(False, "pull request metadata is not an object")
+              live_base = (meta.get("base") or {}).get("sha") if isinstance(meta.get("base"), dict) else None
+              live_head = (meta.get("head") or {}).get("sha") if isinstance(meta.get("head"), dict) else None
+              if live_base != base_sha:
+                  return emit(False, "the pull request base branch moved before classification")
+              if live_head != head_sha:
+                  return emit(False, "the pull request head moved before classification")
+              if meta.get("changed_files") != int(changed):
+                  return emit(False, "the pull request changed_files count disagreed before classification")
+              return emit(True, "pull request base and head confirmed before classification")
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
 
       - name: Classify the changed files
         id: classify
@@ -600,6 +682,122 @@ jobs:
               print(f"::notice title=classify-changes::docs-only={str(docs_only).lower()}: {reason}")
               write_outputs(docs_only, reason, len(files))
               return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+
+      - name: Confirm pull request base after classification
+        id: bind-base
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CC_EVENT_NAME: ${{ github.event_name }}
+          CC_REPO: ${{ github.repository }}
+          CC_PR: ${{ github.event.pull_request.number }}
+          CC_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CC_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CC_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          BASE_BEFORE_OK: ${{ steps.verify-base-before.outputs.ok }}
+          BASE_BEFORE_REASON: ${{ steps.verify-base-before.outputs.reason }}
+          RAW_DOCS_ONLY: ${{ steps.classify.outputs.docs-only }}
+          RAW_REASON: ${{ steps.classify.outputs.reason }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+          REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+          def emit(docs_only: bool, reason: str) -> int:
+              reason = " ".join(reason.split())
+              out = os.environ.get("GITHUB_OUTPUT")
+              line = f"docs-only={'true' if docs_only else 'false'}\nreason={reason}\n"
+              if out:
+                  with open(out, "a", encoding="utf-8") as fh:
+                      fh.write(line)
+              print(line, end="")
+              return 0
+
+
+          def main() -> int:
+              env = os.environ
+              raw_docs_only = env.get("RAW_DOCS_ONLY", "")
+              raw_reason = env.get("RAW_REASON", "") or "the changed files did not qualify as docs-only"
+              if raw_docs_only != "true":
+                  return emit(False, raw_reason)
+              if env.get("CC_EVENT_NAME") != "pull_request":
+                  print("::warning title=classify-changes::running every job: event is not pull_request")
+                  return emit(False, "event is not pull_request")
+              if env.get("BASE_BEFORE_OK") != "true":
+                  reason = (
+                      env.get("BASE_BEFORE_REASON", "")
+                      or "the pull request base commit was not confirmed before classification"
+                  )
+                  print(f"::warning title=classify-changes::running every job: {reason}")
+                  return emit(False, reason)
+              repo = env.get("CC_REPO", "")
+              pr = env.get("CC_PR", "")
+              base_sha = env.get("CC_BASE_SHA", "")
+              head_sha = env.get("CC_HEAD_SHA", "")
+              changed = env.get("CC_CHANGED_FILES", "")
+              if not REPO_RE.fullmatch(repo):
+                  reason = "repository name from event is invalid"
+                  print(f"::warning title=classify-changes::running every job: {reason}")
+                  return emit(False, reason)
+              if (
+                  not SHA_RE.fullmatch(base_sha)
+                  or not SHA_RE.fullmatch(head_sha)
+                  or not pr.isdigit()
+                  or not changed.isdigit()
+              ):
+                  reason = "pull request base/head SHA or metadata from event is missing or malformed"
+                  print(f"::warning title=classify-changes::running every job: {reason}")
+                  return emit(False, reason)
+              try:
+                  done = subprocess.run(
+                      ["gh", "api", f"repos/{repo}/pulls/{pr}"],
+                      capture_output=True,
+                      text=True,
+                      timeout=60,
+                      check=False,
+                  )
+                  if done.returncode != 0:
+                      reason = f"gh api pulls/{pr} failed after classification"
+                      print(f"::warning title=classify-changes::running every job: {reason}")
+                      return emit(False, reason)
+                  meta = json.loads(done.stdout)
+              except (OSError, ValueError, subprocess.SubprocessError):
+                  reason = "could not read pull request metadata after classification"
+                  print(f"::warning title=classify-changes::running every job: {reason}")
+                  return emit(False, reason)
+              if not isinstance(meta, dict):
+                  reason = "pull request metadata is not an object"
+                  print(f"::warning title=classify-changes::running every job: {reason}")
+                  return emit(False, reason)
+              live_base = (meta.get("base") or {}).get("sha") if isinstance(meta.get("base"), dict) else None
+              live_head = (meta.get("head") or {}).get("sha") if isinstance(meta.get("head"), dict) else None
+              if live_base != base_sha:
+                  reason = "the pull request base branch moved during classification"
+                  print(f"::warning title=classify-changes::running every job: {reason}")
+                  return emit(False, reason)
+              if live_head != head_sha:
+                  reason = "the pull request head moved during classification"
+                  print(f"::warning title=classify-changes::running every job: {reason}")
+                  return emit(False, reason)
+              if meta.get("changed_files") != int(changed):
+                  reason = "the pull request changed_files count disagreed after classification"
+                  print(f"::warning title=classify-changes::running every job: {reason}")
+                  return emit(False, reason)
+              return emit(True, raw_reason)
 
 
           if __name__ == "__main__":
