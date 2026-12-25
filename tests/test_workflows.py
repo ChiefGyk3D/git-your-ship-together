@@ -1821,12 +1821,12 @@ def test_the_collector_sees_a_yaml_workflow_and_a_composite_action(tmp_path):
 
 def test_the_collector_catches_composite_actions_outside_dotgithub(tmp_path):
     sha = "a" * 40
-    unpinned = tmp_path / "ci" / "buildx"
+    missing_opt = tmp_path / "ci" / "buildx"
     wrong_opt = tmp_path / "tools" / "nested"
     tag_ref = tmp_path / "scripts" / "tag-ref"
-    for d in (unpinned, wrong_opt, tag_ref):
+    for d in (missing_opt, wrong_opt, tag_ref):
         d.mkdir(parents=True)
-    (unpinned / "action.yml").write_text(
+    (missing_opt / "action.yml").write_text(
         f"runs:\n  using: composite\n  steps:\n    - uses: docker/setup-buildx-action@{sha}\n"
     )
     (wrong_opt / "action.yaml").write_text(
