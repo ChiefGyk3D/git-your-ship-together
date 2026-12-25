@@ -1265,7 +1265,8 @@ def test_active_credentials_and_uri_encoded_forms_are_redacted_without_scheme_pr
     enc_upper = quote(tok, safe="")
     enc_lower = enc_upper.replace("%2B", "%2b").replace("%2F", "%2f").replace("%3D", "%3d")
     enc_mixed = enc_upper.replace("%2F", "%2f").replace("%3D%3D", "%3d%3D")
-    enc_double_lower = quote(enc_upper, safe="").replace("%25", "%25").replace("%2B", "%2b").replace("%3D", "%3d")
+    enc_double_lower = quote(enc_lower, safe="")
+    assert "%252b" in enc_double_lower and "%252f" in enc_double_lower and "%253d" in enc_double_lower
     err_body = tmp_path / "active_err.json"
     err_body.write_text(
         json.dumps(

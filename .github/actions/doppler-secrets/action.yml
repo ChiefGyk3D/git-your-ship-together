@@ -435,6 +435,7 @@ runs:
                  | unique
                  | sort_by(-(length))) as $secrets
                 | gsub("(?<pct>%[0-9a-fA-F]{2})"; .pct | ascii_upcase)
+                | gsub("(?<pct>%25[0-9a-fA-F]{2})"; .pct | ascii_upcase)
                 | reduce $secrets[] as $s (.; split($s) | join("[REDACTED]"));
               def redact_patterns:
                 gsub("(?<![A-Za-z0-9_])dp\\.[a-z][a-z0-9_-]*\\.[A-Za-z0-9._~+/=-]+"; "[REDACTED]"; "i")
