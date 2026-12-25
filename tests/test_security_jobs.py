@@ -618,8 +618,14 @@ def test_failed_gitleaks_scans_are_reported_and_redacted_json_is_retained():
     }
     assert ".sarif" not in artifact_step["with"]["path"]
     source = GITLEAKS_SUMMARY.read_text()
-    assert all(f"finding.get('{field}'" in source for field in ("RuleID", "File", "StartLine", "Entropy", "Commit"))
-    assert "finding.get('Match'" not in source and "finding.get('Secret'" not in source
+    assert all(
+        f"finding.get('{field}'" in source or f'finding.get("{field}"' in source
+        for field in ("RuleID", "File", "StartLine", "Entropy", "Commit")
+    )
+    assert all(
+        f"finding.get('{field}'" not in source and f'finding.get("{field}"' not in source
+        for field in ("Match", "Secret")
+    )
 
 
 def test_gitleaks_findings_script_whitelists_fields_and_escapes_controls(tmp_path):

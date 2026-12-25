@@ -30,7 +30,9 @@ from pathlib import Path
 
 MAX_BYTES = 8 << 20
 NAME = r"(?:[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*"
-IMAGE = re.compile(rf"(?P<repo>{NAME})(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9._-]{{0,127}}))?(?:@(?P<digest>sha256:[0-9a-f]{{64}}))?")
+IMAGE = re.compile(
+    rf"(?P<repo>{NAME})(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9._-]{{0,127}}))?(?:@(?P<digest>sha256:[0-9a-f]{{64}}))?"
+)
 ARG_LINE = re.compile(r"ARG\s+([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?", re.IGNORECASE)
 VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 
@@ -99,7 +101,9 @@ def pins(text: str, allow_unpinned: bool = False) -> tuple[list[dict[str, object
             continue
         image = substitute(raw_image, args)
         if "$" in image:
-            problems.append(f"line {number}: {q(raw_image)} uses a variable with no default set by an ARG before the first FROM")
+            problems.append(
+                f"line {number}: {q(raw_image)} uses a variable with no default set by an ARG before the first FROM"
+            )
             continue
         m = IMAGE.fullmatch(image)
         if not m:
