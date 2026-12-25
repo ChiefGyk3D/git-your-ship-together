@@ -1262,12 +1262,17 @@ def test_active_credentials_and_uri_encoded_forms_are_redacted_without_scheme_pr
     h2 = Harness(tmp_path)
     tok = "custom-active-token+with/plus=="
     auth_b64 = base64.b64encode(f"{tok}:".encode()).decode()
+    enc_upper = quote(tok, safe="")
+    enc_lower = enc_upper.replace("%2B", "%2b").replace("%2F", "%2f").replace("%3D", "%3d")
+    enc_mixed = enc_upper.replace("%2F", "%2f").replace("%3D%3D", "%3d%3D")
+    enc_double_lower = quote(enc_upper, safe="").replace("%25", "%25").replace("%2B", "%2b").replace("%3D", "%3d")
     err_body = tmp_path / "active_err.json"
     err_body.write_text(
         json.dumps(
             {
                 "messages": [
-                    f"Rejected raw={tok} encoded={quote(tok, safe='')} header={auth_b64}",
+                    f"Rejected raw={tok} upper={enc_upper} lower={enc_lower} "
+                    f"mixed={enc_mixed} dbl={enc_double_lower} header={auth_b64}",
                 ]
             }
         )
@@ -1277,19 +1282,31 @@ def test_active_credentials_and_uri_encoded_forms_are_redacted_without_scheme_pr
     errs = _error_lines(proc)
     assert len(errs) == 1
     assert "HTTP 403:" in errs[0]
-    assert tok not in errs[0]
-    assert quote(tok, safe="") not in errs[0]
-    assert auth_b64 not in errs[0]
-    assert errs[0].count("[REDACTED]") >= 3
+    for leaked in (tok, enc_upper, enc_lower, enc_mixed, enc_double_lower, auth_b64, "custom-active-token"):
+        assert leaked not in errs[0], f"leaked {leaked!r} in {errs[0]!r}"
+    assert errs[0].count("[REDACTED]") >= 6
 
 
 @pytest.mark.parametrize(
     "payload",
     [
         '{"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"}}}',
-        '{"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"',
+        (
+            '{"messages":["Denied: prod-synthetic-value-111"],'
+            '"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"}}}'
+        ),
+        '{"messages":["Denied: leaked-oidc-value"],"token":"leaked-oidc-value"}',
+        (
+            '{"messages":["Denied: prod-synthetic-value-111"],'
+            '"secrets":{"PROD_TOKEN":{"computed":"prod-synthetic-value-111"'
+        ),
     ],
-    ids=["valid-json-secrets", "truncated-json-secrets"],
+    ids=[
+        "valid-json-secrets",
+        "valid-json-messages-and-secrets",
+        "valid-json-messages-and-token",
+        "truncated-json-secrets",
+    ],
 )
 def test_error_response_carrying_secrets_payload_never_leaks_secret_values(tmp_path, payload):
     h2 = Harness(tmp_path)
@@ -1299,6 +1316,7 @@ def test_error_response_carrying_secrets_payload_never_leaks_secret_values(tmp_p
     assert proc.returncode == 1
     out = proc.stdout + proc.stderr
     assert "prod-synthetic-value-111" not in out
+    assert "leaked-oidc-value" not in out
     errs = _error_lines(proc)
     assert len(errs) == 1 and errs[0] == "::error title=Doppler::reading the Doppler config failed (HTTP 403)"
 
@@ -1427,4 +1445,48 @@ def test_redirect_and_missing_http_status_fail_closed(tmp_path):
     missing = h2.fetch("outputs", "PROD_TOKEN", FAKE_OMIT_HEADERS="1")
     assert missing.returncode == 1
     assert "no HTTP status in response" in _error_lines(missing)[0]
+    assert h2.out.read_text() == ""
+
+
+@pytest.mark.parametrize(
+    "prefix_status",
+    ["HTTP/1.1 200 Connection established", "HTTP/1.1 200 OK"],
+    ids=["connect-200", "plain-200"],
+)
+def test_many_header_lines_after_connect_200_cannot_hide_final_401(tmp_path, prefix_status):
+    h2 = Harness(tmp_path)
+    padding = "".join(f"X-Pad-{i}: value\r\n" for i in range(300))
+    hdrs = tmp_path / "connect_hdrs.txt"
+    hdrs.write_bytes(
+        f"{prefix_status}\r\n{padding}\r\nHTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n".encode()
+    )
+    err_body = tmp_path / "err401.json"
+    err_body.write_text('{"messages":["Invalid Auth token"],"success":false}')
+    proc = h2.fetch(
+        "outputs",
+        "PROD_TOKEN",
+        FAKE_RAW_HEADERS_FILE=str(hdrs),
+        FAKE_SECRETS_BODY_FILE=str(err_body),
+    )
+    assert proc.returncode == 1
+    assert h2.out.read_text() == ""
+    assert _error_lines(proc) == [
+        "::error title=Doppler::reading the Doppler config failed (HTTP 401: Invalid Auth token)"
+    ]
+
+
+def test_connect_200_alone_and_oversized_headers_fail_closed(tmp_path):
+    h2 = Harness(tmp_path)
+    connect_only = tmp_path / "connect_only.txt"
+    connect_only.write_bytes(b"HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\n")
+    proc = h2.fetch("outputs", "PROD_TOKEN", FAKE_RAW_HEADERS_FILE=str(connect_only))
+    assert proc.returncode == 1
+    assert "no HTTP status in response" in _error_lines(proc)[0]
+    assert h2.out.read_text() == ""
+
+    huge_hdrs = tmp_path / "huge_hdrs.txt"
+    huge_hdrs.write_bytes(b"HTTP/1.1 200 OK\r\nX-Big: " + b"A" * 1_100_000 + b"\r\n\r\n")
+    over = h2.fetch("outputs", "PROD_TOKEN", FAKE_RAW_HEADERS_FILE=str(huge_hdrs))
+    assert over.returncode == 1
+    assert "no HTTP status in response" in _error_lines(over)[0]
     assert h2.out.read_text() == ""

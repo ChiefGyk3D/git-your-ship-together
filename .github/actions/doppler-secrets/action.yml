@@ -337,6 +337,7 @@ runs:
         hdr="$work/headers"
         raw="$work/reply"
         masks="$work/masks"
+        hdr_cap=1048576
         err_cap=65536
         err_out_cap=300
         fail() {
@@ -354,11 +355,18 @@ runs:
             --max-time 60 --max-filesize "$reply_cap" --dump-header "$hdr" "$@"
         }
         read_http_status() {
-          local line code="" n=0
+          local line code="" hdr_bytes
           [ -r "$hdr" ] || return 0
-          while [ "$n" -lt 256 ] && { IFS= read -r line || [ -n "$line" ]; }; do
-            n=$((n + 1))
+          hdr_bytes=$(wc -c <"$hdr" | tr -d ' ')
+          # Fail closed if the header dump exceeds the cap; never truncate mid-file and return an earlier status.
+          if [ "$hdr_bytes" -gt "$hdr_cap" ]; then
+            return 0
+          fi
+          while IFS= read -r line || [ -n "$line" ]; do
             line=${line%$'\r'}
+            if [[ $line =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+200[[:space:]]+[Cc][Oo][Nn][Nn][Ee][Cc][Tt][Ii][Oo][Nn][[:space:]]+[Ee][Ss][Tt][Aa][Bb][Ll][Ii][Ss][Hh][Ee][Dd]([[:space:]]|$) ]]; then
+              continue
+            fi
             if [[ $line =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+([0-9]{3})([[:space:]]|$) ]]; then
               code=${BASH_REMATCH[2]}
             fi
@@ -380,16 +388,20 @@ runs:
                 | if $p.ok then
                     ($p.val) as $j
                     | if ($j | type) == "object" then
-                        [
-                          ($j.messages | if type == "array" then (.[] | select(type == "string")) elif type == "string" then . else empty end),
-                          ($j.message | select(type == "string")),
-                          ($j.error_description | select(type == "string")),
-                          ($j.error | if type == "string" then . elif type == "object" then (.message | select(type == "string")) else empty end),
-                          ($j.detail | select(type == "string"))
-                        ]
-                        | map(select(length > 0))
-                        | dedup
-                        | join("; ")
+                        if ($j | has("secrets")) or ($j | has("token")) or ($j | has("value")) then
+                          ""
+                        else
+                          [
+                            ($j.messages | if type == "array" then (.[] | select(type == "string")) elif type == "string" then . else empty end),
+                            ($j.message | select(type == "string")),
+                            ($j.error_description | select(type == "string")),
+                            ($j.error | if type == "string" then . elif type == "object" then (.message | select(type == "string")) else empty end),
+                            ($j.detail | select(type == "string"))
+                          ]
+                          | map(select(length > 0))
+                          | dedup
+                          | join("; ")
+                        end
                       elif ($j | type) == "string" then
                         $j
                       elif ($j | type) == "array" and ($j | all(type == "string")) then
@@ -398,7 +410,7 @@ runs:
                         ""
                       end
                   else
-                    if test("\"secrets\"\\s*:"; "i") and test("\"(computed|raw)\"\\s*:"; "i") then ""
+                    if test("\"secrets\"\\s*:"; "i") then ""
                     else .
                     end
                   end;
@@ -419,9 +431,10 @@ runs:
               def redact_env:
                 ([env.S1, env.S2, env.S3, env.S4, env.S5]
                  | map(select(type == "string" and length >= 4))
-                 | map(., @uri)
+                 | map(., @uri, (@uri | @uri))
                  | unique
                  | sort_by(-(length))) as $secrets
+                | gsub("(?<pct>%[0-9a-fA-F]{2})"; .pct | ascii_upcase)
                 | reduce $secrets[] as $s (.; split($s) | join("[REDACTED]"));
               def redact_patterns:
                 gsub("(?<![A-Za-z0-9_])dp\\.[a-z][a-z0-9_-]*\\.[A-Za-z0-9._~+/=-]+"; "[REDACTED]"; "i")
