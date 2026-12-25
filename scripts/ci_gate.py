@@ -137,10 +137,19 @@ def verdict(
     if has_area_config:
         area_map, seen_area_jobs, area_errors = parse_area_skippable(area_skippable)
         problems.extend(area_errors)
+    fork_list = list(fork_skippable) if fork_skippable else []
+    classifier_self_skip = False
     if skippable or has_area_config:
         if not classifier or classifier not in needs:
             problems.append("classifier: skippable jobs are named but the classifier job is not in needs")
-        if classifier and (classifier in skippable or classifier.lower() in seen_area_jobs):
+    if classifier:
+        folded_cls = classifier.lower()
+        if (
+            any(j.lower() == folded_cls for j in skippable)
+            or folded_cls in seen_area_jobs
+            or any(j.lower() == folded_cls for j in fork_list)
+        ):
+            classifier_self_skip = True
             problems.append(f"{classifier}: the classifier cannot skip itself")
             area_map = {}
     cls = needs.get(classifier) if classifier else None
@@ -149,7 +158,7 @@ def verdict(
     raw_outputs = cls.get("outputs") if cls_ok else None
     cls_outputs = raw_outputs if isinstance(raw_outputs, dict) else {}
     docs_only_val = cls_outputs.get("docs-only")
-    skip_allowed = type(docs_only_val) is str and docs_only_val == "true"
+    skip_allowed = cls_ok and not classifier_self_skip and type(docs_only_val) is str and docs_only_val == "true"
     for job, info in needs.items():
         result = info.get("result") if isinstance(info, dict) else None
         if type(result) is str and result == "success":
@@ -167,7 +176,7 @@ def verdict(
                 if type(area_val) is str and area_val == "false":
                     notes.append(f"{job}: skipped on purpose (area {area_key} unchanged)")
                     continue
-            if fork_pr and job in (fork_skippable or []):
+            if fork_pr and job in fork_list and not (classifier and job.lower() == classifier.lower()):
                 notes.append(f"{job}: skipped on purpose (a pull request from a fork has no token for it)")
                 continue
         problems.append(f"{job}: {result}")

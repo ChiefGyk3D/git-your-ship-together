@@ -901,3 +901,64 @@ def test_ci_gate_action_wires_optional_area_skippable_jobs_input_via_env():
     (step,) = doc["runs"]["steps"]
     assert step["env"]["GATE_AREA_SKIPPABLE"] == "${{ inputs.area-skippable-jobs }}"
     assert "${{" not in step["run"]
+
+
+def test_classifier_cannot_skip_itself_via_fork_skippable_or_excuse_docs_only_when_skipped():
+    # Regression for R1: classifier skipped with docs-only="true" and named in fork_skippable
+    # on a fork PR must fail closed for both the classifier and the dependent skipped job.
+    n = area_needs(classifier_result="skipped", outputs={"docs-only": "true", "tofu": "false"}, build="skipped")
+    problems, notes = ci_gate.verdict(
+        n,
+        required=["changes", "build"],
+        skippable=["build"],
+        classifier="changes",
+        fork_skippable=["changes"],
+        fork_pr=True,
+    )
+    assert any("cannot skip itself" in p for p in problems)
+    assert "changes: skipped" in problems
+    assert "build: skipped" in problems
+    assert notes == []
+
+    # Same overlap with area_skippable instead of docs-only skippable also fails closed.
+    problems_area, notes_area = ci_gate.verdict(
+        n,
+        required=["changes", "build"],
+        skippable=[],
+        classifier="changes",
+        fork_skippable=["changes"],
+        fork_pr=True,
+        area_skippable=["build:tofu"],
+    )
+    assert any("cannot skip itself" in p for p in problems_area)
+    assert "changes: skipped" in problems_area
+    assert "build: skipped" in problems_area
+    assert notes_area == []
+
+    # Naming the classifier in fork_skippable fails closed even if all other jobs succeeded.
+    n_ok = area_needs(classifier_result="skipped", outputs={}, build="success")
+    problems_fork_only, notes_fork_only = ci_gate.verdict(
+        n_ok,
+        required=["changes", "build"],
+        skippable=[],
+        classifier="changes",
+        fork_skippable=["changes"],
+        fork_pr=True,
+    )
+    assert any("cannot skip itself" in p for p in problems_fork_only)
+    assert "changes: skipped" in problems_fork_only
+    assert notes_fork_only == []
+
+    # Case-folded classifier in fork_skippable also fails closed even on a non-fork PR.
+    n_non_fork = area_needs(classifier_result="success", outputs={"docs-only": "true"}, build="skipped")
+    problems_case, notes_case = ci_gate.verdict(
+        n_non_fork,
+        required=["changes", "build"],
+        skippable=["build"],
+        classifier="changes",
+        fork_skippable=["Changes"],
+        fork_pr=False,
+    )
+    assert any("cannot skip itself" in p for p in problems_case)
+    assert "build: skipped" in problems_case
+    assert notes_case == []
