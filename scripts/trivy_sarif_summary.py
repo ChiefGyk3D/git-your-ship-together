@@ -136,8 +136,13 @@ def main(argv):
         if not isinstance(doc, dict):
             print(f"Trivy scan diagnostic: {clean(path)} is not a SARIF object.")
             return 0
-        print("\n".join(summarize(doc, os.environ.get("TRIVY_GATE_SEVERITY", ""),
-                                  os.environ.get("TRIVY_SCAN_OUTCOME") == "failure")))
+        print(
+            "\n".join(
+                summarize(
+                    doc, os.environ.get("TRIVY_GATE_SEVERITY", ""), os.environ.get("TRIVY_SCAN_OUTCOME") == "failure"
+                )
+            )
+        )
     except Exception as exc:  # the diagnostic must never change pass or fail
         print(f"Trivy scan diagnostic: could not summarize {clean(path)} ({type(exc).__name__}).")
     return 0
