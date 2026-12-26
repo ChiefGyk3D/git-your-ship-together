@@ -22,6 +22,7 @@ the workflow's YAML so it cannot drift; the README is the authority.
 | Dependabot | `dependabot-auto-merge.yml` | [dependabot-auto-merge](Workflow-dependabot-auto-merge.md) |
 | A GitHub Projects v2 board (organization) | `project-sync.yml` | [project-sync](Workflow-project-sync.md) |
 | A static docs site | `docs-pages.yml` | [docs-pages](Workflow-docs-pages.md) |
+| A static site on Cloudflare Pages (build, deploy with a pinned wrangler, verify) | `pages-deploy.yml` | [pages-deploy](Workflow-pages-deploy.md) |
 | A wiki generated from docs | `wiki-publish.yml` | [wiki-publish](Workflow-wiki-publish.md) |
 | An AI component whose threat model must stay current | `threat-model.yml` | [threat-model](Workflow-threat-model.md) |
 | A scheduled or on-demand deep-dive audit by Lory (not a per-PR gate) | `lory-audit.yml` | [lory-audit](Workflow-lory-audit.md) |
@@ -69,6 +70,7 @@ from its own caller job, and requires every gate. See
 | `dependabot-auto-merge.yml` | `contents`/`pull-requests` write; checks nothing out | No | Dependabot PRs | Merges |
 | `project-sync.yml` | App token via Doppler; checks nothing out | Yes (the App's key) | `pull_request_target` | Board updates |
 | `docs-pages.yml` | `pages`/`id-token` on the deploy job only | No | Builds only | GitHub Pages |
+| `pages-deploy.yml` | `id-token` on the deploy job only; the build job holds `contents: read` | Yes (the Cloudflare token and account id, over OIDC, read by one step) | Builds only | Cloudflare Pages |
 | `wiki-publish.yml` | `contents: write` on the publish job only | No | Generates only | The wiki |
 | `threat-model.yml` | No (`contents: read`) | No | Yes | No |
 | `lory-audit.yml` | No (`contents: read`; one vendor token in one step) | No (`LORY_PIPELINE_TOKEN` is a repository secret) | No (monthly and on demand) | No |
