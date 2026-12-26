@@ -222,8 +222,12 @@ def test_lint_and_gate_jobs_never_skip(name):
 
 
 def test_security_scans_always_run():
-    text = (WORKFLOWS / "security.yml").read_text()
-    assert "docs-only" not in text and "classify" not in text
+    """security.yml skip-docs-only is opt-in (default false) and gitleaks never skips (#462)."""
+    sec = doc("security")
+    inputs = triggers(sec)["workflow_call"]["inputs"]
+    assert inputs["skip-docs-only"]["default"] is False
+    gitleaks = jobs(sec)["gitleaks"]
+    assert gitleaks["if"] == "inputs.gitleaks" and "needs" not in gitleaks
 
 
 def test_pr_python_versions_default_is_unchanged():

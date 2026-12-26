@@ -22,7 +22,12 @@ JOBS = jobs(DOC)
 CHECK = "advanced-security-check"
 VALIDATE = "Validate the advanced-security input"
 NOTE = "Note the skipped Advanced Security features"
-READERS = ["codeql", "dependency-review", "gitleaks", "semgrep"]
+READERS = ["codeql", "dependency-review", "gitleaks", "security-gate", "semgrep"]
+SCAN_READERS = ["codeql", "dependency-review", "gitleaks", "semgrep"]
+DOCS_ONLY_SKIP_CLAUSE = (
+    "!(inputs.skip-docs-only && github.event_name == 'pull_request' "
+    "&& needs.classify.result == 'success' && needs.classify.outputs.docs-only == 'true')"
+)
 ON = "inputs.advanced-security != 'false'"
 OFF = "inputs.advanced-security == 'false'"
 INVALID = [
@@ -125,7 +130,13 @@ def test_every_invalid_value_fails_the_check_job_with_a_clear_error(bad):
 
 
 def test_no_job_has_needs_so_the_scans_always_run():
-    assert not [n for n, j in JOBS.items() if "needs" in j], "a failed check job must not skip a scan"
+    """No scan job may depend on advanced-security-check; a failed check job must not skip a scan."""
+    for name, job in JOBS.items():
+        if name == "security-gate":
+            continue
+        needs = job.get("needs") or []
+        needs_list = [needs] if isinstance(needs, str) else list(needs)
+        assert CHECK not in needs_list, f"{name} must not depend on {CHECK}"
 
 
 def test_only_the_expected_jobs_read_the_input():
@@ -135,7 +146,7 @@ def test_only_the_expected_jobs_read_the_input():
 
 def test_the_check_job_is_the_only_one_added_and_the_job_count_grows_by_exactly_one():
     assert [n for n in JOBS if "advanced-security" in n] == [CHECK]
-    assert len(JOBS) == 8  # codeql gitleaks dependency-audit dependency-review semgrep snyk scorecard + the check
+    assert len(JOBS) == 10  # classify, check, codeql, gitleaks, dep-audit, dep-review, semgrep, snyk, scorecard, gate
 
 
 def gated_job_runs(value: str) -> bool:
@@ -156,14 +167,21 @@ def test_only_the_literal_false_skips_and_every_other_value_runs_the_scans(value
 
 
 def test_scan_jobs_do_not_depend_on_a_status_function():
-    for name in READERS:
-        assert not any(w in str(JOBS[name]["if"]) for w in ("success()", "failure()", "cancelled()"))
+    for name in SCAN_READERS:
+        cond = str(JOBS[name]["if"])
+        assert not any(w in cond for w in ("success()", "failure()"))
+        if name == "gitleaks":
+            assert "cancelled()" not in cond
 
 
 def test_the_job_conditions_skip_only_on_false_and_keep_their_other_clauses():
-    assert JOBS["codeql"]["if"] == f"inputs.codeql && {ON}"
-    assert JOBS["dependency-review"]["if"] == f"inputs.dependency-review && github.event_name == 'pull_request' && {ON}"
-    assert JOBS["gitleaks"]["if"] == "inputs.gitleaks" and JOBS["semgrep"]["if"] == "inputs.semgrep"
+    assert JOBS["codeql"]["if"] == f"${{{{ !cancelled() && inputs.codeql && {ON} && {DOCS_ONLY_SKIP_CLAUSE} }}}}"
+    assert JOBS["dependency-review"]["if"] == (
+        "${{ !cancelled() && inputs.dependency-review && github.event_name == 'pull_request' "
+        f"&& {ON} && {DOCS_ONLY_SKIP_CLAUSE} }}}}"
+    )
+    assert JOBS["gitleaks"]["if"] == "inputs.gitleaks"
+    assert JOBS["semgrep"]["if"] == f"${{{{ !cancelled() && inputs.semgrep && {DOCS_ONLY_SKIP_CLAUSE} }}}}"
 
 
 def test_semgrep_and_gitleaks_still_run_and_still_fail_on_a_finding():

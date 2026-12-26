@@ -29,7 +29,12 @@ DEFAULT_PACKS = sorted(set(re.findall(r"\bp/[\w-]+", SCAN["run"] + INPUTS["semgr
 
 def test_semgrep_job_exists_and_is_named():
     assert SEMGREP["name"] == "Semgrep"
-    assert SEMGREP["if"] == "inputs.semgrep"
+    assert SEMGREP["needs"] == "classify"
+    assert SEMGREP["if"] == (
+        "${{ !cancelled() && inputs.semgrep "
+        "&& !(inputs.skip-docs-only && github.event_name == 'pull_request' "
+        "&& needs.classify.result == 'success' && needs.classify.outputs.docs-only == 'true') }}"
+    )
 
 
 def test_semgrep_inputs_and_defaults():
@@ -490,8 +495,14 @@ def test_drop_suppressed_semgrep_step_shell_emits_filtered_output_only_on_succes
 
 
 def test_there_is_no_gate_job_for_semgrep_to_join():
-    """security.yml has no summary job; callers require the called jobs' own checks. Revisit if one is added."""
-    assert not [n for n, j in jobs(DOC).items() if "needs" in j]
+    """security-gate (`Security green`) joins semgrep and every other job in security.yml (#462)."""
+    all_jobs = jobs(DOC)
+    gate = all_jobs["security-gate"]
+    assert gate["name"] == "Security green"
+    assert gate["if"] == "always()"
+    assert gate["permissions"] == {}
+    assert set(gate["needs"]) == set(all_jobs) - {"security-gate"}
+    assert "semgrep" in gate["needs"]
 
 
 def test_dependency_review_carries_the_licence_denylist():
