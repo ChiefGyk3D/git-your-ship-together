@@ -367,20 +367,24 @@ PY
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
 @pytest.mark.parametrize(
-    ("job_minutes", "expected_kill_grace", "expected_budget"),
+    ("job_minutes", "expected_kill_grace", "expected_budget", "max_cleanup_grace"),
     [
-        ("1", "3", "30"),
-        ("2", "5", "75"),
-        ("3", "10", "120"),
-        ("4", "10", "180"),
-        ("5", "15", "210"),
-        ("10", "15", "510"),
-        ("15", "15", "810"),
-        ("60", "15", "3510"),
+        ("2", "5", "65", 15),
+        ("3", "10", "120", 15),
+        ("4", "10", "180", 15),
+        ("5", "15", "210", 20),
+        ("10", "15", "510", 20),
+        ("15", "15", "810", 20),
+        ("60", "15", "3510", 20),
     ],
 )
 def test_outer_docker_timeout_budget_tracks_job_timeout(
-    tmp_path: Path, workflow: str, job_minutes: str, expected_kill_grace: str, expected_budget: str
+    tmp_path: Path,
+    workflow: str,
+    job_minutes: str,
+    expected_kill_grace: str,
+    expected_budget: str,
+    max_cleanup_grace: int,
 ) -> None:
     proc, events = _run_step(tmp_path, workflow, job_timeout_minutes=job_minutes)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -388,6 +392,10 @@ def test_outer_docker_timeout_budget_tracks_job_timeout(
     docker_ev = [e for e in events if e["cmd"] == "docker"]
     assert len(timeout_ev) == 1
     assert timeout_ev[0]["argv"][:4] == ["-k", expected_kill_grace, expected_budget, "docker"]
+    # Job-level boundary check (N1): even with 25 s spent in pre-steps before timestamp recording
+    # plus 10 s for post-job steps, container budget + kill grace + cleanup grace stays within cap.
+    worst_case_total = 35 + int(expected_budget) + int(expected_kill_grace) + max_cleanup_grace
+    assert worst_case_total <= int(job_minutes) * 60
     assert len(docker_ev) == 1
     argv = docker_ev[0]["argv"]
     assert argv[0] == "run" and "--name" in argv
@@ -442,7 +450,7 @@ def test_outer_docker_timeout_defaults_when_env_unset(
 @pytest.mark.parametrize("workflow", WORKFLOWS)
 @pytest.mark.parametrize(
     "bad_timeout",
-    ["0", "-5", "010", "361", "9999", "abc", "10; id", "10\n20", "10\r20", " 10", "10 "],
+    ["0", "1", "-5", "010", "361", "9999", "abc", "10; id", "10\n20", "10\r20", " 10", "10 "],
 )
 def test_invalid_job_timeout_fails_closed_before_docker(tmp_path: Path, workflow: str, bad_timeout: str) -> None:
     proc, events = _run_step(tmp_path, workflow, job_timeout_minutes=bad_timeout)
@@ -471,12 +479,12 @@ def test_fast_124_or_137_exit_is_not_mislabeled_as_timeout(tmp_path: Path, workf
 def test_real_timeout_sigterm_124_cleans_up_and_sanitizes_annotation(tmp_path: Path, workflow: str) -> None:
     real_timeout = "/usr/bin/timeout"
     assert Path(real_timeout).exists()
-    # JOB_TIMEOUT_MINUTES=1 (60 s, headroom 30 s) with 28 s elapsed -> real DOCKER_TIMEOUT=2 s.
-    start_epoch = str(int(time.time()) - 28)
+    # JOB_TIMEOUT_MINUTES=2 (120 s, headroom 55 s) with 63 s elapsed -> real DOCKER_TIMEOUT=2 s.
+    start_epoch = str(int(time.time()) - 63)
     proc, events = _run_step(
         tmp_path,
         workflow,
-        job_timeout_minutes="1",
+        job_timeout_minutes="2",
         job_start_epoch=start_epoch,
         image="ubuntu:24.04\n::notice::injected",
         timeout_body=f"""python3 - "$LOG_FILE" "$@" <<'PY'
@@ -510,13 +518,13 @@ exit 0
 def test_real_timeout_sigkill_137_triggers_cleanup_and_error(tmp_path: Path, workflow: str) -> None:
     real_timeout = "/usr/bin/timeout"
     assert Path(real_timeout).exists()
-    # Real DOCKER_TIMEOUT=2 s via prior_s=28 (60 - 30 - 28 = 2 s); real -k 3 escalates to SIGKILL
-    # after 2 s + 3 s, exercising the exact 137 cleanup + error branch with unmodified kill grace.
-    start_epoch = str(int(time.time()) - 28)
+    # Real DOCKER_TIMEOUT=2 s via prior_s=63 (120 - 55 - 63 = 2 s); real -k 5 escalates to SIGKILL
+    # after 2 s + 5 s, exercising the exact 137 cleanup + error branch with unmodified kill grace.
+    start_epoch = str(int(time.time()) - 63)
     proc, events = _run_step(
         tmp_path,
         workflow,
-        job_timeout_minutes="1",
+        job_timeout_minutes="2",
         job_start_epoch=start_epoch,
         timeout_body=f"""python3 - "$LOG_FILE" "$@" <<'PY'
 import json, sys
@@ -553,8 +561,8 @@ def test_cleanup_failure_reports_error_while_no_such_container_is_clean(tmp_path
     proc_fail, _ = _run_step(
         tmp_path / "daemon_err",
         workflow,
-        job_timeout_minutes="1",
-        job_start_epoch=str(int(time.time()) - 28),
+        job_timeout_minutes="2",
+        job_start_epoch=str(int(time.time()) - 63),
         timeout_body=f'exec "{real_timeout}" "$@"\n',
         docker_body="""if [ "${1:-}" = "run" ]; then
   sleep 10
@@ -575,8 +583,8 @@ exit 1
     proc_mixed, _ = _run_step(
         tmp_path / "mixed_err",
         workflow,
-        job_timeout_minutes="1",
-        job_start_epoch=str(int(time.time()) - 28),
+        job_timeout_minutes="2",
+        job_start_epoch=str(int(time.time()) - 63),
         timeout_body=f'exec "{real_timeout}" "$@"\n',
         docker_body="""if [ "${1:-}" = "run" ]; then
   sleep 10
@@ -596,8 +604,8 @@ exit 1
     proc_alive, _ = _run_step(
         tmp_path / "still_alive",
         workflow,
-        job_timeout_minutes="1",
-        job_start_epoch=str(int(time.time()) - 28),
+        job_timeout_minutes="2",
+        job_start_epoch=str(int(time.time()) - 63),
         timeout_body=f'exec "{real_timeout}" "$@"\n',
         docker_body="""if [ "${1:-}" = "run" ]; then
   sleep 10
@@ -617,8 +625,8 @@ exit 1
     proc_gone, _ = _run_step(
         tmp_path / "already_gone",
         workflow,
-        job_timeout_minutes="1",
-        job_start_epoch=str(int(time.time()) - 28),
+        job_timeout_minutes="2",
+        job_start_epoch=str(int(time.time()) - 63),
         timeout_body=f'exec "{real_timeout}" "$@"\n',
         docker_body="""if [ "${1:-}" = "run" ]; then
   sleep 10

@@ -1670,7 +1670,7 @@ jobs:
           fi
 
       # Record epoch after harden-runner and self-hosted guard, before checkout
-      # and image pull; headroom_s reserves >= 20 s for earlier steps plus post
+      # and image pull; headroom_s reserves >= 35 s for earlier steps plus post
       # cleanup in addition to timeout kill and docker rm grace (#410).
       - name: Record distro checkout start time
         timeout-minutes: 1
@@ -1706,8 +1706,8 @@ jobs:
           set -euo pipefail
           raw_timeout="${JOB_TIMEOUT_MINUTES:-15}"
           if ! [[ "$raw_timeout" =~ ^[1-9][0-9]*$ ]] || [[ "$raw_timeout" == *$'\n'* ]] || [[ "$raw_timeout" == *$'\r'* ]] \
-            || [ "${#raw_timeout}" -gt 3 ] || [ "$raw_timeout" -gt 360 ]; then
-            echo "::error title=distro timeout::timeout-minutes must be an integer in 1..360"
+            || [ "${#raw_timeout}" -gt 3 ] || [ "$raw_timeout" -lt 2 ] || [ "$raw_timeout" -gt 360 ]; then
+            echo "::error title=distro timeout::timeout-minutes must be an integer in 2..360 for distro jobs"
             exit 1
           fi
           total_s=$((raw_timeout * 60))
@@ -1721,16 +1721,11 @@ jobs:
             kill_grace=10
             cleanup_timeout=10
             cleanup_kill=5
-          elif [ "$total_s" -ge 120 ]; then
-            headroom_s=45
+          else
+            headroom_s=55
             kill_grace=5
             cleanup_timeout=10
             cleanup_kill=5
-          else
-            headroom_s=30
-            kill_grace=3
-            cleanup_timeout=5
-            cleanup_kill=2
           fi
           prior_s=0
           if [ "${DISTRO_JOB_START_EPOCH+set}" = "set" ]; then
