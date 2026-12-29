@@ -16,6 +16,8 @@ job all fail. A skip nobody asked for, such as everything downstream of a failed
 `security.yml` produces no gate, so a repository whose only caller is the security one hands it to this workflow:
 `gate: { if: always(), needs: [security], uses: ...ci-gate.yml@<sha>, permissions: {}, with: { needs-json: ${{ toJSON(needs) }} } }`.
 The check is `gate / CI green`; require it in branch protection. The weekly audit derives that check from the `ci-gate.yml` call.
+For config, notes, and dotfile repositories, copy the ready-to-use starter caller in
+[`examples/config-notes-dotfiles-caller.yml`](../../examples/config-notes-dotfiles-caller.yml).
 
 ## A caller
 
