@@ -151,9 +151,9 @@ def test_invalid_project_name_is_rejected(tmp_path: Path, bad_project: str):
 
 
 def test_from_file_sets_multiline_secret_via_stdin_and_suppresses_doppler_stdout(tmp_path: Path):
-    pem = "-----BEGIN PRIVATE KEY-----\nline-one-secret-abc\nline-two-secret-xyz\n-----END PRIVATE KEY-----\n"
-    key_file = tmp_path / "key.pem"
-    key_file.write_text(pem, encoding="utf-8")
+    multiline = "multiline-header\nline-one-secret-abc\nline-two-secret-xyz\nmultiline-footer\n"
+    key_file = tmp_path / "key.txt"
+    key_file.write_text(multiline, encoding="utf-8")
 
     result, calls = _run(
         tmp_path,
@@ -164,7 +164,7 @@ def test_from_file_sets_multiline_secret_via_stdin_and_suppresses_doppler_stdout
     assert result.stdout == "set PROJECTS_APP_PRIVATE_KEY in projects/prd\n"
     assert result.stderr == ""
     assert "line-one-secret-abc" not in result.stdout + result.stderr
-    assert "BEGIN PRIVATE KEY" not in result.stdout + result.stderr
+    assert "multiline-header" not in result.stdout + result.stderr
     assert len(calls) == 1
     assert calls[0]["argv"] == [
         "secrets",
@@ -175,7 +175,7 @@ def test_from_file_sets_multiline_secret_via_stdin_and_suppresses_doppler_stdout
         "--config",
         "prd",
     ]
-    assert calls[0]["stdin"] == pem.rstrip("\n")
+    assert calls[0]["stdin"] == multiline.rstrip("\n")
     assert all("line-one-secret-abc" not in str(a) for a in calls[0]["argv"])
 
 
