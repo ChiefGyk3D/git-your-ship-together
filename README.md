@@ -69,6 +69,7 @@ Twenty-four reusable workflows and five composite actions:
 | `.github/workflows/bash-ci.yml` | shellcheck and shfmt over every tracked script, an optional test command, an optional configuration lint (yamllint, ansible-lint), workflow lint, the same `CI green` gate. Holds no token |
 | `.github/workflows/tofu-ci.yml` | For OpenTofu or Terraform: fmt, validate without a backend, tflint and a Trivy configuration scan on every push and pull request, plus opt-in `tofu test` and `opa test` over policy-as-code; a plan on the default branch only, with credentials through the Doppler gate; the same `CI green` gate. Nothing applies |
 | `.github/workflows/arduino-ci.yml` | For firmware built with arduino-cli: compile every sketch for a board with pinned cores and libraries, keep the binaries as an artifact, host-side tests, workflow lint, the same `CI green` gate. Holds no token; the binaries reach a release through `artifact-release.yml` |
+| `.github/workflows/node-ci.yml` | For Node.js projects: `node --test` (or a caller test command) across a configurable Node.js LTS version and runner matrix, optional lint and type-check jobs, workflow lint, and the same `CI green` gate. Holds no secret, `contents: read` at most |
 | `.github/workflows/container-release.yml` | Build, test, Trivy-scan, then publish multi-arch to GHCR (and Docker Hub), sign with cosign, attach a syft SBOM, record SLSA provenance. Builds whatever the Dockerfile builds |
 | `.github/workflows/python-docker-release.yml` | The old name of the above: a thin caller that forwards every input, the secret and the outputs through a `./` reference at its own commit, so an existing pin keeps working. New callers use `container-release.yml` |
 | `.github/workflows/verify-published.yml` | Consumer-side verification of a published image (cosign signature, SPDX SBOM attestation and build provenance verified from outside, then each platform pulled and checked) or of a GitHub release's assets (checksums, provenance, SBOMs). Read-only, no secret, no token beyond the default one |
@@ -1576,6 +1577,51 @@ Inputs of `token-drift.yml`:
 | `advisory` | `false` | Report drift as a warning (for fixtures); malformed input still fails. Output `drifted` is `false` clean, `true` on advisory drift, empty when the job fails |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, `api.github.com:443 github.com:443`, empty | harden-runner |
 | `timeout-minutes` | `10` | Job timeout |
+
+### Node CI
+
+`node-ci.yml` is the reusable language CI workflow for Node.js projects. It runs `node --test` (or a caller-supplied
+`test-command`, which cannot be empty) across a configurable Node.js LTS version matrix (`node-versions`, defaulting to
+`["22", "24"]`) and runner matrix (`runners`, defaulting to `["ubuntu-24.04"]`), with optional `lint` and `typecheck` jobs,
+`workflow-lint` over the caller's own `.github/workflows`, and the same `CI green` gate branch protection watches across
+every language workflow. Every command reaches bash through an environment variable, never by template interpolation into a
+`run:` script. `working-directory` and Node version strings are validated before checkout. No job holds a secret or any write
+permission (`contents: read` on the work jobs, `permissions: {}` on `ci-green` and at workflow top level), and `ci-green`
+fails closed if `test` is skipped (including an empty version or runner matrix) or if any enabled optional job is skipped.
+
+```yaml
+jobs:
+  ci:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/node-ci.yml@<sha> # vX.Y.Z
+    permissions:
+      contents: read
+    with:
+      node-versions: '["22", "24"]'
+      install-command: npm ci --ignore-scripts --no-audit --no-fund
+      test-command: node --test
+```
+
+Inputs of `node-ci.yml`:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `node-versions` | `'["22", "24"]'` | JSON array of Node.js major or exact versions for the `test` matrix; digits and dots only |
+| `runners` | `'["ubuntu-24.04"]'` | JSON array of runner labels for the `test` matrix |
+| `working-directory` | `.` | Repository-relative directory holding `package.json` and tests; no leading `/` or `-`, no `..` |
+| `install-command` | empty | Optional shell run before tests on every matrix leg (e.g. `npm ci --ignore-scripts --no-audit --no-fund`) |
+| `test-command` | `node --test` | Shell run on every matrix leg; must not be empty |
+| `lint-node-version` | `22` | Node.js version used for the optional `lint` and `typecheck` jobs; digits and dots only |
+| `lint-install-command` | empty | Optional shell run before `lint-command` |
+| `lint-command` | empty | Optional lint command; empty skips the `Lint` job |
+| `typecheck-install-command` | empty | Optional shell run before `typecheck-command` |
+| `typecheck-command` | empty | Optional type-check command (e.g. `npx --no-install tsc -p .`); empty skips the `Type check` job |
+| `workflow-lint` | `true` | Run actionlint and zizmor over the caller's own `.github/workflows` |
+| `zizmor-persona` | `regular` | zizmor strictness: `regular`, `pedantic` or `auditor` |
+| `egress-policy` | `block` | Accepted for a uniform caller, validated (`audit` or `block`), no effect on secretless jobs |
+| `egress-policy-secretless` | `block` | harden-runner egress policy for all jobs here, `audit` or `block` (defaults to `block`; `audit` takes effect on GitHub-hosted runners only) |
+| `allowed-endpoints` | GitHub, `nodejs.org`, `registry.npmjs.org`, PyPI, GHCR | harden-runner allow-list for `block`, one space-separated sorted line of `host:port` |
+| `extra-allowed-endpoints` | empty | Additional `host:port` entries appended to `allowed-endpoints` |
+| `timeout-minutes` | `10` | Per-job timeout |
 
 ### Node type-check
 

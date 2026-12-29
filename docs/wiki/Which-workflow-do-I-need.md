@@ -12,6 +12,7 @@ the workflow's YAML so it cannot drift; the README is the authority.
 | Shell scripts (almost every repo does) | `bash-ci.yml` | [bash-ci](Workflow-bash-ci.md) |
 | OpenTofu / Terraform | `tofu-ci.yml` | [tofu-ci](Workflow-tofu-ci.md) |
 | Arduino / ESP32 firmware | `arduino-ci.yml` | [arduino-ci](Workflow-arduino-ci.md) |
+| Node.js code (`node --test` matrix) | `node-ci.yml` | [node-ci](Workflow-node-ci.md) |
 | Atheris fuzz targets (or wants Scorecard's Fuzzing credit) | `python-fuzz.yml` | [python-fuzz](Workflow-python-fuzz.md) |
 | A Dockerfile to publish | `container-release.yml` | [container-release](Workflow-container-release.md) |
 | A published image you want checked from outside | `verify-published.yml` | [verify-published](Workflow-verify-published.md) |
@@ -51,6 +52,7 @@ from its own caller job, and requires every gate. See
 | `bash-ci.yml` | No | No | Yes | No |
 | `tofu-ci.yml` | `plan` job has `id-token`, default branch only | For the plan's credentials | Yes (no plan) | No, nothing applies |
 | `arduino-ci.yml` | No | No | Yes | No (binaries kept as an artifact) |
+| `node-ci.yml` | No | No | Yes | No |
 | `python-fuzz.yml` | No | No | Yes | No |
 | `container-release.yml` | Yes, after a push only | Docker Hub credentials, if used | Builds and scans only | GHCR (and Docker Hub) |
 | `verify-published.yml` | No (`packages: read`; the rescan adds nothing) | No | n/a (scheduled) | No |

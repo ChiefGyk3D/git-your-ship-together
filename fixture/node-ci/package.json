@@ -1,0 +1,7 @@
+{
+  "name": "gyst-node-ci-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A minimal Node.js project that node-ci.yml tests with node --test in this repository's own CI."
+}

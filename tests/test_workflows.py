@@ -74,6 +74,7 @@ REUSABLE = [
         "parallel-ci.yml",
         "ci-gate.yml",
         "repin.yml",
+        "node-ci.yml",
         "node-typecheck.yml",
         "upstream-sync.yml",
         "pages-deploy.yml",
@@ -111,6 +112,7 @@ DOPPLER = [
         "base-image-digest.yml",
         "parallel-ci.yml",
         "ci-gate.yml",
+        "node-ci.yml",
         "node-typecheck.yml",
         "upstream-sync.yml",
     )
@@ -174,11 +176,12 @@ def all_steps(path: Path):
 
 
 def test_there_is_something_to_check():
-    assert len(REUSABLE) == 30, "expected the thirty callable workflows"
+    assert len(REUSABLE) == 31, "expected the thirty-one callable workflows"
     assert len(DOPPLER) == 6, "expected six of them to fetch CI secrets"
     assert [p.name for p in LANGUAGE_CI] == [
         "arduino-ci.yml",
         "bash-ci.yml",
+        "node-ci.yml",
         "parallel-ci.yml",
         "python-ci.yml",
         "tofu-ci.yml",
@@ -976,7 +979,7 @@ def grant_violations(name: str, doc: dict) -> list[str]:
     return found
 
 
-@pytest.mark.parametrize("name", ["bash-ci.yml", "arduino-ci.yml"])
+@pytest.mark.parametrize("name", ["bash-ci.yml", "arduino-ci.yml", "node-ci.yml"])
 def test_a_workflow_that_fetches_nothing_holds_no_token_at_all(name):
     """A lint or a compile needs nothing; a job that fetches nothing has nothing to leak."""
     doc = load(WORKFLOWS / name)
@@ -1466,7 +1469,7 @@ def test_readme_explains_caller_permission_startup_failures():
 
 @pytest.mark.parametrize(
     "workflow_name",
-    ("python-ci.yml", "tofu-ci.yml", "container-release.yml", "bash-ci.yml"),
+    ("python-ci.yml", "tofu-ci.yml", "container-release.yml", "bash-ci.yml", "node-ci.yml"),
 )
 def test_readme_caller_grants_every_permission_used_by_workflow_jobs(workflow_name):
     text = README.read_text()

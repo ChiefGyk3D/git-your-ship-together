@@ -1063,6 +1063,7 @@ EGRESS_POLICY_BASELINE = {
     "lory-audit.yml": "block",
     "parallel-ci.yml": "block",
     "pin-comments.yml": "block",
+    "node-ci.yml": "block",
     "node-typecheck.yml": "block",
     "pages-deploy.yml": "audit",
     "pr-title-lint.yml": "block",
@@ -1087,7 +1088,7 @@ EGRESS_POLICY_BASELINE = {
 # Callers pass the input, so dropping a declaration fails their validation, and a new one needs a reviewed decision.
 SECRETLESS_BASELINE = {
     "agent-scan.yml", "arduino-ci.yml", "base-image-digest.yml", "bash-ci.yml", "ci-gate.yml",
-    "container-release.yml", "dast.yml", "node-typecheck.yml", "pages-deploy.yml", "parallel-ci.yml",
+    "container-release.yml", "dast.yml", "node-ci.yml", "node-typecheck.yml", "pages-deploy.yml", "parallel-ci.yml",
     "pin-comments.yml", "pr-title-lint.yml",
     "python-ci.yml", "python-docker-release.yml", "python-fuzz.yml", "python-package-release.yml",
     "security.yml", "threat-model.yml", "tofu-ci.yml", "token-drift.yml", "vendored-drift.yml",

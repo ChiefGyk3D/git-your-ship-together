@@ -33,6 +33,7 @@
 - [bash-ci](Workflow-bash-ci.md)
 - [tofu-ci](Workflow-tofu-ci.md)
 - [arduino-ci](Workflow-arduino-ci.md)
+- [node-ci](Workflow-node-ci.md)
 - [python-fuzz](Workflow-python-fuzz.md)
 - [parallel-ci](Workflow-parallel-ci.md)
 - [ci-gate](Workflow-ci-gate.md)
