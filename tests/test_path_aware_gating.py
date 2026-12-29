@@ -270,6 +270,7 @@ def skips_live(*paths: str) -> bool:
         "tests/test_dast.py",  # what dast-live runs
         "tests/test_verify_published.py",  # what rescan-live runs
         "tests/test_workflows.py",  # test_dast imports it
+        "tests/workflow_files.py",  # test_workflows and test_sbom import it
         "tests/test_sbom.py",  # what fixture-sbom runs
         "README.md",  # tests/test_sbom.py reads it
         "tests/fixtures/dast/baseline.json",
@@ -319,7 +320,7 @@ def test_the_classifier_is_never_docs_only_off_a_pull_request_so_the_nightly_run
 # --- nothing a gated job reads may be on the docs-only list (the guard for the review finding) --------------------
 
 TEST_FILE = re.compile(r"(?<![\w/.-])tests/(test_\w+\.py)")
-LOCAL_IMPORT = re.compile(r"^(?:from|import) (test_\w+)", re.M)
+LOCAL_IMPORT = re.compile(r"^(?:from|import) (\w+)", re.M)
 ROOT_MD = re.compile(r"""["']([A-Za-z_]+\.md)["']""")
 DOCS_DIR = re.compile(r"""["']docs["']""")
 

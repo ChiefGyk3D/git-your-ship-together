@@ -5,6 +5,17 @@ name what a caller sees after that.
 
 ## Unreleased
 
+### Breaking: drop CPython 3.11 support (issue #566)
+
+The CPython support floor moves from 3.11 to 3.12 (fleet servers run Ubuntu 24.04 with Python 3.12). Callers see this after they re-pin:
+
+- **`.github/python-support.json`.** Drops `3.11`; the supported list is now `3.12`, `3.13`, `3.14`, `3.15` (`coverage_version` stays `3.13`, `tool_locks.newest` stays `3.14`).
+- **`python-ci.yml`.** `python-versions` defaults to `'["3.12", "3.13", "3.14", "3.15"]'`. A caller that still needs Python 3.11 can pass `python-versions` explicitly.
+- **`docs-pages.yml` and `wiki-publish.yml`.** `python-version` defaults move from `3.11` to `3.13` (matching `security.yml`, `bash-ci.yml`, `agent-scan.yml`, and `python-package-release.yml`).
+- **Tool locks (`security.yml`, `agent-scan.yml`, `python-ci.yml`).** All five tool locks (`pip-audit`, `semgrep`, `cisco-ai-skill-scanner`, `cisco-ai-mcp-scanner`, `pytest-xdist`) are re-locked for CPython 3.12 through 3.14 (dropping the 3.11-only pins such as `bracex < 3.11.5` and `numpy < 3.12`). **A caller passing `python-version: "3.11"` to `security.yml` or `agent-scan.yml` must move to 3.12, 3.13, or 3.14** (the default `3.13` is unaffected); on 3.11 the `--only-binary` hash-locked install now fails.
+- **`scripts/new-repo.sh`.** Fallback `python-versions` is `'["3.12", "3.13", "3.14", "3.15"]'`, and `requires-python` inference clamps to the 3.12 floor.
+- **This repository's own CI and fixture.** `ci.yml` drops `debian:12` (Python 3.11) from `fixture-ci` `distros` while keeping `ubuntu:24.04`, `debian:13`, Kali, and Parrot; `fixture/pyproject.toml` raises `requires-python` to `>=3.12`; `pyproject.toml` raises Ruff `target-version` to `py312`.
+
 ### Added: opt-in SARIF severity limit (issue #496)
 
 - **`container-release.yml`.** `trivy-limit-severities-for-sarif` defaults to `false`; setting it to `true` limits SARIF to `trivy-severity`, so lower severities are not uploaded. The configured severity gate is unchanged. A failed scan diagnostic now explains when its counts show no findings at or above the gate severity.

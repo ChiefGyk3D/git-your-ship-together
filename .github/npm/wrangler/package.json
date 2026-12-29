@@ -1,0 +1,7 @@
+{
+  "name": "gyst-wrangler",
+  "private": true,
+  "dependencies": {
+    "wrangler": "4.171.0"
+  }
+}
