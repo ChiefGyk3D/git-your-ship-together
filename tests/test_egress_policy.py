@@ -1140,8 +1140,13 @@ TOOL_LOCKS_PYPI_URLOPEN = (
 )
 
 
+def _join_continuations(text: str) -> str:
+    """Join shell backslash-newline continuations into single logical lines."""
+    return re.sub(r"[ \t]*\\\r?\n[ \t]*", " ", text)
+
+
 def _dast_loopback_exemption_valid(doc: object) -> bool:
-    """True only when `LOOPBACK_READINESS` appears as an exact stripped line once in `dast.yml`,
+    """True only when `LOOPBACK_READINESS` appears as an exact stripped logical line once in `dast.yml`,
     specifically inside `jobs.scan.steps["Start the service and wait for it"].run` and in no other step."""
     if not isinstance(doc, dict):
         return False
@@ -1159,7 +1164,7 @@ def _dast_loopback_exemption_valid(doc: object) -> bool:
             run = step.get("run")
             if not isinstance(run, str):
                 continue
-            hits = sum(1 for line in run.splitlines() if line.strip() == LOOPBACK_READINESS)
+            hits = sum(1 for line in _join_continuations(run).splitlines() if line.strip() == LOOPBACK_READINESS)
             if job_name == "scan" and step.get("name") == "Start the service and wait for it":
                 target_hits += hits
             else:
@@ -1187,7 +1192,7 @@ def probe_matches(text: str, *, exempt_lines: dict[str, int] | None = None, is_j
     """Every probe shape in `text`: the mechanisms above; a curl whose body is thrown away under a time bound
     (`curl --connect-timeout 3 -o /dev/null host`, `-m3`, `-o NUL`), run as `timeout N curl`, or asking for headers
     only (`-I`, `--head`, `-fsSI`, `-X HEAD`); `urlopen(...)` in any form; and `fetch(...)` in JS/Node scripts."""
-    joined = re.sub(r"\\\r?\n[ \t]*", " ", text)
+    joined = _join_continuations(text)
     scannable = _strip_exempt_lines(joined, exempt_lines)
     mechanism_hits = [m for pattern in CANARY_MECHANISMS for m in pattern.finditer(scannable)]
     found = [m.group(0).strip() for m in mechanism_hits]
@@ -1682,6 +1687,20 @@ def test_loopback_readiness_exemption_is_scoped_to_dast_exact_line(tmp_path):
     moved = orig.replace("      - name: Start the service and wait for it\n", "      - name: Other step\n", 1)
     assert moved != orig
     dast.write_text(moved)
+    assert any(f.startswith("dast.yml: network probe") for f in tree.leftovers()), tree.leftovers()
+
+    # 5b. Wrapping the exact approved line across shell continuation lines in dast.yml stays exempted,
+    # while continuing another statement onto the approved line is still rejected.
+    tree = Tree(tmp_path / "continuation-ok")
+    dast = tree.workflows / "dast.yml"
+    wrapped = LOOPBACK_READINESS.replace('\' "$url"', '\' \\\n              "$url"', 1)
+    assert wrapped != LOOPBACK_READINESS
+    dast.write_text(orig.replace(LOOPBACK_READINESS, wrapped, 1))
+    assert tree.leftovers() == [], tree.leftovers()
+
+    tree = Tree(tmp_path / "continuation-smuggle")
+    dast = tree.workflows / "dast.yml"
+    dast.write_text(orig.replace(LOOPBACK_READINESS, f"{LOOPBACK_READINESS} \\\n              && true", 1))
     assert any(f.startswith("dast.yml: network probe") for f in tree.leftovers()), tree.leftovers()
 
     # 6. Copy of TOOL_LOCKS_PYPI_URLOPEN in another script or nested scripts/tool_locks.py is rejected.
