@@ -210,6 +210,30 @@ def test_only_https_urls(box, url):
     assert r.returncode != 0 and calls(box) == 0
 
 
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://github.com/a/b\n::warning::forged",
+        "https://github.com/a/b\r::warning::forged",
+        "https://github.com/a/b ::warning::forged",
+        "https://github.com/a/b\t::warning::forged",
+    ],
+)
+def test_rejects_url_with_control_or_whitespace_without_echoing_it(box, bad_url):
+    out = box / "work" / "asset"
+    # Pair with a malformed hash too (reproduces Daybreak finding #1: bad hash printed raw URL).
+    r = run(
+        box,
+        [OK],
+        env={"BAD_URL": bad_url},
+        body=f'fetch_release "$BAD_URL" "{out}" "not-a-hash"',
+    )
+    assert r.returncode == 2
+    assert calls(box) == 0
+    assert "::warning::forged" not in r.stdout + r.stderr
+    assert "whitespace or control characters" in r.stdout
+
+
 def test_the_token_goes_to_github_com_through_stdin_only(box):
     r = run(box, ["504", OK], env={"FETCH_RELEASE_TOKEN": TOKEN})
     assert r.returncode == 0

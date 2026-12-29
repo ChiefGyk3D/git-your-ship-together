@@ -44,6 +44,12 @@ _fetch_release() {
     return 2
     ;;
   esac
+  case $url in
+    *[[:cntrl:][:space:]]*)
+      echo "::error title=fetch_release::the URL contains whitespace or control characters"
+      return 2
+      ;;
+  esac
   if [ -z "$out" ]; then
     echo "::error title=fetch_release::no output file given"
     return 2
