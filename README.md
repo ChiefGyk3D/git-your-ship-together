@@ -3738,15 +3738,17 @@ it, and `CI green` needs those runs. `fixture/README.md` says how to
 regenerate its hash-pinned `requirements.txt`.
 
 Adding a repository: `scripts/new-repo.sh OWNER/NAME`. It reads the
-repository (languages, tool configuration, Dockerfile, the workflows already
-there), writes the caller files from what it found with one CI job per
-language, replaces the old CI workflows and names them in the pull request
-it opens, applies every setting in BASELINE.md, and appends the repository to
-`baseline/repos.txt`. What it cannot do is Doppler: the service account and
-identity are made in the dashboard, and it prints those two steps and takes
-the UUID back through `--doppler-identity`. `--dry-run --out DIR` shows the
-files and the settings without touching anything. Then run the audit until
-it is clean. A repository not in the list is not covered.
+repository (Python, shell, OpenTofu `*.tf`, Arduino `*.ino`, Hugo `hugo.toml`,
+tool configuration, Dockerfile, the workflows already there; pass
+`--language` / `--lang` to force a language), writes the caller files from
+what it found with one CI job per language, replaces the old CI workflows and
+names them in the pull request it opens, applies every setting in BASELINE.md,
+and appends the repository to `baseline/repos.txt`. What it cannot do is
+Doppler: the service account and identity are made in the dashboard, and it
+prints those two steps and takes the UUID back through `--doppler-identity`.
+`--dry-run --out DIR` shows the files and the settings without touching
+anything. Then run the audit until it is clean. A repository not in the list
+is not covered.
 
 ## The weekly audit
 
