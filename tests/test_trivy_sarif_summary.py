@@ -316,12 +316,25 @@ def test_disjoint_and_invalid_gate_severities(tmp_path):
     doc_crit = sarif([CVE], [result("CVE-2026-0001", APP, level="error")])
     out_high_only = run(tmp_path, doc_crit, gate="HIGH", outcome="failure")
     assert "No findings matching the gate severity (HIGH)" in out_high_only.stdout
+    assert "Findings with higher severity metadata" not in out_high_only.stdout
 
     out_invalid = run(tmp_path, doc_med, gate="HIGH\n::error::injected", outcome="failure")
     assert out_invalid.returncode == 0
     assert "TRIVY_GATE_SEVERITY is not a valid severity list" in out_invalid.stdout
     assert "injected" not in out_invalid.stdout
     assert not [ln for ln in out_invalid.stdout.splitlines() if ln.startswith("::")]
+
+
+def test_lower_ranked_gate_match_is_not_reported_as_higher_severity_metadata(tmp_path):
+    crit = rule("CVE-2026-7777", "vulnerability", "CRITICAL", "9.8")
+    crit["properties"]["vendorSeverity"] = {"redhat": "HIGH"}
+    doc = sarif([crit], [result("CVE-2026-7777", APP, level="error")])
+    out = run(tmp_path, doc, gate="HIGH", outcome="failure")
+    assert out.returncode == 0
+    assert "No findings matching the gate severity (HIGH)" in out.stdout
+    assert "Findings with higher severity metadata" not in out.stdout
+    assert "level=error (HIGH)" not in out.stdout
+    assert "vendor:redhat (HIGH)" not in out.stdout
 
 
 def test_failed_scan_with_empty_sarif_points_to_scanner_log(tmp_path):

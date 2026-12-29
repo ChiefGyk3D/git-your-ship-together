@@ -224,11 +224,7 @@ def summarize(doc, gate_severity="", scan_failed=False, limit_sarif=None):
             path = location_of(result)
             key = (rule_label, path, is_secret(rule), sev)
             hits[key] = hits.get(key, 0) + 1
-            higher = [
-                (lbl, s)
-                for lbl, s in signals
-                if SEV_RANK[s] < SEV_RANK[sev] or (selected and s in selected and sev not in selected)
-            ]
+            higher = [(lbl, s) for lbl, s in signals if SEV_RANK[s] < SEV_RANK[sev]]
             if higher:
                 ekey = (rule_label, path, sev)
                 elevated.setdefault(ekey, set()).update(higher)
