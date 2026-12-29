@@ -14,9 +14,7 @@ fix - a check that cannot fail is decoration.
 from __future__ import annotations
 
 import json
-import os
 import re
-import stat
 import subprocess
 import sys
 import textwrap
@@ -25,21 +23,24 @@ from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
+from workflow_files import (
+    collect_actions,
+    collect_repo_workflows_and_actions,
+    collect_workflows,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOWS = REPO / ".github" / "workflows"
 ACTIONS = REPO / ".github" / "actions"
 README = REPO / "README.md"
 
-WORKFLOW_EXTENSIONS = frozenset({".yml", ".yaml"})
-
 
 def workflow_files(directory: Path = WORKFLOWS) -> list[Path]:
-    return sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in WORKFLOW_EXTENSIONS)
+    return collect_workflows(directory)
 
 
 WORKFLOW_FILES = workflow_files()
-ACTION_FILES = sorted(ACTIONS.glob("*/action.yml"))
+ACTION_FILES = collect_actions(ACTIONS)
 # Every workflow a caller may `uses:`. Most rules below apply to all of them.
 REUSABLE = [
     p
@@ -201,6 +202,23 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 VERSION_COMMENT = re.compile(r"^\s*#\s*v\d+\.\d+(\.\d+)?\s*$")
 
 
+def pin_violations(path: Path, root: Path = REPO) -> list[str]:
+    problems: list[str] = []
+    for number, line in enumerate(path.read_text().splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue  # the usage example in the header shows `@<sha>`
+        match = USES.search(line)
+        if not match:
+            continue
+        where = f"{path.relative_to(root)}:{number}"
+        action, ref = match["action"], match["ref"]
+        if not SHA.match(ref):
+            problems.append(f"{where}: {action} is pinned to {ref!r}, not a commit SHA")
+        elif not VERSION_COMMENT.match(match["rest"]):
+            problems.append(f"{where}: {action} has no `# vX.Y.Z` comment after the SHA")
+    return problems
+
+
 @pytest.mark.parametrize("path", WORKFLOW_FILES + ACTION_FILES, ids=lambda p: str(p.relative_to(REPO)))
 def test_every_action_is_pinned_to_a_sha_with_a_version_comment(path):
     """A tag re-resolves on every run; a 40-hex SHA cannot.
@@ -210,16 +228,8 @@ def test_every_action_is_pinned_to_a_sha_with_a_version_comment(path):
     self-reference would make a caller's pin only as strong as this repo's
     default branch. The Doppler steps are inlined instead (see below).
     """
-    for number, line in enumerate(path.read_text().splitlines(), start=1):
-        if line.lstrip().startswith("#"):
-            continue  # the usage example in the header shows `@<sha>`
-        match = USES.search(line)
-        if not match:
-            continue
-        where = f"{path.relative_to(REPO)}:{number}"
-        action, ref = match["action"], match["ref"]
-        assert SHA.match(ref), f"{where}: {action} is pinned to {ref!r}, not a commit SHA"
-        assert VERSION_COMMENT.match(match["rest"]), f"{where}: {action} has no `# vX.Y.Z` comment after the SHA"
+    problems = pin_violations(path)
+    assert not problems, "\n".join(problems)
 
 
 @pytest.mark.parametrize("path", REUSABLE, ids=lambda p: p.name)
@@ -553,6 +563,18 @@ def test_every_actionlint_job_allows_the_pypi_hosts_its_pipx_install_needs(path)
 ANY_EXPRESSION = re.compile(r"\$\{\{")
 
 
+def run_interpolation_violations(path: Path, root: Path = REPO) -> list[str]:
+    problems: list[str] = []
+    for job_name, step in all_steps(path):
+        body = step.get("run")
+        if not isinstance(body, str):
+            continue
+        found = ANY_EXPRESSION.search(body)
+        if found:
+            problems.append(f"{path.relative_to(root)}: job {job_name!r} interpolates {found.group(0)!r} into run:")
+    return problems
+
+
 @pytest.mark.parametrize("path", WORKFLOW_FILES + ACTION_FILES, ids=lambda p: str(p.relative_to(REPO)))
 def test_no_run_block_interpolates_untrusted_context(path):
     """No template expression belongs in a `run:` script.
@@ -561,12 +583,8 @@ def test_no_run_block_interpolates_untrusted_context(path):
     go through env: and are read by the shell as data. `bash -c "$COMMAND"` is
     the one sanctioned way to run a caller's command string.
     """
-    for job_name, step in all_steps(path):
-        body = step.get("run")
-        if not isinstance(body, str):
-            continue
-        found = ANY_EXPRESSION.search(body)
-        assert not found, f"{path.relative_to(REPO)}: job {job_name!r} interpolates {found.group(0)!r} into run:"
+    problems = run_interpolation_violations(path)
+    assert not problems, "\n".join(problems)
 
 
 # --- the Doppler steps are one thing, written in several places ------------
@@ -1601,27 +1619,6 @@ BUILDKIT_DIGEST = "sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9
 BUILDKIT_IMAGE = f"image=mirror.gcr.io/moby/buildkit@{BUILDKIT_DIGEST}"
 
 
-_BUILDX_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", "node_modules"})
-_ACTION_FILENAMES = frozenset({"action.yml", "action.yaml"})
-
-
-def _is_confined_regular_file(path: Path, root_resolved: Path) -> bool:
-    """True when path resolves to an existing regular file under root_resolved outside skipped dirs."""
-    try:
-        resolved = path.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return False
-    if not resolved.is_relative_to(root_resolved):
-        return False
-    if any(part in _BUILDX_SKIP_DIRS for part in resolved.relative_to(root_resolved).parts[:-1]):
-        return False
-    try:
-        st = resolved.stat()
-    except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode)
-
-
 def _is_setup_buildx_uses(uses: str) -> bool:
     lower = uses.lower()
     return lower == "docker/setup-buildx-action" or lower.startswith(
@@ -1631,34 +1628,11 @@ def _is_setup_buildx_uses(uses: str) -> bool:
 
 def _buildx_steps(root=REPO):
     """Every docker/setup-buildx-action step in .github/workflows (.yml and .yaml) and in composite actions."""
-    root_resolved = Path(root).resolve()
-    files: set[Path] = set()
-
-    workflows_dir = root_resolved / ".github" / "workflows"
-    try:
-        workflows_resolved = workflows_dir.resolve(strict=True)
-    except (OSError, RuntimeError):
-        workflows_resolved = None
-    if (
-        workflows_resolved is not None
-        and workflows_resolved.is_relative_to(root_resolved)
-        and workflows_resolved.is_dir()
-    ):
-        for entry in workflows_dir.iterdir():
-            if entry.suffix.lower() in WORKFLOW_EXTENSIONS and _is_confined_regular_file(entry, root_resolved):
-                files.add(entry)
-
-    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
-        dir_p = Path(dirpath)
-        dirnames[:] = sorted(d for d in dirnames if d not in _BUILDX_SKIP_DIRS and not (dir_p / d).is_symlink())
-        for fname in filenames:
-            if fname in _ACTION_FILENAMES:
-                candidate = dir_p / fname
-                if _is_confined_regular_file(candidate, root_resolved):
-                    files.add(candidate)
+    root_path = Path(root)
+    files = collect_repo_workflows_and_actions(root_path)
 
     found: dict[str, list[dict]] = {}
-    for path in sorted(files):
+    for path in files:
         doc = load(path)
         if not isinstance(doc, dict):
             continue
@@ -1677,7 +1651,7 @@ def _buildx_steps(root=REPO):
                 if not isinstance(step, dict):
                     continue
                 if _is_setup_buildx_uses(str(step.get("uses", "")).strip()):
-                    found.setdefault(path.relative_to(root_resolved).as_posix(), []).append(step)
+                    found.setdefault(path.relative_to(root_path).as_posix(), []).append(step)
     return found
 
 

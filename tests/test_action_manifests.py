@@ -27,9 +27,11 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_actions
 
 REPO = Path(__file__).resolve().parent.parent
-MANIFESTS = sorted((REPO / ".github" / "actions").glob("*/action.yml"))
+ACTIONS = REPO / ".github" / "actions"
+MANIFESTS = collect_actions(ACTIONS)
 
 NEVER = {"needs", "jobs", "secrets", "matrix", "strategy"}  # not defined inside an action at all
 STEP_CONTEXTS = {"github", "inputs", "env", "runner", "job", "steps", "vars"}
@@ -82,7 +84,7 @@ def violations(doc) -> list[str]:
     return found
 
 
-@pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda p: p.parent.name)
+@pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda p: str(p.relative_to(ACTIONS)))
 def test_every_manifest_expression_uses_an_available_context(manifest):
     assert violations(yaml.safe_load(manifest.read_text())) == []
 
