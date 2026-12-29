@@ -3104,15 +3104,23 @@ def test_open_alerts_unreadable_endpoints_fail_closed_to_unknown_exit_2(
     assert "UNKNOWN" in out and expect_text in out
 
 
-def test_open_alerts_confirmed_overdue_fail_is_not_masked_by_other_source_403():
-    policy = audit.load_severity_policy()
-    answers = {
-        DEPENDABOT_ALERTS_URL: (200, [_dep_alert("critical", _ts_ago(days=10))]),
-        CODE_SCANNING_ALERTS_URL: (403, {"message": "Forbidden"}),
-    }
-    result = audit.check_open_alerts(REPO_NAME, fetcher(answers), policy=policy, now=ALERT_NOW)
-    assert result.status == audit.FAIL
-    assert "critical=1 (>7d)" in result.detail and "unreadable: code-scanning" in result.detail
+def test_open_alerts_unreadable_source_takes_precedence_as_unknown_exit_2(monkeypatch, capsys):
+    monkeypatch.setattr(audit, "_now", lambda: ALERT_NOW)
+    answers = good_answers()
+    answers[DEPENDABOT_ALERTS_URL] = (200, [_dep_alert("critical", _ts_ago(days=10))])
+    answers[CODE_SCANNING_ALERTS_URL] = (403, {"message": "Forbidden"})
+
+    result = audit.check_open_alerts(REPO_NAME, fetcher(answers), policy=audit.load_severity_policy(), now=ALERT_NOW)
+    assert result.status == audit.UNKNOWN
+    assert "code-scanning: HTTP 403; needs Code scanning alerts: read" in result.detail
+    assert "GHSA-9999-8888-7777" not in result.detail
+
+    monkeypatch.setattr(audit, "github_fetcher", lambda _tok: fetcher(answers))
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    code = audit.main([REPO_NAME])
+    out = capsys.readouterr().out
+    assert code == 2, out
+    assert "UNKNOWN" in out and "Code scanning alerts: read" in out
 
 
 @pytest.mark.parametrize(

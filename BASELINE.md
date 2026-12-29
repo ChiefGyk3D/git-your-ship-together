@@ -354,7 +354,7 @@ with bounded pagination, fails (exit 1) if any open Critical or High alert is
 older than its configured bound, and reports **counts only** (no advisory IDs,
 package names, rule descriptions, or file paths). If either endpoint cannot be
 read, is truncated, or returns malformed timestamps or payloads, the check
-reports UNKNOWN (exit 2). The audit App needs repository **Dependabot alerts:
+reports UNKNOWN (exit 2), taking precedence over partial alert counts. The audit App needs repository **Dependabot alerts:
 read** and **Code scanning alerts: read**. This policy is separate from
 `baseline/risk-register.yaml` (which covers CI scanner ignores for `pip-audit`,
 `dependency-review`, and `trivy`): a risk-register entry does not exempt an open

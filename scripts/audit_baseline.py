@@ -1947,13 +1947,11 @@ def check_open_alerts(
         f"{sev}={overdue_counts[sev]} (>{bounds[sev]}d)" for sev in FAIL_ALERT_SEVERITIES if overdue_counts[sev] > 0
     ]
     counts_summary = ", ".join(f"{sev}={open_counts[sev]}" for sev in ALERT_SEVERITIES)
-    if fail_overdue:
-        detail = f"overdue open alerts: {', '.join(fail_overdue)}; open: {counts_summary}"
-        if unread:
-            detail += f"; unreadable: {'; '.join(unread)}"
-        return Result(repo, "open-alerts", FAIL, detail)
     if unread:
         return Result(repo, "open-alerts", UNKNOWN, "; ".join(unread))
+    if fail_overdue:
+        detail = f"overdue open alerts: {', '.join(fail_overdue)}; open: {counts_summary}"
+        return Result(repo, "open-alerts", FAIL, detail)
 
     bounds_desc = f"critical<={policy.critical}d, high<={policy.high}d"
     if sum(open_counts.values()) == 0:

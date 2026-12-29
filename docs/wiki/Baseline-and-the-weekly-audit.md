@@ -94,7 +94,8 @@ age in days for open GitHub Dependabot and code-scanning alerts by severity (`cr
 (`open-alerts`) and SAFO read the same file. `open-alerts` fails (exit 1) when any open
 Critical or High alert exceeds its bound, reports counts only (no advisory IDs, package
 names, rule descriptions, or file paths), and fails closed to UNKNOWN (exit 2) when
-either endpoint is unreadable, truncated, or malformed. It is separate from
+either endpoint is unreadable, truncated, or malformed (taking precedence over partial
+alert counts). It is separate from
 `baseline/risk-register.yaml`: a pipeline risk-register entry does not exempt an open
 GitHub alert; fix or formally dismiss the alert in GitHub so it is no longer `state=open`.
 
