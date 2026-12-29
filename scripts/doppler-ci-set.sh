@@ -60,15 +60,55 @@ for project in "$@"; do
 done
 
 if [ "$use_file" -eq 1 ]; then
-  if [ -L "$from_file" ] || [ ! -f "$from_file" ] || [ ! -r "$from_file" ] || [ ! -s "$from_file" ]; then
-    echo "not a readable, non-empty file: $from_file" >&2
-    exit 1
-  fi
-  value=$(cat -- "$from_file")
-  if [ -z "$value" ]; then
-    echo "empty value, nothing set" >&2
-    exit 1
-  fi
+  value=$(
+    python3 -I - "$from_file" <<'PY'
+import os, stat, sys
+
+MAX_BYTES = 1024 * 1024
+path = sys.argv[1]
+if not path:
+    print("not a readable, non-empty file: ", file=sys.stderr)
+    sys.exit(1)
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except OSError:
+    print(f"not a readable, non-empty file: {path}", file=sys.stderr)
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+        print(f"not a readable, non-empty file: {path}", file=sys.stderr)
+        sys.exit(1)
+    if st.st_size > MAX_BYTES:
+        print(f"file exceeds size limit ({MAX_BYTES} bytes): {path}", file=sys.stderr)
+        sys.exit(1)
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_BYTES:
+            print(f"file exceeds size limit ({MAX_BYTES} bytes): {path}", file=sys.stderr)
+            sys.exit(1)
+        chunks.append(chunk)
+finally:
+    os.close(fd)
+data = b"".join(chunks)
+if not data:
+    print(f"not a readable, non-empty file: {path}", file=sys.stderr)
+    sys.exit(1)
+if b"\x00" in data:
+    print(f"NUL byte is not allowed in secret file: {path}", file=sys.stderr)
+    sys.exit(1)
+if not data.strip():
+    print("empty value, nothing set", file=sys.stderr)
+    sys.exit(1)
+sys.stdout.buffer.write(data + b"x")
+PY
+  )
+  value=${value%x}
 else
   if ! read -rs -p "$name (input hidden): " value; then
     echo >&2
@@ -94,8 +134,9 @@ fi
 
 status=0
 for project in "$@"; do
-  # `doppler secrets set` prints the new value back in a table; drop that.
-  if printf '%s' "$value" | doppler secrets set "$name" --project "$project" --config "$config" >/dev/null; then
+  # `doppler secrets set` prints the new value back in a table on stdout,
+  # and errors on stderr can echo the submitted value; drop both streams.
+  if printf '%s' "$value" | doppler secrets set "$name" --project "$project" --config "$config" >/dev/null 2>&1; then
     echo "set $name in $project/$config"
   else
     echo "FAILED $name in $project/$config" >&2

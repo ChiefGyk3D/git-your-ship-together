@@ -45,7 +45,8 @@ def _make_stub_doppler(tmp_path: Path, *, fail_projects: set[str] | None = None)
         "fail = set(json.loads(os.environ['STUB_FAIL']))\n"
         "proj = argv[argv.index('--project') + 1] if '--project' in argv else ''\n"
         "if proj in fail:\n"
-        "    print(f'stub error for {proj}', file=sys.stderr)\n"
+        "    # Simulate a doppler CLI error that echoes the submitted value on stderr.\n"
+        "    print(f'stub error for {proj}: rejected value {data}', file=sys.stderr)\n"
         "    sys.exit(1)\n",
         encoding="utf-8",
     )
@@ -151,7 +152,7 @@ def test_invalid_project_name_is_rejected(tmp_path: Path, bad_project: str):
 
 
 def test_from_file_sets_multiline_secret_via_stdin_and_suppresses_doppler_stdout(tmp_path: Path):
-    multiline = "multiline-header\nline-one-secret-abc\nline-two-secret-xyz\nmultiline-footer\n"
+    multiline = "multiline-header\nline-one-secret-abc\nline-two-secret-xyz\nmultiline-footer\n\n"
     key_file = tmp_path / "key.txt"
     key_file.write_text(multiline, encoding="utf-8")
 
@@ -175,7 +176,7 @@ def test_from_file_sets_multiline_secret_via_stdin_and_suppresses_doppler_stdout
         "--config",
         "prd",
     ]
-    assert calls[0]["stdin"] == multiline.rstrip("\n")
+    assert calls[0]["stdin"] == multiline
     assert all("line-one-secret-abc" not in str(a) for a in calls[0]["argv"])
 
 
@@ -292,5 +293,31 @@ def test_partial_failure_reports_failed_project_continues_and_exits_nonzero(tmp_
     assert result.returncode == 1
     assert "FAILED SNYK_TOKEN in bad-proj/ci" in result.stderr
     assert "set SNYK_TOKEN in good-proj/ci" in result.stdout
+    assert "rejected value" not in result.stdout + result.stderr
     assert SECRET_VALUE not in result.stdout + result.stderr
     assert len(calls) == 2
+
+
+def test_from_file_rejects_fifo_nul_bytes_and_oversize_files(tmp_path: Path):
+    fifo = tmp_path / "trap.fifo"
+    os.mkfifo(fifo, 0o600)
+    nul_file = tmp_path / "nul.bin"
+    nul_file.write_bytes(b"abc\x00def")
+    oversize = tmp_path / "big.txt"
+    oversize.write_bytes(b"A" * (1024 * 1024 + 1))
+
+    for bad_path, expected_err in [
+        (str(fifo), "not a readable, non-empty file:"),
+        (str(nul_file), "NUL byte is not allowed"),
+        (str(oversize), "file exceeds size limit"),
+    ]:
+        result, calls = _run(tmp_path, ["--from-file", bad_path, "SNYK_TOKEN"])
+        assert result.returncode == 1, f"{bad_path!r} should fail"
+        assert expected_err in result.stderr, f"{bad_path!r}: {result.stderr!r}"
+        assert calls == []
+
+
+def test_from_file_uses_atomic_nofollow_open_without_separate_cat_race():
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "O_NOFOLLOW" in source and "O_NONBLOCK" in source and "os.fstat(" in source
+    assert "cat --" not in source and 'cat "' not in source
