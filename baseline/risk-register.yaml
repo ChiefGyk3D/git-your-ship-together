@@ -30,19 +30,8 @@
 #   GHSA-8mgp-746c-j5xp / PYSEC-2026-3740 (nltk, via safety in
 #   Boon-Tube-Daemon's runtime requirements). Closed 2026-09-21 by moving the
 #   scan tools into a dev lock, which took nltk out of the image entirely.
+#   CVE-2026-103111 (libpcre2-8-0, in git-your-ship-together's fixture image).
+#   Closed 2026-12-29 after Debian's deb13u3 fix cleared it and
+#   fixture/.trivyignore was removed.
 
-entries:
-  - id: CVE-2026-103111
-    package: libpcre2-8-0
-    versions: Debian 13 builds before deb13u3
-    repos: [ChiefGyk3D/git-your-ship-together]
-    where: [trivy]
-    reason: >-
-      The fixture base image originally lacked Debian's deb13u3 fix.
-      Keep the exception pending a scan of the rebuilt fixture without the ignore.
-    mitigation: >-
-      The fixture upgrades Debian packages at build time and runs as a non-root user.
-      Remove the exception once the scan clears this advisory.
-    accepted: 2026-12-21
-    review_by: 2027-01-04
-    owner: ChiefGyk3D
+entries: []
