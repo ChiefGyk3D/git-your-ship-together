@@ -291,6 +291,97 @@ def test_a_moved_head_is_verified_in_its_own_right(run):
     assert code == 0 and f"sha={OTHER}" in outputs and "verdict=green" in outputs
 
 
+def test_moved_head_gets_its_own_grace_deadline_and_is_not_dispatched_early(run):
+    """When main moves just before the old head's grace ends, the new head gets its own grace window."""
+    api = Stub({}, age=580)
+    moved = False
+
+    def move(s):
+        nonlocal moved
+        # Initial reads: default_branch (1), required_checks (2), read_head (3), evaluate (4).
+        # Next read after the first sleep is read_head (5): advance main to OTHER (100s old).
+        if not moved and s.reads >= 5:
+            moved = True
+            s.head = OTHER
+            s.age = 100
+
+    api.after = move
+    code, text, clock, outputs = run("assess", api, "--grace-seconds", "600", "--poll-seconds", "30")
+    assert code == 0
+    assert f"sha={OTHER}" in outputs and "verdict=dispatch" in outputs
+    assert 515 <= clock.now <= 525, (
+        f"dispatched {OTHER[:12]} at {clock.now}s instead of waiting its 500s remaining grace after moving at ~20s"
+    )
+    assert "assessing the new head" in text
+
+
+def test_moved_head_that_starts_ci_during_its_own_grace_is_not_dispatched(run):
+    """A commit that lands right as the previous head's grace expires must not be dispatched before its CI starts."""
+    runs = {}
+    api = Stub(runs, age=580)
+    clock = Clock()
+
+    def move(s):
+        if clock.now >= 19 and s.head == HEAD:
+            s.head = OTHER
+            s.age = 0
+        elif clock.now >= 90 and s.head == OTHER:
+            runs["CI green"] = [run_doc(status="in_progress", conclusion=None)]
+
+    api.after = move
+    code, _, _, outputs = run("assess", api, "--grace-seconds", "600", "--poll-seconds", "30", clock=clock)
+    assert code == 0
+    assert f"sha={OTHER}" in outputs and "verdict=pending" in outputs
+    assert clock.now >= 90
+
+
+def test_repeatedly_moving_head_is_bounded_by_assess_grace_budget(run):
+    """Resetting the per-head grace deadline must never let a stream of pushes hang assess unboundedly."""
+    api = Stub({}, age=0)
+    counter = 0
+
+    def keep_moving(s):
+        nonlocal counter
+        counter += 1
+        s.head = f"{counter:040x}"
+        s.age = 0
+
+    api.after = keep_moving
+    code, text, clock, outputs = run("assess", api, "--grace-seconds", "300", "--poll-seconds", "30")
+    assert code == 0
+    assert "verdict=pending" in outputs and "verdict=dispatch" not in outputs
+    assert clock.now <= 300, f"assess exceeded its bounded grace budget ({clock.now}s)"
+    assert "assess budget ended" in text
+
+
+def test_polling_sleep_is_capped_to_remaining_deadline_budget(run):
+    """Non-divisible grace/wait and poll intervals must never oversleep past the deadline."""
+    api = Stub({}, age=0)
+    counter = 0
+
+    def keep_moving(s):
+        nonlocal counter
+        counter += 1
+        s.head = f"{counter:040x}"
+        s.age = 0
+
+    api.after = keep_moving
+    code, _, clock, outputs = run("assess", api, "--grace-seconds", "301", "--poll-seconds", "300")
+    assert code == 0
+    assert "verdict=pending" in outputs and "verdict=dispatch" not in outputs
+    assert clock.now == pytest.approx(301.0), f"overslept past overall_deadline: {clock.now}s"
+
+    code, _, stationary_clock, outputs = run(
+        "assess", Stub({}, age=0), "--grace-seconds", "301", "--poll-seconds", "300"
+    )
+    assert code == 0 and "verdict=dispatch" in outputs
+    assert 300.0 <= stationary_clock.now <= 301.0, f"overslept past head deadline: {stationary_clock.now}s"
+
+    code, _, confirm_clock, _ = run("confirm", Stub({}), "--wait-seconds", "100", "--poll-seconds", "60")
+    assert code == 1
+    assert confirm_clock.now == pytest.approx(100.0), f"confirm overslept past wait deadline: {confirm_clock.now}s"
+
+
 # --- input checks ------------------------------------------------------------------------------
 
 

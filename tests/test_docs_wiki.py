@@ -320,6 +320,7 @@ def wiki_env(tmp_path: Path):
             )
             if post_commit_hook is not None:
                 hook = workspace / "wiki" / ".git" / "hooks" / "post-commit"
+                hook.parent.mkdir(parents=True, exist_ok=True)
                 hook.write_text(post_commit_hook, encoding="utf-8")
                 hook.chmod(0o755)
 

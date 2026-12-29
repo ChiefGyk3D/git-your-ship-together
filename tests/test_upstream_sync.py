@@ -569,6 +569,7 @@ def test_a_push_that_keeps_failing_stops_after_three_attempts(clones):
     origin, clone = clones
     work = clone("w1")
     hook = origin / "hooks" / "pre-receive"
+    hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text('#!/bin/sh\necho x >> "$(dirname "$0")/../attempts"\nexit 1\n')
     hook.chmod(0o755)
     sleeps = []
@@ -1201,6 +1202,7 @@ def test_the_hooks_of_the_checkout_are_not_run(clones):
     origin, clone = clones
     work = clone("w1")
     hook = work / ".git" / "hooks" / "pre-push"
+    hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text(f"#!/bin/sh\ntouch '{work}/hook-ran'\nexit 1\n")
     hook.chmod(0o755)
     assert us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW) == "pushed"

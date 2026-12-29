@@ -110,6 +110,7 @@ publish).
 | `.github/actions/classify-changes/` | Composite action: `docs-only=true` only when every path a pull request changes is on the caller's docs-only list, read from the API ([Docs-only fast path](Docs-only-fast-path.md)). Wraps `scripts/classify_changes.py` |
 | `.github/actions/ci-gate/` | Composite action: the body of a caller's `CI green`; a skip counts only for a named job when the classifier said docs only ([Docs-only fast path](Docs-only-fast-path.md)). Wraps `scripts/ci_gate.py` |
 | `.github/actions/egress-policy-check/` | Composite action: fail unless every egress policy input is exactly `audit` or `block`. The source of the inlined copies that open every job |
+| `examples/config-notes-dotfiles-caller.yml` | Minimal starter caller for config, notes, and dotfile repositories: calls `security.yml` (`codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`) and `ci-gate.yml` (`gate / CI green`) with top-level `permissions: {}` and no Doppler required |
 | `examples/lory-audit-caller.yml` | Caller template for `lory-audit.yml`: a monthly cron plus `workflow_dispatch`, advisory, not a per-PR gate |
 | `docs/security/exceptions/` | Dated, time-boxed security exceptions; EX-0001 is the westus2 harden-runner one |
 | `.github/dependabot.yml` | Weekly action, pip (the repository root and `.github/requirements/`) and docker bumps with a seven-day cooldown |
@@ -117,8 +118,9 @@ publish).
 | `baseline/repos.txt` | Which repositories the baseline covers |
 | `baseline/selected-actions.json` | The Actions allow-list every repository sets |
 | `baseline/risk-register.yaml` | Every advisory a pipeline ignores, with reason and expiry |
+| `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity, shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
 | `baseline/credential-schedule.yaml` | Non-secret rotation metadata for tracked credentials (store, project, owner, cadence, and due date) |
-| `scripts/audit_baseline.py` | Reads repository settings from the API: PASS / FAIL / UNKNOWN |
+| `scripts/audit_baseline.py` | Reads repository settings from the API: PASS / FAIL / UNKNOWN ([Exit codes](Exit-codes.md)) |
 | `scripts/audit_locks.py` | Audits every version in the fixture and tool locks, including pins for other Python versions and platforms |
 | `scripts/credential_schedule.py` | Validates `baseline/credential-schedule.yaml` and opens or updates reminder issues for credentials due within the lookahead window |
 | `scripts/fleet_status.py` | The fleet report `fleet-status.yml` runs: REST only, standard library only, counts only; also runnable locally with your own token |
@@ -139,7 +141,7 @@ publish).
 | `scripts/upstream_sync.py` | The release watcher, first-seen record and pin writer `upstream-sync.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pin_comments.py` | The pin-comment check `pin-comments.yml` inlines byte for byte; also runnable locally |
 | `scripts/base_image_digest.py` | The pin reader and report comparison `base-image-digest.yml` inlines byte for byte |
-| `scripts/fetch-release.sh` | `fetch_release URL OUT SHA256`: the one release-asset download `bash-ci`, `tofu-ci`, `arduino-ci`, `security`, `container-release`, `python-package-release`, `base-image-digest` and `verify-published` inline byte for byte: at most 5 tries with backoff and jitter inside 170 s, the pinned SHA-256 mandatory and fatal, the job token sent to github.com only where a job already holds one |
+| `scripts/fetch-release.sh` | `fetch_release URL OUT SHA256`: the one release-asset download `bash-ci`, `tofu-ci`, `arduino-ci`, `security`, `container-release`, `python-package-release`, `base-image-digest` and `verify-published` inline byte for byte: reuses a cached regular file only when its SHA-256 matches (removing tampered or non-regular entries first), at most 5 tries with backoff and jitter inside 170 s, the pinned SHA-256 mandatory and fatal, the job token sent to github.com only where a job already holds one |
 | `scripts/trivy_sarif_summary.py` | The failed-scan diagnostic `container-release.yml` inlines byte for byte: rule id, path and count per hit and the totals by severity from the scan's SARIF (never the matched text); also runnable locally |
 | `scripts/doppler-ci-set.sh` | Set one Doppler secret without the value touching a command line |
 | `.github/requirements/` | `pip-audit` and `semgrep`: the one-line `.in` and the hash lock `security.yml` carries inline |
