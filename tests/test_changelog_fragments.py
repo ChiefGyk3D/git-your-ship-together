@@ -920,6 +920,21 @@ def test_r2_f2_release_locks_changelog_parent_across_distinct_fragment_dirs(tmp_
         os.close(lock_fd)
 
 
+def test_r3_f1_release_cleans_up_staging_dir_under_restrictive_umask(tmp_path: Path):
+    """Finding R3-1 (F1): if umask 0777 blocks opening the staging dir, release removes it cleanly."""
+    frag = _write_fragment(tmp_path, "1.md", "### Added\n\n- Feature.\n")
+    old_umask = os.umask(0o777)
+    try:
+        rc = CF.main(["release", "--root", str(tmp_path), "--version", "v1.0.0", "--date", "2026-12-29"])
+    finally:
+        os.umask(old_umask)
+    assert rc == 2
+    assert frag.exists()
+    assert [p.name for p in (tmp_path / "changelog.d").iterdir() if p.name.startswith(".release-stage.")] == []
+    # Subsequent validate must still pass cleanly.
+    assert run_cli("validate", "--root", str(tmp_path)).returncode == 0
+
+
 def test_r1_f6_semver_and_date_reject_non_ascii_digits(tmp_path: Path):
     """Finding 6 (P1): --version and --date accept ASCII digits only, rejecting Unicode digits."""
     _write_fragment(tmp_path, "1.md", "### Added\n\n- Item.\n")

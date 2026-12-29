@@ -977,15 +977,29 @@ def _create_stage_dir(dir_fd: int) -> tuple[str, int]:
             continue
         except OSError as exc:
             raise UsageOrRuntimeError(f"cannot create release staging directory: {exc.strerror}") from exc
+        stage_fd = -1
         try:
             stage_fd = os.open(candidate, _dir_open_flags(), dir_fd=dir_fd)
             st = os.fstat(stage_fd)
             if not stat.S_ISDIR(st.st_mode):
-                os.close(stage_fd)
                 raise UsageOrRuntimeError("release staging directory is not a directory")
             return candidate, stage_fd
         except OSError as exc:
+            if stage_fd >= 0:
+                os.close(stage_fd)
+            try:
+                os.rmdir(candidate, dir_fd=dir_fd)
+            except OSError:
+                pass
             raise UsageOrRuntimeError(f"cannot open release staging directory: {exc.strerror}") from exc
+        except BaseException:
+            if stage_fd >= 0:
+                os.close(stage_fd)
+            try:
+                os.rmdir(candidate, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
     raise UsageOrRuntimeError("could not allocate a unique release staging directory")
 
 
