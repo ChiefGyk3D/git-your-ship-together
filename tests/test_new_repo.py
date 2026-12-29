@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "new-repo.sh"
@@ -203,7 +204,9 @@ def test_a_library_that_already_publishes_to_pypi_keeps_publishing(tmp_path):
 def test_every_written_workflow_passes_the_audits_pin_check_and_names_the_auto_merge(tmp_path, tree):
     out = tmp_path / "out"
     adopt(write(tmp_path / "tree", tree), out)
-    for path in sorted((out / ".github" / "workflows").glob("*.yml")):
+    written = collect_workflows(out / ".github" / "workflows", confine_to=out)
+    assert written, "new-repo.sh wrote no workflows"
+    for path in written:
         text = path.read_text()
         assert audit.workflow_findings(path.name, text) == [], path.name
         assert f"@{SHA} # {PIN}" in text, f"{path.name} is not pinned to the requested release"
