@@ -1,4 +1,11 @@
-"""Deterministic, fail-closed test sharding for CI (issues #539, #547).
+"""Pytest hooks for host gitconfig isolation and deterministic CI sharding (issues #539, #547, #555).
+
+Host git configuration is isolated unconditionally at pytest startup (`GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_GLOBAL=<devnull>`, `GIT_CONFIG_SYSTEM=<devnull>`, `GIT_ATTR_NOSYSTEM=1`,
+`GIT_TEMPLATE_DIR=""`, inherited `GIT_CONFIG*` overrides removed, and `core.excludesFile` /
+`core.attributesFile` pinned to `<devnull>` via `GIT_CONFIG_COUNT=2`) so developer `~/.gitconfig`,
+global ignore/attributes files, or `GIT_TEMPLATE_DIR` hooks never leak into `git` subprocesses
+spawned by tests without clobbering `HOME` or `XDG_CONFIG_HOME`.
 
 Local `pytest` runs with neither GYST_SHARD_INDEX nor GYST_SHARD_TOTAL set and executes 100% of the
 suite untouched. In `.github/workflows/ci.yml`, the `test` job fans out across shards `0..N-1` by
@@ -17,12 +24,44 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import MutableMapping
 
 import pytest
 
 SHARD_INDEX_ENV = "GYST_SHARD_INDEX"
 SHARD_TOTAL_ENV = "GYST_SHARD_TOTAL"
 _PLAIN_UINT = re.compile(r"(?:0|[1-9][0-9]*)")
+_GIT_CONFIG_STRIP_EXACT = frozenset({"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"})
+_GIT_CONFIG_STRIP_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+
+
+def isolate_git_config(environ: MutableMapping[str, str] | None = None) -> None:
+    """Isolate git subprocesses from host and system git configuration (issue #555).
+
+    Sets ``GIT_CONFIG_NOSYSTEM=1``, ``GIT_CONFIG_GLOBAL=<devnull>``,
+    ``GIT_CONFIG_SYSTEM=<devnull>``, ``GIT_ATTR_NOSYSTEM=1``, and
+    ``GIT_TEMPLATE_DIR=""`` unconditionally; removes any inherited
+    ``GIT_CONFIG`` / ``GIT_CONFIG_PARAMETERS`` / ``GIT_CONFIG_COUNT`` /
+    ``GIT_CONFIG_KEY_*`` / ``GIT_CONFIG_VALUE_*`` overrides; and pins
+    ``core.excludesFile`` and ``core.attributesFile`` to ``<devnull>`` via
+    ``GIT_CONFIG_COUNT=2`` so default ``$XDG_CONFIG_HOME/git/{ignore,attributes}``
+    and ``$HOME/.config/git/{ignore,attributes}`` files never leak into tests
+    while leaving ``HOME`` and ``XDG_CONFIG_HOME`` intact.
+    """
+    env = os.environ if environ is None else environ
+    for key in list(env):
+        if key in _GIT_CONFIG_STRIP_EXACT or key.startswith(_GIT_CONFIG_STRIP_PREFIXES):
+            del env[key]
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    env["GIT_TEMPLATE_DIR"] = ""
+    env["GIT_CONFIG_COUNT"] = "2"
+    env["GIT_CONFIG_KEY_0"] = "core.excludesFile"
+    env["GIT_CONFIG_VALUE_0"] = os.devnull
+    env["GIT_CONFIG_KEY_1"] = "core.attributesFile"
+    env["GIT_CONFIG_VALUE_1"] = os.devnull
 
 
 def shard_sort_key(nodeid: str) -> tuple[str, bytes, str]:
@@ -60,6 +99,8 @@ def parse_shard_env(environ: dict[str, str] | os._Environ[str] | None = None) ->
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    # Isolate host/system git configuration before collection or fixtures spawn git.
+    isolate_git_config()
     # Validate early so bad env vars fail closed before xdist spawns workers.
     parse_shard_env()
 

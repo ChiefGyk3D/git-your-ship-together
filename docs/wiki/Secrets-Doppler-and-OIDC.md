@@ -85,9 +85,12 @@ verdict (`in`, `out`, or `unknown`) to the checkout-free `merge` job. A tag prot
 **`pull_request_target` is different.** It runs the workflow file from the base
 branch with access to secrets, and the step computes its fork check for
 `pull_request` only. With `doppler-trusted-refs-only: true` (the default) a
-`pull_request_target` run fetches nothing. With `false` it selects OIDC, forks
-included, and `tests/test_doppler_gate.py` pins that behavior so nobody mistakes
-it for closed. Set `false` only in a workflow that never checks out or runs the
+`pull_request_target` run fetches nothing. With `false` the Doppler decide step
+selects OIDC, forks included, and `tests/test_doppler_gate.py` pins that
+behavior so nobody mistakes the Doppler gate for closed. Downstream in
+`project-sync.yml`, `safo v0.2.0` still refuses to mint a GitHub App token for a
+fork's `pull_request_target` event (fork pull requests wait for the scheduled
+reconcile). Set `false` only in a workflow that never checks out or runs the
 pull request's code and never expands its text into a shell; project-sync is the
 one such caller here (README, "Why pull_request_target").
 
@@ -262,9 +265,12 @@ request, and the identity is the second lock on the same door. The broad
 the workflow-side gate alone.
 
 There is exactly one place that needs the opposite: `project-sync.yml`, whose
-caller reacts to `pull_request_target` so that a pull request from a fork reaches
-the project board. On that event GitHub's subject is
-`repo:OWNER/REPO:pull_request`, and the `ci` identity correctly refuses it.
+caller reacts to `pull_request_target` so that same-repository pull requests
+sync to the project board without checking out PR code. (Since `safo v0.2.0`,
+safo refuses to mint a board token for a fork's `pull_request_target` event, and
+fork pull requests are added by the next scheduled reconcile instead.) On that
+event GitHub's subject is `repo:OWNER/REPO:pull_request`, and the `ci` identity
+correctly refuses it.
 **Measured 2026-10-05** on the first live callers: every `pull_request_target` run
 failed at the Doppler step with the `claim "sub"` error, while `issues`,
 `schedule` and `workflow_dispatch` runs worked (issue #93). The same measurement
@@ -277,10 +283,13 @@ project `projects`, config `prd`, holding exactly one secret
 include the `:pull_request` forms, and a separate repository variable
 `PROJECTS_DOPPLER_IDENTITY_ID`. Allowing `:pull_request` there is acceptable
 because the job has no checkout, the config holds one key, and the key can only
-write a board. The blast radius is stated in the issue: a fork's pull request
-event can mint a token that writes items and field values and reads issues and
-pull requests in the installed repositories; it cannot read any other secret or
-run any code. See [Keeping a project board current](Keeping-a-project-board-current.md).
+write a board. Under `safo v0.2.0`, safo refuses to mint an App token on a
+fork's `pull_request_target` event (because `project-sync.yml` does not pass
+`allow-fork-pull-request-target`); even if that gate were bypassed or opted in,
+the blast radius of the key is limited to writing items and field values and
+reading issues and pull requests in the installed repositories, never reading
+any other secret or running any code. See
+[Keeping a project board current](Keeping-a-project-board-current.md).
 
 ## The audit gets its own project
 
