@@ -270,7 +270,8 @@ def assess(api, repo, workflow, fallback, grace, poll, clock, sleep, out) -> str
                 "leaving it pending"
             )
             return finish(out, "pending", sha)
-        sleep(poll)
+        remaining = min(deadline, overall_deadline) - now
+        sleep(min(float(poll), remaining))
         newer, newer_age = read_head(api, repo, branch)
         if newer != sha:  # somebody pushed; that push has its own runs and its own verify
             print(f"main moved from {sha[:12]} to {newer[:12]} ({int(newer_age)}s old); assessing the new head")
@@ -312,12 +313,13 @@ def confirm(api, repo, fallback, wait, poll, clock, sleep) -> None:
         if len(tally.green) == len(required):
             print(f"ok   main head {sha[:12]}: {tally.counts()} (required checks from {source})")
             return
-        if clock() >= deadline:
+        now = clock()
+        if now >= deadline:
             raise Failure(
                 f"main head {sha[:12]} has no completed green required check after {wait}s "
                 f"({tally.counts()}; {tally.names()})"
             )
-        sleep(poll)
+        sleep(min(float(poll), deadline - now))
 
 
 def main(argv: list[str], api=None, clock: Callable[[], float] = time.monotonic, sleep=time.sleep) -> int:
