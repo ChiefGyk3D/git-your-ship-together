@@ -47,7 +47,6 @@ def test_the_list_is_well_formed():
 def test_the_issue_242_dates():
     """The dates supplied on 2026-10-30, checked the same day against the devguide (which gives the month)."""
     assert {e["version"]: e["security_end"] for e in DATA["versions"]} == {
-        "3.11": "2027-10-31",
         "3.12": "2028-10-31",
         "3.13": "2029-10-31",
         "3.14": "2030-10-31",
@@ -68,10 +67,10 @@ def test_no_listed_version_is_past_its_security_end_today():
     ("today", "expected"),
     [
         (date(2026, 10, 30), []),
-        (date(2027, 10, 31), []),  # the last day of support still counts
-        (date(2027, 11, 1), ["3.11"]),
-        (date(2028, 11, 1), ["3.11", "3.12"]),
-        (date(2031, 11, 1), ["3.11", "3.12", "3.13", "3.14", "3.15"]),
+        (date(2028, 10, 31), []),  # the last day of support still counts
+        (date(2028, 11, 1), ["3.12"]),
+        (date(2029, 11, 1), ["3.12", "3.13"]),
+        (date(2031, 11, 1), ["3.12", "3.13", "3.14", "3.15"]),
     ],
 )
 def test_expired_follows_the_injected_clock(today, expected):
@@ -89,13 +88,13 @@ def test_a_lapsed_grace_entry_is_reported():
 
 
 def test_no_grace_entry_is_listed_today():
-    assert DATA.get("grace") == [], "3.10 is dropped; a new grace entry needs its own reason and deadline"
+    assert DATA.get("grace") == [], "3.10 and 3.11 are dropped; a new grace entry needs its own reason and deadline"
 
 
 def test_the_script_exits_nonzero_when_expired(capsys):
     assert python_support.main(["--today", "2026-10-30"]) == 0
-    assert python_support.main(["--today", "2027-11-01"]) == 1
-    assert "3.11" in capsys.readouterr().err
+    assert python_support.main(["--today", "2028-11-01"]) == 1
+    assert "3.12" in capsys.readouterr().err
 
 
 # --- every copy of the list equals the list ----------------------------------------------------------------------
@@ -134,6 +133,7 @@ def test_every_python_version_default_is_a_listed_version():
 
 def test_the_default_guard_bites():
     assert unlisted([("x.yml", "python-version", "3.10")], LISTED) == [("x.yml", "python-version", "3.10")]
+    assert unlisted([("x.yml", "python-version", "3.11")], LISTED) == [("x.yml", "python-version", "3.11")]
     assert unlisted([("x.yml", "python-version", "3.13")], LISTED) == []
 
 
