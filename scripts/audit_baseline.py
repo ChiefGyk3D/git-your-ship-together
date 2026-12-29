@@ -40,6 +40,7 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -74,8 +75,10 @@ IGNORE_VULN = re.compile(r"--ignore-vuln[\s=]+([A-Za-z0-9-]+)")
 ALLOW_GHSAS = re.compile(r"^[ \t]*dependency-review-allow-ghsas:[ \t]*(\S.*?)[ \t]*$", re.M)
 # verify-published.yml's rescan: the same shape, read by the same rule.
 RESCAN_IGNORE = re.compile(r"^[ \t]*rescan-ignore-advisories:[ \t]*(\S.*?)[ \t]*$", re.M)
-REGISTER = Path(__file__).resolve().parent.parent / "baseline" / "risk-register.yaml"
-PRE_COMMIT_HOOK = Path(__file__).resolve().parent.parent / ".githooks" / "pre-commit"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+REGISTER = REPO_ROOT / "baseline" / "risk-register.yaml"
+SEVERITY_POLICY = REPO_ROOT / "baseline" / "severity-policy.yaml"
+PRE_COMMIT_HOOK = REPO_ROOT / ".githooks" / "pre-commit"
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 
@@ -282,6 +285,17 @@ def _is_timeout(err: BaseException) -> bool:
     )
 
 
+class _GitHubFetcher:
+    """Callable Fetcher that also exposes response headers for cursor pagination."""
+
+    def __init__(self, call_with_headers: Callable[[str, dict | None], tuple[int, dict | list, dict[str, str]]]):
+        self.with_headers = call_with_headers
+
+    def __call__(self, path: str, payload: dict | None = None) -> tuple[int, dict | list]:
+        code, body, _ = self.with_headers(path, payload)
+        return code, body
+
+
 def github_fetcher(token: str) -> Fetcher:
     def once(path: str, limit: float, payload: dict | None) -> tuple[int, dict | list, object]:
         req = urllib.request.Request(
@@ -300,37 +314,40 @@ def github_fetcher(token: str) -> Fetcher:
                 raw = _read_capped(resp, MAX_BODY, limit)
                 return resp.status, (json.loads(raw) if raw else {}), resp.headers
 
-    def fetch(path: str, payload: dict | None = None) -> tuple[int, dict | list]:
+    def fetch_with_headers(path: str, payload: dict | None = None) -> tuple[int, dict | list, dict[str, str]]:
         for attempt in range(FETCH_ATTEMPTS):
             last = attempt == FETCH_ATTEMPTS - 1
             if _alarm_unavailable():
-                return 599, {"message": "request deadline unavailable off the main thread"}
+                return 599, {"message": "request deadline unavailable off the main thread"}, {}
             limit = _limit()
             if _clock() >= min(v for v in (_limits["repo"], _limits["audit"], limit) if v is not None):
-                return 599, {"message": "transport error: deadline exceeded"}
+                return 599, {"message": "transport error: deadline exceeded"}, {}
             try:
-                code, body, _ = once(path, limit, payload)
-                return code, body
+                code, body, raw_headers = once(path, limit, payload)
+                headers = (
+                    {str(k).lower(): str(v) for k, v in raw_headers.items()} if hasattr(raw_headers, "items") else {}
+                )
+                return code, body, headers
             except urllib.error.HTTPError as err:
                 if 300 <= err.code < 400:  # a refused redirect: say so, never echo what the other side sent
-                    return err.code, {"message": "redirect refused"}
+                    return err.code, {"message": "redirect refused"}, {}
                 if err.code in RETRYABLE_STATUS and not last:
                     if not _wait(_retry_wait(attempt, err.headers)):
-                        return 599, {"message": "transport error: deadline exceeded"}
+                        return 599, {"message": "transport error: deadline exceeded"}, {}
                     continue
                 with _alarm(limit - _clock()):
-                    return err.code, _error_body(err, token, limit)
+                    return err.code, _error_body(err, token, limit), {}
             except (OSError, http.client.HTTPException, ValueError) as err:
                 # DNS, TLS, reset, timeout, or a 200 that is not JSON. The exception text can hold the
                 # request, so only its class is reported, as a status no real answer uses.
                 if _is_timeout(err) and not last:
                     if not _wait(_retry_wait(attempt, None)):
-                        return 599, {"message": "transport error: deadline exceeded"}
+                        return 599, {"message": "transport error: deadline exceeded"}, {}
                     continue
-                return 599, {"message": f"transport error: {type(err).__name__}"}
-        return 599, {"message": "transport error"}  # unreachable; keeps the type checker honest
+                return 599, {"message": f"transport error: {type(err).__name__}"}, {}
+        return 599, {"message": "transport error"}, {}  # unreachable; keeps the type checker honest
 
-    return fetch
+    return _GitHubFetcher(fetch_with_headers)
 
 
 def find_token() -> str:
@@ -1492,6 +1509,467 @@ def check_doppler_variable(repo: str, fetch: Fetcher, reads_doppler: bool) -> Re
     return Result(repo, "doppler-identity", FAIL, "DOPPLER_IDENTITY_ID is set but is not a UUID")
 
 
+# --- open alerts age policy --------------------------------------------------
+
+MAX_POLICY_BYTES = 16 * 1024
+MAX_POLICY_DAYS = 3650
+ALERT_SEVERITIES = ("critical", "high", "medium", "low")
+FAIL_ALERT_SEVERITIES = ("critical", "high")
+ALERT_PAGE_SIZE = 100
+MAX_ALERT_PAGES = 10
+MAX_LINK_HEADER_CHARS = 8192
+MAX_CURSOR_CHARS = 512
+REPO_SEGMENT = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+ISO_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
+LINK_ENTRY = re.compile(r"<([^<>]+)>\s*;\s*([^,]*)")
+NEXT_REL_HINT = re.compile(r'\brel\s*=\s*"?next"?\b', re.IGNORECASE)
+CODE_SCANNING_RULE_SEVERITY = {
+    "error": "high",
+    "warning": "medium",
+    "note": "low",
+    "none": "low",
+}
+CLOSED_ALERT_STATES = frozenset({"dismissed", "fixed", "auto_dismissed"})
+
+
+class SeverityPolicyError(ValueError):
+    """baseline/severity-policy.yaml is missing, unreadable or violates its schema."""
+
+
+@dataclass(frozen=True)
+class SeverityPolicy:
+    version: int
+    critical: int
+    high: int
+    medium: int | None
+    low: int | None
+
+    @property
+    def bounds_days(self) -> dict[str, int | None]:
+        return {
+            "critical": self.critical,
+            "high": self.high,
+            "medium": self.medium,
+            "low": self.low,
+        }
+
+
+def _read_regular_file_capped(path: Path, max_bytes: int, root: Path | None = None) -> bytes:
+    """Read a regular local file without following symlinks or blocking on FIFOs."""
+    if not isinstance(path, Path) or "\x00" in os.fspath(path):
+        raise SeverityPolicyError("invalid policy path")
+    if ".." in path.parts:
+        raise SeverityPolicyError("policy path may not contain parent traversal")
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dir_fd: int | None = None
+    leaf_fd: int | None = None
+    try:
+        if root is not None:
+            if not isinstance(root, Path) or "\x00" in os.fspath(root) or ".." in root.parts:
+                raise SeverityPolicyError("invalid policy root")
+            if path.is_absolute():
+                if path.parts[: len(root.parts)] != root.parts:
+                    raise SeverityPolicyError("policy path escapes expected root")
+                rel_parts = path.parts[len(root.parts) :]
+            else:
+                rel_parts = path.parts
+            if not rel_parts or any(p in {"", ".", ".."} or "/" in p or "\\" in p for p in rel_parts):
+                raise SeverityPolicyError("invalid relative policy path")
+            dir_fd = os.open(os.fspath(root), dir_flags)
+            for part in rel_parts[:-1]:
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            leaf_fd = os.open(rel_parts[-1], file_flags, dir_fd=dir_fd)
+        else:
+            abs_path = path if path.is_absolute() else Path.cwd() / path
+            if any(part.is_symlink() for part in (*reversed(abs_path.parents), abs_path)):
+                raise SeverityPolicyError("policy path contains a symlink")
+            if not abs_path.name or abs_path.name in {".", ".."}:
+                raise SeverityPolicyError("invalid policy file name")
+            dir_fd = os.open(os.fspath(abs_path.parent), dir_flags)
+            leaf_fd = os.open(abs_path.name, file_flags, dir_fd=dir_fd)
+
+        st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SeverityPolicyError("policy path is not a regular file")
+        if st.st_size > max_bytes:
+            raise SeverityPolicyError("policy file too large")
+        fd_to_wrap = leaf_fd
+        leaf_fd = None
+        with os.fdopen(fd_to_wrap, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise SeverityPolicyError("policy file too large")
+        return raw
+    except SeverityPolicyError:
+        raise
+    except OSError:
+        raise SeverityPolicyError("cannot read policy file") from None
+    finally:
+        if leaf_fd is not None:
+            os.close(leaf_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def _require_positive_bound(severity: str, value: object) -> int:
+    if type(value) is not int or not 1 <= value <= MAX_POLICY_DAYS:
+        raise SeverityPolicyError(f"{severity} bound must be an integer from 1 to {MAX_POLICY_DAYS}")
+    return value
+
+
+def _optional_positive_bound(severity: str, value: object) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 1 <= value <= MAX_POLICY_DAYS:
+        raise SeverityPolicyError(f"{severity} bound must be null or an integer from 1 to {MAX_POLICY_DAYS}")
+    return value
+
+
+def load_severity_policy(path: Path | None = None, *, root: Path | None = None) -> SeverityPolicy:
+    """Load and strictly validate baseline/severity-policy.yaml."""
+    try:
+        import yaml
+    except ImportError:
+        sys.exit("reading the severity policy needs PyYAML: pip install -r requirements-dev.txt")
+    if path is None:
+        path = SEVERITY_POLICY
+        if root is None and path == REPO_ROOT / "baseline" / "severity-policy.yaml":
+            root = REPO_ROOT
+    raw = _read_regular_file_capped(path, MAX_POLICY_BYTES, root=root)
+    if b"\x00" in raw:
+        raise SeverityPolicyError("policy file contains NUL bytes")
+    try:
+        text = raw.decode("utf-8")
+        if any(isinstance(t, (yaml.AliasToken, yaml.AnchorToken, yaml.TagToken)) for t in yaml.scan(text)):
+            raise UnsafeYaml("disallowed YAML token")
+        data = yaml.load(text, Loader=_safe_loader())  # noqa: S506 - a SafeLoader subclass
+    except (UnicodeError, yaml.YAMLError, UnsafeYaml, RecursionError, OverflowError, ValueError, TypeError):
+        raise SeverityPolicyError("invalid severity policy YAML") from None
+
+    if not isinstance(data, dict) or not all(type(k) is str for k in data) or set(data) != {"version", "bounds_days"}:
+        raise SeverityPolicyError("policy must define exactly version and bounds_days")
+    version = data["version"]
+    if type(version) is not int or version != 1:
+        raise SeverityPolicyError("policy version must be 1")
+    bounds = data["bounds_days"]
+    if not isinstance(bounds, dict) or not all(type(k) is str for k in bounds) or set(bounds) != set(ALERT_SEVERITIES):
+        raise SeverityPolicyError("bounds_days must define critical, high, medium and low")
+
+    return SeverityPolicy(
+        version=version,
+        critical=_require_positive_bound("critical", bounds["critical"]),
+        high=_require_positive_bound("high", bounds["high"]),
+        medium=_optional_positive_bound("medium", bounds["medium"]),
+        low=_optional_positive_bound("low", bounds["low"]),
+    )
+
+
+def _parse_alert_timestamp(value: object) -> dt.datetime | None:
+    if type(value) is not str or not ISO_TIMESTAMP.fullmatch(value):
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(dt.UTC)
+
+
+def _normalize_alert_severity(value: object) -> str | None:
+    if type(value) is not str:
+        return None
+    sev = value.strip().lower()
+    if sev == "moderate":
+        return "medium"
+    return sev if sev in ALERT_SEVERITIES else None
+
+
+def _parse_alert_item(
+    source: str,
+    item: object,
+    current: dt.datetime,
+) -> tuple[bool, tuple[str, dt.datetime] | None]:
+    """Parse one alert item into (ok, (severity, created_utc) or None when skipped)."""
+    if not isinstance(item, dict):
+        return False, None
+    if "state" in item:
+        state = item["state"]
+        if type(state) is not str:
+            return False, None
+        state_norm = state.strip().lower()
+        if state_norm in CLOSED_ALERT_STATES:
+            return True, None
+        if state_norm != "open":
+            return False, None
+    created = _parse_alert_timestamp(item.get("created_at"))
+    if created is None or created > current + dt.timedelta(days=1):
+        return False, None
+
+    if source == "dependabot":
+        advisory = item.get("security_advisory")
+        if advisory is not None:
+            if not isinstance(advisory, dict):
+                return False, None
+            raw_sev = advisory.get("severity")
+            if raw_sev is not None:
+                severity = _normalize_alert_severity(raw_sev)
+                return (True, (severity, created)) if severity is not None else (False, None)
+        vuln = item.get("security_vulnerability")
+        if not isinstance(vuln, dict):
+            return False, None
+        severity = _normalize_alert_severity(vuln.get("severity"))
+        return (True, (severity, created)) if severity is not None else (False, None)
+
+    rule = item.get("rule")
+    if not isinstance(rule, dict):
+        return False, None
+    sec_level = rule.get("security_severity_level")
+    if sec_level is not None:
+        severity = _normalize_alert_severity(sec_level)
+        return (True, (severity, created)) if severity is not None else (False, None)
+    rule_sev = rule.get("severity")
+    if type(rule_sev) is str:
+        mapped = CODE_SCANNING_RULE_SEVERITY.get(rule_sev.strip().lower())
+        if mapped is not None:
+            return True, (mapped, created)
+    return False, None
+
+
+def _next_alert_page(
+    link: object,
+    base_path: str,
+    allow_page: bool,
+    seen_cursors: set[str],
+    seen_pages: set[int],
+    current_page: int,
+) -> tuple[str | None, str]:
+    """Extract and validate a same-origin, same-path rel='next' alert page path from a Link header."""
+    if not link:
+        return None, ""
+    if type(link) is not str or len(link) > MAX_LINK_HEADER_CHARS:
+        return None, "invalid Link header"
+
+    next_urls: list[str] = []
+    for match in LINK_ENTRY.finditer(link):
+        url, params = match.group(1).strip(), match.group(2)
+        for param in params.split(";"):
+            key, sep, raw_val = param.strip().partition("=")
+            if sep and key.strip().lower() == "rel":
+                rels = raw_val.strip().strip('"').lower().split()
+                if "next" in rels:
+                    next_urls.append(url)
+                    break
+
+    if len(next_urls) > 1:
+        return None, "invalid Link header"
+    if not next_urls:
+        return (None, "invalid Link header") if NEXT_REL_HINT.search(link) else (None, "")
+
+    parsed = urllib.parse.urlsplit(next_urls[0])
+    api = urllib.parse.urlsplit(API)
+    if (
+        parsed.scheme != api.scheme
+        or parsed.netloc.lower() != api.netloc.lower()
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment != ""
+        or parsed.path.lower() != base_path.lower()
+    ):
+        return None, "invalid Link header"
+
+    try:
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None, "invalid Link header"
+    if qs.get("state") != ["open"]:
+        return None, "invalid Link header"
+
+    if "after" in qs:
+        if len(qs["after"]) != 1:
+            return None, "invalid Link header"
+        cursor = qs["after"][0]
+        if not (1 <= len(cursor) <= MAX_CURSOR_CHARS) or not all(33 <= ord(ch) <= 126 for ch in cursor):
+            return None, "invalid Link header"
+        if cursor in seen_cursors:
+            return None, "repeated pagination cursor"
+        seen_cursors.add(cursor)
+        return f"{base_path}?state=open&per_page={ALERT_PAGE_SIZE}&after={urllib.parse.quote(cursor, safe='')}", ""
+
+    if allow_page and "page" in qs:
+        if len(qs["page"]) != 1 or not re.fullmatch(r"[1-9][0-9]{0,5}", qs["page"][0]):
+            return None, "invalid Link header"
+        next_page = int(qs["page"][0])
+        if next_page <= current_page or next_page in seen_pages:
+            return None, "non-advancing pagination"
+        seen_pages.add(next_page)
+        return f"{base_path}?state=open&per_page={ALERT_PAGE_SIZE}&page={next_page}", ""
+
+    return None, "invalid Link header"
+
+
+def _fetch_with_optional_headers(fetch: Fetcher, path: str) -> tuple[int, dict | list, dict[str, str] | None]:
+    with_headers = getattr(fetch, "with_headers", None)
+    if callable(with_headers):
+        code, body, headers = with_headers(path)
+        norm = {str(k).lower(): str(v) for k, v in headers.items()} if isinstance(headers, dict) else {}
+        return code, body, norm
+    code, body = fetch(path)
+    return code, body, None
+
+
+def _read_alert_source(
+    source: str,
+    base_path: str,
+    permission: str,
+    allow_page: bool,
+    fetch: Fetcher,
+    current: dt.datetime,
+) -> tuple[list[tuple[str, dt.datetime]], list[str]]:
+    """Read bounded open alert pages for one source, returning parsed (severity, created_utc) pairs and unread notes."""
+    items: list[tuple[str, dt.datetime]] = []
+    unread: list[str] = []
+    malformed = False
+    seen_cursors: set[str] = set()
+    seen_pages: set[int] = {1}
+    path = f"{base_path}?state=open&per_page={ALERT_PAGE_SIZE}"
+
+    for page_num in range(1, MAX_ALERT_PAGES + 1):
+        code, body, headers = _fetch_with_optional_headers(fetch, path)
+        if code != 200 or not isinstance(body, list):
+            unread.append(f"{source}: HTTP {code}; needs {permission}")
+            break
+        if len(body) > ALERT_PAGE_SIZE:
+            unread.append(f"{source}: unexpected page size")
+            break
+        for raw_item in body:
+            ok, parsed = _parse_alert_item(source, raw_item, current)
+            if not ok:
+                malformed = True
+            elif parsed is not None:
+                items.append(parsed)
+
+        next_path: str | None = None
+        if headers is not None:
+            next_path, link_err = _next_alert_page(
+                headers.get("link", ""),
+                base_path,
+                allow_page,
+                seen_cursors,
+                seen_pages,
+                page_num,
+            )
+            if link_err:
+                unread.append(f"{source}: {link_err}")
+                break
+
+        if next_path is not None:
+            if page_num == MAX_ALERT_PAGES:
+                unread.append(f"{source}: alert list truncated after {MAX_ALERT_PAGES} pages")
+                break
+            path = next_path
+        elif len(body) < ALERT_PAGE_SIZE:
+            break
+        elif allow_page and not seen_cursors and page_num < MAX_ALERT_PAGES:
+            next_page = page_num + 1
+            if next_page in seen_pages:
+                unread.append(f"{source}: non-advancing pagination")
+                break
+            seen_pages.add(next_page)
+            path = f"{base_path}?state=open&per_page={ALERT_PAGE_SIZE}&page={next_page}"
+        else:
+            unread.append(f"{source}: alert list truncated")
+            break
+
+    if malformed:
+        unread.append(f"{source}: malformed alert payload")
+    return items, unread
+
+
+def check_open_alerts(
+    repo: str,
+    fetch: Fetcher,
+    policy: SeverityPolicy | None = None,
+    now: dt.datetime | None = None,
+) -> Result:
+    """Check open Dependabot and code-scanning alert ages against baseline/severity-policy.yaml (counts only)."""
+    if policy is None:
+        try:
+            policy = load_severity_policy()
+        except SeverityPolicyError as err:
+            return Result(repo, "open-alerts", UNKNOWN, f"severity policy invalid: {err}")
+    elif not isinstance(policy, SeverityPolicy):
+        return Result(repo, "open-alerts", UNKNOWN, "severity policy invalid")
+
+    current = _now() if now is None else now
+    if not isinstance(current, dt.datetime) or current.tzinfo is None:
+        return Result(repo, "open-alerts", UNKNOWN, "invalid audit timestamp")
+    current = current.astimezone(dt.UTC)
+
+    owner, sep, name = repo.partition("/")
+    if (
+        sep != "/"
+        or "/" in name
+        or not REPO_SEGMENT.fullmatch(owner)
+        or not REPO_SEGMENT.fullmatch(name)
+        or owner in {".", ".."}
+        or name in {".", ".."}
+    ):
+        return Result(repo, "open-alerts", UNKNOWN, "invalid repository name")
+
+    encoded_repo = f"{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(name, safe='')}"
+    sources = (
+        ("dependabot", f"/repos/{encoded_repo}/dependabot/alerts", "Dependabot alerts: read", False),
+        ("code-scanning", f"/repos/{encoded_repo}/code-scanning/alerts", "Code scanning alerts: read", True),
+    )
+
+    all_items: list[tuple[str, dt.datetime]] = []
+    unread: list[str] = []
+    for source, base_path, permission, allow_page in sources:
+        src_items, src_unread = _read_alert_source(source, base_path, permission, allow_page, fetch, current)
+        all_items.extend(src_items)
+        unread.extend(src_unread)
+
+    open_counts = dict.fromkeys(ALERT_SEVERITIES, 0)
+    overdue_counts = dict.fromkeys(ALERT_SEVERITIES, 0)
+    bounds = policy.bounds_days
+    for severity, created in all_items:
+        open_counts[severity] += 1
+        bound = bounds[severity]
+        if bound is not None and (current - created) > dt.timedelta(days=bound):
+            overdue_counts[severity] += 1
+
+    fail_overdue = [
+        f"{sev}={overdue_counts[sev]} (>{bounds[sev]}d)" for sev in FAIL_ALERT_SEVERITIES if overdue_counts[sev] > 0
+    ]
+    counts_summary = ", ".join(f"{sev}={open_counts[sev]}" for sev in ALERT_SEVERITIES)
+    if unread:
+        return Result(repo, "open-alerts", UNKNOWN, "; ".join(unread))
+    if fail_overdue:
+        detail = f"overdue open alerts: {', '.join(fail_overdue)}; open: {counts_summary}"
+        return Result(repo, "open-alerts", FAIL, detail)
+
+    bounds_desc = f"critical<={policy.critical}d, high<={policy.high}d"
+    if sum(open_counts.values()) == 0:
+        return Result(repo, "open-alerts", PASS, f"0 open alerts (bounds: {bounds_desc})")
+    non_blocking_overdue = [
+        f"{sev}={overdue_counts[sev]} (>{bounds[sev]}d)"
+        for sev in ("medium", "low")
+        if overdue_counts[sev] > 0 and bounds[sev] is not None
+    ]
+    note = f"; overdue non-blocking: {', '.join(non_blocking_overdue)}" if non_blocking_overdue else ""
+    return Result(
+        repo,
+        "open-alerts",
+        PASS,
+        f"no overdue critical/high alerts (open: {counts_summary}{note}; bounds: {bounds_desc})",
+    )
+
+
 # --- organization checks -----------------------------------------------------
 
 # What an organization hands every repository created (or transferred in) after
@@ -1596,11 +2074,12 @@ def audit_repo(
     fetch: Fetcher,
     register: list[dict] | None = None,
     orgs: dict[str, dict] | None = None,
+    policy: SeverityPolicy | None = None,
 ) -> list[Result]:
     """Every repository check. `orgs` collects the organizations seen and the owners read for them."""
     _limits["repo"] = _clock() + REPO_DEADLINE
     try:
-        return _audit_repo(repo, fetch, register, orgs)
+        return _audit_repo(repo, fetch, register, orgs, policy)
     except Exception as err:  # noqa: BLE001 - one repository never takes the fleet down; KeyboardInterrupt passes
         return [
             Result(repo, "repository", UNKNOWN, f"the audit raised {type(err).__name__}; the repository was skipped")
@@ -1623,6 +2102,7 @@ def _audit_repo(
     fetch: Fetcher,
     register: list[dict] | None = None,
     orgs: dict[str, dict] | None = None,
+    policy: SeverityPolicy | None = None,
 ) -> list[Result]:
     owner = repo.split("/", 1)[0]
     code, body = fetch(f"/repos/{repo}")
@@ -1679,6 +2159,7 @@ def _audit_repo(
         ("dependabot-ecosystem", lambda: check_dependabot_ecosystem(repo, fetch)),
         ("doppler-identity", lambda: check_doppler_variable(repo, fetch, reads_doppler)),
         ("pre-commit-hook", lambda: check_pre_commit_hook(repo, fetch)),
+        ("open-alerts", lambda: check_open_alerts(repo, fetch, policy)),
     ):
         results += _guarded(repo, name, call)
     return results
@@ -1785,6 +2266,11 @@ def main(argv: list[str] | None = None) -> int:
     tokens = parse_owner_tokens(args.owner_token)
     default = None if tokens is not None else github_fetcher(find_token())
     register = load_register()
+    try:
+        policy = load_severity_policy()
+    except SeverityPolicyError as err:
+        print(f"severity policy error: {err}", file=sys.stderr)
+        return 1
     results: list[Result] = []
     orgs: dict[str, dict] = {}
     by_org: dict[str, list[Result]] = {}
@@ -1800,7 +2286,7 @@ def main(argv: list[str] | None = None) -> int:
                 results.append(Result(repo, "repository", UNKNOWN, no_token_reason(owner, tokens or {})))
                 continue
             try:
-                found = audit_repo(repo, fetch, register, orgs)
+                found = audit_repo(repo, fetch, register, orgs, policy)
             except Exception as err:  # noqa: BLE001 - belt and braces beside audit_repo's own boundary
                 found = [Result(repo, "repository", UNKNOWN, f"the audit raised {type(err).__name__}")]
             results.extend(found)

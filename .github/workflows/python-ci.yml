@@ -188,7 +188,7 @@ on:
         type: string
         default: ""
       fragment-check-command:
-        description: Shell run on pull requests only, with the full history checked out and `BASE` set to the pull request's base branch name (so `origin/$BASE` resolves); empty skips the `Changelog fragment` job. For a repository that keeps one changelog fragment per change under `changelog.d/`, e.g. `python3 scripts/changelog.py check-pr --base "origin/$BASE"`. Part of the gate when set.
+        description: Shell run on pull requests only, with the full history checked out and `BASE` set to the pull request's base branch name (so `origin/$BASE` resolves); empty skips the `Changelog fragment` job. For a repository that keeps one changelog fragment per change under `changelog.d/`, e.g. `python3 scripts/changelog_fragments.py check-pr --base "origin/$BASE"`. Part of the gate when set.
         type: string
         default: ""
       commit-claims-command:
@@ -244,6 +244,15 @@ on:
         type: string
         default: |
           export DEBIAN_FRONTEND=noninteractive
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "distro-setup-command requires the 'timeout' utility to bound package operations" >&2
+            exit 1
+          fi
+          _run_bounded() {
+            local secs=$1
+            shift
+            timeout -k 10 "$secs" "$@"
+          }
           if command -v apt-get >/dev/null 2>&1; then
             # Kali's redirector hands out a different mirror per request, which
             # no egress list can follow; the CDN host it fronts is one name.
@@ -255,32 +264,44 @@ on:
             if grep -qx 'ID=parrot' /etc/os-release; then
               sed -i 's|https://deb.parrot.sh/parrot|https://deb.parrot.sh/direct/parrot|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
             fi
-            # A mirror that answers 502, or is caught mid-sync (Kali's "File has
-            # unexpected size", #228), is not retried by apt itself, so the whole
-            # step is tried six times with a growing pause (20 s up to 60 s). The
-            # package lists are cleared between tries so a partial index is never
-            # reused; the last failure exits non-zero with apt's own error shown.
+            # A mirror that answers 502, stalls on a bad backend IP (#410), or is
+            # caught mid-sync (Kali's "File has unexpected size", #228), is not
+            # recovered quickly under apt's 120 s default socket timeout. Each
+            # command gets a 30 s HTTP/HTTPS socket timeout and a wall-clock cap
+            # (90 s update, 180 s install) across six attempts with a growing
+            # pause (20 s up to 60 s). Package lists are cleared between tries
+            # so a partial index is never reused; the last failure exits non-zero
+            # with apt's own error shown.
             for attempt in 1 2 3 4 5 6; do
-              apt-get -o Acquire::Retries=3 update -qq &&
-                apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends python3 python3-venv python3-pip git ca-certificates && break
+              rc=0
+              if _run_bounded 90 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update -qq &&
+                _run_bounded 180 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends python3 python3-venv python3-pip git ca-certificates; then
+                break
+              else
+                rc=$?
+              fi
+              echo "apt-get attempt $attempt of 6 failed (exit $rc)" >&2
               if [ "$attempt" = 6 ]; then
                 echo "apt-get still failing after 6 attempts" >&2
                 exit 1
+              fi
+              if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                _run_bounded 60 dpkg --configure -a >/dev/null 2>&1 || true
               fi
               rm -rf /var/lib/apt/lists/*
               sleep $((attempt * 20 > 60 ? 60 : attempt * 20))
             done
           elif command -v dnf >/dev/null 2>&1; then
-            dnf install -y -q python3 python3-pip git ca-certificates
+            _run_bounded 180 dnf install -y -q --setopt=timeout=30 --setopt=retries=3 python3 python3-pip git ca-certificates
           fi
       distro-egress-policy:
         description: harden-runner egress policy for the `distro` job - `audit` logs outbound connections, `block` allows only `distro-allowed-endpoints` and `extra-allowed-endpoints`.
         type: string
         default: block
       distro-allowed-endpoints:
-        description: harden-runner allow-list for the `distro` job in `block`, space-separated host:port entries. The default is Docker Hub's image pull (registry, auth, CDN and the S3 host layer blobs redirect to), the package mirrors of the Debian, Ubuntu, Kali and Parrot images, and the PyPI hosts the install command reaches. A distribution not named here (Fedora, whose metalink mirrors vary by run) needs its hosts in `extra-allowed-endpoints`, or `distro-egress-policy` set to `audit`. Wildcards are not supported and a newline-separated list matches nothing.
+        description: harden-runner allow-list for the `distro` job in `block`, space-separated host:port entries. Under default `block` egress, Docker Hub pulls are guaranteed only for images served through `mirror.gcr.io` (`mirror.gcr.io:443`) or Docker Hub's CloudFront CDN (`production.cloudfront.docker.com:443` via `registry-1.docker.io:443` and `auth.docker.io:443`). The retargetable shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally excluded (#474); legacy S3-redirected uncached Docker Hub blobs are outside the default `block` guarantee and require mirroring to `ghcr.io` (with `ghcr.io:443 pkg-containers.githubusercontent.com:443` in `extra-allowed-endpoints`) or explicit caller opt-in via `extra-allowed-endpoints`. Also covers the Debian, Ubuntu, Kali and Parrot package mirrors and PyPI. A distribution not named here (Fedora, whose metalink mirrors vary by run) needs its hosts in `extra-allowed-endpoints`, or `distro-egress-policy` set to `audit`. Wildcards are not supported and a newline-separated list matches nothing.
         type: string
-        default: "archive.ubuntu.com:80 auth.docker.io:443 deb.debian.org:80 deb.parrot.sh:443 docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443 files.pythonhosted.org:443 kali.download:80 ports.ubuntu.com:80 production.cloudfront.docker.com:443 pypi.org:443 registry-1.docker.io:443 security.ubuntu.com:80"
+        default: "archive.ubuntu.com:80 auth.docker.io:443 deb.debian.org:80 deb.parrot.sh:443 files.pythonhosted.org:443 kali.download:80 mirror.gcr.io:443 ports.ubuntu.com:80 production.cloudfront.docker.com:443 pypi.org:443 registry-1.docker.io:443 security.ubuntu.com:80"
       distro-continue-on-error:
         description: Let a failing distro run leave the gate green. For a suite that assumes a non-root user or a newer Python than the distribution ships; the result stays visible on the job.
         type: boolean
@@ -1648,9 +1669,138 @@ jobs:
             exit 1
           fi
 
+      # Record epoch after harden-runner and self-hosted guard, before checkout
+      # and image pull; headroom_s reserves >= 35 s for earlier steps plus post
+      # cleanup in addition to timeout kill and docker rm grace (#410).
+      - name: Record distro checkout start time
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          start_epoch=$(date -u +%s)
+          if ! [[ "$start_epoch" =~ ^[1-9][0-9]*$ ]] || [ "${#start_epoch}" -gt 12 ]; then
+            echo "::error title=distro timeout::failed to read positive UTC epoch from date"
+            exit 1
+          fi
+          printf 'DISTRO_JOB_START_EPOCH=%s\n' "$start_epoch" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Pull Docker Hub images through mirror.gcr.io first (avoiding Docker Hub
+      # rate limits and shared-S3 blob redirects) with bounded exponential
+      # backoff on transient errors, falling back to Docker Hub only when an
+      # image is not cached on the mirror. Explicit non-Docker-Hub registries
+      # and digest pins are preserved verbatim.
+      - name: Pull the distro image
+        id: pull
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          shopt -u nocasematch
+          if [ -z "$IMAGE" ] || [[ "$IMAGE" == -* ]] || [[ "$IMAGE" =~ [[:space:][:cntrl:]] ]]; then
+            echo "::error title=distro image::refusing invalid container image reference"
+            exit 1
+          fi
+          mirror_dockerhub_ref() {
+            local ref=$1 name_and_tag digest_part first rest first_lower
+            name_and_tag="${ref%%@*}"
+            digest_part=""
+            if [[ "$ref" == *@* ]]; then
+              digest_part="@${ref#*@}"
+            fi
+            if [ -z "$name_and_tag" ] || [[ "$name_and_tag" == */ ]] || [[ "$name_and_tag" == *//* ]]; then
+              return 1
+            fi
+            if [[ "$name_and_tag" != */* ]]; then
+              printf '%s\n' "mirror.gcr.io/library/${name_and_tag}${digest_part}"
+              return 0
+            fi
+            first="${name_and_tag%%/*}"
+            rest="${name_and_tag#*/}"
+            if [ -z "$first" ] || [ -z "$rest" ]; then
+              return 1
+            fi
+            first_lower="$(printf '%s' "$first" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$first" != *.* ]] && [[ "$first" != *:* ]] && [ "$first_lower" != "localhost" ]; then
+              printf '%s\n' "mirror.gcr.io/${first}/${rest}${digest_part}"
+              return 0
+            fi
+            case "$first_lower" in
+              docker.io | index.docker.io | registry-1.docker.io)
+                if [[ "$rest" != */* ]]; then
+                  printf '%s\n' "mirror.gcr.io/library/${rest}${digest_part}"
+                else
+                  printf '%s\n' "mirror.gcr.io/${rest}${digest_part}"
+                fi
+                ;;
+              *)
+                printf '%s\n' "$ref"
+                ;;
+            esac
+          }
+          docker_pull_transient() {
+            grep -Eqi '(^|[ :[(])(408|425|429|5[0-9]{2})( |]|\)|$)|context deadline exceeded|i/o timeout|timed out|failed to copy|download failed after attempts|connection reset|connection refused|temporarily unavailable|unexpected EOF|(^|[^[:alnum:]_])EOF([^[:alnum:]_]|$)|TLS handshake timeout|Client\.Timeout|broken pipe|temporary failure in name resolution|server misbehaving|toomanyrequests|INTERNAL_ERROR|stream error' <<< "$1"
+          }
+          docker_mirror_not_found() {
+            grep -Eqi 'manifest unknown|not found|name unknown|pull access denied|requested access to the resource is denied|(^|[ :[(])404( |]|\)|$)' <<< "$1"
+          }
+          PULL_ERR=""
+          docker_pull_retry() {
+            local max_attempts=4 base_delay="${DOCKER_PULL_BACKOFF_SECONDS:-5}" n=1 rc errf delay
+            case "$base_delay" in '' | *[!0-9]*) base_delay=5 ;; esac
+            if [ "$base_delay" -gt 30 ]; then base_delay=30; fi
+            while :; do
+              rc=0
+              errf="$(mktemp "${RUNNER_TEMP:-/tmp}/docker-pull.XXXXXX")"
+              "$@" 2> "$errf" || rc=$?
+              PULL_ERR="$(< "$errf")"
+              rm -f "$errf"
+              if [ -n "$PULL_ERR" ]; then
+                printf '%s\n' "$PULL_ERR" >&2
+              fi
+              if [ "$rc" -eq 0 ]; then
+                return 0
+              fi
+              if docker_pull_transient "$PULL_ERR" && [ "$n" -lt "$max_attempts" ]; then
+                delay=$((base_delay * (1 << (n - 1))))
+                echo "::warning title=docker pull retry::attempt ${n} of ${max_attempts} failed with a transient error; retrying in ${delay}s" >&2
+                if [ "$delay" -gt 0 ]; then
+                  sleep "$delay"
+                fi
+                n=$((n + 1))
+                continue
+              fi
+              return "$rc"
+            done
+          }
+          if ! mirrored="$(mirror_dockerhub_ref "$IMAGE")"; then
+            echo "::error title=distro image::refusing malformed container image reference"
+            exit 1
+          fi
+          pulled="$mirrored"
+          rc=0
+          docker_pull_retry docker pull "$mirrored" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            if [ "$mirrored" != "$IMAGE" ] && ! docker_pull_transient "$PULL_ERR" && docker_mirror_not_found "$PULL_ERR"; then
+              echo "::notice title=registry mirror::image not cached on mirror.gcr.io; falling back to $IMAGE"
+              pulled="$IMAGE"
+              fb_rc=0
+              docker_pull_retry docker pull "$IMAGE" || fb_rc=$?
+              if [ "$fb_rc" -ne 0 ]; then
+                if docker_pull_transient "$PULL_ERR" || grep -Eqi 'domain not allowed|docker-images-prod\.s3|no such host|operation not permitted' <<< "$PULL_ERR"; then
+                  echo "::error title=docker hub egress::fallback pull of $IMAGE failed after mirror.gcr.io miss; default block egress guarantees pulls via mirror.gcr.io or production.cloudfront.docker.com and intentionally excludes docker-images-prod.s3.dualstack.us-east-1.amazonaws.com (#474). Mirror the image to ghcr.io and add ghcr.io:443 pkg-containers.githubusercontent.com:443 to extra-allowed-endpoints (preferred), or opt in to legacy S3 via extra-allowed-endpoints."
+                fi
+                exit "$fb_rc"
+              fi
+            else
+              exit "$rc"
+            fi
+          fi
+          printf 'image=%s\n' "$pulled" >> "$GITHUB_OUTPUT"
 
       # The checkout belongs to the runner's user and the image runs as root
       # (or drops to distro-user after setup), so git inside it refuses the
@@ -1660,13 +1810,58 @@ jobs:
         continue-on-error: ${{ inputs.distro-continue-on-error }}
         shell: bash
         env:
-          IMAGE: ${{ matrix.image }}
+          IMAGE: ${{ steps.pull.outputs.image }}
           SETUP: ${{ inputs.distro-setup-command }}
           INSTALL: ${{ inputs.install-command }}
           TEST: ${{ inputs.test-command }}
           DISTRO_USER: ${{ inputs.distro-user }}
+          JOB_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         run: |
           set -euo pipefail
+          raw_timeout="${JOB_TIMEOUT_MINUTES:-15}"
+          if ! [[ "$raw_timeout" =~ ^[1-9][0-9]*$ ]] || [[ "$raw_timeout" == *$'\n'* ]] || [[ "$raw_timeout" == *$'\r'* ]] \
+            || [ "${#raw_timeout}" -gt 3 ] || [ "$raw_timeout" -lt 2 ] || [ "$raw_timeout" -gt 360 ]; then
+            echo "::error title=distro timeout::timeout-minutes must be an integer in 2..360 for distro jobs"
+            exit 1
+          fi
+          total_s=$((raw_timeout * 60))
+          if [ "$total_s" -ge 300 ]; then
+            headroom_s=90
+            kill_grace=15
+            cleanup_timeout=15
+            cleanup_kill=5
+          elif [ "$total_s" -ge 180 ]; then
+            headroom_s=60
+            kill_grace=10
+            cleanup_timeout=10
+            cleanup_kill=5
+          else
+            headroom_s=55
+            kill_grace=5
+            cleanup_timeout=10
+            cleanup_kill=5
+          fi
+          prior_s=0
+          if [ "${DISTRO_JOB_START_EPOCH+set}" = "set" ]; then
+            if [ -z "$DISTRO_JOB_START_EPOCH" ] || ! [[ "$DISTRO_JOB_START_EPOCH" =~ ^[1-9][0-9]*$ ]] \
+              || [[ "$DISTRO_JOB_START_EPOCH" == *$'\n'* ]] || [[ "$DISTRO_JOB_START_EPOCH" == *$'\r'* ]] \
+              || [ "${#DISTRO_JOB_START_EPOCH}" -gt 12 ]; then
+              echo "::error title=distro timeout::invalid DISTRO_JOB_START_EPOCH"
+              exit 1
+            fi
+            now_s=$(date -u +%s)
+            if [ "$DISTRO_JOB_START_EPOCH" -gt $((now_s + 5)) ]; then
+              echo "::error title=distro timeout::DISTRO_JOB_START_EPOCH is in the future"
+              exit 1
+            elif [ "$DISTRO_JOB_START_EPOCH" -le "$now_s" ]; then
+              prior_s=$((now_s - DISTRO_JOB_START_EPOCH))
+            fi
+          fi
+          DOCKER_TIMEOUT=$((total_s - headroom_s - prior_s))
+          if [ "$DOCKER_TIMEOUT" -lt 1 ]; then
+            echo "::error title=distro timeout::no time remaining inside ${raw_timeout}m job cap after ${prior_s}s spent in earlier steps"
+            exit 124
+          fi
           DISTRO_UID=""
           DISTRO_GID=""
           if [ -n "$DISTRO_USER" ]; then
@@ -1689,8 +1884,9 @@ jobs:
           fi
           export DISTRO_UID DISTRO_GID
           CONTAINER_SCRIPT=$(cat <<'EOF'
+          echo "[distro] phase=setup" >&2
           eval "$SETUP"
-          POST_SETUP='git config --global --add safe.directory /src; VENV_DIR="${DISTRO_VENV:-/tmp/venv}"; python3 -m venv "$VENV_DIR"; . "$VENV_DIR/bin/activate"; eval "$INSTALL"; eval "$TEST"'
+          POST_SETUP='git config --global --add safe.directory /src; VENV_DIR="${DISTRO_VENV:-/tmp/venv}"; python3 -m venv "$VENV_DIR"; . "$VENV_DIR/bin/activate"; echo "[distro] phase=install" >&2; eval "$INSTALL"; echo "[distro] phase=test" >&2; eval "$TEST"; echo "[distro] phase=done" >&2'
           if [ -n "${DISTRO_UID:-}" ] || [ -n "${DISTRO_GID:-}" ]; then
             export POST_SETUP
             exec python3 -I - <<'PY'
@@ -1815,8 +2011,34 @@ jobs:
           fi
           EOF
           )
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src -e CI=true -e SETUP -e INSTALL -e TEST -e DISTRO_UID -e DISTRO_GID "$IMAGE" \
-            bash -eo pipefail -c "$CONTAINER_SCRIPT"
+          CONTAINER_NAME="gyst-distro-$$-${RANDOM}"
+          cleanup_container() {
+            local rm_rc=0 inspect_rc=0 inspect_err=""
+            timeout -k "$cleanup_kill" "$cleanup_timeout" docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || rm_rc=$?
+            if [ "$rm_rc" -eq 0 ]; then
+              return 0
+            fi
+            if [ "$rm_rc" -ne 124 ] && [ "$rm_rc" -ne 137 ]; then
+              inspect_err=$(timeout -k "$cleanup_kill" "$cleanup_timeout" docker inspect --type=container --format '{{.State.Running}}' "$CONTAINER_NAME" 2>&1) || inspect_rc=$?
+              if [ "$inspect_rc" -ne 0 ] && [ "$(printf '%s\n' "$inspect_err" | wc -l)" -eq 1 ] \
+                && grep -Eqi '^Error( response from daemon)?: No such (container|object):' <<< "$inspect_err"; then
+                return 0
+              fi
+            fi
+            echo "::error title=distro cleanup::failed to confirm removal of timed-out container (docker rm exit ${rm_rc})"
+            return 1
+          }
+          trap 'cleanup_container || true' INT TERM
+          start_s=$SECONDS
+          rc=0
+          timeout -k "$kill_grace" "$DOCKER_TIMEOUT" docker run --rm --name "$CONTAINER_NAME" -v "$GITHUB_WORKSPACE:/src" -w /src -e CI=true -e SETUP -e INSTALL -e TEST -e DISTRO_UID -e DISTRO_GID "$IMAGE" \
+            bash -eo pipefail -c "$CONTAINER_SCRIPT" || rc=$?
+          elapsed=$((SECONDS - start_s))
+          if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$DOCKER_TIMEOUT" ]; then
+            cleanup_container || true
+            echo "::error title=distro timeout::container timed out after ${elapsed}s (budget ${DOCKER_TIMEOUT}s of ${raw_timeout}m job cap, ${prior_s}s prior); see the last [distro] phase= line above"
+          fi
+          exit "$rc"
 
   coverage:
     name: Coverage upload
@@ -2121,14 +2343,14 @@ jobs:
           persist-credentials: false
 
       # Pull BuildKit by digest from mirror.gcr.io (allowed), not Docker Hub: Docker Hub blob pulls can redirect to a shared
-
       # S3 host that is not allowed under block (issue 472). Digest = moby/buildkit:buildx-stable-1 index, 2026-11-29.
-
+      # Configure BuildKit to use mirror.gcr.io for Docker Hub base images (#428).
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
         with:
-
           driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

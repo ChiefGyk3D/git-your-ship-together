@@ -106,6 +106,28 @@ made in the Doppler dashboard. It prints those steps and takes the identity's
 UUID back with `--doppler-identity`. A project that needs no secrets can skip
 Doppler entirely. See [Secrets: Doppler and OIDC](Secrets-Doppler-and-OIDC.md).
 
+## Config, notes, and dotfile repositories
+
+Repositories with no Python, Node, OpenTofu, Arduino, or shell build pipeline do
+not need a language CI workflow, but they still need secret scanning, workflow
+analysis, and a `CI green` gate that branch protection can require. Start from
+[`examples/config-notes-dotfiles-caller.yml`](../../examples/config-notes-dotfiles-caller.yml):
+
+1. Copy [`examples/config-notes-dotfiles-caller.yml`](../../examples/config-notes-dotfiles-caller.yml)
+   to `.github/workflows/ci.yml` and keep both pins on the same GYST release
+   commit (`@{{latest_pin}} # {{latest_release}}`).
+2. Copy [`examples/dependabot-gyst.yml`](../../examples/dependabot-gyst.yml) to
+   `.github/dependabot.yml` so Dependabot moves both pins together with a
+   seven-day cooldown.
+3. On a private repository without GitHub Advanced Security, uncomment
+   `advanced-security: "false"` so CodeQL, dependency review, and SARIF uploads
+   skip while gitleaks and Semgrep still run and fail on findings.
+4. Require `gate / CI green` in default-branch protection.
+
+No Doppler setup or repository secrets are required. If the repository later
+adds shell scripts, add a `shell` job calling `bash-ci.yml` and list it in
+`gate.needs` (or require both gates).
+
 ## What happens on the first push
 
 1. GitHub reads your callers, resolves each `uses:` to the pinned commit of
