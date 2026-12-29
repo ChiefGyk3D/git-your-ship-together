@@ -22,11 +22,12 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_actions, collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "fetch-release.sh"
-WORKFLOW_FILES = sorted((REPO / ".github" / "workflows").glob("*.yml"))
-ACTION_FILES = sorted((REPO / ".github" / "actions").glob("*/action.yml"))
+WORKFLOW_FILES = collect_workflows(REPO / ".github" / "workflows")
+ACTION_FILES = collect_actions(REPO / ".github" / "actions")
 BEGIN, END = "# BEGIN fetch_release", "# END fetch_release"
 GOOD = b"payload"
 TOKEN = "ghs_SecretTokenValue0123456789"
@@ -406,9 +407,12 @@ def run_texts(path: Path):
     return [(s.get("name", "(unnamed)"), s, job_name) for job_name, s in steps if "run" in s]
 
 
-def release_steps():
+def release_steps(
+    workflows: list[Path] = WORKFLOW_FILES,
+    actions: list[Path] = ACTION_FILES,
+):
     found = []
-    for path in [*WORKFLOW_FILES, *ACTION_FILES]:
+    for path in [*workflows, *actions]:
         for name, step, job_name in run_texts(path):
             if "/releases/download/" in step["run"]:
                 found.append((path.name, name, step, job_name))

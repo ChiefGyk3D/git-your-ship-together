@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 
 import yaml
+from workflow_files import collect_actions
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOW_PATH = REPO / ".github" / "workflows" / "python-package-release.yml"
@@ -36,7 +37,7 @@ def caller_job(text: str) -> dict:
 def wrappers_of_pypa(root: Path) -> list[str]:
     """Composite actions under root that run the pypa publish action."""
     return sorted(
-        str(p.relative_to(root)) for p in root.glob("*/action.y*ml") if "pypa/gh-action-pypi-publish" in p.read_text()
+        str(p.relative_to(root)) for p in collect_actions(root) if "pypa/gh-action-pypi-publish" in p.read_text()
     )
 
 

@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from workflow_files import collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "audit_baseline.py"
@@ -2575,7 +2576,7 @@ def test_invalid_pinned_contract_is_unknown_even_with_block(invalid):
 
 @pytest.mark.parametrize(
     "path",
-    sorted(path for path in (REPO / ".github/workflows").iterdir() if path.suffix in {".yml", ".yaml"}),
+    collect_workflows(REPO / ".github" / "workflows"),
     ids=lambda path: path.name,
 )
 def test_caller_workflow_egress_defaults(path):

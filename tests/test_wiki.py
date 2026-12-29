@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 SOURCE = REPO / "docs" / "wiki"
@@ -300,7 +301,7 @@ def names(pattern: str, base: Path) -> list[str]:
     return sorted(p.name for p in base.glob(pattern) if p.is_file())
 
 
-@pytest.mark.parametrize("name", names("*.yml", WORKFLOWS))
+@pytest.mark.parametrize("name", [p.name for p in collect_workflows(WORKFLOWS)])
 def test_every_workflow_is_mentioned(name):
     assert name in wiki_text(), f"{name} exists but no wiki page mentions it: add it to the right page"
 

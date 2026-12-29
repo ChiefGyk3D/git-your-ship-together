@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_repo_workflows_and_actions
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "repin.sh"
@@ -240,14 +241,21 @@ def test_apply_changes_only_the_sha_and_the_version_comment(env):
 
 def test_apply_moves_every_pin_in_every_workflow_and_action_in_one_run(env):
     root = make_caller(env, {"ci.yml": wf(), "release.yaml": wf(MID, "v1.29.0")})
-    act = root / ".github" / "actions" / "x"
-    act.mkdir(parents=True)
-    (act / "action.yml").write_text(
+    act_yml = root / ".github" / "actions" / "x"
+    act_yml.mkdir(parents=True)
+    (act_yml / "action.yml").write_text(
         f"runs:\n  using: composite\n  steps:\n    - uses: {SRC}/.github/actions/wait-ci@{OLD} # v1.28.0\n"
+    )
+    act_yaml = root / ".github" / "actions" / "y"
+    act_yaml.mkdir(parents=True)
+    (act_yaml / "action.yaml").write_text(
+        f"runs:\n  using: composite\n  steps:\n    - uses: {SRC}/.github/actions/wait-ci@{MID} # v1.29.0\n"
     )
     p = run(env, "apply", root)
     assert p.returncode == 0, p.stderr
-    for f in (root / ".github").rglob("*.y*ml"):
+    collected = collect_repo_workflows_and_actions(root)
+    assert len(collected) == 4, collected
+    for f in collected:
         text = f.read_text()
         assert OLD not in text and MID not in text, f
         assert f"@{NEW} # v1.30.0" in text, f
