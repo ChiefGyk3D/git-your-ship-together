@@ -135,6 +135,7 @@ publish).
 | `scripts/verify_main.py` | The logic of `main-verify.yml` (assess, dispatch, confirm); stdlib only, run by the workflow from the checkout ([Verify main](Verify-main.md)) |
 | `scripts/check_token_drift.py` | The pin-and-source drift check `token-drift.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pr_title.py` | The bounded pull request title check `pr-title-lint.yml` inlines byte for byte; also runnable locally |
+| `scripts/changelog_fragments.py` | Shared stdlib-only changelog-fragment CLI (`validate`/`verify`, `check-pr`, `assemble`, `release`) for repositories wiring `fragment-check-command` in `python-ci.yml` or `bash-ci.yml` |
 | `scripts/check_vendored_drift.py` | The drift check `vendored-drift.yml` inlines byte for byte; also runnable locally |
 | `scripts/upstream_sync.py` | The release watcher, first-seen record and pin writer `upstream-sync.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pin_comments.py` | The pin-comment check `pin-comments.yml` inlines byte for byte; also runnable locally |

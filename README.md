@@ -2169,7 +2169,7 @@ expansion into the script.
 
 ```yaml
     with:
-      fragment-check-command: python3 scripts/changelog.py check-pr --base "origin/$BASE"
+      fragment-check-command: python3 scripts/changelog_fragments.py check-pr --base "origin/$BASE"
       commit-claims-command: python3 scripts/check_commit_claims.py --range "origin/$BASE..HEAD"
 ```
 
@@ -2177,10 +2177,12 @@ expansion into the script.
   request's base branch). For a repository that keeps one changelog fragment
   per change under `changelog.d/<pr-or-branch>.<kind>.md` instead of editing
   `CHANGELOG.md` in the pull request. Every edit to a shared changelog section
-  conflicts with every other pull request; a file each does not. The command
-  is the repository's own script, and a failing exit is what turns the job red:
-  usually "this change touches `src/` and adds no fragment", or "this change
-  edited the Unreleased section".
+  conflicts with every other pull request; a file each does not. This
+  repository ships a shared stdlib-only implementation at
+  [`scripts/changelog_fragments.py`](scripts/changelog_fragments.py) with four
+  subcommands (`validate` / `verify`, `check-pr`, `assemble`, and `release`),
+  exit codes `0` (pass), `1` (validation or policy failure), and `2` (usage or
+  runtime error), and optional `--skip-paths` / `--exempt-label` flags.
 - **`commit-claims-command`** (the `Commit claims` job; `BASE` is the base
   branch, `HEAD` the pull request's head commit, and git's own `HEAD` in the
   default merge checkout is the merge commit). For a repository whose commit
@@ -2189,8 +2191,8 @@ expansion into the script.
   compares what it says with what it changed. A repository wants it after a
   commit message has once said something the diff did not do.
 
-Neither is worth turning on for a repository that has no such script: the
-command is the whole check, and this repository ships none. The first form
+`commit-claims-command` ships no shared script in this repository and is only
+worth turning on for a repository that carries its own script. The first form
 came from Hammunition's `changelog.d/` and its commit-claims check.
 
 ### Docs pages
