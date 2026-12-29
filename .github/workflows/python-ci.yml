@@ -1506,9 +1506,50 @@ jobs:
             # Only the coverage leg checks coverage-threshold and uploads coverage.xml.
             # Disable pytest-cov on other legs when installed so callers with --cov in
             # test-command skip coverage overhead without editing their caller workflow.
-            # Start with -E -S and strip CWD before site.main() so user site-packages
-            # (pip install --user) are visible while CWD sitecustomize.py/pytest_cov.py are ignored.
-            if python -E -S -c "import os, site, sys; cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p not in ('', '.') and os.path.realpath(p) != cwd]; site.main(); sys.path[:] = [p for p in sys.path if p not in ('', '.') and os.path.realpath(p) != cwd]; import pytest_cov; assert issubclass(pytest_cov.CovDisabledWarning, Warning)" 2>/dev/null; then
+            # Run under -I -S and inspect distribution metadata only: never runs site.main(),
+            # .pth files, sitecustomize.py or repo code, while respecting venvs and PYTHONUSERBASE.
+            if ORIG_PYTHONUSERBASE="${PYTHONUSERBASE-}" ORIG_PYTHONNOUSERSITE="${PYTHONNOUSERSITE-}" python -I -S - <<'PY' 2>/dev/null
+          import importlib.metadata, os, re, site, sys
+
+          cwd = os.path.realpath(os.getcwd())
+          sys_dirs = list(site.getsitepackages())
+          executable = (
+              os.environ["__PYVENV_LAUNCHER__"]
+              if sys.platform == "darwin" and os.environ.get("__PYVENV_LAUNCHER__")
+              else sys.executable
+          )
+          exe_dir = os.path.dirname(os.path.abspath(executable))
+          site_prefix = os.path.dirname(exe_dir)
+          include_user = not bool(os.environ.get("ORIG_PYTHONNOUSERSITE"))
+          dirs = sys_dirs
+          for cfg in (os.path.join(exe_dir, "pyvenv.cfg"), os.path.join(site_prefix, "pyvenv.cfg")):
+              if os.path.isfile(cfg):
+                  system_site = "true"
+                  with open(cfg, encoding="utf-8") as fh:
+                      for line in fh:
+                          if "=" in line:
+                              k, _, v = line.partition("=")
+                              if k.strip().lower() == "include-system-site-packages":
+                                  system_site = v.strip().lower()
+                  sys.prefix = sys.exec_prefix = site_prefix
+                  venv_dirs = list(site.getsitepackages([site_prefix]))
+                  dirs = [*venv_dirs, *sys_dirs] if system_site == "true" else venv_dirs
+                  if system_site != "true":
+                      include_user = False
+                  break
+          if include_user:
+              if os.environ.get("ORIG_PYTHONUSERBASE"):
+                  site.USER_BASE = os.environ["ORIG_PYTHONUSERBASE"]
+                  site.USER_SITE = None
+              dirs.append(site.getusersitepackages())
+          dirs = [d for d in dirs if os.path.isdir(d) and os.path.realpath(d) != cwd]
+          found = bool(dirs) and any(
+              re.sub(r"[-_.]+", "-", (dist.metadata or {}).get("Name") or "").lower() == "pytest-cov"
+              for dist in importlib.metadata.distributions(path=dirs)
+          )
+          sys.exit(0 if found else 1)
+          PY
+            then
               export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }--no-cov -W ignore::pytest_cov.CovDisabledWarning"
             fi
           fi

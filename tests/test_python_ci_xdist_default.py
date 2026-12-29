@@ -194,32 +194,75 @@ def test_malformed_is_coverage_leg_fails_closed_without_disabling_coverage(tmp_p
     assert done.stdout.strip() == "-n auto"
 
 
-def test_non_coverage_leg_preserves_pipefail_and_probe_ignores_cwd_spoof(tmp_path):
-    # Hostile sitecustomize.py or pytest_cov.py in CWD must never execute or trigger --no-cov.
+def _write_pytest_cov_dist_info(site_dir: Path) -> None:
+    dist_info = site_dir / "pytest_cov-7.1.0.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: pytest-cov\nVersion: 7.1.0\n", encoding="utf-8")
+
+
+def _base_python() -> Path:
+    base_python = Path(sys.base_prefix) / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    if not base_python.is_file():
+        pytest.skip(f"base interpreter not found at {base_python}")
+    return base_python
+
+
+def test_non_coverage_leg_preserves_pipefail_and_probe_ignores_cwd_and_pth_spoof(tmp_path):
+    """Neither CWD files nor a venv .pth pointing to CWD can execute sitecustomize.py or spoof pytest-cov."""
+    base_python = _base_python()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
     marker = tmp_path / "pwned"
-    (tmp_path / "sitecustomize.py").write_text(
+    (checkout / "sitecustomize.py").write_text(
         f"from pathlib import Path\nPath({str(marker)!r}).write_text('site')\n",
         encoding="utf-8",
     )
-    (tmp_path / "pytest_cov.py").write_text(
+    (checkout / "pytest_cov.py").write_text(
         f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\nclass CovDisabledWarning(Warning): pass\n",
         encoding="utf-8",
     )
-    bin_dir = tmp_path / "realbin"
-    bin_dir.mkdir()
-    (bin_dir / "python").symlink_to(sys.executable)
-    real_path = f"{bin_dir}:{os.environ['PATH']}"
+    _write_pytest_cov_dist_info(checkout)
+
+    # Build a synthetic venv with a .pth file pointing to checkout (simulating an editable install)
+    # and another .pth file with executable `import` code; neither may run during the probe.
+    venv_root = tmp_path / "venv"
+    venv_bin = venv_root / "bin"
+    venv_site = venv_root / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    venv_bin.mkdir(parents=True)
+    venv_site.mkdir(parents=True)
+    (venv_root / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+    (venv_bin / "python").symlink_to(base_python)
+    (venv_site / "editable.pth").write_text(f"{checkout}\n", encoding="utf-8")
+    (venv_site / "evil.pth").write_text(
+        f"import pathlib; pathlib.Path({str(marker)!r}).write_text('pth')\n",
+        encoding="utf-8",
+    )
 
     done = exec_run_step(
         command='printf "%s\\n" "$PYTEST_ADDOPTS"',
         coverage_command="",
         is_coverage_leg="false",
         pytest_addopts="-n auto",
-        path_env=real_path,
-        cwd=tmp_path,
+        path_env=f"{venv_bin}:{os.environ['PATH']}",
+        cwd=checkout,
     )
     assert done.returncode == 0, done.stderr
-    assert not marker.exists(), "probe must never execute CWD sitecustomize.py or pytest_cov.py"
+    assert not marker.exists(), "probe must never execute CWD sitecustomize.py, pytest_cov.py, or .pth files"
+    assert done.stdout.strip() == "-n auto", "checkout dist-info must not trigger --no-cov"
+
+    # Once pytest-cov is genuinely installed in the venv's site-packages, the probe detects it cleanly.
+    _write_pytest_cov_dist_info(venv_site)
+    done_cov = exec_run_step(
+        command='printf "%s\\n" "$PYTEST_ADDOPTS"',
+        coverage_command="",
+        is_coverage_leg="false",
+        pytest_addopts="-n auto",
+        path_env=f"{venv_bin}:{os.environ['PATH']}",
+        cwd=checkout,
+    )
+    assert done_cov.returncode == 0, done_cov.stderr
+    assert not marker.exists(), "probe must still execute zero third-party or CWD code"
+    assert done_cov.stdout.strip() == f"-n auto {NO_COV_FLAGS}"
 
     failed = exec_run_step(
         command="false | true",
@@ -231,35 +274,71 @@ def test_non_coverage_leg_preserves_pipefail_and_probe_ignores_cwd_spoof(tmp_pat
     assert failed.returncode != 0, "pipefail must remain active on non-coverage legs"
 
 
-def test_non_coverage_leg_detects_user_site_pytest_cov(tmp_path):
-    """A pip install --user pytest-cov installation is still seen by the probe (not hidden by -I)."""
-    # Use the base system Python (outside any virtualenv where ENABLE_USER_SITE is False).
-    base_python = Path(sys.base_prefix) / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
-    if not base_python.is_file():
-        pytest.skip(f"base interpreter not found at {base_python}")
-    fake_home = tmp_path / "home"
-    user_site = subprocess.check_output(
-        [str(base_python), "-c", "import site; print(site.getusersitepackages())"],
-        env={"PATH": os.environ["PATH"], "HOME": str(fake_home)},
-        text=True,
-    ).strip()
-    Path(user_site).mkdir(parents=True, exist_ok=True)
-    (Path(user_site) / "pytest_cov.py").write_text("class CovDisabledWarning(Warning):\n    pass\n", encoding="utf-8")
-
+def test_non_coverage_leg_detects_user_site_and_pythonuserbase_pytest_cov(tmp_path):
+    """pip install --user (default HOME or custom PYTHONUSERBASE) is detected; PYTHONNOUSERSITE disables it."""
+    base_python = _base_python()
     bin_dir = tmp_path / "userbin"
     bin_dir.mkdir()
     (bin_dir / "python").symlink_to(base_python)
-    done = exec_run_step(
+    path_env = f"{bin_dir}:{os.environ['PATH']}"
+
+    # Default HOME user site-packages.
+    fake_home = tmp_path / "home"
+    user_site = Path(
+        subprocess.check_output(
+            [str(base_python), "-c", "import site; print(site.getusersitepackages())"],
+            env={"PATH": os.environ["PATH"], "HOME": str(fake_home)},
+            text=True,
+        ).strip()
+    )
+    _write_pytest_cov_dist_info(user_site)
+    done_home = exec_run_step(
         command='printf "%s\\n" "$PYTEST_ADDOPTS"',
         coverage_command="",
         is_coverage_leg="false",
         pytest_addopts="-n auto",
-        path_env=f"{bin_dir}:{os.environ['PATH']}",
+        path_env=path_env,
         cwd=tmp_path,
         extra_env={"HOME": str(fake_home)},
     )
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == f"-n auto {NO_COV_FLAGS}"
+    assert done_home.returncode == 0, done_home.stderr
+    assert done_home.stdout.strip() == f"-n auto {NO_COV_FLAGS}"
+
+    # Custom PYTHONUSERBASE with a different clean HOME.
+    clean_home = tmp_path / "clean-home"
+    custom_ub = tmp_path / "custom-userbase"
+    custom_user_site = Path(
+        subprocess.check_output(
+            [str(base_python), "-c", "import site; print(site.getusersitepackages())"],
+            env={"PATH": os.environ["PATH"], "HOME": str(clean_home), "PYTHONUSERBASE": str(custom_ub)},
+            text=True,
+        ).strip()
+    )
+    _write_pytest_cov_dist_info(custom_user_site)
+    done_ub = exec_run_step(
+        command='printf "%s\\n" "$PYTEST_ADDOPTS"',
+        coverage_command="",
+        is_coverage_leg="false",
+        pytest_addopts="-n auto",
+        path_env=path_env,
+        cwd=tmp_path,
+        extra_env={"HOME": str(clean_home), "PYTHONUSERBASE": str(custom_ub)},
+    )
+    assert done_ub.returncode == 0, done_ub.stderr
+    assert done_ub.stdout.strip() == f"-n auto {NO_COV_FLAGS}"
+
+    # PYTHONNOUSERSITE=1 disables user site-packages even when PYTHONUSERBASE has pytest-cov.
+    done_no_user = exec_run_step(
+        command='printf "%s\\n" "$PYTEST_ADDOPTS"',
+        coverage_command="",
+        is_coverage_leg="false",
+        pytest_addopts="-n auto",
+        path_env=path_env,
+        cwd=tmp_path,
+        extra_env={"HOME": str(clean_home), "PYTHONUSERBASE": str(custom_ub), "PYTHONNOUSERSITE": "1"},
+    )
+    assert done_no_user.returncode == 0, done_no_user.stderr
+    assert done_no_user.stdout.strip() == "-n auto"
 
 
 def test_coverage_threshold_and_upload_remain_gated_to_coverage_leg():
