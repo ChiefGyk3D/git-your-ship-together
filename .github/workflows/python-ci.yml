@@ -139,6 +139,15 @@ on:
         description: Worker count with `xdist` - `auto` (one per CPU), `logical` (one per logical CPU) or a whole number. Anything else fails the job.
         type: string
         default: auto
+      non-group-writable-python:
+        description: >-
+          Run the `test` job with a Python interpreter whose full directory chain (including symlink targets and `sys.base_prefix`)
+          has no group-writable or world-writable components, working under `disable-sudo: true`. Off by default so existing callers
+          are unchanged. When enabled on a POSIX runner, copies a group-writable toolcache installation into a `0700` directory under
+          `$HOME`, creates a clean virtual environment there, verifies every path component and the live interpreter, and fails closed
+          on Windows or any misconfigured permissions.
+        type: boolean
+        default: false
       coverage-file:
         description: Coverage report path uploaded as an artifact when present.
         type: string
@@ -276,6 +285,10 @@ on:
         description: Let a failing distro run leave the gate green. For a suite that assumes a non-root user or a newer Python than the distribution ships; the result stays visible on the job.
         type: boolean
         default: false
+      distro-user:
+        description: Non-root user for the `distro` job's install and test commands (setup still runs as root so package managers work). Empty, the default, runs everything as root for backwards compatibility. Pass `runner` to use the host runner's own non-zero UID:GID (so `/src` stays owned by that user), or a numeric `uid:gid` with both IDs in 1..2147483647 (0 is refused). Any other value fails the job before starting the container.
+        type: string
+        default: ""
       egress-policy:
         description: harden-runner egress policy for every job except `distro` - `audit` logs outbound connections, `block` allows only `allowed-endpoints`. Jobs that hold no secret follow `egress-policy-secretless` instead (EX-0001).
         type: string
@@ -1031,6 +1044,377 @@ jobs:
           # would fail the step, so caching is skipped there.
           cache: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), matrix.runner)) && 'audit' || 'block') == 'block' && hashFiles('**/requirements*.txt', '**/pyproject.toml', '**/setup.py') != '' && 'pip' || '' }}
 
+      - name: Prepare non-group-writable Python
+        if: inputs.non-group-writable-python
+        shell: bash
+        env:
+          RUNNER_OS_NAME: ${{ runner.os }}
+          EXPECTED_PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          FORBIDDEN_COPY_PREFIXES = frozenset(
+              {"/", "/usr", "/usr/local", "/opt", "/bin", "/sbin", "/lib", "/lib64", "/System", "/Library"}
+          )
+
+          def fail(message: str) -> None:
+              print(f"::error title=non-group-writable-python::{message}")
+              sys.exit(1)
+
+          def check_chain(path: Path, label: str, *, max_links: int = 40) -> Path:
+              if not path.is_absolute():
+                  fail(f"{label} is not an absolute path: {path}")
+              seen_links = 0
+              parts = list(path.parts[1:])
+              current = Path("/")
+              st = os.lstat(current)
+              if st.st_mode & 0o022:
+                  fail(f"{label}: ancestor {current} has unsafe mode {oct(stat.S_IMODE(st.st_mode))}")
+              while parts:
+                  part = parts.pop(0)
+                  if part in ("", "."):
+                      continue
+                  if part == "..":
+                      current = current.parent
+                      continue
+                  nxt = current / part
+                  try:
+                      lst = os.lstat(nxt)
+                  except OSError as exc:
+                      fail(f"{label}: cannot stat {nxt}: {exc}")
+                  if stat.S_ISLNK(lst.st_mode):
+                      seen_links += 1
+                      if seen_links > max_links:
+                          fail(f"{label}: too many symlink hops resolving {path}")
+                      target = Path(os.readlink(nxt))
+                      if target.is_absolute():
+                          current = Path("/")
+                          parts = list(target.parts[1:]) + parts
+                      else:
+                          parts = list(target.parts) + parts
+                      continue
+                  if lst.st_mode & 0o022:
+                      fail(
+                          f"{label}: {nxt} has unsafe mode {oct(stat.S_IMODE(lst.st_mode))} "
+                          "(must not be group- or world-writable)"
+                      )
+                  current = nxt
+              return current
+
+          def is_chain_clean(path: Path) -> bool:
+              if not path.is_absolute():
+                  return False
+              seen_links = 0
+              parts = list(path.parts[1:])
+              current = Path("/")
+              try:
+                  if os.lstat(current).st_mode & 0o022:
+                      return False
+                  while parts:
+                      part = parts.pop(0)
+                      if part in ("", "."):
+                          continue
+                      if part == "..":
+                          current = current.parent
+                          continue
+                      nxt = current / part
+                      lst = os.lstat(nxt)
+                      if stat.S_ISLNK(lst.st_mode):
+                          seen_links += 1
+                          if seen_links > 40:
+                              return False
+                          target = Path(os.readlink(nxt))
+                          if target.is_absolute():
+                              current = Path("/")
+                              parts = list(target.parts[1:]) + parts
+                          else:
+                              parts = list(target.parts) + parts
+                          continue
+                      if lst.st_mode & 0o022:
+                          return False
+                      current = nxt
+              except OSError:
+                  return False
+              return True
+
+          def copy_symlink(src: Path, dst: Path, src_entry: Path, dst_entry: Path, *, is_dir_entry: bool) -> None:
+              raw_target = os.readlink(src_entry)
+              cur = src_entry
+              external_entry: Path | None = None
+              for _ in range(40):
+                  nxt_raw = os.readlink(cur)
+                  nxt = Path(
+                      os.path.normpath(nxt_raw if os.path.isabs(nxt_raw) else os.path.join(str(cur.parent), nxt_raw))
+                  )
+                  if not nxt.is_relative_to(src):
+                      external_entry = nxt
+                      break
+                  if not os.path.lexists(nxt):
+                      break
+                  if stat.S_ISLNK(os.lstat(nxt).st_mode):
+                      cur = nxt
+                      continue
+                  break
+              else:
+                  fail(f"too many symlink hops while copying {src_entry}")
+
+              if external_entry is None:
+                  if os.path.isabs(raw_target):
+                      first_norm = Path(os.path.normpath(raw_target))
+                      os.symlink(str(dst / first_norm.relative_to(src)), dst_entry)
+                  else:
+                      os.symlink(raw_target, dst_entry)
+                  return
+
+              if is_dir_entry:
+                  fail(f"refusing escaping directory symlink {src_entry} -> {raw_target}")
+              verified_target = check_chain(external_entry, f"escaping symlink {src_entry}")
+              target_st = os.lstat(verified_target)
+              if stat.S_ISDIR(target_st.st_mode):
+                  fail(f"refusing escaping directory symlink {src_entry} -> {raw_target}")
+              if not stat.S_ISREG(target_st.st_mode):
+                  fail(f"refusing escaping non-regular symlink {src_entry} -> {raw_target}")
+              os.symlink(str(verified_target), dst_entry)
+
+          def copy_clean_prefix(src: Path, dst: Path) -> None:
+              src_str = str(src)
+              os.makedirs(dst, mode=0o700, exist_ok=False)
+              for root, dirnames, filenames in os.walk(src, followlinks=False):
+                  rel = os.path.relpath(root, src_str)
+                  target_root = dst if rel == "." else dst / rel
+                  for dname in list(dirnames):
+                      src_entry = Path(root) / dname
+                      dst_entry = target_root / dname
+                      lst = os.lstat(src_entry)
+                      if stat.S_ISLNK(lst.st_mode):
+                          dirnames.remove(dname)
+                          copy_symlink(src, dst, src_entry, dst_entry, is_dir_entry=True)
+                      elif stat.S_ISDIR(lst.st_mode):
+                          mode = (stat.S_IMODE(lst.st_mode) & ~0o022) | 0o700
+                          os.makedirs(dst_entry, mode=mode, exist_ok=True)
+                          os.chmod(dst_entry, mode)
+                      else:
+                          fail(f"unexpected non-directory entry while copying {src_entry}")
+                  for fname in filenames:
+                      src_entry = Path(root) / fname
+                      dst_entry = target_root / fname
+                      lst = os.lstat(src_entry)
+                      if stat.S_ISLNK(lst.st_mode):
+                          copy_symlink(src, dst, src_entry, dst_entry, is_dir_entry=False)
+                      elif stat.S_ISREG(lst.st_mode):
+                          shutil.copyfile(src_entry, dst_entry)
+                          os.chmod(dst_entry, stat.S_IMODE(lst.st_mode) & ~0o022)
+                      else:
+                          fail(f"refusing to copy special file {src_entry}")
+
+          def tighten_tree(root: Path) -> None:
+              for cur, dirnames, filenames in os.walk(root, followlinks=False):
+                  cur_path = Path(cur)
+                  st = os.lstat(cur_path)
+                  if not stat.S_ISLNK(st.st_mode) and (st.st_mode & 0o022):
+                      os.chmod(cur_path, stat.S_IMODE(st.st_mode) & ~0o022)
+                  for name in (*dirnames, *filenames):
+                      entry = cur_path / name
+                      est = os.lstat(entry)
+                      if not stat.S_ISLNK(est.st_mode) and (est.st_mode & 0o022):
+                          os.chmod(entry, stat.S_IMODE(est.st_mode) & ~0o022)
+
+          def env_line(key: str, value: str) -> str:
+              if "\n" in value or "\r" in value:
+                  fail(f"refusing multiline value for {key}")
+              return f"{key}={value}\n"
+
+          runner_os = os.environ.get("RUNNER_OS_NAME", "").strip().lower()
+          if os.name != "posix" or runner_os == "windows":
+              fail("non-group-writable-python is only supported on POSIX runners (Linux or macOS)")
+
+          raw_home = os.environ.get("HOME", "")
+          if not raw_home:
+              fail("HOME is unset; cannot create a non-group-writable Python directory")
+          home = Path(raw_home)
+          if not home.is_absolute() or not home.is_dir():
+              fail(f"HOME is not an existing absolute directory: {raw_home!r}")
+          resolved_home = check_chain(home, "HOME")
+
+          clean_parent = resolved_home / ".gyst-clean-python"
+          try:
+              os.mkdir(clean_parent, 0o700)
+          except FileExistsError:
+              pass
+          try:
+              pfd = os.open(clean_parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          except OSError:
+              fail(f"refusing non-directory or symlink at {clean_parent}")
+          try:
+              st_parent = os.fstat(pfd)
+              if not stat.S_ISDIR(st_parent.st_mode):
+                  fail(f"refusing non-directory or symlink at {clean_parent}")
+              if st_parent.st_uid != os.getuid():
+                  fail(f"{clean_parent} is not owned by the current user")
+              os.fchmod(pfd, 0o700)
+          finally:
+              os.close(pfd)
+          check_chain(clean_parent, "clean Python root")
+
+          os.umask(0o077)
+          work_dir = Path(tempfile.mkdtemp(prefix="py-", dir=clean_parent))
+          os.chmod(work_dir, 0o700)
+
+          active_py = shutil.which("python") or shutil.which("python3") or sys.executable
+          probe = subprocess.run(
+              [
+                  active_py,
+                  "-c",
+                  "import json, os, sys; print(json.dumps({"
+                  "'executable': sys.executable, "
+                  "'real_executable': os.path.realpath(sys.executable), "
+                  "'base_prefix': sys.base_prefix, "
+                  "'real_base_prefix': os.path.realpath(sys.base_prefix), "
+                  "'version': [sys.version_info.major, sys.version_info.minor]}))",
+              ],
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          if probe.returncode != 0:
+              fail(f"active Python probe failed: {probe.stderr.strip()[:200]}")
+          info = json.loads(probe.stdout)
+          expected = os.environ.get("EXPECTED_PYTHON_VERSION", "").strip()
+          ver_match = re.match(r"^(\d+)\.(\d+)", expected)
+          if ver_match:
+              want = [int(ver_match.group(1)), int(ver_match.group(2))]
+              if info["version"] != want:
+                  fail(
+                      f"active interpreter is Python {info['version'][0]}.{info['version'][1]}, "
+                      f"expected {want[0]}.{want[1]}"
+                  )
+          real_exe = Path(info["real_executable"])
+          real_base = Path(info["real_base_prefix"])
+
+          copied_base: Path | None = None
+          if is_chain_clean(real_exe) and is_chain_clean(real_base):
+              base_python = real_exe
+              effective_base = real_base
+          else:
+              if str(real_base) in FORBIDDEN_COPY_PREFIXES:
+                  fail(
+                      f"base Python prefix {real_base} has unsafe permissions and cannot be copied as a system root"
+                  )
+              try:
+                  rel_exe = real_exe.relative_to(real_base)
+              except ValueError:
+                  fail(f"active interpreter {real_exe} is outside its base prefix {real_base}")
+              copied_base = work_dir / "python"
+              copy_clean_prefix(real_base, copied_base)
+              base_python = copied_base / rel_exe
+              effective_base = copied_base
+
+          child_env = dict(os.environ)
+          new_ld_library_path: str | None = None
+          if copied_base is not None:
+              old_lib = str(real_base / "lib")
+              new_lib = str(copied_base / "lib")
+              if Path(new_lib).is_dir():
+                  existing = [p for p in child_env.get("LD_LIBRARY_PATH", "").split(":") if p and p != old_lib]
+                  new_ld_library_path = ":".join([new_lib, *existing])
+                  child_env["LD_LIBRARY_PATH"] = new_ld_library_path
+
+          venv_dir = work_dir / "venv"
+          venv_cmd = subprocess.run(
+              [str(base_python), "-m", "venv", str(venv_dir)],
+              env=child_env,
+              capture_output=True,
+              text=True,
+              timeout=180,
+              check=False,
+          )
+          if venv_cmd.returncode != 0:
+              fail(f"creating clean virtual environment failed: {venv_cmd.stderr.strip()[:300]}")
+          tighten_tree(venv_dir)
+
+          venv_python = venv_dir / "bin" / "python"
+          venv_python3 = venv_dir / "bin" / "python3"
+          for candidate_name, candidate in (("venv python", venv_python), ("venv python3", venv_python3)):
+              if not os.path.lexists(candidate):
+                  fail(f"missing {candidate_name} at {candidate}")
+              resolved = check_chain(candidate, candidate_name)
+              if not os.access(resolved, os.X_OK):
+                  fail(f"{candidate_name} at {resolved} is not executable")
+
+          verify = subprocess.run(
+              [
+                  str(venv_python),
+                  "-I",
+                  "-c",
+                  "import json, os, sys; print(json.dumps({"
+                  "'executable': sys.executable, "
+                  "'real_executable': os.path.realpath(sys.executable), "
+                  "'prefix': sys.prefix, "
+                  "'base_prefix': sys.base_prefix, "
+                  "'version': [sys.version_info.major, sys.version_info.minor]}))",
+              ],
+              env=child_env,
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          if verify.returncode != 0:
+              fail(f"clean interpreter verification failed: {verify.stderr.strip()[:300]}")
+          verified = json.loads(verify.stdout)
+          for key in ("executable", "real_executable", "prefix", "base_prefix"):
+              check_chain(Path(verified[key]), f"verified {key}")
+
+          expected = os.environ.get("EXPECTED_PYTHON_VERSION", "").strip()
+          ver_match = re.match(r"^(\d+)\.(\d+)", expected)
+          if ver_match:
+              want = [int(ver_match.group(1)), int(ver_match.group(2))]
+              if verified["version"] != want:
+                  fail(
+                      f"clean interpreter is Python {verified['version'][0]}.{verified['version'][1]}, "
+                      f"expected {want[0]}.{want[1]}"
+                  )
+
+          gh_path = os.environ.get("GITHUB_PATH")
+          if gh_path:
+              bin_dir = str(venv_dir / "bin")
+              if "\n" in bin_dir or "\r" in bin_dir:
+                  fail("refusing multiline GITHUB_PATH entry")
+              with open(gh_path, "a", encoding="utf-8") as fh:
+                  fh.write(bin_dir + "\n")
+
+          gh_env = os.environ.get("GITHUB_ENV")
+          if gh_env:
+              updates = [
+                  ("VIRTUAL_ENV", str(venv_dir)),
+                  ("pythonLocation", str(effective_base)),
+                  ("Python_ROOT_DIR", str(effective_base)),
+                  ("Python2_ROOT_DIR", str(effective_base)),
+                  ("Python3_ROOT_DIR", str(effective_base)),
+              ]
+              if new_ld_library_path is not None:
+                  updates.append(("LD_LIBRARY_PATH", new_ld_library_path))
+              pkgconfig = effective_base / "lib" / "pkgconfig"
+              if pkgconfig.is_dir():
+                  updates.append(("PKG_CONFIG_PATH", str(pkgconfig)))
+              with open(gh_env, "a", encoding="utf-8") as fh:
+                  for k, v in updates:
+                      fh.write(env_line(k, v))
+
+          print(f"clean python ready: {verified['executable']} -> {verified['real_executable']}")
+          PY
+
       - name: Install dependencies
         env:
           COMMAND: ${{ inputs.install-command }}
@@ -1268,19 +1652,171 @@ jobs:
         with:
           persist-credentials: false
 
-      # The checkout belongs to the runner's user and the image runs as root,
-      # so git inside it refuses the directory until it is marked safe; a
-      # test that shells out to git (ls-files, describe) would fail with 128.
+      # The checkout belongs to the runner's user and the image runs as root
+      # (or drops to distro-user after setup), so git inside it refuses the
+      # directory until it is marked safe; a test that shells out to git
+      # (ls-files, describe) would fail with 128.
       - name: Run the tests in the image
         continue-on-error: ${{ inputs.distro-continue-on-error }}
+        shell: bash
         env:
           IMAGE: ${{ matrix.image }}
           SETUP: ${{ inputs.distro-setup-command }}
           INSTALL: ${{ inputs.install-command }}
           TEST: ${{ inputs.test-command }}
+          DISTRO_USER: ${{ inputs.distro-user }}
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src -e CI=true -e SETUP -e INSTALL -e TEST "$IMAGE" \
-            bash -eo pipefail -c 'eval "$SETUP"; git config --global --add safe.directory /src; python3 -m venv /tmp/venv; . /tmp/venv/bin/activate; eval "$INSTALL"; eval "$TEST"'
+          set -euo pipefail
+          DISTRO_UID=""
+          DISTRO_GID=""
+          if [ -n "$DISTRO_USER" ]; then
+            if [ "$DISTRO_USER" = "runner" ]; then
+              DISTRO_UID=$(id -u)
+              DISTRO_GID=$(id -g)
+            elif [[ "$DISTRO_USER" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] && [[ "$DISTRO_USER" != *$'\n'* ]] && [[ "$DISTRO_USER" != *$'\r'* ]]; then
+              DISTRO_UID=${DISTRO_USER%%:*}
+              DISTRO_GID=${DISTRO_USER#*:}
+            else
+              echo "::error title=distro-user::distro-user must be empty, 'runner', or a non-zero numeric 'uid:gid' (value length ${#DISTRO_USER})"
+              exit 1
+            fi
+            if ! [[ "$DISTRO_UID" =~ ^[1-9][0-9]*$ ]] || ! [[ "$DISTRO_GID" =~ ^[1-9][0-9]*$ ]] \
+              || [ "${#DISTRO_UID}" -gt 10 ] || [ "${#DISTRO_GID}" -gt 10 ] \
+              || [ "$DISTRO_UID" -gt 2147483647 ] || [ "$DISTRO_GID" -gt 2147483647 ]; then
+              echo "::error title=distro-user::distro-user must resolve to a non-zero UID:GID pair in 1..2147483647"
+              exit 1
+            fi
+          fi
+          export DISTRO_UID DISTRO_GID
+          CONTAINER_SCRIPT=$(cat <<'EOF'
+          eval "$SETUP"
+          POST_SETUP='git config --global --add safe.directory /src; VENV_DIR="${DISTRO_VENV:-/tmp/venv}"; python3 -m venv "$VENV_DIR"; . "$VENV_DIR/bin/activate"; eval "$INSTALL"; eval "$TEST"'
+          if [ -n "${DISTRO_UID:-}" ] || [ -n "${DISTRO_GID:-}" ]; then
+            export POST_SETUP
+            exec python3 -I - <<'PY'
+          import grp
+          import os
+          import pwd
+          import shutil
+          import stat
+          import tempfile
+
+          def parse_id(name: str) -> int:
+              raw = os.environ.get(name, "")
+              if not raw.isascii() or not raw.isdigit() or raw.startswith("0"):
+                  raise SystemExit(f"::error title=distro-user::invalid {name} inside container")
+              val = int(raw)
+              if not (1 <= val <= 2147483647):
+                  raise SystemExit(f"::error title=distro-user::out-of-range {name} inside container")
+              return val
+
+          def append_line(path: str, line: str) -> None:
+              needs_nl = False
+              if os.path.exists(path) and os.path.getsize(path) > 0:
+                  with open(path, "rb") as rf:
+                      rf.seek(-1, os.SEEK_END)
+                      needs_nl = rf.read(1) != b"\n"
+              with open(path, "a", encoding="utf-8") as wf:
+                  if needs_nl:
+                      wf.write("\n")
+                  wf.write(line)
+
+          uid = parse_id("DISTRO_UID")
+          gid = parse_id("DISTRO_GID")
+
+          is_root = os.geteuid() == 0
+          if not is_root:
+              if os.getuid() != uid or os.geteuid() != uid or os.getgid() != gid or os.getegid() != gid:
+                  raise SystemExit(
+                      f"::error title=distro-user::container is already running as {os.getuid()}:{os.getgid()} "
+                      f"and cannot switch to {uid}:{gid}"
+                  )
+
+          ci_root = tempfile.mkdtemp(prefix="gyst-ci-", dir="/tmp")
+          try:
+              base_fd = os.open(ci_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          except OSError as exc:
+              raise SystemExit(f"::error title=distro-user::refusing unsafe container temp dir at {ci_root}: {exc}") from exc
+          try:
+              if not stat.S_ISDIR(os.fstat(base_fd).st_mode):
+                  raise SystemExit(f"::error title=distro-user::refusing non-directory at {ci_root}")
+              if is_root:
+                  os.fchown(base_fd, uid, gid)
+              os.fchmod(base_fd, 0o700)
+              for sub in ("home", "tmp", "venv"):
+                  os.mkdir(sub, 0o700, dir_fd=base_fd)
+                  sub_fd = os.open(sub, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base_fd)
+                  try:
+                      if is_root:
+                          os.fchown(sub_fd, uid, gid)
+                      os.fchmod(sub_fd, 0o700)
+                  finally:
+                      os.close(sub_fd)
+          finally:
+              os.close(base_fd)
+
+          ci_home = os.path.join(ci_root, "home")
+          ci_tmp = os.path.join(ci_root, "tmp")
+          ci_venv = os.path.join(ci_root, "venv")
+
+          if not is_root:
+              try:
+                  grp.getgrgid(gid)
+                  uname = pwd.getpwuid(uid).pw_name
+              except KeyError as exc:
+                  raise SystemExit(
+                      f"::error title=distro-user::container is already running as non-root {uid}:{gid} "
+                      f"without required /etc/passwd and /etc/group entries"
+                  ) from exc
+          else:
+              try:
+                  grp.getgrgid(gid)
+              except KeyError:
+                  existing_groups = {g.gr_name for g in grp.getgrall()}
+                  gname = "ci" if "ci" not in existing_groups else f"ci-g{gid}"
+                  append_line("/etc/group", f"{gname}:x:{gid}:\n")
+
+              try:
+                  uname = pwd.getpwuid(uid).pw_name
+              except KeyError:
+                  existing_users = {p.pw_name for p in pwd.getpwall()}
+                  uname = "ci" if "ci" not in existing_users else f"ci-u{uid}"
+                  append_line("/etc/passwd", f"{uname}:x:{uid}:{gid}:CI User:{ci_home}:/bin/bash\n")
+
+          os.environ["HOME"] = ci_home
+          os.environ["TMPDIR"] = ci_tmp
+          os.environ["DISTRO_VENV"] = ci_venv
+          os.environ["XDG_CACHE_HOME"] = os.path.join(ci_home, ".cache")
+          os.environ["XDG_CONFIG_HOME"] = os.path.join(ci_home, ".config")
+          os.environ["XDG_DATA_HOME"] = os.path.join(ci_home, ".local", "share")
+          os.environ["USER"] = uname
+          os.environ["LOGNAME"] = uname
+
+          if is_root:
+              os.setgroups([])
+              os.setresgid(gid, gid, gid)
+              os.setresuid(uid, uid, uid)
+
+          if (
+              os.getuid() != uid
+              or os.geteuid() != uid
+              or os.getgid() != gid
+              or os.getegid() != gid
+              or os.getuid() == 0
+              or os.geteuid() == 0
+          ):
+              raise SystemExit("::error title=distro-user::failed to drop privileges to non-root user")
+
+          bash = shutil.which("bash") or "/bin/bash"
+          os.execv(bash, [bash, "-eo", "pipefail", "-c", os.environ["POST_SETUP"]])
+          PY
+          else
+            eval "$POST_SETUP"
+          fi
+          EOF
+          )
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src -e CI=true -e SETUP -e INSTALL -e TEST -e DISTRO_UID -e DISTRO_GID "$IMAGE" \
+            bash -eo pipefail -c "$CONTAINER_SCRIPT"
 
   coverage:
     name: Coverage upload
