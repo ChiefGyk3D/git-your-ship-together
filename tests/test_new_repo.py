@@ -204,7 +204,7 @@ def test_a_library_that_already_publishes_to_pypi_keeps_publishing(tmp_path):
 def test_every_written_workflow_passes_the_audits_pin_check_and_names_the_auto_merge(tmp_path, tree):
     out = tmp_path / "out"
     adopt(write(tmp_path / "tree", tree), out)
-    written = collect_workflows(out / ".github" / "workflows")
+    written = collect_workflows(out / ".github" / "workflows", confine_to=out)
     assert written, "new-repo.sh wrote no workflows"
     for path in written:
         text = path.read_text()

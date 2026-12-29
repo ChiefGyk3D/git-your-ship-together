@@ -26,6 +26,7 @@ import yaml
 from workflow_files import (
     ACTIONS_DIR,
     REPO,
+    SKIP_DIRS,
     WORKFLOWS_DIR,
     collect_actions,
     collect_repo_workflows_and_actions,
@@ -124,13 +125,81 @@ def test_collect_actions_collects_both_spellings_at_any_depth_and_skips_unsafe_e
         fifo_dir.mkdir()
         os.mkfifo(fifo_dir / "action.yaml")
 
-    got = collect_actions(root)
-    assert [p.relative_to(root).as_posix() for p in got] == [
+    # Default collect_actions does NOT prune directory names (e.g. node_modules under .github/actions/).
+    got_all = collect_actions(root)
+    assert [p.relative_to(root).as_posix() for p in got_all] == [
+        ".git/x/action.yaml",
+        ".venv/x/action.yaml",
+        "__pycache__/x/action.yaml",
+        "action.yml",
+        "deep/nested/action.yml",
+        "node_modules/x/action.yaml",
+        "one/action.yaml",
+        "upper/Action.YAML",
+    ]
+    # Repo-wide scans opt in to skip_dirs=SKIP_DIRS.
+    got_filtered = collect_actions(root, skip_dirs=SKIP_DIRS)
+    assert [p.relative_to(root).as_posix() for p in got_filtered] == [
         "action.yml",
         "deep/nested/action.yml",
         "one/action.yaml",
         "upper/Action.YAML",
     ]
+
+
+def test_collect_actions_and_repo_collector_never_skip_node_modules_under_dotgithub_actions(tmp_path):
+    """Daybreak R1 finding 1: a composite action under .github/actions/node_modules/... is still invocable."""
+    repo = tmp_path / "repo"
+    act = repo / ".github" / "actions" / "node_modules" / "publish"
+    act.mkdir(parents=True)
+    bad_action = act / "action.yaml"
+    bad_action.write_text("runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n")
+    # Repo-root node_modules is still skipped by repo-wide collection.
+    repo_nm = repo / "node_modules" / "pkg"
+    repo_nm.mkdir(parents=True)
+    (repo_nm / "action.yaml").write_text("runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n")
+
+    seen_actions = collect_actions(repo / ".github" / "actions", confine_to=repo)
+    assert seen_actions == [bad_action]
+    assert any("not a commit SHA" in h for h in test_workflows.pin_violations(bad_action, root=repo))
+
+    seen_repo = collect_repo_workflows_and_actions(repo)
+    assert seen_repo == [bad_action]
+
+
+def test_collectors_refuse_symlinked_dotgithub_or_intermediate_ancestors(tmp_path):
+    """Daybreak R1 finding 2: a symlinked .github ancestor or confined intermediate directory fails closed."""
+    outside = tmp_path / "outside"
+    (outside / "workflows").mkdir(parents=True)
+    (outside / "workflows" / "ci.yaml").write_text("on: push\n")
+    (outside / "actions" / "x").mkdir(parents=True)
+    (outside / "actions" / "x" / "action.yaml").write_text("runs:\n  using: composite\n")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".github").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_workflows(repo / ".github" / "workflows")
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_workflows(repo / ".github" / "workflows", missing_ok=True)
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_actions(repo / ".github" / "actions")
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_actions(repo / ".github" / "actions", missing_ok=True)
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_actions(repo / ".github" / "actions" / "x")
+
+    # Arbitrary intermediate symlink with explicit confine_to fails closed too.
+    repo2 = tmp_path / "repo2"
+    repo2.mkdir()
+    (repo2 / "sub").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_workflows(repo2 / "sub" / "workflows", confine_to=repo2)
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_actions(repo2 / "sub" / "actions", confine_to=repo2)
+    with pytest.raises(ValueError, match="parent traversal"):
+        collect_workflows(repo2 / "sub" / ".." / "outside" / "workflows", confine_to=repo2)
 
 
 def test_collect_actions_fails_closed_on_missing_nondir_or_symlinked_root(tmp_path):
