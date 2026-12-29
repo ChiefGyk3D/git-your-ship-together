@@ -82,6 +82,7 @@ publish).
 | `dependabot-auto-merge.yml` | [Automation](Which-workflow-do-I-need.md) | Auto-merge Dependabot bumps up to a size |
 | `project-sync.yml` | [Automation](Which-workflow-do-I-need.md) | Keep a GitHub Projects v2 board current |
 | `docs-pages.yml` | [Automation](Which-workflow-do-I-need.md) | Build docs, deploy to GitHub Pages |
+| `pages-deploy.yml` | [pages-deploy](Workflow-pages-deploy.md) | Build a static site, deploy it to Cloudflare Pages with a pinned wrangler and Doppler credentials, verify the live URL |
 | `wiki-publish.yml` | [Automation](Which-workflow-do-I-need.md) | Replace a repository's wiki from a generated tree |
 | `threat-model.yml` | [threat-model](Workflow-threat-model.md) | Validate an OWASP Threat Dragon model; on a pull request, require it to move with the AI surface |
 | `lory-audit.yml` | [lory-audit](Workflow-lory-audit.md) | Scheduled or on-demand Lory deep-dive audit through its pipeline scan API; advisory by default, fails closed on a bad call |
@@ -118,7 +119,7 @@ publish).
 | `baseline/risk-register.yaml` | Every advisory a pipeline ignores, with reason and expiry |
 | `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity, shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
 | `baseline/credential-schedule.yaml` | Non-secret rotation metadata for tracked credentials (store, project, owner, cadence, and due date) |
-| `scripts/audit_baseline.py` | Reads repository settings from the API: PASS / FAIL / UNKNOWN |
+| `scripts/audit_baseline.py` | Reads repository settings from the API: PASS / FAIL / UNKNOWN ([Exit codes](Exit-codes.md)) |
 | `scripts/audit_locks.py` | Audits every version in the fixture and tool locks, including pins for other Python versions and platforms |
 | `scripts/credential_schedule.py` | Validates `baseline/credential-schedule.yaml` and opens or updates reminder issues for credentials due within the lookahead window |
 | `scripts/fleet_status.py` | The fleet report `fleet-status.yml` runs: REST only, standard library only, counts only; also runnable locally with your own token |

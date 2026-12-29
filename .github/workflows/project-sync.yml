@@ -24,12 +24,16 @@
 #         doppler-identity-id: ${{ vars.PROJECTS_DOPPLER_IDENTITY_ID }}
 #         doppler-trusted-refs-only: false    # see "Why pull_request_target" in the README
 #
-# Why pull_request_target in the caller: a `pull_request` run from a fork gets a
-# read-only token and no secrets, so a fork's pull request could never reach the
-# board. `pull_request_target` runs the workflow file from the base branch with
-# secrets. That is safe here because this job checks out nothing from the pull
-# request and runs only safo below, which reads the event payload as data
-# (never expanded into a shell) and talks only to api.github.com.
+# Why pull_request_target in the caller: `pull_request_target` runs the workflow
+# file from the base branch without checking out PR code, so same-repository
+# pull requests can fetch the Doppler App key and sync to the board immediately.
+# Since safo v0.2.0, safo refuses to mint a credential for a fork's pull request
+# under `pull_request_target` (unless `allow-fork-pull-request-target` is passed,
+# which this wrapper intentionally does not expose) or for a repository that is
+# itself a fork; fork pull requests reach the board on the next scheduled
+# reconcile instead. This job checks out nothing from the pull request and runs
+# only safo below, which reads the event payload as data (never expanded into a
+# shell) and talks only to api.github.com.
 #
 # The sync itself is ChiefGyk3D/scrum-around-and-find-out (safo), called below by
 # commit with a `# vX.Y.Z` comment. This file is the delivery layer: the inputs
@@ -183,7 +187,7 @@ jobs:
           check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
           exit "$bad"
 
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: ${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}
           allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443 github.com:443

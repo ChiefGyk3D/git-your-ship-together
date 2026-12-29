@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from workflow_files import collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "audit_baseline.py"
@@ -1174,6 +1175,37 @@ def test_a_short_semver_override_or_a_missing_default_fails():
     assert status == audit.FAIL and "semver-patch-days is 1" in detail
     status, detail = dependabot_check(cooldown_entry("pip", "      semver-major-days: 10\n"))
     assert status == audit.FAIL and "no default-days" in detail
+
+
+@pytest.mark.parametrize("days", [6, 0, -1])
+def test_cooldown_boundary_values_below_seven_fail(days):
+    status, detail = dependabot_check(cooldown_entry("pip", f"      default-days: {days}\n"))
+    assert status == audit.FAIL
+    assert f"default-days is {days}, under {audit.MIN_COOLDOWN_DAYS}" in detail
+
+
+@pytest.mark.parametrize(
+    ("key", "days"),
+    [
+        ("semver-minor-days", 6),
+        ("semver-minor-days", 0),
+        ("semver-major-days", 6),
+        ("semver-major-days", -1),
+        ("semver-patch-days", 6),
+    ],
+)
+def test_short_semver_overrides_fail(key, days):
+    status, detail = dependabot_check(cooldown_entry("pip", f"      default-days: 7\n      {key}: {days}\n"))
+    assert status == audit.FAIL
+    assert f"{key} is {days}, under {audit.MIN_COOLDOWN_DAYS}" in detail
+
+
+def test_this_repository_dependabot_yml_passes_check_dependabot():
+    text = (REPO / ".github" / "dependabot.yml").read_text()
+    answers = {DEPENDABOT_PATH: (200, dep_file(text))}
+    result = audit.check_dependabot(REPO_NAME, fetcher(answers))
+    assert result.status == audit.PASS, result.detail
+    assert "7 days" in result.detail
 
 
 def test_a_cooldown_that_is_not_a_whole_number_of_days_fails():
@@ -2578,7 +2610,7 @@ def test_invalid_pinned_contract_is_unknown_even_with_block(invalid):
 
 @pytest.mark.parametrize(
     "path",
-    sorted(path for path in (REPO / ".github/workflows").iterdir() if path.suffix in {".yml", ".yaml"}),
+    collect_workflows(REPO / ".github" / "workflows"),
     ids=lambda path: path.name,
 )
 def test_caller_workflow_egress_defaults(path):

@@ -38,10 +38,13 @@ def pin_step() -> dict:
     return steps[0]
 
 
-def run_pin(tmp_path: Path, content: str):
+def run_pin(tmp_path: Path, content: str | bytes):
     """Run the CI job's pin step under bash over a DIGEST file holding `content`; return (result, outputs)."""
     digest = tmp_path / "DIGEST"
-    digest.write_text(content)
+    if isinstance(content, bytes):
+        digest.write_bytes(content)
+    else:
+        digest.write_text(content, encoding="utf-8")
     out = tmp_path / "out"
     out.write_text("")
     env = {**os.environ, "DIGEST_FILE": str(digest), "GITHUB_OUTPUT": str(out)}
@@ -68,24 +71,56 @@ def test_the_pin_file_is_unpublished_or_one_valid_digest():
 
 
 @pytest.mark.parametrize(
-    "bad",
+    "raw",
     [
-        "",
-        "Unpublished",
-        "sha256:" + "a" * 63,
-        "sha256:" + "a" * 65,
-        "sha256:" + "A" * 64,
-        "sha256:" + "g" * 64,
-        "sha512:" + "a" * 64,
-        "a" * 64,
-        "latest",
-        "unpublished sha256:" + "a" * 64,
+        b"",
+        b"\n",
+        b"unpublished",
+        b"Unpublished\n",
+        b" unpublished\n",
+        b"unpublished \n",
+        b"unpub lished\n",
+        b"unpublished\t\n",
+        b"unpublished\r\n",
+        b"unpublished\n\n",
+        b"\nunpublished\n",
+        b"unpub\x00lished\n",
+        b"sha256:" + b"a" * 63 + b"\n",
+        b"sha256:" + b"a" * 65 + b"\n",
+        b"sha256:" + b"A" * 64 + b"\n",
+        b"sha256:" + b"g" * 64 + b"\n",
+        b"sha512:" + b"a" * 64 + b"\n",
+        b"a" * 64 + b"\n",
+        b"latest\n",
+        b"unpublished sha256:" + b"a" * 64 + b"\n",
+        b"sha256:" + b"a" * 64,
+        b" sha256:" + b"a" * 64 + b"\n",
+        b"sha256:" + b"a" * 64 + b" \n",
+        b"sha256:" + b"a" * 64 + b"\r\n",
+        b"sha256:" + b"a" * 64 + b"\n\n",
+        b"\nsha256:" + b"a" * 64 + b"\n",
+        b"sha256:" + b"a" * 32 + b"\n" + b"a" * 32 + b"\n",
+        b"sha256:" + b"a" * 32 + b" " + b"a" * 32 + b"\n",
+        b"sha256:" + b"a" * 32 + b"\x00" + b"a" * 32 + b"\n",
     ],
 )
-def test_the_pin_step_refuses_anything_else_and_writes_nothing(tmp_path, bad):
-    result, outputs = run_pin(tmp_path, bad + "\n")
-    assert result.returncode != 0, "a typo must not fall back to the old image"
+def test_the_pin_step_refuses_anything_else_and_writes_nothing(tmp_path, raw):
+    result, outputs = run_pin(tmp_path, raw)
+    assert result.returncode != 0, f"malformed pin {raw!r} was accepted"
     assert outputs == {}
+
+
+def test_the_pin_step_refuses_a_symlink(tmp_path):
+    real = tmp_path / "REAL"
+    real.write_text("unpublished\n", encoding="utf-8")
+    link = tmp_path / "DIGEST"
+    link.symlink_to(real)
+    out = tmp_path / "out"
+    out.write_text("")
+    env = {**os.environ, "DIGEST_FILE": str(link), "GITHUB_OUTPUT": str(out)}
+    result = subprocess.run(["bash", "-c", pin_step()["run"]], env=env, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert out.read_text() == ""
 
 
 def test_a_digest_pins_the_gyst_fixture_image_with_its_own_signer(tmp_path):
