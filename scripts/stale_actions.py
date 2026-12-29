@@ -54,7 +54,7 @@ USES = re.compile(
     r"^\s*(?:-\s+)?uses:\s*(?P<quote>['\"]?)"
     r"(?P<owner>[A-Za-z0-9][A-Za-z0-9_.-]{0,99})/(?P<repo>[A-Za-z0-9_.-]{1,100})"
     r"(?P<subpath>/[^\s@'\"#]*)?"
-    r"@(?P<sha>[0-9a-f]{40})(?P=quote)(?=\s|#|$)(?P<rest>.*)$"
+    r"@(?P<sha>[0-9a-fA-F]{40})(?P=quote)(?=\s|#|$)(?P<rest>.*)$"
 )
 VERSION_COMMENT = re.compile(r"^\s*#\s*(v?\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?)(?:\s|$)")
 BLOCK_SCALAR_START = re.compile(

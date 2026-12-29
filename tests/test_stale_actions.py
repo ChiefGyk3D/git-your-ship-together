@@ -162,11 +162,31 @@ def test_scan_rejects_mismatched_quotes_and_41_hex_sha() -> None:
     text = (
         f"  - uses: 'actions/checkout@{SHA_A}\" # v1.0.0\n"
         f"  - uses: actions/checkout@{SHA_A}a # v1.0.0\n"
+        f"  - uses: actions/checkout@{SHA_A.upper()}A # v1.0.0\n"
         f"  - uses: ./foo@{SHA_A} # v1.0.0\n"
         f"  - uses: ../foo@{SHA_A} # v1.0.0\n"
         f"  - uses: actions/..@{SHA_A} # v1.0.0\n"
     )
     assert mod.scan_text(text) == []
+
+
+def test_scan_matches_uppercase_and_mixed_case_full_sha_pins(tmp_path: Path) -> None:
+    upper_sha = "A" * 40
+    mixed_sha = "aB" * 20
+    write(
+        tmp_path,
+        "jobs:\n  a:\n    steps:\n"
+        f"      - uses: actions/checkout@{upper_sha} # v4.1.0\n"
+        f"      - uses: actions/setup-python@{mixed_sha} # v5.0.0\n",
+    )
+    fetcher = FakeFetcher({"actions/checkout": "v7.0.1", "actions/setup-python": "v7.1.0"})
+    report = mod.run(tmp_path, fetcher)
+    assert report.errors == [] and report.unverified == []
+    assert report.stale == [
+        mod.StaleEntry(repo="actions/checkout", pinned="v4.1.0", latest="v7.0.1", uses=1),
+        mod.StaleEntry(repo="actions/setup-python", pinned="v5.0.0", latest="v7.1.0", uses=1),
+    ]
+    assert mod.exit_code(report, fail_on_stale=True) == 1
 
 
 def test_empty_repo_fails_closed(tmp_path: Path) -> None:
