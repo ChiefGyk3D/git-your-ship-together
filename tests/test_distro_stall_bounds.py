@@ -8,14 +8,17 @@ under APT's 120 s default socket timeout.
 
 These tests exercise the real shell blocks extracted from `.github/workflows/python-ci.yml`
 and `.github/workflows/bash-ci.yml` to verify:
-- `distro-setup-command` passes explicit 30 s HTTP/HTTPS timeouts to `apt-get` (and `dnf`),
-  wraps each package command with `timeout -k 10`, logs each failed attempt's exit code, and
-  recovers from a timed-out `apt-get` (`124`) with `dpkg --configure -a` before retrying;
-- `Run the tests in the image` derives a bounded `timeout -k 15` budget from
-  `JOB_TIMEOUT_MINUTES`, fails closed on invalid values, names the container so a timeout
-  (`124`, or `137` once the budget has elapsed) runs `docker rm -f` and emits a sanitized
-  `::error title=distro timeout::` annotation without mislabeling fast OOM kills (`137`),
-  and emits `[distro] phase=` markers around setup, install, and test;
+- `distro-setup-command` fails closed when `timeout` is missing, passes explicit 30 s HTTP/HTTPS
+  timeouts to `apt-get` (and `dnf`), wraps each package command with `timeout -k 10`, logs each
+  failed attempt's exit code, and recovers from a timed-out `apt-get` (`124`) with
+  `dpkg --configure -a` before retrying;
+- `Record distro job start time` runs before checkout so `Run the tests in the image` subtracts
+  prior step duration from the job cap when deriving `DOCKER_TIMEOUT`, fails closed on invalid
+  or exhausted budgets, names the container so confirmed timeouts (`124` or `137` with
+  `elapsed >= DOCKER_TIMEOUT`) run bounded `docker rm -f` cleanup (reporting unexpected cleanup
+  failures instead of discarding them) and emit a sanitized `::error title=distro timeout::`
+  annotation without mislabeling fast caller `exit 124` or OOM `137` exits, and emits
+  `[distro] phase=` markers around setup, install, and test;
 - the fixture job timeout caps in `.github/workflows/ci.yml` are not blindly raised and the
   `distro` job keeps read-only permissions.
 """
@@ -26,6 +29,7 @@ import json
 import os
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -47,9 +51,12 @@ def _default_setup(workflow: str) -> str:
     return _triggers(_load(workflow))["workflow_call"]["inputs"]["distro-setup-command"]["default"]
 
 
+def _distro_steps(workflow: str) -> list[dict]:
+    return _load(workflow)["jobs"]["distro"]["steps"]
+
+
 def _distro_run_step(workflow: str) -> dict:
-    doc = _load(workflow)
-    return next(s for s in doc["jobs"]["distro"]["steps"] if s.get("name") == "Run the tests in the image")
+    return next(s for s in _distro_steps(workflow) if s.get("name") == "Run the tests in the image")
 
 
 def _write_exec(path: Path, body: str) -> None:
@@ -63,9 +70,10 @@ def _setup_env(
     apt_body: str | None = None,
     dnf_body: str | None = None,
     timeout_body: str | None = None,
+    isolate_path: bool = False,
 ) -> tuple[dict[str, str], Path]:
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
     log = tmp_path / "calls.log"
     if apt_body is not None:
         _write_exec(bin_dir / "apt-get", apt_body)
@@ -78,15 +86,16 @@ def _setup_env(
     _write_exec(bin_dir / "dpkg", f'echo "dpkg $*" >> "{log}"\n')
     _write_exec(bin_dir / "sed", "exit 0\n")
     _write_exec(bin_dir / "grep", "exit 1\n")
-    path_val = f"{bin_dir}" if apt_body is None else f"{bin_dir}:/usr/bin:/bin"
-    if apt_body is None:
-        # Provide minimal POSIX utilities without exposing host apt-get.
+    if isolate_path or apt_body is None:
         for tool in ("bash", "sh", "dirname", "basename", "cat", "tr"):
             real = Path("/usr/bin") / tool
             if not real.exists():
                 real = Path("/bin") / tool
             if real.exists() and not (bin_dir / tool).exists():
                 os.symlink(real, bin_dir / tool)
+        path_val = str(bin_dir)
+    else:
+        path_val = f"{bin_dir}:/usr/bin:/bin"
     return {"PATH": path_val, "HOME": str(tmp_path), "LOG_FILE": str(log)}, log
 
 
@@ -95,15 +104,66 @@ def test_distro_step_wiring_and_read_only_permissions(workflow: str) -> None:
     doc = _load(workflow)
     job = doc["jobs"]["distro"]
     assert job["permissions"] == {"contents": "read"}
-    step = _distro_run_step(workflow)
+    steps = _distro_steps(workflow)
+    start_idx = next(i for i, s in enumerate(steps) if s.get("name") == "Record distro job start time")
+    checkout_idx = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@"))
+    run_idx = next(i for i, s in enumerate(steps) if s.get("name") == "Run the tests in the image")
+    assert start_idx < checkout_idx < run_idx
+    step = steps[run_idx]
     assert step["env"]["JOB_TIMEOUT_MINUTES"] == "${{ inputs.timeout-minutes }}"
     assert "${{" not in step["run"]
+    assert "${{" not in steps[start_idx]["run"]
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS)
+def test_record_start_time_step_writes_epoch_to_github_env(tmp_path: Path, workflow: str) -> None:
+    step = next(s for s in _distro_steps(workflow) if s.get("name") == "Record distro job start time")
+    gh_env = tmp_path / "github_env"
+    gh_env.write_text("", encoding="utf-8")
+    before = int(time.time())
+    proc = subprocess.run(
+        ["bash", "-c", step["run"]],
+        env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    after = int(time.time())
+    assert proc.returncode == 0, proc.stderr
+    lines = gh_env.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and lines[0].startswith("DISTRO_JOB_START_EPOCH=")
+    epoch = int(lines[0].split("=", 1)[1])
+    assert before <= epoch <= after
 
 
 def test_ci_fixture_distro_timeouts_are_not_raised() -> None:
     ci = _load("ci.yml")
     assert ci["jobs"]["fixture-ci"]["with"]["timeout-minutes"] == 10
     assert ci["jobs"]["fixture-bash"]["with"]["timeout-minutes"] == 5
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS)
+def test_setup_fails_closed_when_timeout_binary_is_missing(tmp_path: Path, workflow: str) -> None:
+    env, log = _setup_env(
+        tmp_path,
+        apt_body='echo "apt-get $*" >> "$LOG_FILE"\nexit 0\n',
+        dnf_body='echo "dnf $*" >> "$LOG_FILE"\nexit 0\n',
+        timeout_body=None,
+        isolate_path=True,
+    )
+    proc = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", 'eval "$SETUP"'],
+        env={**env, "SETUP": _default_setup(workflow)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "timeout" in proc.stderr
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    assert calls == [], f"package manager must not run unbounded without timeout: {calls}"
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
@@ -228,13 +288,14 @@ def _run_step(
     workflow: str,
     *,
     job_timeout_minutes: str | None = "10",
+    job_start_epoch: str | None = None,
     image: str = "ubuntu:24.04",
     timeout_body: str | None = None,
     docker_body: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
     step = _distro_run_step(workflow)
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
     log_file = tmp_path / "events.jsonl"
     if timeout_body is None:
         timeout_body = """python3 - "$LOG_FILE" "$@" <<'PY'
@@ -266,6 +327,8 @@ PY
     }
     if job_timeout_minutes is not None:
         env["JOB_TIMEOUT_MINUTES"] = job_timeout_minutes
+    if job_start_epoch is not None:
+        env["DISTRO_JOB_START_EPOCH"] = job_start_epoch
     proc = subprocess.run(
         ["bash", "-c", step["run"]],
         env=env,
@@ -302,12 +365,42 @@ def test_outer_docker_timeout_budget_tracks_job_timeout(
     docker_ev = [e for e in events if e["cmd"] == "docker"]
     assert len(timeout_ev) == 1
     assert timeout_ev[0]["argv"][:4] == ["-k", "15", expected_budget, "docker"]
-    # Normal success invokes docker once (no spurious docker rm -f).
     assert len(docker_ev) == 1
     argv = docker_ev[0]["argv"]
     assert argv[0] == "run" and "--name" in argv
     name_val = argv[argv.index("--name") + 1]
     assert name_val.startswith("gyst-distro-")
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS)
+def test_outer_docker_timeout_subtracts_prior_job_elapsed_time(tmp_path: Path, workflow: str) -> None:
+    # 5-minute job (300 s) with 90 s headroom and 100 s already spent -> budget ~110 s.
+    start_epoch = str(int(time.time()) - 100)
+    proc, events = _run_step(tmp_path, workflow, job_timeout_minutes="5", job_start_epoch=start_epoch)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    timeout_ev = [e for e in events if e["cmd"] == "timeout"]
+    assert len(timeout_ev) == 1
+    budget = int(timeout_ev[0]["argv"][2])
+    assert 108 <= budget <= 110, budget
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS)
+def test_exhausted_prior_budget_fails_closed_before_docker(tmp_path: Path, workflow: str) -> None:
+    # 5-minute job (300 s) with 90 s headroom and 220 s already spent -> no budget left.
+    start_epoch = str(int(time.time()) - 220)
+    proc, events = _run_step(tmp_path, workflow, job_timeout_minutes="5", job_start_epoch=start_epoch)
+    assert proc.returncode == 124
+    assert "::error title=distro timeout::no time remaining" in proc.stdout
+    assert events == []
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS)
+@pytest.mark.parametrize("bad_epoch", ["0", "-10", "abc", "123\n456", "99999999999"])
+def test_invalid_job_start_epoch_fails_closed(tmp_path: Path, workflow: str, bad_epoch: str) -> None:
+    proc, events = _run_step(tmp_path, workflow, job_timeout_minutes="10", job_start_epoch=bad_epoch)
+    assert proc.returncode != 0
+    assert "::error title=distro timeout::" in proc.stdout
+    assert events == []
 
 
 @pytest.mark.parametrize(
@@ -336,60 +429,83 @@ def test_invalid_job_timeout_fails_closed_before_docker(tmp_path: Path, workflow
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
-def test_container_timeout_124_cleans_up_and_sanitizes_annotation(tmp_path: Path, workflow: str) -> None:
+@pytest.mark.parametrize("fast_exit", [124, 137])
+def test_fast_124_or_137_exit_is_not_mislabeled_as_timeout(tmp_path: Path, workflow: str, fast_exit: int) -> None:
+    # A caller's test-command returning 124 (inner timeout) or 137 (OOM) immediately must not
+    # be mislabeled as a container timeout or trigger spurious cleanup.
     proc, events = _run_step(
         tmp_path,
         workflow,
         job_timeout_minutes="10",
-        image="ubuntu:24.04\n::notice::injected",
-        timeout_body="""python3 - "$LOG_FILE" "$@" <<'PY'
-import json, sys
-with open(sys.argv[1], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"cmd": "timeout", "argv": sys.argv[2:]}) + "\\n")
-PY
-exit 124
-""",
+        timeout_body=f"exit {fast_exit}\n",
     )
-    assert proc.returncode == 124
-    assert "::error title=distro timeout::" in proc.stdout
-    assert "budget 510s of 10m job cap" in proc.stdout
-    assert "::notice::injected" not in proc.stdout
-    timeout_argv = events[0]["argv"]
-    cname = timeout_argv[timeout_argv.index("--name") + 1]
-    docker_rm = [e for e in events if e["cmd"] == "docker" and e["argv"][:2] == ["rm", "-f"]]
-    assert len(docker_rm) == 1
-    assert docker_rm[0]["argv"] == ["rm", "-f", cname]
-
-
-@pytest.mark.parametrize("workflow", WORKFLOWS)
-def test_fast_137_oom_is_not_mislabeled_as_timeout(tmp_path: Path, workflow: str) -> None:
-    proc, events = _run_step(
-        tmp_path,
-        workflow,
-        job_timeout_minutes="10",
-        timeout_body="exit 137\n",
-    )
-    assert proc.returncode == 137
+    assert proc.returncode == fast_exit
     assert "::error title=distro timeout::" not in proc.stdout
     assert not [e for e in events if e["cmd"] == "docker" and e["argv"][:2] == ["rm", "-f"]]
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
-def test_real_timeout_sigkill_137_triggers_cleanup_and_error(tmp_path: Path, workflow: str) -> None:
-    # Delegate to the real GNU timeout with a 1 s cap against a docker stub that ignores SIGTERM.
+def test_real_timeout_sigterm_124_cleans_up_and_sanitizes_annotation(tmp_path: Path, workflow: str) -> None:
     real_timeout = "/usr/bin/timeout"
     assert Path(real_timeout).exists()
+    # JOB_TIMEOUT_MINUTES=1 (60 s, headroom 15 s) with 44 s elapsed -> real DOCKER_TIMEOUT=1 s.
+    start_epoch = str(int(time.time()) - 44)
     proc, events = _run_step(
         tmp_path,
         workflow,
         job_timeout_minutes="1",
+        job_start_epoch=start_epoch,
+        image="ubuntu:24.04\n::notice::injected",
         timeout_body=f"""python3 - "$LOG_FILE" "$@" <<'PY'
 import json, sys
 with open(sys.argv[1], "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"cmd": "timeout", "argv": sys.argv[2:]}}) + "\\n")
 PY
-shift 3
-exec "{real_timeout}" -k 1 1 "$@"
+exec "{real_timeout}" "$@"
+""",
+        docker_body="""python3 - "$LOG_FILE" "$@" <<'PY'
+import json, sys
+with open(sys.argv[1], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"cmd": "docker", "argv": sys.argv[2:]}) + "\\n")
+PY
+if [ "${1:-}" = "run" ]; then
+  sleep 10
+fi
+exit 0
+""",
+    )
+    assert proc.returncode == 124
+    assert "::error title=distro timeout::" in proc.stdout
+    assert "::notice::injected" not in proc.stdout
+    assert "::error title=distro cleanup::" not in proc.stdout
+    cname = events[0]["argv"][events[0]["argv"].index("--name") + 1]
+    docker_rm = [e for e in events if e["cmd"] == "docker" and e["argv"][:2] == ["rm", "-f"]]
+    assert len(docker_rm) == 1 and docker_rm[0]["argv"] == ["rm", "-f", cname]
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS)
+def test_real_timeout_sigkill_137_triggers_cleanup_and_error(tmp_path: Path, workflow: str) -> None:
+    real_timeout = "/usr/bin/timeout"
+    assert Path(real_timeout).exists()
+    # Real DOCKER_TIMEOUT=1 s via prior_s=44; stub shortens -k 15 to -k 1 so SIGKILL fires in 2 s
+    # while elapsed (2 s) >= DOCKER_TIMEOUT (1 s), exercising the real 137 cleanup + error branch.
+    start_epoch = str(int(time.time()) - 44)
+    proc, events = _run_step(
+        tmp_path,
+        workflow,
+        job_timeout_minutes="1",
+        job_start_epoch=start_epoch,
+        timeout_body=f"""python3 - "$LOG_FILE" "$@" <<'PY'
+import json, sys
+with open(sys.argv[1], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"cmd": "timeout", "argv": sys.argv[2:]}}) + "\\n")
+PY
+if [ "${{1:-}}" = "-k" ] && [ "${{2:-}}" = "15" ]; then
+  dur="$3"
+  shift 3
+  exec "{real_timeout}" -k 1 "$dur" "$@"
+fi
+exec "{real_timeout}" "$@"
 """,
         docker_body="""python3 - "$LOG_FILE" "$@" <<'PY'
 import json, sys
@@ -403,45 +519,57 @@ fi
 exit 0
 """,
     )
-    # Real GNU timeout sends SIGKILL after 1s+1s and returns 137 (128+9).
-    # Note: because the stub shrank 45s -> 1s while DOCKER_TIMEOUT stayed 45, test both:
-    # rc is 137; and when real timeout fires SIGTERM (124) it triggers cleanup regardless of elapsed.
     assert proc.returncode == 137
-    assert any(e["cmd"] == "docker" and e["argv"][0] == "run" for e in events)
-
-
-@pytest.mark.parametrize("workflow", WORKFLOWS)
-def test_real_timeout_sigterm_124_end_to_end(tmp_path: Path, workflow: str) -> None:
-    real_timeout = "/usr/bin/timeout"
-    assert Path(real_timeout).exists()
-    proc, events = _run_step(
-        tmp_path,
-        workflow,
-        job_timeout_minutes="10",
-        timeout_body=f"""python3 - "$LOG_FILE" "$@" <<'PY'
-import json, sys
-with open(sys.argv[1], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"cmd": "timeout", "argv": sys.argv[2:]}}) + "\\n")
-PY
-shift 3
-exec "{real_timeout}" -k 1 1 "$@"
-""",
-        docker_body="""python3 - "$LOG_FILE" "$@" <<'PY'
-import json, sys
-with open(sys.argv[1], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"cmd": "docker", "argv": sys.argv[2:]}) + "\\n")
-PY
-if [ "${1:-}" = "run" ]; then
-  sleep 10
-fi
-exit 0
-""",
-    )
-    assert proc.returncode == 124
     assert "::error title=distro timeout::" in proc.stdout
+    assert "::error title=distro cleanup::" not in proc.stdout
     cname = events[0]["argv"][events[0]["argv"].index("--name") + 1]
     docker_rm = [e for e in events if e["cmd"] == "docker" and e["argv"][:2] == ["rm", "-f"]]
     assert len(docker_rm) == 1 and docker_rm[0]["argv"] == ["rm", "-f", cname]
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS)
+def test_cleanup_failure_reports_error_while_no_such_container_is_clean(tmp_path: Path, workflow: str) -> None:
+    real_timeout = "/usr/bin/timeout"
+    assert Path(real_timeout).exists()
+    start_epoch = str(int(time.time()) - 44)
+    # Case 1: docker rm -f fails with a daemon error -> must emit ::error title=distro cleanup::
+    proc_fail, _ = _run_step(
+        tmp_path / "daemon_err",
+        workflow,
+        job_timeout_minutes="1",
+        job_start_epoch=start_epoch,
+        timeout_body=f'exec "{real_timeout}" "$@"\n',
+        docker_body="""if [ "${1:-}" = "run" ]; then
+  sleep 10
+fi
+echo "Cannot connect to the Docker daemon ::notice::spoof" >&2
+exit 1
+""",
+    )
+    assert proc_fail.returncode == 124
+    assert "::error title=distro cleanup::failed to confirm removal of timed-out container (docker rm exit 1)" in (
+        proc_fail.stdout
+    )
+    assert "::notice::spoof" not in proc_fail.stdout
+    assert "::error title=distro timeout::" in proc_fail.stdout
+
+    # Case 2: docker rm -f returns "No such container" (--rm already removed it) -> no cleanup error.
+    proc_gone, _ = _run_step(
+        tmp_path / "already_gone",
+        workflow,
+        job_timeout_minutes="1",
+        job_start_epoch=start_epoch,
+        timeout_body=f'exec "{real_timeout}" "$@"\n',
+        docker_body="""if [ "${1:-}" = "run" ]; then
+  sleep 10
+fi
+echo "Error response from daemon: No such container: $3" >&2
+exit 1
+""",
+    )
+    assert proc_gone.returncode == 124
+    assert "::error title=distro cleanup::" not in proc_gone.stdout
+    assert "::error title=distro timeout::" in proc_gone.stdout
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)

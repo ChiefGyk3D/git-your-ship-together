@@ -179,14 +179,14 @@ on:
         type: string
         default: |
           export DEBIAN_FRONTEND=noninteractive
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "distro-setup-command requires the 'timeout' utility to bound package operations" >&2
+            exit 1
+          fi
           _run_bounded() {
             local secs=$1
             shift
-            if command -v timeout >/dev/null 2>&1; then
-              timeout -k 10 "$secs" "$@"
-            else
-              "$@"
-            fi
+            timeout -k 10 "$secs" "$@"
           }
           if command -v apt-get >/dev/null 2>&1; then
             # Kali's redirector hands out a different mirror per request, which
@@ -1186,6 +1186,15 @@ jobs:
             exit 1
           fi
 
+      # Record job start time before checkout and image pull so the container
+      # timeout budget subtracts time already spent in earlier steps (#410).
+      - name: Record distro job start time
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'DISTRO_JOB_START_EPOCH=%s\n' "$(date -u +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1211,9 +1220,29 @@ jobs:
           fi
           total_s=$((raw_timeout * 60))
           if [ "$total_s" -gt 180 ]; then
-            DOCKER_TIMEOUT=$((total_s - 90))
+            headroom_s=90
           else
-            DOCKER_TIMEOUT=$((total_s * 3 / 4))
+            headroom_s=$((total_s / 4))
+          fi
+          prior_s=0
+          if [ -n "${DISTRO_JOB_START_EPOCH:-}" ]; then
+            if ! [[ "$DISTRO_JOB_START_EPOCH" =~ ^[1-9][0-9]*$ ]] || [[ "$DISTRO_JOB_START_EPOCH" == *$'\n'* ]] \
+              || [[ "$DISTRO_JOB_START_EPOCH" == *$'\r'* ]] || [ "${#DISTRO_JOB_START_EPOCH}" -gt 12 ]; then
+              echo "::error title=distro timeout::invalid DISTRO_JOB_START_EPOCH"
+              exit 1
+            fi
+            now_s=$(date -u +%s)
+            if [ "$DISTRO_JOB_START_EPOCH" -gt $((now_s + 5)) ]; then
+              echo "::error title=distro timeout::DISTRO_JOB_START_EPOCH is in the future"
+              exit 1
+            elif [ "$DISTRO_JOB_START_EPOCH" -le "$now_s" ]; then
+              prior_s=$((now_s - DISTRO_JOB_START_EPOCH))
+            fi
+          fi
+          DOCKER_TIMEOUT=$((total_s - headroom_s - prior_s))
+          if [ "$DOCKER_TIMEOUT" -lt 1 ]; then
+            echo "::error title=distro timeout::no time remaining inside ${raw_timeout}m job cap after ${prior_s}s spent in earlier steps"
+            exit 124
           fi
           CONTAINER_SCRIPT=$(cat <<'EOF'
           echo "[distro] phase=setup" >&2
@@ -1227,15 +1256,24 @@ jobs:
           EOF
           )
           CONTAINER_NAME="gyst-distro-$$-${RANDOM}"
-          trap 'docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true' INT TERM
+          cleanup_container() {
+            local rm_err rm_rc=0
+            rm_err=$(timeout -k 5 15 docker rm -f "$CONTAINER_NAME" 2>&1) || rm_rc=$?
+            if [ "$rm_rc" -ne 0 ] && ! grep -qi 'no such container' <<< "$rm_err"; then
+              echo "::error title=distro cleanup::failed to confirm removal of timed-out container (docker rm exit ${rm_rc})"
+              return 1
+            fi
+            return 0
+          }
+          trap 'cleanup_container || true' INT TERM
           start_s=$SECONDS
           rc=0
           timeout -k 15 "$DOCKER_TIMEOUT" docker run --rm --name "$CONTAINER_NAME" -v "$GITHUB_WORKSPACE:/src" -w /src -e CI=true -e SETUP -e INSTALL -e TEST "$IMAGE" \
             bash -eo pipefail -c "$CONTAINER_SCRIPT" || rc=$?
           elapsed=$((SECONDS - start_s))
-          if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && [ "$elapsed" -ge "$DOCKER_TIMEOUT" ]; }; then
-            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-            echo "::error title=distro timeout::container timed out after ${elapsed}s (budget ${DOCKER_TIMEOUT}s of ${raw_timeout}m job cap); see the last [distro] phase= line above"
+          if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$DOCKER_TIMEOUT" ]; then
+            cleanup_container || true
+            echo "::error title=distro timeout::container timed out after ${elapsed}s (budget ${DOCKER_TIMEOUT}s of ${raw_timeout}m job cap, ${prior_s}s prior); see the last [distro] phase= line above"
           fi
           exit "$rc"
 
