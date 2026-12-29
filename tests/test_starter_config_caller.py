@@ -2,16 +2,19 @@
 
 Verifies that `examples/config-notes-dotfiles-caller.yml`:
 - parses cleanly with duplicate keys rejected and follows GYST's voice/security conventions;
+- covers both `main` and `master` default branches on `push`, plus `pull_request`, weekly `schedule`,
+  and `workflow_dispatch`;
 - pins every GYST workflow reference to the same 40-hex commit SHA with a `# vX.Y.Z` tag comment;
 - declares top-level `permissions: {}` and grants the exact static permission union required by
-  `.github/workflows/security.yml` on `security` and `{}` on `gate`;
-- passes only live declared inputs (with matching types) to `security.yml` and `ci-gate.yml`,
-  tailored for repositories with no language build (`codeql-languages: actions`,
-  `pip-audit-requirements: ""`, `egress-policy: block`, explicit `timeout-minutes`);
+  both the pinned commit's and live `.github/workflows/security.yml` on `security` and `{}` on `gate`;
+- passes only declared inputs (with matching types) validated against BOTH the pinned commit's and
+  live `security.yml` and `ci-gate.yml`, tailored for repositories with no language build
+  (`codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`, explicit
+  `timeout-minutes`);
 - produces `gate / CI green` via `ci-gate.yml` with `if: always()`, failing closed on failed,
   cancelled, or skipped security runs;
 - satisfies `scripts/audit_baseline.py`'s `uses-shared-workflows`, `workflows-pinned`,
-  `caller-opt-outs`, and `expected_gates` checks; and
+  `caller-opt-outs`, and `expected_gates` checks against the pinned callee contracts; and
 - is documented in `README.md` and the wiki pages.
 """
 
@@ -37,15 +40,45 @@ GATE_SCRIPT = REPO / "scripts" / "parallel_ci_gate.py"
 
 EM_DASH = "\u2014"
 RANK = {"none": 0, "read": 1, "write": 2}
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+SAFE_WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.yml$")
 GYST_CALL_RE = re.compile(
     r"^\s*uses:\s*ChiefGyk3D/git-your-ship-together/\.github/workflows/"
     r"(?P<workflow>[A-Za-z0-9_.-]+\.yml)@(?P<sha>[0-9a-f]{40})\s+#\s*(?P<tag>v\d+\.\d+\.\d+)\s*$"
 )
 CRON_FIVE_FIELDS = re.compile(r"^\S+\s+\S+\s+\S+\s+\S+\s+\S+$")
+# Historical immutable release commit (v1.45.0) before `skip-docs-only` was added to security.yml.
+V1_45_0_SHA = "9199d2f35321dafa6f0b38fd8698372892e2681f"
+
+
+def load_strict_text(text: str) -> dict:
+    return audit._workflow_yaml(text)
 
 
 def load_strict(path: Path) -> dict:
-    return audit._workflow_yaml(path.read_text(encoding="utf-8"))
+    return load_strict_text(path.read_text(encoding="utf-8"))
+
+
+def read_pinned_workflow(sha: str, workflow_name: str) -> str:
+    """Read `.github/workflows/<workflow_name>` from git at the exact pinned commit SHA."""
+    assert SHA40_RE.fullmatch(sha), f"invalid commit SHA: {sha!r}"
+    assert SAFE_WORKFLOW_NAME_RE.fullmatch(workflow_name), f"invalid workflow name: {workflow_name!r}"
+    done = subprocess.run(
+        ["git", "show", f"{sha}:.github/workflows/{workflow_name}"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        stdin=subprocess.DEVNULL,
+    )
+    assert done.returncode == 0, f"could not read {workflow_name} at {sha}: {done.stderr}"
+    return done.stdout
+
+
+def starter_pin_sha(text: str) -> str:
+    pins = {m.group("sha") for line in text.splitlines() if (m := GYST_CALL_RE.match(line))}
+    assert len(pins) == 1, f"expected exactly one pinned SHA, found: {pins}"
+    return next(iter(pins))
 
 
 def triggers_of(doc: dict) -> dict:
@@ -54,21 +87,29 @@ def triggers_of(doc: dict) -> dict:
     return on
 
 
-def declared_inputs(workflow_path: Path) -> dict[str, dict]:
-    doc = load_strict(workflow_path)
+def declared_inputs_from_text(text: str) -> dict[str, dict]:
+    doc = load_strict_text(text)
     call = triggers_of(doc)["workflow_call"]
     return call.get("inputs") or {}
 
 
-def required_permissions_union(workflow_path: Path) -> dict[str, str]:
+def declared_inputs(workflow_path: Path) -> dict[str, dict]:
+    return declared_inputs_from_text(workflow_path.read_text(encoding="utf-8"))
+
+
+def required_permissions_union_from_text(text: str) -> dict[str, str]:
     """Static union of permissions declared across every job in a reusable workflow."""
-    doc = load_strict(workflow_path)
+    doc = load_strict_text(text)
     required: dict[str, str] = {}
     for job in (doc.get("jobs") or {}).values():
         for scope, level in (job.get("permissions") or {}).items():
             if scope not in required or RANK[level] > RANK[required[scope]]:
                 required[scope] = level
     return required
+
+
+def required_permissions_union(workflow_path: Path) -> dict[str, str]:
+    return required_permissions_union_from_text(workflow_path.read_text(encoding="utf-8"))
 
 
 def check_caller_inputs(given: dict, callee_inputs: dict[str, dict], label: str) -> list[str]:
@@ -112,22 +153,30 @@ def encode_contents(text: str, path: str) -> dict[str, object]:
 
 
 def run_audit_on_caller(caller_text: str, repo: str = "ChiefGyk3D/dotfiles-example"):
-    """Run `audit.check_workflows` against a synthetic repository holding only this starter caller."""
-    security_text = SECURITY_WF.read_text(encoding="utf-8")
-    ci_gate_text = CI_GATE_WF.read_text(encoding="utf-8")
-    pin_matches = [GYST_CALL_RE.match(line) for line in caller_text.splitlines()]
-    pins = {m.group("sha") for m in pin_matches if m}
-    ref = next(iter(pins), "0" * 40)
+    """Run `audit.check_workflows` against a synthetic repository serving callee workflows at the pinned SHA."""
+    pin_matches = [m for line in caller_text.splitlines() if (m := GYST_CALL_RE.match(line))]
+    pins = {m.group("sha") for m in pin_matches}
+    ref = next(iter(pins), None)
+    pinned_security = read_pinned_workflow(ref, "security.yml") if ref else None
+    pinned_ci_gate = read_pinned_workflow(ref, "ci-gate.yml") if ref else None
 
     def fetch(path: str, payload: dict | None = None):
         if path == f"/repos/{repo}/contents/.github/workflows":
             return 200, [{"name": "ci.yml"}]
         if path == f"/repos/{repo}/contents/.github/workflows/ci.yml":
             return 200, encode_contents(caller_text, ".github/workflows/ci.yml")
-        if path == f"/repos/ChiefGyk3D/git-your-ship-together/contents/.github/workflows/security.yml?ref={ref}":
-            return 200, encode_contents(security_text, ".github/workflows/security.yml")
-        if path == f"/repos/ChiefGyk3D/git-your-ship-together/contents/.github/workflows/ci-gate.yml?ref={ref}":
-            return 200, encode_contents(ci_gate_text, ".github/workflows/ci-gate.yml")
+        if (
+            ref
+            and pinned_security is not None
+            and path == f"/repos/ChiefGyk3D/git-your-ship-together/contents/.github/workflows/security.yml?ref={ref}"
+        ):
+            return 200, encode_contents(pinned_security, ".github/workflows/security.yml")
+        if (
+            ref
+            and pinned_ci_gate is not None
+            and path == f"/repos/ChiefGyk3D/git-your-ship-together/contents/.github/workflows/ci-gate.yml?ref={ref}"
+        ):
+            return 200, encode_contents(pinned_ci_gate, ".github/workflows/ci-gate.yml")
         return 404, {"message": "Not Found"}
 
     return audit.check_workflows(repo, fetch)
@@ -152,7 +201,7 @@ def test_starter_caller_exists_parses_strictly_and_has_no_em_dash():
     assert STARTER.is_file(), f"missing starter caller: {STARTER}"
     text = STARTER.read_text(encoding="utf-8")
     assert EM_DASH not in text, "starter caller must not contain em dashes"
-    doc = load_strict(STARTER)
+    doc = load_strict_text(text)
     assert doc["name"] == "CI"
     assert set(doc["jobs"]) == {"security", "gate"}
 
@@ -162,7 +211,7 @@ def test_starter_caller_triggers_and_concurrency_follow_gyst_conventions():
     on = triggers_of(doc)
     assert set(on) == {"push", "pull_request", "schedule", "workflow_dispatch"}
     assert "pull_request_target" not in on and "workflow_run" not in on
-    assert on["push"] == {"branches": ["main"]}
+    assert on["push"] == {"branches": ["main", "master"]}
     schedule = on["schedule"]
     assert isinstance(schedule, list) and len(schedule) == 1
     assert CRON_FIVE_FIELDS.fullmatch(schedule[0]["cron"])
@@ -211,26 +260,39 @@ def test_starter_caller_pins_every_reference_to_one_verified_release_sha():
     assert peeled.stdout.strip() == sha, f"tag {tag} peels to {peeled.stdout.strip()}, not {sha}"
 
 
-def test_starter_caller_permissions_match_live_security_and_ci_gate_workflows():
-    doc = load_strict(STARTER)
+def test_starter_caller_permissions_match_pinned_and_live_workflows():
+    text = STARTER.read_text(encoding="utf-8")
+    doc = load_strict_text(text)
+    sha = starter_pin_sha(text)
+
     security_granted = doc["jobs"]["security"]["permissions"]
-    security_required = required_permissions_union(SECURITY_WF)
-    assert check_permission_coverage(security_granted, security_required, "security") == []
+    pinned_sec_required = required_permissions_union_from_text(read_pinned_workflow(sha, "security.yml"))
+    live_sec_required = required_permissions_union(SECURITY_WF)
+    assert check_permission_coverage(security_granted, pinned_sec_required, "security@pinned") == []
+    assert check_permission_coverage(security_granted, live_sec_required, "security@live") == []
     # Exact match: no unnecessary write permissions beyond what security.yml statically declares.
-    assert security_granted == security_required
+    assert security_granted == pinned_sec_required
+    assert security_granted == live_sec_required
 
     gate_granted = doc["jobs"]["gate"]["permissions"]
     assert gate_granted == {}
+    assert required_permissions_union_from_text(read_pinned_workflow(sha, "ci-gate.yml")) == {}
     assert required_permissions_union(CI_GATE_WF) == {}
 
 
-def test_starter_caller_inputs_match_live_workflows_and_tailor_for_config_notes_dotfiles():
-    doc = load_strict(STARTER)
+def test_starter_caller_inputs_match_pinned_and_live_workflows_and_tailor_for_config_notes_dotfiles():
+    text = STARTER.read_text(encoding="utf-8")
+    doc = load_strict_text(text)
+    sha = starter_pin_sha(text)
     sec_with = doc["jobs"]["security"]["with"]
     gate_with = doc["jobs"]["gate"]["with"]
 
-    assert check_caller_inputs(sec_with, declared_inputs(SECURITY_WF), "security") == []
-    assert check_caller_inputs(gate_with, declared_inputs(CI_GATE_WF), "gate") == []
+    pinned_sec_inputs = declared_inputs_from_text(read_pinned_workflow(sha, "security.yml"))
+    pinned_gate_inputs = declared_inputs_from_text(read_pinned_workflow(sha, "ci-gate.yml"))
+    assert check_caller_inputs(sec_with, pinned_sec_inputs, "security@pinned") == []
+    assert check_caller_inputs(gate_with, pinned_gate_inputs, "gate@pinned") == []
+    assert check_caller_inputs(sec_with, declared_inputs(SECURITY_WF), "security@live") == []
+    assert check_caller_inputs(gate_with, declared_inputs(CI_GATE_WF), "gate@live") == []
 
     # Config/notes/dotfile tailoring: Actions-only CodeQL, no requirements.txt, block mode, bounded timeout.
     assert sec_with["codeql-languages"] == "actions"
@@ -289,6 +351,16 @@ def test_guards_bite_on_unpinned_ref_missing_tag_comment_and_unknown_input():
     assert bad_inputs and "unknown input" in bad_inputs[0]
     bad_type = check_caller_inputs({"timeout-minutes": "15"}, sec_inputs, "security")
     assert bad_type and "expects number" in bad_type[0]
+
+
+def test_pinned_input_guard_rejects_unreleased_head_input_against_v1_45_0():
+    """Regression proof: an input added after the pinned release fails against the pinned commit's YAML."""
+    v145_inputs = declared_inputs_from_text(read_pinned_workflow(V1_45_0_SHA, "security.yml"))
+    live_inputs = declared_inputs(SECURITY_WF)
+    assert "skip-docs-only" in live_inputs
+    assert "skip-docs-only" not in v145_inputs
+    errors = check_caller_inputs({"skip-docs-only": True}, v145_inputs, "security@v1.45.0")
+    assert errors == ["security@v1.45.0: unknown input 'skip-docs-only'"]
 
 
 def test_guards_bite_on_missing_permission_audit_opt_out_missing_gate_and_non_gyst_caller():

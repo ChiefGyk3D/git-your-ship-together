@@ -24,7 +24,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]  # adjust if your default branch has another name
   pull_request:
   schedule:
     - cron: "17 6 * * 1" # Monday, 06:17 UTC: new scanner rules reach an unchanged repository
