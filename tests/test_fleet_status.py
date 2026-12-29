@@ -12,6 +12,7 @@ import importlib.util
 import json
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -113,12 +114,23 @@ class FakeGitHub:
         return [u[len(API) :].split("?")[0] for u, _, _ in self.calls]
 
 
-def repo_routes(name: str, *, workflows: dict | None, alerts, protection: Reply, runs: Reply, rules=None) -> dict:
-    base = f"/repos/{OWNER}/{name}"
+def repo_routes(
+    name: str,
+    *,
+    workflows: dict | None,
+    alerts,
+    protection: Reply,
+    runs: Reply,
+    rules=None,
+    owner: str = OWNER,
+    branch: str = "main",
+) -> dict:
+    base = f"/repos/{owner}/{name}"
+    encoded_branch = urllib.parse.quote(branch, safe="")
     routes: dict = {
         f"{base}/dependabot/alerts": alerts,
-        f"{base}/branches/main/protection": protection,
-        f"{base}/rules/branches/main": rules if rules is not None else Reply(200, []),
+        f"{base}/branches/{encoded_branch}/protection": protection,
+        f"{base}/rules/branches/{encoded_branch}": rules if rules is not None else Reply(200, []),
         f"{base}/actions/runs": runs,
     }
     if workflows is None:
@@ -134,6 +146,7 @@ def repo_routes(name: str, *, workflows: dict | None, alerts, protection: Reply,
 
 def fleet() -> dict:
     routes: dict = {
+        f"/users/{OWNER}": Reply(200, {"login": OWNER, "type": "User"}),
         f"/users/{OWNER}/repos": [
             [
                 repo_entry("current"),
@@ -259,20 +272,166 @@ def test_a_ruleset_counts_as_protection(tmp_path):
     assert by_name(doc)["unprotected"]["protection"] == {"status": "ruleset", "required_checks": ["CI green"]}
 
 
-def test_an_access_denied_read_is_na_never_a_guess(tmp_path):
+def test_an_access_denied_read_is_na_or_unknown_never_a_guess(tmp_path):
     _, _, md, doc = go(tmp_path)
     r = by_name(doc)["denied"]
-    assert r["alerts"] == "n/a" and r["protection"] == {"status": "n/a", "required_checks": []}
+    assert r["alerts"] == "n/a" and r["protection"] == {"status": "unknown", "required_checks": []}
     assert r["pins"]["status"] == "current", "a readable part of the same repo is still reported"
     assert r["ci"] == "none"
-    assert "alerts not readable for 1 of them" in md, "the totals line must say they are not the whole fleet"
+    assert "alerts not readable for 1 of 4" in md, "the totals line must say they are not the whole fleet"
+    assert "protection unreadable for 1 of 4" in md, "the totals line must report unreadable protection"
     row = next(line for line in md.splitlines() if "denied" in line and line.startswith("|"))
-    assert row.count("n/a") >= 2
+    assert "n/a" in row and "unknown" in row
     # the 404 of a repo whose protection is not readable is not "unprotected"
     routes = fleet()
     routes[f"/repos/{OWNER}/denied/branches/main/protection"] = Reply(404, {"message": "Not Found"})
     _, _, _, doc = go(tmp_path, routes)
-    assert by_name(doc)["denied"]["protection"]["status"] == "n/a"
+    assert by_name(doc)["denied"]["protection"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "rules_reply",
+    [
+        denied(),
+        Reply(404, {"message": "Not Found"}),
+        OSError("timeout"),
+        Reply(200, {"not": "a list"}),
+        Reply(200, ["not-a-dict"]),
+    ],
+    ids=["403", "404", "network", "non-list", "non-dict-item"],
+)
+def test_unreadable_ruleset_is_unknown_never_unprotected(tmp_path, rules_reply):
+    routes = fleet()
+    routes |= repo_routes(
+        "unprotected",
+        workflows=None,
+        alerts=Reply(200, []),
+        protection=Reply(404, {"message": "Branch not protected"}),
+        rules=rules_reply,
+        runs=Reply(200, {"workflow_runs": []}),
+    )
+    _, _, _, doc = go(tmp_path, routes)
+    assert by_name(doc)["unprotected"]["protection"] == {"status": "unknown", "required_checks": []}
+
+
+def test_all_unreadable_totals_report_null_and_never_false_zero(tmp_path):
+    routes = {
+        f"/users/{OWNER}": Reply(200, {"login": OWNER, "type": "User"}),
+        f"/users/{OWNER}/repos": [[repo_entry("alpha"), repo_entry("beta")]],
+        f"/repos/{GYST}/releases/latest": Reply(200, {"tag_name": LATEST}),
+    }
+    routes |= repo_routes(
+        "alpha",
+        workflows={"ci.yml": workflow_text("v1.0.0")},
+        alerts=denied(),
+        protection=denied(),
+        runs=Reply(200, {"workflow_runs": [run("failure")]}),
+    )
+    routes |= repo_routes(
+        "beta",
+        workflows={"ci.yml": workflow_text(LATEST)},
+        alerts=denied(),
+        protection=Reply(404, {"message": "Not Found"}),
+        runs=Reply(200, {"workflow_runs": [run("success")]}),
+    )
+    code, _, md, doc = go(tmp_path, routes)
+    assert code == 0
+    assert doc["totals"] == {
+        "repos": 2,
+        "repos_truncated": False,
+        "pins_behind": 1,
+        "unprotected": None,
+        "ci_red": 1,
+        "alerts": None,
+        "alerts_truncated": 0,
+        "unreadable": {"pins": 0, "alerts": 2, "protection": 2, "ci": 0},
+    }
+    assert "0 with an unprotected default branch" not in md
+    assert "0 critical" not in md
+    assert "default branch protection unreadable for all 2" in md
+    assert "open alerts unreadable for all 2" in md
+
+
+def test_partial_unreadable_totals_never_print_false_zero_even_when_readable_repos_are_clean(tmp_path):
+    routes = {
+        f"/users/{OWNER}": Reply(200, {"login": OWNER, "type": "User"}),
+        f"/users/{OWNER}/repos": [[repo_entry("clean"), repo_entry("restricted")]],
+        f"/repos/{GYST}/releases/latest": Reply(200, {"tag_name": LATEST}),
+    }
+    routes |= repo_routes(
+        "clean",
+        workflows={"ci.yml": workflow_text(LATEST)},
+        alerts=Reply(200, []),
+        protection=Reply(200, {"required_status_checks": {"contexts": ["CI green"]}}),
+        runs=Reply(200, {"workflow_runs": [run("success")]}),
+    )
+    routes |= repo_routes(
+        "restricted",
+        workflows=None,
+        alerts=denied(),
+        protection=denied(),
+        runs=denied(),
+    )
+    routes[f"/repos/{OWNER}/restricted/contents/.github/workflows"] = denied()
+    code, _, md, doc = go(tmp_path, routes)
+    assert code == 0
+    assert doc["totals"] == {
+        "repos": 2,
+        "repos_truncated": False,
+        "pins_behind": None,
+        "unprotected": None,
+        "ci_red": None,
+        "alerts": None,
+        "alerts_truncated": 0,
+        "unreadable": {"pins": 1, "alerts": 1, "protection": 1, "ci": 1},
+    }
+    assert "0 of 1 readable with an unprotected default branch (protection unreadable for 1 of 2)" in md
+    assert "open alerts across 1 readable: 0 critical, 0 high, 0 medium, 0 low (alerts not readable for 1 of 2)" in md
+    assert "pins unreadable for 1 of 2" in md
+    assert "newest push unreadable for 1 of 2" in md
+
+
+def test_branch_names_with_slashes_are_url_encoded_in_api_paths_and_queries(tmp_path):
+    routes = {
+        f"/users/{OWNER}": Reply(200, {"login": OWNER, "type": "User"}),
+        f"/users/{OWNER}/repos": [
+            [
+                repo_entry("classic", default_branch="release/1.0"),
+                repo_entry("ruled", default_branch="team/main"),
+            ]
+        ],
+        f"/repos/{GYST}/releases/latest": Reply(200, {"tag_name": LATEST}),
+    }
+    routes |= repo_routes(
+        "classic",
+        branch="release/1.0",
+        workflows=None,
+        alerts=Reply(200, []),
+        protection=Reply(200, {"required_status_checks": {"contexts": ["CI green"]}}),
+        runs=Reply(200, {"workflow_runs": [run("success")]}),
+    )
+    routes |= repo_routes(
+        "ruled",
+        branch="team/main",
+        workflows=None,
+        alerts=Reply(200, []),
+        protection=Reply(404, {"message": "Branch not protected"}),
+        rules=Reply(
+            200,
+            [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "lint"}]}}],
+        ),
+        runs=Reply(200, {"workflow_runs": [run("failure")]}),
+    )
+    code, fake, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["classic"]["protection"] == {"status": "protected", "required_checks": ["CI green"]}
+    assert by_name(doc)["ruled"]["protection"] == {"status": "ruleset", "required_checks": ["lint"]}
+    assert f"/repos/{OWNER}/classic/branches/release%2F1.0/protection" in fake.paths()
+    assert f"/repos/{OWNER}/ruled/branches/team%2Fmain/protection" in fake.paths()
+    assert f"/repos/{OWNER}/ruled/rules/branches/team%2Fmain" in fake.paths()
+    ci_urls = [u for u, _, _ in fake.calls if "/actions/runs" in u]
+    assert any("branch=release%2F1.0" in u for u in ci_urls)
+    assert any("branch=team%2Fmain" in u for u in ci_urls)
 
 
 def test_a_pin_newer_than_the_latest_tag_is_not_behind():
@@ -344,19 +503,98 @@ def test_alert_pages_are_followed_and_capped(tmp_path):
 
 def test_an_unknown_severity_is_counted_as_other_not_dropped(tmp_path):
     routes = fleet()
+    routes |= repo_routes(
+        "denied",
+        workflows={"ci.yml": workflow_text(LATEST)},
+        alerts=Reply(200, []),
+        protection=Reply(200, {}),
+        runs=Reply(200, {"workflow_runs": []}),
+    )
     routes[f"/repos/{OWNER}/current/dependabot/alerts"] = Reply(200, [alert("catastrophic"), {"state": "open"}])
-    _, _, _, doc = go(tmp_path, routes)
+    _, _, md, doc = go(tmp_path, routes)
     assert by_name(doc)["current"]["alerts"] == {"critical": 0, "high": 0, "medium": 0, "low": 0, "other": 2}
+    assert doc["totals"]["alerts"]["other"] == 2
+    assert "(+2 other)" in md and "2 other" in md
+
+
+def test_ruleset_pagination_follows_pages_and_fails_closed_when_empty_and_truncated(tmp_path):
+    routes = fleet()
+
+    def paged_rules(params):
+        page = int(params.get("page", "1"))
+        if page == 1:
+            return Reply(
+                200,
+                [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "lint"}]}}],
+                {"link": f'<https://api.github.com/repos/{OWNER}/unprotected/rules/branches/main?page=2>; rel="next"'},
+            )
+        return Reply(
+            200,
+            [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "CI green"}]}}],
+            {"link": f'<https://api.github.com/repos/{OWNER}/unprotected/rules/branches/main?page=1>; rel="prev"'},
+        )
+
+    routes |= repo_routes(
+        "unprotected",
+        workflows=None,
+        alerts=Reply(200, []),
+        protection=Reply(404, {"message": "Branch not protected"}),
+        rules=paged_rules,
+        runs=Reply(200, {"workflow_runs": []}),
+    )
+    _, _, _, doc = go(tmp_path, routes)
+    assert by_name(doc)["unprotected"]["protection"] == {"status": "ruleset", "required_checks": ["CI green", "lint"]}
+
+    # Empty rules pages with persistent Link rel="next" hitting MAX_PAGES must report unknown, never unprotected.
+    routes[f"/repos/{OWNER}/unprotected/rules/branches/main"] = lambda params: Reply(
+        200,
+        [],
+        {
+            "link": (
+                f"<https://api.github.com/repos/{OWNER}/unprotected/rules/branches/main"
+                f'?page={int(params["page"]) + 1}>; rel="next"'
+            )
+        },
+    )
+    _, _, _, doc = go(tmp_path, routes)
+    assert by_name(doc)["unprotected"]["protection"] == {"status": "unknown", "required_checks": []}
 
 
 def test_a_second_owner_is_listed_with_the_same_checks(tmp_path):
     routes = fleet()
-    routes["/users/Other-Org/repos"] = [[repo_entry("thing") | {"full_name": "Other-Org/thing"}]]
+    routes["/users/Other-Org"] = Reply(200, {"login": "Other-Org", "type": "Organization"})
+    routes["/orgs/Other-Org/repos"] = [[repo_entry("thing") | {"full_name": "Other-Org/thing"}]]
     routes["/repos/Other-Org/thing/dependabot/alerts"] = Reply(200, [])
     routes["/repos/Other-Org/thing/branches/main/protection"] = Reply(404, {"message": "Branch not protected"})
-    code, _, md, doc = go(tmp_path, routes, extra=["--owner", OWNER, "--owner", "Other-Org"])
+    routes["/repos/Other-Org/thing/rules/branches/main"] = Reply(200, [])
+    code, fake, md, doc = go(tmp_path, routes, extra=["--owner", OWNER, "--owner", "Other-Org"])
     assert code == 0 and doc["owners"] == [OWNER, "Other-Org"]
     assert "Other-Org/thing" in {r["repo"] for r in doc["repos"]}
+    assert "/orgs/Other-Org/repos" in fake.paths()
+    assert "/users/Other-Org/repos" not in fake.paths()
+    assert f"/users/{OWNER}/repos" in fake.paths()
+    assert f"/orgs/{OWNER}/repos" not in fake.paths()
+
+
+def test_unknown_or_unreadable_owner_type_fails_closed(tmp_path, capsys):
+    routes = fleet()
+    routes["/users/NoSuchOwner"] = Reply(404, {"message": "Not Found"})
+    code, _, md, doc = go(tmp_path, routes, extra=["--owner", "NoSuchOwner"])
+    assert code == 1 and md is None and doc is None
+    assert "owner type" in capsys.readouterr().err.lower()
+
+    routes["/users/SomeBot"] = Reply(200, {"login": "SomeBot", "type": "Bot"})
+    code, _, md, doc = go(tmp_path, routes, extra=["--owner", "SomeBot"])
+    assert code == 1 and md is None and doc is None
+    assert "unsupported owner type" in capsys.readouterr().err.lower()
+
+
+def test_duplicate_owners_are_deduplicated_case_insensitively(tmp_path):
+    code, fake, _, doc = go(tmp_path, extra=["--owner", OWNER, "--owner", OWNER.lower()])
+    assert code == 0
+    assert doc["owners"] == [OWNER]
+    assert len(doc["repos"]) == 4
+    assert fake.paths().count(f"/users/{OWNER}/repos") == 1
 
 
 # --- counts only: nothing else leaves ---------------------------------------------------------------------------
@@ -372,16 +610,44 @@ def test_no_advisory_text_package_name_or_token_reaches_either_output(tmp_path):
 
 def test_the_json_has_only_the_documented_shape(tmp_path):
     _, _, _, doc = go(tmp_path)
-    assert set(doc) == {"generated_at", "latest", "owners", "totals", "repos"}
+    assert set(doc) == {"generated_at", "latest", "owners", "truncated", "totals", "repos"}
+    assert doc["truncated"] is False
     for r in doc["repos"]:
         assert set(r) - {"alerts_truncated"} == {"repo", "default_branch", "pins", "alerts", "protection", "ci"}
     assert doc["totals"] == {
         "repos": 4,
+        "repos_truncated": False,
+        "pins_behind": 1,
+        "unprotected": None,
+        "ci_red": 2,
+        "alerts": None,
+        "alerts_truncated": 0,
+        "unreadable": {"pins": 0, "alerts": 1, "protection": 1, "ci": 0},
+    }
+
+
+def test_fully_readable_fleet_reports_exact_integer_totals(tmp_path):
+    routes = fleet()
+    routes |= repo_routes(
+        "denied",
+        workflows={"ci.yml": workflow_text(LATEST)},
+        alerts=Reply(200, []),
+        protection=Reply(200, {"required_status_checks": {"contexts": ["CI green"]}}),
+        runs=Reply(200, {"workflow_runs": []}),
+    )
+    _, _, md, doc = go(tmp_path, routes)
+    assert doc["totals"] == {
+        "repos": 4,
+        "repos_truncated": False,
         "pins_behind": 1,
         "unprotected": 1,
         "ci_red": 2,
         "alerts": {"critical": 1, "high": 2, "medium": 1, "low": 2},
+        "alerts_truncated": 0,
+        "unreadable": {"pins": 0, "alerts": 0, "protection": 0, "ci": 0},
     }
+    assert "1 with an unprotected default branch" in md
+    assert "open alerts 1 critical, 2 high, 1 medium, 2 low." in md
 
 
 def test_the_markdown_is_a_table_with_one_row_per_repo(tmp_path):
@@ -509,21 +775,155 @@ def test_the_listing_cannot_run_away(tmp_path):
     routes[f"/users/{OWNER}/repos"] = lambda params: Reply(
         200, [repo_entry(f"r{params['page']}-{i}") for i in range(100)]
     )
-    code, fake, _, _ = go(tmp_path, routes, extra=["--max-requests", "100000"])
+    code, fake, md, doc = go(tmp_path, routes, extra=["--max-requests", "100000"])
+    assert code == 0
     assert fake.paths().count(f"/users/{OWNER}/repos") == fs.MAX_PAGES
+    assert doc["truncated"] is True
+    assert doc["totals"]["repos_truncated"] is True
+    assert doc["truncated_owners"] == [OWNER]
+    assert "WARNING: Repository listing was truncated" in md
+    assert "(truncated listing)" in md
+
+
+def test_link_header_drives_pagination_and_truncation_detection(tmp_path):
+    # A short page (<100 items) with Link rel="next" must still fetch page 2,
+    # and an exact-100 page with Link rel="prev" only must NOT be marked truncated.
+    routes = {
+        f"/users/{OWNER}": Reply(200, {"login": OWNER, "type": "User"}),
+        f"/repos/{GYST}/releases/latest": Reply(200, {"tag_name": LATEST}),
+    }
+
+    def paginated_repos(params):
+        page = int(params.get("page", "1"))
+        if page == 1:
+            return Reply(
+                200,
+                [repo_entry("one")],
+                {"link": f'<https://api.github.com/users/{OWNER}/repos?page=2>; rel="next"'},
+            )
+        return Reply(
+            200,
+            [repo_entry("two")],
+            {"link": f'<https://api.github.com/users/{OWNER}/repos?page=1>; rel="prev"'},
+        )
+
+    routes[f"/users/{OWNER}/repos"] = paginated_repos
+    routes |= repo_routes(
+        "one", workflows=None, alerts=Reply(200, []), protection=Reply(200, {}), runs=Reply(200, {"workflow_runs": []})
+    )
+    routes |= repo_routes(
+        "two", workflows=None, alerts=Reply(200, []), protection=Reply(200, {}), runs=Reply(200, {"workflow_runs": []})
+    )
+    code, fake, md, doc = go(tmp_path, routes)
+    assert code == 0
+    assert sorted(by_name(doc)) == ["one", "two"]
+    assert doc["truncated"] is False and doc["totals"]["repos_truncated"] is False
+    assert "WARNING:" not in md
+
+    # Short pages with persistent Link rel="next" up to MAX_PAGES must mark truncated=True.
+    routes[f"/users/{OWNER}/repos"] = lambda params: Reply(
+        200,
+        [repo_entry(f"p{params['page']}")],
+        {"link": f'<https://api.github.com/users/{OWNER}/repos?page={int(params["page"]) + 1}>; rel="next"'},
+    )
+    code, fake, md, doc = go(tmp_path, routes, extra=["--max-requests", "100000"])
+    assert code == 0
+    assert fake.paths().count(f"/users/{OWNER}/repos") == fs.MAX_PAGES
+    assert doc["truncated"] is True and doc["totals"]["repos_truncated"] is True
+    assert "WARNING: Repository listing was truncated" in md
+
+    # Exact 100 items on final page with Link rel="first" only must NOT mark truncated or fetch page 2.
+    routes[f"/users/{OWNER}/repos"] = lambda params: Reply(
+        200,
+        [repo_entry(f"exact-{i}") for i in range(100)],
+        {"link": f'<https://api.github.com/users/{OWNER}/repos?page=1>; rel="first"'},
+    )
+    code, fake, _, doc = go(tmp_path, routes, extra=["--max-requests", "100000"])
+    assert code == 0
+    assert fake.paths().count(f"/users/{OWNER}/repos") == 1
+    assert doc["totals"]["repos_truncated"] is False
+
+
+def test_truncated_alerts_surface_in_totals_and_markdown(tmp_path):
+    routes = fleet()
+    routes |= repo_routes(
+        "denied",
+        workflows={"ci.yml": workflow_text(LATEST)},
+        alerts=Reply(200, []),
+        protection=Reply(200, {}),
+        runs=Reply(200, {"workflow_runs": []}),
+    )
+    routes[f"/repos/{OWNER}/current/dependabot/alerts"] = lambda params: Reply(
+        200,
+        [alert("high")],
+        {
+            "link": (
+                f"<https://api.github.com/repos/{OWNER}/current/dependabot/alerts"
+                f'?page={int(params["page"]) + 1}>; rel="next"'
+            )
+        },
+    )
+    code, _, md, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["alerts_truncated"] is True
+    assert doc["truncated"] is True
+    assert doc["totals"]["repos_truncated"] is False
+    assert doc["totals"]["alerts_truncated"] == 1
+    assert "open alerts at least" in md and "truncated for 1 of 4" in md
 
 
 def test_hostile_names_from_the_listing_are_refused(tmp_path):
     routes = fleet()
     routes[f"/users/{OWNER}/repos"] = [
-        [repo_entry("ok"), repo_entry("../../etc"), repo_entry("a b"), repo_entry("x", default_branch="ma in")]
+        [
+            repo_entry("ok"),
+            repo_entry("../../etc"),
+            repo_entry("a b"),
+            repo_entry("x", default_branch="ma in"),
+            repo_entry("none-branch", default_branch=None),
+            {"name": None, "default_branch": "main", "archived": False, "fork": False},
+            repo_entry("trailing-slash", default_branch="release/"),
+            repo_entry("double-slash", default_branch="a//b"),
+        ]
     ]
     routes |= repo_routes(
         "ok", workflows=None, alerts=Reply(200, []), protection=Reply(200, {}), runs=Reply(200, {"workflow_runs": []})
     )
     _, fake, _, doc = go(tmp_path, routes)
     assert list(by_name(doc)) == ["ok"]
-    assert all(" " not in p and ".." not in p for p in fake.paths())
+    assert all(" " not in p and ".." not in p and "/None/" not in p for p in fake.paths())
+
+
+def test_oversized_workflow_file_fails_closed_to_na(tmp_path):
+    routes = fleet()
+    routes[f"/repos/{OWNER}/current/contents/.github/workflows"] = Reply(
+        200, [{"name": "huge.yml", "type": "file", "size": fs.MAX_FILE_BYTES + 1}]
+    )
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["pins"]["status"] == "n/a"
+    assert doc["totals"]["pins_behind"] is None
+    assert doc["totals"]["unreadable"]["pins"] == 1
+
+
+def test_client_refuses_non_relative_api_paths():
+    client = fs.Client(lambda *_: (200, {}, b"{}"), TOKEN, lambda _s: None, 10)
+    with pytest.raises(ValueError):
+        client.get("//evil.example/steal")
+    with pytest.raises(ValueError):
+        client.get("https://evil.example/steal")
+
+
+def test_write_atomic_refuses_symlink_target(tmp_path, capsys):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("original")
+    link = tmp_path / "out.md"
+    link.symlink_to(victim)
+    fake = FakeGitHub(fleet())
+    code = fs.main(["--markdown", str(link)], transport=fake, sleep=lambda _s: None, environ={"GITHUB_TOKEN": TOKEN})
+    assert code == 1
+    assert victim.read_text() == "original"
+    assert "cannot write report" in capsys.readouterr().err.lower()
 
 
 def test_a_bad_owner_or_no_token_is_handled(tmp_path, capsys):
