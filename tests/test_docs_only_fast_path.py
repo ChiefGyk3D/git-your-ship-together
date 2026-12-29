@@ -261,6 +261,8 @@ def test_script_an_unreadable_api_runs_everything_and_does_not_fail_the_job(tmp_
         [{"filename": "docs/a.md", "previous_filename": 123}],
         [{"filename": "docs/a.md", "previous_filename": ""}],
         [{"filename": "docs/a.md", "previous_filename": []}],
+        [{"filename": "docs/new.md", "status": "renamed"}],
+        [{"filename": "docs/new.md", "status": "renamed", "previous_filename": None}],
     ],
 )
 def test_script_malformed_file_entries_fail_closed_with_docs_only_false(tmp_path, bad_listing):

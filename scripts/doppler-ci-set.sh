@@ -43,7 +43,7 @@ case $name in
     exit 2
     ;;
 esac
-config=${DOPPLER_CI_CONFIG:-ci}
+config=${DOPPLER_CI_CONFIG-ci}
 case $config in
   "" | -* | *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*)
     echo "not a config name: $config" >&2

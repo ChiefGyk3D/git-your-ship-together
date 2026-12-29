@@ -144,6 +144,8 @@ def fetch_files(repo: str, pr: str, head_sha: str, changed: str) -> list[dict]:
             if not isinstance(filename, str) or not filename:
                 raise RuntimeError("the pull request file listing entry has an invalid filename")
             previous = entry.get("previous_filename")
+            if entry.get("status") == "renamed" and (not isinstance(previous, str) or not previous):
+                raise RuntimeError("the pull request file listing rename entry has no valid previous_filename")
             if previous is not None and (not isinstance(previous, str) or not previous):
                 raise RuntimeError("the pull request file listing entry has an invalid previous_filename")
             files.append(entry)

@@ -131,7 +131,7 @@ def test_invalid_secret_names_are_rejected_before_calling_doppler(tmp_path: Path
     assert calls == []
 
 
-@pytest.mark.parametrize("bad_config", ["-prd", "--config", "prd;id", "prd dev", "prd/sub"])
+@pytest.mark.parametrize("bad_config", ["", "-prd", "--config", "prd;id", "prd dev", "prd/sub"])
 def test_invalid_config_name_is_rejected(tmp_path: Path, bad_config: str):
     key = tmp_path / "secret.txt"
     key.write_text(SECRET_VALUE, encoding="utf-8")
