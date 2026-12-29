@@ -1190,7 +1190,7 @@ def test_cooldown_boundary_values_below_seven_fail(days):
         ("semver-patch-days", 6),
     ],
 )
-def test_short_semver_minor_and_major_overrides_fail(key, days):
+def test_short_semver_overrides_fail(key, days):
     status, detail = dependabot_check(cooldown_entry("pip", f"      default-days: 7\n      {key}: {days}\n"))
     assert status == audit.FAIL
     assert f"{key} is {days}, under {audit.MIN_COOLDOWN_DAYS}" in detail
