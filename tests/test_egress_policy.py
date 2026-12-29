@@ -410,6 +410,7 @@ KEPT_BLOCK = {
     ("python-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
     ("tofu-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
     ("bash-ci.yml", "classify"),  # likewise
+    ("security.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#462)
     ("python-package-release.yml", "build"),  # builds the distribution that is published
     ("python-package-release.yml", "github-release"),  # contents: write, id-token, attestations
     ("security.yml", "snyk"),  # id-token, Doppler, SNYK_TOKEN
