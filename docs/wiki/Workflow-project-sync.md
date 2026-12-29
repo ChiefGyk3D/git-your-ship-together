@@ -50,5 +50,6 @@ A caller whose identity cannot cover a pull-request subject sets `pull-request-e
 
 ## What it refuses to do
 
-It refuses a user-owned project URL before any API call, never changes an option or field it cannot find by name (it lists the real
-ones instead), never calls `updateProjectV2Field`, and has no personal-token path.
+It refuses a user-owned project URL before any API call, refuses to mint a token for a fork's pull request under `pull_request_target` or
+for a repository that is itself a fork (fork pull requests are added by the scheduled reconcile instead), never changes an option or field
+it cannot find by name (it lists the real ones instead), never calls `updateProjectV2Field`, and has no personal-token path.
