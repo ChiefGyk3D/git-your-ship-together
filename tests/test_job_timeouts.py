@@ -32,6 +32,12 @@ ALLOWED_ABOVE_MAX = {
     ),
 }
 
+# (workflow file, job id) -> exact expression allowed instead of an integer or `inputs.<name>`.
+# Keeping this explicit prevents an allowlisted job from silently accepting arbitrary malformed strings.
+ALLOWED_EXPRESSIONS = {
+    ("parallel-ci.yml", "checks"): "${{ matrix.timeout }}",
+}
+
 INPUT_EXPR = re.compile(r"^\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}$")
 TIMEOUT_INPUTS = ("timeout-minutes", "build-timeout-minutes")
 
@@ -47,12 +53,15 @@ def is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def check_number(where: str, value, inputs: dict, allowed: bool) -> list[str]:
+def check_number(where: str, value, inputs: dict, allowed: bool, allowed_expr: str | None = None) -> list[str]:
     """Problems with one `timeout-minutes` value, as strings (empty when fine)."""
     if isinstance(value, str):
-        m = INPUT_EXPR.match(value.strip())
+        stripped = value.strip()
+        if allowed_expr is not None and stripped == allowed_expr:
+            return []
+        m = INPUT_EXPR.match(stripped)
         if not m:
-            return [] if allowed else [f"{where}: {value!r} is not an integer or an `inputs.<name>` expression"]
+            return [f"{where}: {value!r} is not an integer or an `inputs.<name>` expression"]
         spec = inputs.get(m.group(1))
         if spec is None:
             return [f"{where}: {value!r} names an input this workflow does not declare"]
@@ -77,6 +86,7 @@ def problems_in(name: str, doc: dict, callee_inputs) -> list[str]:
     for job_id, job in jobs(doc).items():
         where = f"{name}: job {job_id!r}"
         allowed = (name, job_id) in ALLOWED_ABOVE_MAX
+        allowed_expr = ALLOWED_EXPRESSIONS.get((name, job_id))
         if "uses" in job:
             theirs = callee_inputs(job["uses"])
             if theirs is None:
@@ -91,7 +101,7 @@ def problems_in(name: str, doc: dict, callee_inputs) -> list[str]:
         elif "timeout-minutes" not in job:
             out.append(f"{where}: no timeout-minutes (GitHub's default is 360 minutes)")
         else:
-            out += check_number(where, job["timeout-minutes"], inputs, allowed)
+            out += check_number(where, job["timeout-minutes"], inputs, allowed, allowed_expr=allowed_expr)
     return out
 
 
@@ -116,16 +126,20 @@ def test_allowlist_entries_are_real():
     for (file, job_id), reason in ALLOWED_ABOVE_MAX.items():
         assert job_id in jobs(load(WORKFLOWS / file)), f"stale allowlist entry {file}:{job_id}"
         assert len(reason) > 30, f"{file}:{job_id} needs a written reason"
+    for key, expr in ALLOWED_EXPRESSIONS.items():
+        assert key in ALLOWED_ABOVE_MAX, f"ALLOWED_EXPRESSIONS entry {key} must also have a written reason"
+        file, job_id = key
+        assert jobs(load(WORKFLOWS / file))[job_id]["timeout-minutes"] == expr
 
 
 def test_the_guard_bites():
     base = {"workflow_call": {"inputs": {"timeout-minutes": {"type": "number", "default": 10}}}}
 
-    def doc(job, on=base):
-        return {"on": on, "jobs": {"j": job}}
+    def doc(job, on=base, job_id="j"):
+        return {"on": on, "jobs": {job_id: job}}
 
-    def run(job, on=base, callee=None):
-        return problems_in("x.yml", doc(job, on), lambda uses: callee)
+    def run(job, on=base, callee=None, name="x.yml", job_id="j"):
+        return problems_in(name, doc(job, on, job_id=job_id), lambda uses: callee)
 
     assert run({"timeout-minutes": 5}) == []
     assert run({"timeout-minutes": "${{ inputs.timeout-minutes }}"}) == []
@@ -140,6 +154,13 @@ def test_the_guard_bites():
     assert run({"timeout-minutes": "${{ inputs.timeout-minutes }}"}, on=big)
     nodefault = {"workflow_call": {"inputs": {"timeout-minutes": {"type": "number"}}}}
     assert run({"timeout-minutes": "${{ inputs.timeout-minutes }}"}, on=nodefault)
+    # allowlisted job accepts its exact dynamic expression and upper-bound waiver, but refuses malformed strings
+    assert run({"timeout-minutes": "${{ matrix.timeout }}"}, name="parallel-ci.yml", job_id="checks") == []
+    assert run({"timeout-minutes": MAX_MINUTES + 1}, name="parallel-ci.yml", job_id="checks") == []
+    for bad in ("garbage", "${{ matrix.other }}", "10", "", 0, True):
+        assert run({"timeout-minutes": bad}, name="parallel-ci.yml", job_id="checks"), (
+            f"allowlisted job accepted malformed timeout {bad!r}"
+        )
     # a caller that leaves the callee's default in place, sets a bad value, or sets a good one
     callee = {"timeout-minutes": {"type": "number", "default": 30}}
     assert run({"uses": "./.github/workflows/y.yml"}, callee=callee)

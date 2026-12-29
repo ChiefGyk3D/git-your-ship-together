@@ -494,7 +494,24 @@ jobs:
           DIGEST_FILE: fixture/gyst-fixture/DIGEST
         run: |
           set -euo pipefail
-          pin="$(tr -d '[:space:]' < "$DIGEST_FILE")"
+          export LC_ALL=C
+          if [ ! -f "$DIGEST_FILE" ] || [ -L "$DIGEST_FILE" ]; then
+            echo "::error::$DIGEST_FILE must be a regular file"
+            exit 1
+          fi
+          # Read with a trailing sentinel so command substitution never strips extra newlines,
+          # and compare the byte count so NUL bytes or oversized inputs cannot slip through.
+          raw="$(head -c 128 -- "$DIGEST_FILE"; printf x)"
+          if [[ "$raw" != *$'\n'x ]]; then
+            echo "::error::$DIGEST_FILE must hold 'unpublished' or one sha256:<64 lowercase hex> digest on one line"
+            exit 1
+          fi
+          pin="${raw%$'\n'x}"
+          file_bytes="$(wc -c < "$DIGEST_FILE")"
+          if [ "$file_bytes" -ne $(( ${#pin} + 1 )) ]; then
+            echo "::error::$DIGEST_FILE must hold 'unpublished' or one sha256:<64 lowercase hex> digest on one line"
+            exit 1
+          fi
           if [ "$pin" = unpublished ]; then
             cat >> "$GITHUB_OUTPUT" << 'EOF'
           image=ghcr.io/chiefgyk3d/star-daemon:latest

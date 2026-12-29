@@ -205,3 +205,28 @@ def test_the_checkout_guard_bites():
     assert checkout_missing_before_safo({"jobs": {"j": {"steps": [board]}}}) == ["j"]
     boardless = {"uses": safo["uses"], "with": {"mode": "sync", "project-url": "u"}}
     assert checkout_missing_before_safo({"jobs": {"j": {"steps": [boardless]}}}) == []
+
+
+def test_fork_pull_request_target_opt_ins_stay_unexposed_and_docs_match_v0_2_0():
+    """safo v0.2.0 refuses fork pull requests under pull_request_target unless opted in; the wrapper never opts in."""
+    passed = set(safo_step()["with"])
+    assert "allow-fork-pull-request-target" not in passed
+    assert "allow-fork-repository" not in passed
+    caller_inputs = set(doc()[True]["workflow_call"]["inputs"])
+    assert "allow-fork-pull-request-target" not in caller_inputs
+    assert "allow-fork-repository" not in caller_inputs
+    docs = [
+        WORKFLOW,
+        REPO / "README.md",
+        REPO / "docs" / "wiki" / "Keeping-a-project-board-current.md",
+        REPO / "docs" / "wiki" / "Secrets-Doppler-and-OIDC.md",
+    ]
+    stale_phrases = (
+        "so a fork's pull request could never reach the board",
+        "so that a pull request from a fork reaches the project board",
+        "a fork's pull request event can mint a token",
+    )
+    for path in docs:
+        normalized = " ".join(path.read_text().split())
+        for phrase in stale_phrases:
+            assert phrase not in normalized, f"{path.relative_to(REPO)} still carries pre-v0.2.0 wording: {phrase!r}"

@@ -30,16 +30,19 @@ goes red with a message naming the fix.
 from __future__ import annotations
 
 import base64
+import fcntl
 import html
 import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import urllib.error
@@ -183,10 +186,70 @@ def test_caller_values_never_reach_the_shell_by_template_expansion():
 # --- running the steps ------------------------------------------------------
 
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+PORT_POOL_LOW = 20000
+PORT_POOL_HIGH = 31999
+
+
+class PortPool:
+    """Cross-worker loopback port reservations coordinated by non-blocking per-port flocks.
+
+    Under pytest-xdist, closing an ephemeral port-0 socket before spawning a child server lets a sibling worker
+    pick the same port and fail to bind. Holding a per-port flock in a shared directory below Linux's ephemeral
+    range (32768-60999) prevents sibling workers from selecting the same port while the server or test is active;
+    the kernel releases every flock automatically if a worker exits abnormally.
+    """
+
+    def __init__(self, lock_dir: Path, low: int = PORT_POOL_LOW, high: int = PORT_POOL_HIGH):
+        self.lock_dir = lock_dir
+        self.lock_dir.mkdir(parents=True, exist_ok=True)
+        self.low = low
+        self.high = high
+        self._held: list[int] = []
+
+    def reserve(self) -> int:
+        candidates = list(range(self.low, self.high + 1))
+        random.shuffle(candidates)
+        for port in candidates:
+            lock_path = self.lock_dir / f"port-{port}.lock"
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            except OSError:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            # Probe without SO_REUSEADDR while holding the flock to skip ports held outside pytest.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                except OSError:
+                    os.close(fd)
+                    continue
+            self._held.append(fd)
+            return port
+        raise RuntimeError(f"no free loopback port available in {self.low}-{self.high}")
+
+    def close(self) -> None:
+        while self._held:
+            fd = self._held.pop()
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@pytest.fixture
+def reserve_port(tmp_path_factory):
+    base = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        base = base.parent
+    pool = PortPool(base / "dast-port-locks")
+    try:
+        yield pool.reserve
+    finally:
+        pool.close()
 
 
 class Job:
@@ -258,13 +321,14 @@ class Job:
 
 
 @pytest.fixture
-def job(tmp_path):
+def job(reserve_port, tmp_path):
     made: list[Job] = []
 
     def make(**inputs: object) -> Job:
         made.append(Job(tmp_path, **inputs))
         return made[-1]
 
+    make.reserve_port = reserve_port  # pytest tears down `job` before `reserve_port`, so servers stop before locks drop
     yield make
     for j in made:
         j.stop()
@@ -370,37 +434,77 @@ def start(job, command: str, port: int, **extra):
 
 
 def test_a_service_that_blocks_is_started_in_the_background_and_waited_for(job):
-    port = free_port()
+    port = job.reserve_port()
     _, code, out = start(job, server_command(port), port)
     assert code == 0 and "The service answered" in out, out
 
 
 def test_a_command_that_starts_the_service_itself_and_returns_is_waited_for_too(job):
-    port = free_port()
+    port = job.reserve_port()
     _, code, out = start(job, server_command(port) + " &", port)
     assert code == 0 and "The service answered" in out, out
 
 
 def test_a_service_that_dies_fails_at_once_with_the_tail_of_its_output(job):
-    port = free_port()
+    port = job.reserve_port()
     _, code, out = start(job, "echo 'boom: cannot bind'; exit 3", port, ready_timeout_seconds=30)
     assert code != 0
     assert "exited 3" in out and "boom: cannot bind" in out, out
 
 
 def test_a_service_that_never_answers_fails_after_the_timeout_and_says_where(job):
-    port = free_port()
+    port = job.reserve_port()
     _, code, out = start(job, "sleep 30", port, ready_timeout_seconds=2)
     assert code != 0
     assert f"nothing answered at http://127.0.0.1:{port}/ within 2s" in out, out
 
 
 def test_the_ready_path_is_what_is_requested(job):
-    port = free_port()
+    port = job.reserve_port()
     _, code, out = start(job, server_command(port), port, ready_path="/about")
     assert code == 0 and f"http://127.0.0.1:{port}/about" in out, out
-    _, code, out = start(job, server_command(free_port()), port, ready_path="/missing", ready_timeout_seconds=2)
+    _, code, out = start(job, server_command(job.reserve_port()), port, ready_path="/missing", ready_timeout_seconds=2)
     assert code != 0, "a 404 on the ready path must not count as ready"
+
+
+def test_port_pool_coordinates_reservations_across_independent_workers(tmp_path):
+    """Two independent PortPool instances sharing a lock directory never hand out the same port."""
+    probe = PortPool(tmp_path / "seed")
+    try:
+        # Find two adjacent ports that are free outside pytest so the 2-port pool test is deterministic.
+        base_port = None
+        for candidate in range(PORT_POOL_LOW, PORT_POOL_HIGH):
+            sockets = []
+            try:
+                for p in (candidate, candidate + 1):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.bind(("127.0.0.1", p))
+                    sockets.append(s)
+                base_port = candidate
+                break
+            except OSError:
+                continue
+            finally:
+                for s in sockets:
+                    s.close()
+        assert base_port is not None
+    finally:
+        probe.close()
+
+    lock_dir = tmp_path / "locks"
+    worker_a = PortPool(lock_dir, low=base_port, high=base_port + 1)
+    worker_b = PortPool(lock_dir, low=base_port, high=base_port + 1)
+    try:
+        first = worker_a.reserve()
+        second = worker_b.reserve()
+        assert {first, second} == {base_port, base_port + 1}, (first, second)
+        with pytest.raises(RuntimeError, match="no free loopback port"):
+            worker_b.reserve()
+        worker_a.close()
+        assert worker_b.reserve() == first
+    finally:
+        worker_a.close()
+        worker_b.close()
 
 
 # The scan step: which script, which flags -----------------------------------
@@ -861,50 +965,81 @@ def test_the_committed_openapi_definition_is_what_the_fixture_server_serves():
 
 def test_the_fixture_escapes_what_it_echoes_unless_told_not_to():
     """The hole the full scan exists to find is opt-in, and the secure mode has the same surface."""
-    port = free_port()
     for flags, expected in (((), "&lt;b&gt;x"), (("--vulnerable",), "<b>x")):
-        proc = subprocess.Popen([sys.executable, str(SERVER), "--port", str(port), *flags])
-        try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/search?q=%3Cb%3Ex", timeout=1) as resp:
-                        body = resp.read().decode()
-                        headers = dict(resp.headers)
-                    break
-                except OSError:
-                    time.sleep(0.1)
-            else:
-                raise AssertionError("the fixture server never answered")
+        with Fixture(*flags) as server:
+            status, headers, body = server.get("/search?q=%3Cb%3Ex")
+            assert status == 200
             assert expected in body, body
             assert "Content-Security-Policy" in headers, (
                 "--vulnerable keeps the headers; the hole is the only difference"
             )
-        finally:
-            proc.kill()
-            proc.wait()
+
+
+def test_the_fixture_server_binds_port_zero_and_writes_its_assigned_port(tmp_path):
+    """Port 0 + --port-file lets the kernel pick a free port without closing the socket first."""
+    with Fixture() as server:
+        assert server.port > 0
+        status, _, _ = server.get("/")
+        assert status == 200
+    target = tmp_path / "real-port"
+    link = tmp_path / "link-port"
+    link.symlink_to(target)
+    ran = subprocess.run(
+        [sys.executable, str(SERVER), "--port", "0", "--port-file", str(link)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert ran.returncode != 0 and "symlink" in ran.stderr
 
 
 class Fixture:
-    """The fixture server in one mode, on a port, for the duration of a with block."""
+    """The fixture server in one mode, bound to kernel-chosen port 0, for the duration of a with block."""
 
-    def __init__(self, port: int, *flags: str):
-        self.port, self.flags = port, flags
+    def __init__(self, *flags: str):
+        self.flags = flags
+        self.port = 0
+        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self.proc: subprocess.Popen[str] | None = None
 
     def __enter__(self):
-        self.proc = subprocess.Popen([sys.executable, str(SERVER), "--port", str(self.port), *self.flags])
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="dast-fixture-")
+        port_file = Path(self._tmpdir.name) / "port"
+        self.proc = subprocess.Popen(
+            [sys.executable, str(SERVER), "--port", "0", "--port-file", str(port_file), *self.flags]
+        )
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=1).close()
-                return self
-            except OSError:
-                time.sleep(0.1)
-        raise AssertionError("the fixture server never answered")
+        try:
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise AssertionError(f"the fixture server exited early with code {self.proc.returncode}")
+                if port_file.exists():
+                    self.port = int(port_file.read_text().strip())
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("the fixture server never wrote its assigned port")
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise AssertionError(f"the fixture server exited early with code {self.proc.returncode}")
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=1).close()
+                    return self
+                except OSError:
+                    time.sleep(0.05)
+            raise AssertionError("the fixture server never answered")
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, *exc):
-        self.proc.kill()
-        self.proc.wait()
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc = None
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
 
     def get(self, path: str, cookie: str = "", data: str | None = None):
         """(status, headers, body), redirects not followed."""
@@ -929,7 +1064,7 @@ GOOD_LOGIN = "username=throwaway&password=throwaway-password"
 
 
 def test_the_login_mode_hides_an_unescaped_echo_behind_a_form_login_and_leaves_the_public_pages_escaped():
-    with Fixture(free_port(), "--login") as server:
+    with Fixture("--login") as server:
         status, headers, _ = server.get("/account")
         assert status == 302 and headers["Location"] == "/login", "an anonymous request must be sent to the login"
         assert server.get("/account/search?q=%3Cb%3Ex")[0] == 302
@@ -955,7 +1090,7 @@ def test_the_login_mode_hides_an_unescaped_echo_behind_a_form_login_and_leaves_t
 
 
 def test_the_login_routes_do_not_exist_without_the_login_flag():
-    with Fixture(free_port()) as server:
+    with Fixture() as server:
         for path in ("/login", "/account", "/account/search?q=x"):
             assert server.get(path)[0] == 404, path
         assert server.get("/login", data=GOOD_LOGIN)[0] == 404
@@ -987,7 +1122,7 @@ def test_the_shipped_context_file_matches_the_fixtures_login():
         status, headers, body = response
         return bool(out.search("\n".join(f"{k}: {v}" for k, v in headers.items()) + "\n" + body))
 
-    with Fixture(free_port(), "--login") as server:
+    with Fixture("--login") as server:
         assert seen(server.get("/account")), "a request without a session is the logged-out case"
         assert seen(server.get("/login"))
         assert seen(server.get("/login", data="username=throwaway&password=wrong"))
@@ -1007,7 +1142,7 @@ def test_the_shipped_context_file_matches_the_fixtures_login():
         _, headers, body = response
         return bool(proof.search("\n".join(f"{k}: {v}" for k, v in headers.items()) + "\n" + body))
 
-    with Fixture(free_port(), "--login") as server:
+    with Fixture("--login") as server:
         for path in ("/", "/about", "/login", "/account", "/search?q=x"):
             assert not proves(server.get(path)), f"{path} anonymous must not prove a sign-in"
         assert not proves(server.get("/login", data="username=throwaway&password=wrong"))
@@ -1745,7 +1880,7 @@ def docker_usable() -> bool:
 
 def scan(job, *server_flags: str, fail_on: str, **inputs: object):
     assert docker_usable(), "DAST_LIVE is set and docker is not usable: this job exists to run the real image"
-    port = free_port()
+    port = job.reserve_port()
     j = job(
         start_command=server_command(port, *server_flags),
         target_url=f"http://127.0.0.1:{port}",

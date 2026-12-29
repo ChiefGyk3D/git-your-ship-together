@@ -24,12 +24,16 @@
 #         doppler-identity-id: ${{ vars.PROJECTS_DOPPLER_IDENTITY_ID }}
 #         doppler-trusted-refs-only: false    # see "Why pull_request_target" in the README
 #
-# Why pull_request_target in the caller: a `pull_request` run from a fork gets a
-# read-only token and no secrets, so a fork's pull request could never reach the
-# board. `pull_request_target` runs the workflow file from the base branch with
-# secrets. That is safe here because this job checks out nothing from the pull
-# request and runs only safo below, which reads the event payload as data
-# (never expanded into a shell) and talks only to api.github.com.
+# Why pull_request_target in the caller: `pull_request_target` runs the workflow
+# file from the base branch without checking out PR code, so same-repository
+# pull requests can fetch the Doppler App key and sync to the board immediately.
+# Since safo v0.2.0, safo refuses to mint a credential for a fork's pull request
+# under `pull_request_target` (unless `allow-fork-pull-request-target` is passed,
+# which this wrapper intentionally does not expose) or for a repository that is
+# itself a fork; fork pull requests reach the board on the next scheduled
+# reconcile instead. This job checks out nothing from the pull request and runs
+# only safo below, which reads the event payload as data (never expanded into a
+# shell) and talks only to api.github.com.
 #
 # The sync itself is ChiefGyk3D/scrum-around-and-find-out (safo), called below by
 # commit with a `# vX.Y.Z` comment. This file is the delivery layer: the inputs

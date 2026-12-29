@@ -239,12 +239,18 @@ def default_branch(api, repo: str) -> str:
     return branch
 
 
+def grace_deadline(now: float, age: float, grace: int) -> float:
+    return now + min(max(0.0, grace - age), float(grace))
+
+
 def assess(api, repo, workflow, fallback, grace, poll, clock, sleep, out) -> str:
     branch = default_branch(api, repo)
     required, source = required_checks(api, repo, branch, fallback)
     sha, age = read_head(api, repo, branch)
     print(f"main head {sha[:12]}, {int(age)}s old; required checks from {source}")
-    deadline = clock() + min(max(0.0, grace - age), float(grace))
+    start = clock()
+    overall_deadline = start + float(grace)
+    deadline = grace_deadline(start, age, grace)
     while True:
         tally = evaluate(api, repo, sha, required)
         if tally.red:
@@ -255,13 +261,21 @@ def assess(api, repo, workflow, fallback, grace, poll, clock, sleep, out) -> str
         if tally.reported:
             print(f"main head {sha[:12]} is still running: {tally.counts()}")
             return finish(out, "pending", sha)
-        if clock() >= deadline:
+        now = clock()
+        if now >= deadline:
             break
+        if now >= overall_deadline:
+            print(
+                f"main head {sha[:12]}: still within its {grace}s grace window when the assess budget ended; "
+                "leaving it pending"
+            )
+            return finish(out, "pending", sha)
         sleep(poll)
-        newer, _ = read_head(api, repo, branch)
+        newer, newer_age = read_head(api, repo, branch)
         if newer != sha:  # somebody pushed; that push has its own runs and its own verify
-            print(f"main moved from {sha[:12]} to {newer[:12]}; assessing the new head")
+            print(f"main moved from {sha[:12]} to {newer[:12]} ({int(newer_age)}s old); assessing the new head")
             sha = newer
+            deadline = grace_deadline(clock(), newer_age, grace)
     if has_live_run(api, repo, workflow, sha):
         print(f"main head {sha[:12]}: no required check has reported but a {workflow} run is queued or running")
         return finish(out, "pending", sha)
