@@ -1669,14 +1669,20 @@ jobs:
             exit 1
           fi
 
-      # Record job start time before checkout and image pull so the container
-      # timeout budget subtracts time already spent in earlier steps (#410).
-      - name: Record distro job start time
+      # Record epoch after harden-runner and self-hosted guard, before checkout
+      # and image pull; headroom_s reserves >= 20 s for earlier steps plus post
+      # cleanup in addition to timeout kill and docker rm grace (#410).
+      - name: Record distro checkout start time
         timeout-minutes: 1
         shell: bash
         run: |
           set -euo pipefail
-          printf 'DISTRO_JOB_START_EPOCH=%s\n' "$(date -u +%s)" >> "$GITHUB_ENV"
+          start_epoch=$(date -u +%s)
+          if ! [[ "$start_epoch" =~ ^[1-9][0-9]*$ ]] || [ "${#start_epoch}" -gt 12 ]; then
+            echo "::error title=distro timeout::failed to read positive UTC epoch from date"
+            exit 1
+          fi
+          printf 'DISTRO_JOB_START_EPOCH=%s\n' "$start_epoch" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1705,15 +1711,32 @@ jobs:
             exit 1
           fi
           total_s=$((raw_timeout * 60))
-          if [ "$total_s" -gt 180 ]; then
+          if [ "$total_s" -ge 300 ]; then
             headroom_s=90
+            kill_grace=15
+            cleanup_timeout=15
+            cleanup_kill=5
+          elif [ "$total_s" -ge 180 ]; then
+            headroom_s=60
+            kill_grace=10
+            cleanup_timeout=10
+            cleanup_kill=5
+          elif [ "$total_s" -ge 120 ]; then
+            headroom_s=45
+            kill_grace=5
+            cleanup_timeout=10
+            cleanup_kill=5
           else
-            headroom_s=$((total_s / 4))
+            headroom_s=30
+            kill_grace=3
+            cleanup_timeout=5
+            cleanup_kill=2
           fi
           prior_s=0
-          if [ -n "${DISTRO_JOB_START_EPOCH:-}" ]; then
-            if ! [[ "$DISTRO_JOB_START_EPOCH" =~ ^[1-9][0-9]*$ ]] || [[ "$DISTRO_JOB_START_EPOCH" == *$'\n'* ]] \
-              || [[ "$DISTRO_JOB_START_EPOCH" == *$'\r'* ]] || [ "${#DISTRO_JOB_START_EPOCH}" -gt 12 ]; then
+          if [ "${DISTRO_JOB_START_EPOCH+set}" = "set" ]; then
+            if [ -z "$DISTRO_JOB_START_EPOCH" ] || ! [[ "$DISTRO_JOB_START_EPOCH" =~ ^[1-9][0-9]*$ ]] \
+              || [[ "$DISTRO_JOB_START_EPOCH" == *$'\n'* ]] || [[ "$DISTRO_JOB_START_EPOCH" == *$'\r'* ]] \
+              || [ "${#DISTRO_JOB_START_EPOCH}" -gt 12 ]; then
               echo "::error title=distro timeout::invalid DISTRO_JOB_START_EPOCH"
               exit 1
             fi
@@ -1881,18 +1904,25 @@ jobs:
           )
           CONTAINER_NAME="gyst-distro-$$-${RANDOM}"
           cleanup_container() {
-            local rm_err rm_rc=0
-            rm_err=$(timeout -k 5 15 docker rm -f "$CONTAINER_NAME" 2>&1) || rm_rc=$?
-            if [ "$rm_rc" -ne 0 ] && ! grep -qi 'no such container' <<< "$rm_err"; then
-              echo "::error title=distro cleanup::failed to confirm removal of timed-out container (docker rm exit ${rm_rc})"
-              return 1
+            local rm_rc=0 inspect_rc=0 inspect_err=""
+            timeout -k "$cleanup_kill" "$cleanup_timeout" docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || rm_rc=$?
+            if [ "$rm_rc" -eq 0 ]; then
+              return 0
             fi
-            return 0
+            if [ "$rm_rc" -ne 124 ] && [ "$rm_rc" -ne 137 ]; then
+              inspect_err=$(timeout -k "$cleanup_kill" "$cleanup_timeout" docker inspect --type=container --format '{{.State.Running}}' "$CONTAINER_NAME" 2>&1) || inspect_rc=$?
+              if [ "$inspect_rc" -ne 0 ] && [ "$(printf '%s\n' "$inspect_err" | wc -l)" -eq 1 ] \
+                && grep -Eqi '^Error( response from daemon)?: No such (container|object):' <<< "$inspect_err"; then
+                return 0
+              fi
+            fi
+            echo "::error title=distro cleanup::failed to confirm removal of timed-out container (docker rm exit ${rm_rc})"
+            return 1
           }
           trap 'cleanup_container || true' INT TERM
           start_s=$SECONDS
           rc=0
-          timeout -k 15 "$DOCKER_TIMEOUT" docker run --rm --name "$CONTAINER_NAME" -v "$GITHUB_WORKSPACE:/src" -w /src -e CI=true -e SETUP -e INSTALL -e TEST -e DISTRO_UID -e DISTRO_GID "$IMAGE" \
+          timeout -k "$kill_grace" "$DOCKER_TIMEOUT" docker run --rm --name "$CONTAINER_NAME" -v "$GITHUB_WORKSPACE:/src" -w /src -e CI=true -e SETUP -e INSTALL -e TEST -e DISTRO_UID -e DISTRO_GID "$IMAGE" \
             bash -eo pipefail -c "$CONTAINER_SCRIPT" || rc=$?
           elapsed=$((SECONDS - start_s))
           if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$DOCKER_TIMEOUT" ]; then
