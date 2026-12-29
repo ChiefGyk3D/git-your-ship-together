@@ -191,6 +191,7 @@ tofu_test_hint=false
 tofu_policy_dirs=""
 arduino_sketches=""
 pages_project=""
+pages_output_dir="public"
 config_install=""
 config_cmd=""
 declare -a old_workflows=()
@@ -548,6 +549,45 @@ detect_pages() {
       sed -E 's/-+$//'
   )
   [ -n "$pages_project" ] || pages_project="site"
+  pages_output_dir="public"
+  if is_safe_file hugo.toml; then
+    local parsed
+    parsed=$(
+      python3 - "$path/hugo.toml" <<'PY'
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as fh:
+        data = tomllib.load(fh)
+except Exception as err:
+    print(f"error: could not parse hugo.toml: {err}", file=sys.stderr)
+    sys.exit(1)
+if "publishDir" not in data:
+    sys.exit(0)
+val = data["publishDir"]
+if not isinstance(val, str) or not val.strip():
+    print("error: invalid publishDir in hugo.toml", file=sys.stderr)
+    sys.exit(1)
+raw = val.strip()
+if raw.startswith("/"):
+    print(f"error: unsafe publishDir in hugo.toml: {raw}", file=sys.stderr)
+    sys.exit(1)
+out = raw
+while out.startswith("./"):
+    out = out[2:]
+out = out.rstrip("/")
+if not out or out == ".":
+    print(f"error: unsafe publishDir in hugo.toml: {raw}", file=sys.stderr)
+    sys.exit(1)
+print(out)
+PY
+    ) || exit 1
+    if [ -n "$parsed" ]; then
+      if [ "$parsed" = "." ] || ! is_safe_rel_dir "$parsed"; then
+        die "unsafe publishDir in hugo.toml: $parsed"
+      fi
+      pages_output_dir=$parsed
+    fi
+  fi
 }
 
 detect_config_lint() {
@@ -747,12 +787,24 @@ write_ci() {
       echo "    with:"
       echo "      project-name: $pages_project"
       echo "      build-command: hugo --minify"
-      echo "      output-dir: public"
+      echo "      output-dir: $pages_output_dir"
       echo "      branch: $default_branch"
       echo "      egress-policy: block"
       echo "      doppler-project: $pages_project"
       echo "      doppler-config: ci"
       echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
+      if ! $has_workflow_lint; then
+        has_workflow_lint=true
+        echo
+        echo "  workflow-lint:"
+        echo "    $(uses_line bash-ci.yml)"
+        echo "    permissions:"
+        echo "      contents: read"
+        echo "      pull-requests: read   # the classify job lists the changed files"
+        echo "    with:"
+        echo "      shfmt: false"
+        echo "      egress-policy: block"
+      fi
       echo
       echo "  gate:"
       echo "    if: always()"

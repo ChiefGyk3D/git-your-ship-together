@@ -96,8 +96,9 @@ A repository with shell scripts also gets a `shell:` job calling `bash-ci.yml`;
 one with `*.tf` files gets a `tofu:` job calling `tofu-ci.yml`; one with
 `*.ino` sketches gets a `firmware:` job calling `arduino-ci.yml`; and one with
 `hugo.toml` gets a `site:` job calling `pages-deploy.yml` paired with a `gate:`
-job calling `ci-gate.yml`. One caller job per language, each ending in its own
-`CI green`.
+job calling `ci-gate.yml` (plus a `workflow-lint:` job calling `bash-ci.yml`
+when no other language job runs workflow linting). One caller job per language,
+each ending in its own `CI green`.
 
 What it cannot do is the Doppler side: the service account and identity are
 made in the Doppler dashboard. It prints those steps and takes the identity's

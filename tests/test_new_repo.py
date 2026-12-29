@@ -397,7 +397,7 @@ def test_pages_auto_detection_from_root_hugo_toml_and_gate(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     ci = workflow(out, "ci.yml")
-    assert set(ci["jobs"]) == {"site", "gate"}
+    assert set(ci["jobs"]) == {"site", "workflow-lint", "gate"}
     site = ci["jobs"]["site"]
     assert site["uses"].startswith("ChiefGyk3D/git-your-ship-together/.github/workflows/pages-deploy.yml@" + SHA)
     assert site["permissions"] == {"contents": "read", "id-token": "write"}
@@ -412,6 +412,10 @@ def test_pages_auto_detection_from_root_hugo_toml_and_gate(tmp_path):
         "doppler-config": "ci",
         "doppler-identity-id": "${{ vars.DOPPLER_IDENTITY_ID }}",
     }
+    wf_lint = ci["jobs"]["workflow-lint"]
+    assert wf_lint["uses"].startswith("ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@" + SHA)
+    assert wf_lint["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert wf_lint["with"] == {"shfmt": False, "egress-policy": "block"}
     gate = ci["jobs"]["gate"]
     assert gate["if"] == "always()"
     assert gate["needs"] == ["site"]
@@ -421,10 +425,56 @@ def test_pages_auto_detection_from_root_hugo_toml_and_gate(tmp_path):
         "needs-json": '{"site": "${{ needs.site.result }}"}',
         "egress-policy": "block",
     }
-    assert audit.expected_gates(caller_text(out, "ci.yml")) == {"gate / CI green"}
-    assert '"checks": [{"context": "gate / CI green"}]' in result.stdout
+    assert audit.expected_gates(caller_text(out, "ci.yml")) == {"workflow-lint / CI green", "gate / CI green"}
+    assert '"context": "workflow-lint / CI green"' in result.stdout
+    assert '"context": "gate / CI green"' in result.stdout
     assert "languages:    pages" in result.stdout
     _assert_matches_live_contracts(out)
+
+
+def test_pages_reads_hugo_publish_dir_and_rejects_unsafe_values(tmp_path):
+    out = tmp_path / "out"
+    adopt(
+        write(tmp_path / "tree", {"hugo.toml": 'baseURL = "https://example.org/"\npublishDir = "./build/site/"\n'}),
+        out,
+    )
+    assert workflow(out, "ci.yml")["jobs"]["site"]["with"]["output-dir"] == "build/site"
+    _assert_matches_live_contracts(out)
+
+    for bad_toml in (
+        'publishDir = "../outside"\n',
+        'publishDir = "/etc"\n',
+        'publishDir = "."\n',
+        'publishDir = "./"\n',
+        'publishDir = "bad dir"\n',
+        'publishDir = ""\n',
+        "publishDir = 123\n",
+        "not valid toml = [\n",
+    ):
+        bad_tree = tmp_path / f"bad_{abs(hash(bad_toml))}"
+        bad_out = tmp_path / f"bad_out_{abs(hash(bad_toml))}"
+        bad_out.mkdir()
+        write(bad_tree, {"hugo.toml": bad_toml})
+        res = subprocess.run(
+            [
+                str(SCRIPT),
+                "ChiefGyk3D/example",
+                "--dry-run",
+                "--path",
+                str(bad_tree),
+                "--out",
+                str(bad_out),
+                "--pin",
+                PIN,
+                "--sha",
+                SHA,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, bad_toml
+        assert "hugo.toml" in res.stderr, (bad_toml, res.stderr)
 
 
 def test_nested_hugo_toml_does_not_falsely_trigger_pages(tmp_path):
@@ -476,8 +526,8 @@ def test_tofu_and_arduino_combo_runs_workflow_lint_once(tmp_path):
         ("--lang", "terraform", {"tofu"}),
         ("--language", "arduino", {"firmware"}),
         ("--lang", "arduino", {"firmware"}),
-        ("--language", "pages", {"site", "gate"}),
-        ("--lang", "hugo", {"site", "gate"}),
+        ("--language", "pages", {"site", "workflow-lint", "gate"}),
+        ("--lang", "hugo", {"site", "workflow-lint", "gate"}),
     ],
 )
 def test_explicit_language_and_lang_flags_work_on_empty_tree(tmp_path, flag, lang, expected_jobs):
