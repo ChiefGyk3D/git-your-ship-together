@@ -1,6 +1,8 @@
 [tool.ruff]
 line-length = 120
-target-version = "py311"
+# scripts/ and inlined workflow Python run on ubuntu-24.04 system python3 (CPython 3.12)
+# in workflows that do not call setup-python.
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "B", "I", "UP"]

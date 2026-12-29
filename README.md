@@ -254,7 +254,7 @@ jobs:
     secrets:
       DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional fallback, unset means OIDC only
     with:
-      python-versions: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
+      python-versions: '["3.12", "3.13", "3.14", "3.15"]'
       install-command: |
         python -m pip install --upgrade pip
         pip install --require-hashes -r requirements-dev.txt
@@ -289,7 +289,7 @@ Inputs of `python-ci.yml`:
 
 | Input | Default | Meaning |
 |---|---|---|
-| `python-versions` | `'["3.11", "3.12", "3.13", "3.14", "3.15"]'` | JSON array for the test matrix. The default is every CPython still in security support, held in `.github/python-support.json` with each version's end date; `tests/test_python_support.py` fails when a listed version is past its end date, so the default shrinks on schedule |
+| `python-versions` | `'["3.12", "3.13", "3.14", "3.15"]'` | JSON array for the test matrix. The default is every CPython still in security support (floor 3.12+), held in `.github/python-support.json` with each version's end date; `tests/test_python_support.py` fails when a listed version is past its end date, so the default shrinks on schedule |
 | `runners` | `'["ubuntu-24.04"]'` | JSON array of runner labels for the `test` matrix; the first entry also uploads coverage; `ubuntu-24.04-arm` is native arm64, `macos-15` and `windows-2025` also work (commands run under bash) |
 | `distros` | `'[]'` (skips the job) | JSON array of container images to run the tests in as well, e.g. `'["debian:13", "kalilinux/kali-rolling"]'`; see [Operating systems](#operating-systems) |
 | `distro-runners` | `'["ubuntu-24.04"]'` | Runner labels the `distros` run on; add `ubuntu-24.04-arm` for native arm64 |
@@ -298,7 +298,7 @@ Inputs of `python-ci.yml`:
 | `distro-allowed-endpoints` | the measured list | The `distro` job's own allow-list, kept apart from `allowed-endpoints`: Docker Hub's image pull (registry, auth, CDN and the S3 blob host), the Debian, Ubuntu, Kali and Parrot mirrors, and PyPI. `extra-allowed-endpoints` is appended to it |
 | `distro-continue-on-error` | `false` | Let a failing distro run leave the gate green, for a suite that assumes a non-root user or a newer Python than the distribution ships. |
 | `distro-user` | `""` (root) | Non-root user for the `distro` job's install and test commands (setup still runs as root for `apt-get`/`dnf`). Empty preserves root execution; set `runner` to use the host runner's non-zero UID:GID or a numeric `uid:gid` in `1..2147483647`. Creates an atomic `0700` temp directory with private `HOME`, `TMPDIR` and `venv` subdirectories inside the container and drops privileges before install and test; `0` or any invalid value fails closed before `docker run` |
-| `pr-python-versions` | `""` (off) | JSON array of versions the `test` matrix runs on a pull request, e.g. `'["3.11", "3.15"]'` (oldest and newest). Empty runs `python-versions` on every event, so a caller that sets nothing sees no change. Push, schedule and dispatch always run the full `python-versions`; add a `schedule` trigger for a weekly full run. Entries must be in `python-versions`, and with `coverage-threshold` set `coverage-python-version` must be one of them (a bad value fails the job). `CI green` is unchanged |
+| `pr-python-versions` | `""` (off) | JSON array of versions the `test` matrix runs on a pull request, e.g. `'["3.12", "3.15"]'` (oldest and newest). Empty runs `python-versions` on every event, so a caller that sets nothing sees no change. Push, schedule and dispatch always run the full `python-versions`; add a `schedule` trigger for a weekly full run. Entries must be in `python-versions`, and with `coverage-threshold` set `coverage-python-version` must be one of them (a bad value fails the job). `CI green` is unchanged |
 | `skip-docs-only` | `false` | Leave `test` and `distro` out of a pull request that changes only markdown, with no wiring in your `ci.yml`. A built-in `classify` job (the same classifier as the `classify-changes` action) reads the changed files from the API. Off by default because a workflow cannot read whether a repository is private. Every caller grants `pull-requests: read` in its `permissions:`, whether or not it sets this input; the classifier reads the changed files with it, and without it the classifier fails closed and every job runs. Lint and the security scans never skip, and `CI green` still fails on any failed job |
 | `docs-only-patterns` | `*.md` and `docs/**/*.md` | Globs for the paths that make the tests unnecessary, used with `skip-docs-only`. Anchored at the root, `*` stops at `/`, `**` crosses it |
 | `never-skip-patterns` | `""` | Globs that always run every job, on top of `.github/**`; list a markdown file your tests read |
@@ -2232,7 +2232,7 @@ jobs:
 
 | Input | Default | Meaning |
 |---|---|---|
-| `python-version` | `3.11` | Python the install and build run on |
+| `python-version` | `3.13` | Python the install and build run on |
 | `install-command` | `pip install -e ".[docs]"` | Run before the build |
 | `build-command` | `mkdocs build --strict` | Builds the site; a non-zero exit fails the job |
 | `site-dir` | `site` | The directory the build writes, uploaded as the Pages artifact; an empty or missing one fails with a message |
@@ -2309,7 +2309,7 @@ jobs:
 |---|---|---|
 | `generate-command` | required | Writes the wiki tree into `$OUT_DIR`; `$SOURCE_SHA` is the commit published |
 | `out-dir` | `wiki-out` | Where the generator writes, relative to the repository root and inside it |
-| `python-version` | `3.11` | Python the install and generate commands run on |
+| `python-version` | `3.13` | Python the install and generate commands run on |
 | `install-command` | empty (installs nothing) | Run before the generator |
 | `publish` | `true` | Push to the wiki. `false` generates and keeps the tree only |
 | `expected-sha` | empty | Optional 40-char lowercase hex commit SHA compared against the default branch's live head before modifying the clone and immediately before pushing (best-effort freshness guard; GitHub has no atomic cross-repo CAS between the main repo and `.wiki.git`); fails closed on malformed value, lookup error, or mismatch |
@@ -2656,7 +2656,7 @@ Inputs of `security.yml`:
 | `snyk-install-command` | empty | For a repository with no lock (`pip-audit-requirements: ""`) that declares its dependencies in `pyproject.toml`: the install Snyk Open Source scans a freeze of, such as `pip install .`. Empty with no lock leaves Snyk's discovery, which reads no PEP 621 `pyproject.toml` and ends in a "nothing to scan" warning |
 | `snyk-version`, `snyk-sha256-amd64`, `snyk-sha256-arm64` | `1.1309.1` and its amd64/arm64 binary hashes | Pinned Snyk CLI release downloaded from `snyk/cli` via `fetch_release` into `$RUNNER_TEMP/snyk-bin` with SHA-256 verification and no `sudo` |
 | `scorecard` | `false` | OpenSSF Scorecard, published; runs only on the default branch (push or schedule) |
-| `python-version` | `3.13` | Python for pip-audit, Semgrep and Snyk. The tool locks cover CPython 3.11 through 3.14 |
+| `python-version` | `3.13` | Python for pip-audit, Semgrep and Snyk. The tool locks cover CPython 3.12 through 3.14 |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner enforces the allow-list by default |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token (`dependency-review` also holds its comment-scoped pull-requests write grant, a stated EX-0001 deviation), and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
@@ -2735,7 +2735,7 @@ check out its own commit, so there is no file to read at run time. Scorecard's
 hash, and a workflow every caller pins by commit should not run unchecked
 code in all of them. The source of each is `.github/requirements/<tool>.in`
 (one exact version) and `<tool>.txt` (its lock: universal, so it covers every
-marker, pruned to the x86_64 and aarch64 Linux and CPython 3.11 to 3.14 wheels the jobs
+marker, pruned to the x86_64 and aarch64 Linux and CPython 3.12 to 3.14 wheels the jobs
 use). `python scripts/tool_locks.py` copies the files into `security.yml`,
 `--check` fails on a difference and `--relock` resolves again with `uv` (the
 script's docstring has the throwaway-venv commands). Dependabot watches the
@@ -3643,7 +3643,7 @@ The tests are the contract, one file per thing they hold still:
 | `tests/test_risk_register.py` | The register's shape, its dates, no duplicate advisory, every repository named is in the baseline list, and no entry has expired |
 | `tests/test_dast.py` | `dast.yml`'s contract, its steps run under bash (refusals, a service that blocks, detaches, dies or never answers; the `fail-on` threshold and the SARIF against canned ZAP reports; the scan step against a fake `docker`, so each `scan-type` is shown to run its ZAP script with its flags), and, in the `dast-live` CI job, the real ZAP image against `fixture/dast/server.py`: the baseline with and without its headers, the full scan against a page that reflects its query and one that escapes it, the api scan against its OpenAPI definition, the anonymous and the signed-in full scan against the login fixture |
 | `tests/test_fuzz.py` | `python-fuzz.yml`'s inputs and pin, and its run step executed under bash against tiny targets: a missing directory, no match, a passing target, a crashing one and a hanging one (which must fail the step and leave its `timeout-*` input) |
-| `tests/test_python_support.py` | `.github/python-support.json` is the one list of supported CPython versions with their security-support end dates; `python-ci.yml`'s default matrix, `scripts/new-repo.sh`'s fallback and the README row equal it; every `python-version` input default is a listed version; no listed version is past its end date (the clock is a parameter, so the tests name the date); the tool-lock newest minor and oldest floors come from it, with a dated grace entry for 3.10 |
+| `tests/test_python_support.py` | `.github/python-support.json` is the one list of supported CPython versions with their security-support end dates; `python-ci.yml`'s default matrix, `scripts/new-repo.sh`'s fallback and the README row equal it; every `python-version` input default is a listed version; no listed version is past its end date (the clock is a parameter, so the tests name the date); the tool-lock newest minor and oldest floors come from it, and no expired grace entry is allowed |
 | `tests/test_tool_locks.py` | No `run:` step of any workflow or composite action runs a `pip install` without `--require-hashes`; `security.yml` carries `.github/requirements/*.txt` verbatim; every lock line has a hash; the Snyk install step, run under bash with a recording `pip`, installs a hashed lock under `--require-hashes` and refuses an unhashed one without calling pip |
 | `tests/test_advanced_security.py` | `advanced-security`: the validation job runs under bash against 26 invalid values (case variants, empty, whitespace, unicode lookalikes, substitution strings), each failing with a clear error and nothing executed; it always runs and has no checkout; no job has `needs`, so the scans always run; the job conditions skip only on `false` (every other value, invalid ones included, runs the scans and fails the check); the SARIF uploads are gated, the scans are not; the summary note runs for real; job count is pinned |
 | `tests/test_security_caller_gate.py` | The security caller example ends in a `gate` job over `ci-gate.yml` (`if: always()`, no token); a failed, cancelled or skipped scan is a red gate; the audit derives `gate / CI green` from a `ci-gate.yml` call and nothing from `security.yml` alone |

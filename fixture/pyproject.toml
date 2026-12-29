@@ -11,7 +11,7 @@ name = "fixture-app"
 version = "0.1.0"
 description = "Fixture project for git-your-ship-together's own CI"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
