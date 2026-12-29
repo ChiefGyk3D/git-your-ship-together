@@ -143,7 +143,7 @@ publish).
 | `scripts/trivy_sarif_summary.py` | The failed-scan diagnostic `container-release.yml` inlines byte for byte: rule id, path and count per hit and the totals by severity from the scan's SARIF (never the matched text); also runnable locally |
 | `scripts/doppler-ci-set.sh` | Set one Doppler secret without the value touching a command line |
 | `.github/requirements/` | `pip-audit` and `semgrep`: the one-line `.in` and the hash lock `security.yml` carries inline |
-| `scripts/tool_locks.py` | Resolves those locks (`--relock`) and copies them into `security.yml`; `--check` fails on a difference |
+| `scripts/tool_locks.py` | Resolves those locks (`--relock`, enforcing a 7-day `--exclude-newer` cooldown by default; override with `--cooldown-days` or `--exclude-newer`) and copies them into their workflows; `--check` fails on a difference |
 | `scripts/gen_wiki.py` | Builds this wiki from `docs/wiki/` and renders each workflow's inputs table from its YAML |
 | `fixture/` | The smallest project that exercises every job |
 | `tests/` | The [contract](Testing-and-the-contract.md), as pytest |
