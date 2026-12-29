@@ -15,13 +15,16 @@ it with `codeql-languages: actions` and `pip-audit-requirements: ""` and changes
 
 | Job | Holds | Runs on |
 |---|---|---|
-| CodeQL | `contents: read`, `security-events: write` | Every event |
-| Secret scan (gitleaks) | `contents: read`, `security-events: write` | Every event. No `id-token`, no Doppler, no secret |
-| Dependency audit | `contents: read` | Every event |
-| Dependency review | `contents: read`, `pull-requests: write` | Pull requests only |
-| Semgrep | `contents: read`, `security-events: write` | Every event, with its own egress policy and list |
+| Classify changes | `contents: read`, `pull-requests: read` | Pull requests only, when `skip-docs-only: true` |
+| Advanced Security setting | `{}` | Every event (never skips) |
+| CodeQL | `contents: read`, `security-events: write` | Every event (skips on docs-only PRs when `skip-docs-only: true`) |
+| Secret scan (gitleaks) | `contents: read`, `security-events: write` | Every event (never skips on docs-only PRs). No `id-token`, no Doppler, no secret |
+| Dependency audit | `contents: read` | Every event (skips on docs-only PRs when `skip-docs-only: true`) |
+| Dependency review | `contents: read`, `pull-requests: write` | Pull requests only (skips on docs-only PRs when `skip-docs-only: true`) |
+| Semgrep | `contents: read`, `security-events: write` | Every event, with its own egress policy and list (skips on docs-only PRs when `skip-docs-only: true`) |
 | Snyk | `contents: read`, `security-events: write`, `id-token: write` | Never on a pull request; the weekly schedule and manual runs by default |
 | Scorecard | `contents: read`, `security-events: write`, `id-token: write` | The default branch (push or schedule) only |
+| Security green (`security-gate`) | `{}` | Every event (`if: always()`); explicit gate that never skips and fails closed |
 
 Snyk and Scorecard are the only jobs with an OIDC grant, and neither runs on a pull request. gitleaks lost its `id-token`
 and its Doppler fetch in issue #90: the licence-gated action was replaced with the MIT binary, pinned by sha256 and checked
@@ -61,11 +64,40 @@ policy check and the self-hosted guard. A change that edits a guarded script and
 review, which is what `.github/CODEOWNERS` is for. Branch protection does not yet require code-owner review, so until it does
 that review is a convention, not an enforced rule.
 
+## Docs-only skip and explicit `Security green` gate (issue #462)
+
+Set `skip-docs-only: true` to skip the four heavy code and dependency scans (`codeql`, `dependency-audit`,
+`dependency-review`, `semgrep`) on a pull request that changes only documentation. Default is `false`, so existing
+callers see no change until they opt in. See [Docs-only fast path and parallel CI](Docs-only-fast-path.md) for the
+shared classifier rules and threat notes.
+
+- **What skips vs. what always runs.** Only `codeql`, `dependency-audit`, `dependency-review` and `semgrep` skip, and
+  only when `inputs.skip-docs-only` is true, `github.event_name == 'pull_request'`, `classify` succeeds and
+  `needs.classify.outputs.docs-only == 'true'`. `classify` binds the decision to both `base.sha` and `head.sha` (and
+  `changed_files`) before and after listing files, and cross-checks every changed path (including renames) against
+  GitHub's immutable `compare/{base_sha}...{head_sha}` endpoint, failing closed on any ref movement, ref bounce,
+  truncation limit or API error. `gitleaks` (secret scan) and `advanced-security-check` never skip because
+  documentation edits can still leak credentials. Push to the default branch, schedules and `workflow_dispatch` never
+  skip.
+- **Explicit gate (`security-gate` / `Security green`).** Runs with `if: always()` and `permissions: {}` over every
+  other job. When heavy scans were deliberately skipped on a verified docs-only pull request, it succeeds with an
+  explicit `::notice` and job summary recording the skipped scans, the checks that ran, and the classifier reason. Any
+  failed or cancelled job, classifier failure, or scan skipped without a verified docs-only verdict fails the gate
+  closed. Pinned by `tests/test_security_skip_docs_only.py`.
+- **Measured savings estimate.** Across 8 recent pull request runs of GYST's own `Security` workflow on `2026-12-25`,
+  the four skippable heavy scans took a median ~181.5 s of runner time (~97.5 s CodeQL, ~41 s Semgrep, ~30 s
+  dependency-audit, ~13 s dependency-review; ~5 billed private-repo minutes per push), while `gitleaks` (~24 s) and
+  `advanced-security-check` (~10 s) ran in ~34 s combined. Adding `classify` (~10-15 s) and `security-gate` (~10 s)
+  saves ~2.5-2.7 min of runner time (~3 billed minutes on private repositories) per docs-only pull request push, and
+  cuts critical-path wall time from ~100-120 s down to ~35-50 s (larger codebases with multi-minute CodeQL builds save
+  proportionally more).
+
 ## A security-only repository
 
-`security.yml` has no gate job. A repository whose only GYST caller is this one adds a `gate` job that calls
-[ci-gate](Workflow-ci-gate.md) over `security` (`if: always()`, `permissions: {}`), and requires `gate / CI green` in branch
-protection. The README's Security caller example has it.
+`security.yml` now carries `security-gate` (`Security green`) inside the reusable workflow, while a repository whose
+only GYST caller is `security.yml` still adds a `gate` job that calls [ci-gate](Workflow-ci-gate.md) over `security`
+(`if: always()`, `permissions: {}`), and requires `gate / CI green` in branch protection so the weekly baseline audit's
+`<job> / CI green` convention holds uniformly. The README's Security caller example has it.
 
 ## The same scan before a commit
 
