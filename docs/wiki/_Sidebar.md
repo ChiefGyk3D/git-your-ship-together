@@ -55,6 +55,7 @@
 **Docs and project**
 
 - [docs-pages](Workflow-docs-pages.md)
+- [pages-deploy](Workflow-pages-deploy.md)
 - [wiki-publish](Workflow-wiki-publish.md)
 - [project-sync](Workflow-project-sync.md)
 - [threat-model](Workflow-threat-model.md)
@@ -74,3 +75,4 @@
 - [repin](Script-repin.md)
 - [Docs-only fast path and parallel CI](Docs-only-fast-path.md)
 - [Job timeouts](Job-timeouts.md)
+- [Exit codes](Exit-codes.md)

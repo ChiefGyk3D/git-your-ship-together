@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "upstream_sync.py"
@@ -568,6 +569,7 @@ def test_a_push_that_keeps_failing_stops_after_three_attempts(clones):
     origin, clone = clones
     work = clone("w1")
     hook = origin / "hooks" / "pre-receive"
+    hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text('#!/bin/sh\necho x >> "$(dirname "$0")/../attempts"\nexit 1\n')
     hook.chmod(0o755)
     sleeps = []
@@ -1200,6 +1202,7 @@ def test_the_hooks_of_the_checkout_are_not_run(clones):
     origin, clone = clones
     work = clone("w1")
     hook = work / ".git" / "hooks" / "pre-push"
+    hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text(f"#!/bin/sh\ntouch '{work}/hook-ran'\nexit 1\n")
     hook.chmod(0o755)
     assert us.publish_seen(env_for(), work, "5.1.0", SHA_A, NOW) == "pushed"
@@ -1661,12 +1664,12 @@ def test_a_release_with_no_usable_publish_time_is_an_error():
 FIXTURE = REPO / ".github" / "workflows" / "fixture-upstream-sync.yml"
 
 
-def callers_of_upstream_sync():
+def callers_of_upstream_sync(workflows_dir: Path = REPO / ".github" / "workflows"):
     found = []
-    for path in sorted((REPO / ".github" / "workflows").glob("*.y*ml")):
+    for path in collect_workflows(workflows_dir):
         doc = yaml.safe_load(path.read_text())
         for name, job in (doc.get("jobs") or {}).items():
-            if str(job.get("uses", "")).split("@")[0].endswith("upstream-sync.yml"):
+            if str(job.get("uses", "")).split("@")[0].endswith(("upstream-sync.yml", "upstream-sync.yaml")):
                 found.append((path, name, doc))
     return found
 
