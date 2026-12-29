@@ -82,7 +82,7 @@ def validation_script():
     return body, step["env"]
 
 
-def run_validation(event, pr, full='["3.11", "3.12", "3.13", "3.14", "3.15"]', cov="3.13", threshold=""):
+def run_validation(event, pr, full='["3.12", "3.13", "3.14", "3.15"]', cov="3.13", threshold=""):
     body, env_map = validation_script()
     assert set(env_map) == {"EVENT_NAME", "PR_VERSIONS", "ALL_VERSIONS", "COVERAGE_VERSION", "COVERAGE_THRESHOLD"}
     env = {
@@ -97,12 +97,12 @@ def run_validation(event, pr, full='["3.11", "3.12", "3.13", "3.14", "3.15"]', c
 
 
 def test_oldest_and_newest_is_accepted():
-    assert run_validation("pull_request", '["3.11", "3.15"]').returncode == 0
+    assert run_validation("pull_request", '["3.12", "3.15"]').returncode == 0
 
 
 @pytest.mark.parametrize(
     "pr",
-    ["not json", '"3.11"', "[]", '["3.99"]', "[3.11]", '["3.11", "3.11"]', '{"a": 1}'],
+    ["not json", '"3.12"', "[]", '["3.99"]', "[3.12]", '["3.12", "3.12"]', '{"a": 1}'],
 )
 def test_a_bad_list_is_rejected(pr):
     result = run_validation("pull_request", pr)
@@ -115,10 +115,10 @@ def test_a_list_is_checked_on_every_event_so_a_typo_shows_before_the_merge():
 
 
 def test_a_coverage_threshold_needs_its_leg_in_the_reduced_matrix():
-    result = run_validation("pull_request", '["3.11", "3.15"]', threshold="90")
+    result = run_validation("pull_request", '["3.12", "3.15"]', threshold="90")
     assert result.returncode == 1
     assert "coverage-python-version" in result.stdout
-    assert run_validation("pull_request", '["3.11", "3.13", "3.15"]', threshold="90").returncode == 0
+    assert run_validation("pull_request", '["3.12", "3.13", "3.15"]', threshold="90").returncode == 0
     # the full matrix runs on push, so the leg exists there
-    assert run_validation("push", '["3.11", "3.15"]', threshold="90").returncode == 0
-    assert run_validation("pull_request", '["3.11", "3.15"]', threshold="").returncode == 0
+    assert run_validation("push", '["3.12", "3.15"]', threshold="90").returncode == 0
+    assert run_validation("pull_request", '["3.12", "3.15"]', threshold="").returncode == 0

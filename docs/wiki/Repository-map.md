@@ -82,6 +82,7 @@ publish).
 | `dependabot-auto-merge.yml` | [Automation](Which-workflow-do-I-need.md) | Auto-merge Dependabot bumps up to a size |
 | `project-sync.yml` | [Automation](Which-workflow-do-I-need.md) | Keep a GitHub Projects v2 board current |
 | `docs-pages.yml` | [Automation](Which-workflow-do-I-need.md) | Build docs, deploy to GitHub Pages |
+| `pages-deploy.yml` | [pages-deploy](Workflow-pages-deploy.md) | Build a static site, deploy it to Cloudflare Pages with a pinned wrangler and Doppler credentials, verify the live URL |
 | `wiki-publish.yml` | [Automation](Which-workflow-do-I-need.md) | Replace a repository's wiki from a generated tree |
 | `threat-model.yml` | [threat-model](Workflow-threat-model.md) | Validate an OWASP Threat Dragon model; on a pull request, require it to move with the AI surface |
 | `lory-audit.yml` | [lory-audit](Workflow-lory-audit.md) | Scheduled or on-demand Lory deep-dive audit through its pipeline scan API; advisory by default, fails closed on a bad call |

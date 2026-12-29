@@ -38,7 +38,7 @@ on:
       python-version:
         description: Python used to build the site.
         type: string
-        default: "3.11"
+        default: "3.13"
       install-command:
         description: Shell run before the build, e.g. the project's docs extra.
         type: string
