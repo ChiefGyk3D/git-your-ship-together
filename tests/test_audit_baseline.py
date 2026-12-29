@@ -2702,20 +2702,22 @@ def test_unreadable_workflow_preserves_caller_findings(order):
     assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["caller-opt-outs"][0] == audit.FAIL
 
 
-def test_fixture_trivyignore_matches_risk_register():
+def test_repo_trivyignore_files_match_risk_register():
     repo = "ChiefGyk3D/git-your-ship-together"
-    path = "fixture/.trivyignore"
-    text = (REPO / path).read_text()
     entries = audit.load_register()
+    paths = sorted(p.relative_to(REPO).as_posix() for p in REPO.rglob(".trivyignore") if p.is_file())
     answers = {
-        f"/repos/{repo}/git/trees/main?recursive=1": (200, {"tree": [{"path": path}], "truncated": False}),
+        f"/repos/{repo}/git/trees/main?recursive=1": (200, {"tree": [{"path": p} for p in paths], "truncated": False}),
         f"/repos/{repo}/contents/.trivyignore": (404, {}),
-        f"/repos/{repo}/contents/{path}": (200, encoded(text)),
     }
+    for path in paths:
+        answers[f"/repos/{repo}/contents/{path}"] = (200, encoded((REPO / path).read_text()))
     result = audit.check_trivyignore(repo, fetcher(answers), "main", entries)
     assert result.status == audit.PASS, result.detail
 
-    answers[f"/repos/{repo}/contents/{path}"] = (200, encoded(text + "\nCVE-2026-12345\n"))
+    sample = paths[0] if paths else "fixture/.trivyignore"
+    answers[f"/repos/{repo}/git/trees/main?recursive=1"] = (200, {"tree": [{"path": sample}], "truncated": False})
+    answers[f"/repos/{repo}/contents/{sample}"] = (200, encoded("CVE-2026-12345\n"))
     result = audit.check_trivyignore(repo, fetcher(answers), "main", entries)
     assert result.status == audit.FAIL and "CVE-2026-12345" in result.detail
 

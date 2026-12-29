@@ -98,7 +98,7 @@ def test_there_is_no_checkout_and_the_steps_are_the_expected_ones():
         "Call the Lory pipeline scan API",
         "Judge the Lory response",
     ]
-    assert uses == ["step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab"]
+    assert uses == ["step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c"]
 
 
 def test_no_input_can_add_an_endpoint_or_change_where_the_job_may_connect():
