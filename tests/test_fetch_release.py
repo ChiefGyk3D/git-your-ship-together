@@ -680,12 +680,37 @@ def test_rejects_unreadable_cached_file_and_redownloads(box):
 
 
 @pytest.mark.parametrize(
-    "bad_out", ["", "/", ".", "..", "work/", "work/.", "work/..", "../asset", "work/../asset", "-asset"]
+    "bad_out",
+    [
+        "",
+        "/",
+        ".",
+        "..",
+        "work/",
+        "work/.",
+        "work/..",
+        "../asset",
+        "work/../asset",
+        "-asset",
+        "work/asset\n::warning::forged",
+        "work/asset\r::warning::forged",
+    ],
 )
 def test_rejects_unsafe_output_paths(box, bad_out):
-    r = run(box, [OK], body=f'fetch_release "{URL}" "{bad_out}" "{sha256(GOOD)}"')
+    r = run(box, [OK], env={"BAD_OUT": bad_out}, body=f'fetch_release "{URL}" "$BAD_OUT" "{sha256(GOOD)}"')
     assert r.returncode == 2
     assert calls(box) == 0
+    assert "::warning::forged" not in r.stdout + r.stderr
+
+
+def test_rejects_output_path_with_control_chars_without_echoing_it(box):
+    # Reproduces Daybreak E1-1: existing parent dir + basename with newline/forged annotation.
+    for sep in ("\n", "\r"):
+        bad_out = f"{box / 'work'}/asset{sep}::warning::forged"
+        r = run(box, [OK], env={"BAD_OUT": bad_out}, body=f'fetch_release "{URL}" "$BAD_OUT" "{sha256(GOOD)}"')
+        assert r.returncode == 2
+        assert calls(box) == 0
+        assert "::warning::forged" not in r.stdout + r.stderr
 
 
 def test_rejects_symlinked_parent_cache_directory(box):
@@ -724,6 +749,30 @@ def test_rejects_symlinked_intermediate_directory_under_runner_temp(box):
     assert calls(box) == 0
     assert "must not be a symlink" in r.stdout
     assert outside_asset.read_bytes() == GOOD
+
+
+def test_rejects_symlinked_intermediate_directory_outside_runner_temp(box):
+    # Reproduces Daybreak F1-1: RUNNER_TEMP points elsewhere, OUTFILE traverses an intermediate symlink.
+    runner_temp = box / "runner-temp"
+    runner_temp.mkdir()
+    outside = box / "outside"
+    (outside / "sub").mkdir(parents=True)
+    outside_asset = outside / "sub" / "asset"
+    outside_asset.write_bytes(b"precious-outside-data")
+    other = box / "other"
+    other.mkdir()
+    (other / "link").symlink_to(outside)
+    out = other / "link" / "sub" / "asset"
+    r = run(
+        box,
+        [OK],
+        env={"RUNNER_TEMP": str(runner_temp)},
+        body=f'fetch_release "{URL}" "{out}" "{sha256(GOOD)}"',
+    )
+    assert r.returncode == 2
+    assert calls(box) == 0
+    assert "must not be a symlink" in r.stdout
+    assert outside_asset.read_bytes() == b"precious-outside-data"
 
 
 def test_mktemp_invocation_is_bsd_macos_portable(box):
@@ -813,7 +862,7 @@ def test_every_non_publishing_release_download_has_a_sha256_keyed_cache_without_
             key = cache_step["with"]["key"]
             assert "amd64" in key and "arm64" in key, f"{f}:{job}: multi-arch key must bind both hashes: {key!r}"
         # Conditional install steps must gate their cache restore on the exact same condition.
-        if "if" in step and f != "tofu-ci.yml":
+        if "if" in step:
             assert cache_step.get("if") == step.get("if"), f"{f}:{job}: cache condition differs from install"
     assert checked >= 14, f"expected at least 14 cached release download steps, saw {checked}"
 

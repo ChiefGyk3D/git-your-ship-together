@@ -679,6 +679,7 @@ def cache_sites(job: dict):
                 and "restore-keys" not in with_
                 and "sha256" in key.lower()
                 and next_step is not None
+                and (next_step.get("if") is None or step.get("if") == next_step.get("if"))
                 and _step_verifies_cache_dir(next_step, cache_path)
             ):
                 yield label, "hash-verified tool cache", None
@@ -770,6 +771,18 @@ def test_the_cache_guard_bites():
                 "env": {"CACHE_DIR": tool_path},
                 "run": 'echo "$SHA  /tmp/other" | sha256sum -c -',
             },
+            # Unconditional cache whose paired verify step is conditional (`if:`) -> must NOT qualify.
+            {
+                "name": "tool-cond-mismatch",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "path": tool_path},
+            },
+            {
+                "name": "verify-conditional",
+                "if": "inputs.binary == 'tofu'",
+                "env": {"CACHE_DIR": tool_path},
+                "run": 'echo "$SHA  $CACHE_DIR/x" | sha256sum -c -',
+            },
             # Properly paired cache + immediately following step verifying $CACHE_DIR/x -> exempt.
             {"name": "tool", "uses": "actions/cache@x", "with": {"key": "tool-x-1-sha256", "path": tool_path}},
             {
@@ -780,9 +793,9 @@ def test_the_cache_guard_bites():
         ]
     }
     policy = "${{ inputs.a == 'audit' && 'audit' || 'block' }}"
-    assert len(uncached_problems("w.yml", job, policy)) == 8
+    assert len(uncached_problems("w.yml", job, policy)) == 9
     job["steps"][0]["with"]["cache"] = "${{ (inputs.a == 'audit' && 'audit' || 'block') == 'block' && 'pip' || '' }}"
-    assert len(uncached_problems("w.yml", job, policy)) == 7
+    assert len(uncached_problems("w.yml", job, policy)) == 8
 
 
 def test_every_cache_site_in_the_workflows_was_seen():

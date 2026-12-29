@@ -633,7 +633,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
-            local parent rtemp real_temp real_parent walk rel seg
+            local parent rtemp real_temp real_parent walk walk_real rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -650,7 +650,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
+              *[[:cntrl:]]* | -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -675,6 +675,44 @@ jobs:
               echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
               return 2
             fi
+            case $parent in
+              /*)
+                walk=""
+                rel=${parent#/}
+                ;;
+              *)
+                walk="."
+                rel=$parent
+                ;;
+            esac
+            while [ -n "$rel" ]; do
+              seg=${rel%%/*}
+              if [ -n "$seg" ]; then
+                walk="$walk/$seg"
+                if [ -L "$walk" ]; then
+                  case $walk in
+                    /tmp | /var | /etc)
+                      walk_real=$(cd -P -- "$walk" 2>/dev/null && pwd -P) || walk_real=""
+                      if [ "$walk_real" != "/private$walk" ]; then
+                        echo "::error title=fetch_release::output directory component must not be a symlink"
+                        return 2
+                      fi
+                      ;;
+                    *)
+                      echo "::error title=fetch_release::output directory component must not be a symlink"
+                      return 2
+                      ;;
+                  esac
+                elif [ ! -d "$walk" ]; then
+                  echo "::error title=fetch_release::output directory component is not a directory"
+                  return 2
+                fi
+              fi
+              case $rel in
+                */*) rel=${rel#*/} ;;
+                *) rel="" ;;
+              esac
+            done
             if [ -n "${RUNNER_TEMP:-}" ]; then
               rtemp=${RUNNER_TEMP%/}
               if [ -z "$rtemp" ]; then rtemp="/"; fi
@@ -684,23 +722,6 @@ jobs:
                     echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
                     return 2
                   fi
-                  walk=$rtemp
-                  rel=${parent#"$rtemp"}
-                  rel=${rel#/}
-                  while [ -n "$rel" ]; do
-                    seg=${rel%%/*}
-                    if [ -n "$seg" ]; then
-                      walk="$walk/$seg"
-                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
-                        echo "::error title=fetch_release::cache directory component must not be a symlink"
-                        return 2
-                      fi
-                    fi
-                    case $rel in
-                      */*) rel=${rel#*/} ;;
-                      *) rel="" ;;
-                    esac
-                  done
                   if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
                     echo "::error title=fetch_release::output parent directory cannot be resolved"
                     return 2
@@ -910,7 +931,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
-            local parent rtemp real_temp real_parent walk rel seg
+            local parent rtemp real_temp real_parent walk walk_real rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -927,7 +948,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
+              *[[:cntrl:]]* | -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -952,6 +973,44 @@ jobs:
               echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
               return 2
             fi
+            case $parent in
+              /*)
+                walk=""
+                rel=${parent#/}
+                ;;
+              *)
+                walk="."
+                rel=$parent
+                ;;
+            esac
+            while [ -n "$rel" ]; do
+              seg=${rel%%/*}
+              if [ -n "$seg" ]; then
+                walk="$walk/$seg"
+                if [ -L "$walk" ]; then
+                  case $walk in
+                    /tmp | /var | /etc)
+                      walk_real=$(cd -P -- "$walk" 2>/dev/null && pwd -P) || walk_real=""
+                      if [ "$walk_real" != "/private$walk" ]; then
+                        echo "::error title=fetch_release::output directory component must not be a symlink"
+                        return 2
+                      fi
+                      ;;
+                    *)
+                      echo "::error title=fetch_release::output directory component must not be a symlink"
+                      return 2
+                      ;;
+                  esac
+                elif [ ! -d "$walk" ]; then
+                  echo "::error title=fetch_release::output directory component is not a directory"
+                  return 2
+                fi
+              fi
+              case $rel in
+                */*) rel=${rel#*/} ;;
+                *) rel="" ;;
+              esac
+            done
             if [ -n "${RUNNER_TEMP:-}" ]; then
               rtemp=${RUNNER_TEMP%/}
               if [ -z "$rtemp" ]; then rtemp="/"; fi
@@ -961,23 +1020,6 @@ jobs:
                     echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
                     return 2
                   fi
-                  walk=$rtemp
-                  rel=${parent#"$rtemp"}
-                  rel=${rel#/}
-                  while [ -n "$rel" ]; do
-                    seg=${rel%%/*}
-                    if [ -n "$seg" ]; then
-                      walk="$walk/$seg"
-                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
-                        echo "::error title=fetch_release::cache directory component must not be a symlink"
-                        return 2
-                      fi
-                    fi
-                    case $rel in
-                      */*) rel=${rel#*/} ;;
-                      *) rel="" ;;
-                    esac
-                  done
                   if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
                     echo "::error title=fetch_release::output parent directory cannot be resolved"
                     return 2
@@ -1322,7 +1364,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
-            local parent rtemp real_temp real_parent walk rel seg
+            local parent rtemp real_temp real_parent walk walk_real rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -1339,7 +1381,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
+              *[[:cntrl:]]* | -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -1364,6 +1406,44 @@ jobs:
               echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
               return 2
             fi
+            case $parent in
+              /*)
+                walk=""
+                rel=${parent#/}
+                ;;
+              *)
+                walk="."
+                rel=$parent
+                ;;
+            esac
+            while [ -n "$rel" ]; do
+              seg=${rel%%/*}
+              if [ -n "$seg" ]; then
+                walk="$walk/$seg"
+                if [ -L "$walk" ]; then
+                  case $walk in
+                    /tmp | /var | /etc)
+                      walk_real=$(cd -P -- "$walk" 2>/dev/null && pwd -P) || walk_real=""
+                      if [ "$walk_real" != "/private$walk" ]; then
+                        echo "::error title=fetch_release::output directory component must not be a symlink"
+                        return 2
+                      fi
+                      ;;
+                    *)
+                      echo "::error title=fetch_release::output directory component must not be a symlink"
+                      return 2
+                      ;;
+                  esac
+                elif [ ! -d "$walk" ]; then
+                  echo "::error title=fetch_release::output directory component is not a directory"
+                  return 2
+                fi
+              fi
+              case $rel in
+                */*) rel=${rel#*/} ;;
+                *) rel="" ;;
+              esac
+            done
             if [ -n "${RUNNER_TEMP:-}" ]; then
               rtemp=${RUNNER_TEMP%/}
               if [ -z "$rtemp" ]; then rtemp="/"; fi
@@ -1373,23 +1453,6 @@ jobs:
                     echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
                     return 2
                   fi
-                  walk=$rtemp
-                  rel=${parent#"$rtemp"}
-                  rel=${rel#/}
-                  while [ -n "$rel" ]; do
-                    seg=${rel%%/*}
-                    if [ -n "$seg" ]; then
-                      walk="$walk/$seg"
-                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
-                        echo "::error title=fetch_release::cache directory component must not be a symlink"
-                        return 2
-                      fi
-                    fi
-                    case $rel in
-                      */*) rel=${rel#*/} ;;
-                      *) rel="" ;;
-                    esac
-                  done
                   if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
                     echo "::error title=fetch_release::output parent directory cannot be resolved"
                     return 2
@@ -1598,7 +1661,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
-            local parent rtemp real_temp real_parent walk rel seg
+            local parent rtemp real_temp real_parent walk walk_real rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -1615,7 +1678,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
+              *[[:cntrl:]]* | -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -1640,6 +1703,44 @@ jobs:
               echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
               return 2
             fi
+            case $parent in
+              /*)
+                walk=""
+                rel=${parent#/}
+                ;;
+              *)
+                walk="."
+                rel=$parent
+                ;;
+            esac
+            while [ -n "$rel" ]; do
+              seg=${rel%%/*}
+              if [ -n "$seg" ]; then
+                walk="$walk/$seg"
+                if [ -L "$walk" ]; then
+                  case $walk in
+                    /tmp | /var | /etc)
+                      walk_real=$(cd -P -- "$walk" 2>/dev/null && pwd -P) || walk_real=""
+                      if [ "$walk_real" != "/private$walk" ]; then
+                        echo "::error title=fetch_release::output directory component must not be a symlink"
+                        return 2
+                      fi
+                      ;;
+                    *)
+                      echo "::error title=fetch_release::output directory component must not be a symlink"
+                      return 2
+                      ;;
+                  esac
+                elif [ ! -d "$walk" ]; then
+                  echo "::error title=fetch_release::output directory component is not a directory"
+                  return 2
+                fi
+              fi
+              case $rel in
+                */*) rel=${rel#*/} ;;
+                *) rel="" ;;
+              esac
+            done
             if [ -n "${RUNNER_TEMP:-}" ]; then
               rtemp=${RUNNER_TEMP%/}
               if [ -z "$rtemp" ]; then rtemp="/"; fi
@@ -1649,23 +1750,6 @@ jobs:
                     echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
                     return 2
                   fi
-                  walk=$rtemp
-                  rel=${parent#"$rtemp"}
-                  rel=${rel#/}
-                  while [ -n "$rel" ]; do
-                    seg=${rel%%/*}
-                    if [ -n "$seg" ]; then
-                      walk="$walk/$seg"
-                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
-                        echo "::error title=fetch_release::cache directory component must not be a symlink"
-                        return 2
-                      fi
-                    fi
-                    case $rel in
-                      */*) rel=${rel#*/} ;;
-                      *) rel="" ;;
-                    esac
-                  done
                   if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
                     echo "::error title=fetch_release::output parent directory cannot be resolved"
                     return 2
@@ -1966,7 +2050,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
-            local parent rtemp real_temp real_parent walk rel seg
+            local parent rtemp real_temp real_parent walk walk_real rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -1983,7 +2067,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
+              *[[:cntrl:]]* | -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -2008,6 +2092,44 @@ jobs:
               echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
               return 2
             fi
+            case $parent in
+              /*)
+                walk=""
+                rel=${parent#/}
+                ;;
+              *)
+                walk="."
+                rel=$parent
+                ;;
+            esac
+            while [ -n "$rel" ]; do
+              seg=${rel%%/*}
+              if [ -n "$seg" ]; then
+                walk="$walk/$seg"
+                if [ -L "$walk" ]; then
+                  case $walk in
+                    /tmp | /var | /etc)
+                      walk_real=$(cd -P -- "$walk" 2>/dev/null && pwd -P) || walk_real=""
+                      if [ "$walk_real" != "/private$walk" ]; then
+                        echo "::error title=fetch_release::output directory component must not be a symlink"
+                        return 2
+                      fi
+                      ;;
+                    *)
+                      echo "::error title=fetch_release::output directory component must not be a symlink"
+                      return 2
+                      ;;
+                  esac
+                elif [ ! -d "$walk" ]; then
+                  echo "::error title=fetch_release::output directory component is not a directory"
+                  return 2
+                fi
+              fi
+              case $rel in
+                */*) rel=${rel#*/} ;;
+                *) rel="" ;;
+              esac
+            done
             if [ -n "${RUNNER_TEMP:-}" ]; then
               rtemp=${RUNNER_TEMP%/}
               if [ -z "$rtemp" ]; then rtemp="/"; fi
@@ -2017,23 +2139,6 @@ jobs:
                     echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
                     return 2
                   fi
-                  walk=$rtemp
-                  rel=${parent#"$rtemp"}
-                  rel=${rel#/}
-                  while [ -n "$rel" ]; do
-                    seg=${rel%%/*}
-                    if [ -n "$seg" ]; then
-                      walk="$walk/$seg"
-                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
-                        echo "::error title=fetch_release::cache directory component must not be a symlink"
-                        return 2
-                      fi
-                    fi
-                    case $rel in
-                      */*) rel=${rel#*/} ;;
-                      *) rel="" ;;
-                    esac
-                  done
                   if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
                     echo "::error title=fetch_release::output parent directory cannot be resolved"
                     return 2
@@ -2248,7 +2353,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
-            local parent rtemp real_temp real_parent walk rel seg
+            local parent rtemp real_temp real_parent walk walk_real rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -2265,7 +2370,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
+              *[[:cntrl:]]* | -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -2290,6 +2395,44 @@ jobs:
               echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
               return 2
             fi
+            case $parent in
+              /*)
+                walk=""
+                rel=${parent#/}
+                ;;
+              *)
+                walk="."
+                rel=$parent
+                ;;
+            esac
+            while [ -n "$rel" ]; do
+              seg=${rel%%/*}
+              if [ -n "$seg" ]; then
+                walk="$walk/$seg"
+                if [ -L "$walk" ]; then
+                  case $walk in
+                    /tmp | /var | /etc)
+                      walk_real=$(cd -P -- "$walk" 2>/dev/null && pwd -P) || walk_real=""
+                      if [ "$walk_real" != "/private$walk" ]; then
+                        echo "::error title=fetch_release::output directory component must not be a symlink"
+                        return 2
+                      fi
+                      ;;
+                    *)
+                      echo "::error title=fetch_release::output directory component must not be a symlink"
+                      return 2
+                      ;;
+                  esac
+                elif [ ! -d "$walk" ]; then
+                  echo "::error title=fetch_release::output directory component is not a directory"
+                  return 2
+                fi
+              fi
+              case $rel in
+                */*) rel=${rel#*/} ;;
+                *) rel="" ;;
+              esac
+            done
             if [ -n "${RUNNER_TEMP:-}" ]; then
               rtemp=${RUNNER_TEMP%/}
               if [ -z "$rtemp" ]; then rtemp="/"; fi
@@ -2299,23 +2442,6 @@ jobs:
                     echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
                     return 2
                   fi
-                  walk=$rtemp
-                  rel=${parent#"$rtemp"}
-                  rel=${rel#/}
-                  while [ -n "$rel" ]; do
-                    seg=${rel%%/*}
-                    if [ -n "$seg" ]; then
-                      walk="$walk/$seg"
-                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
-                        echo "::error title=fetch_release::cache directory component must not be a symlink"
-                        return 2
-                      fi
-                    fi
-                    case $rel in
-                      */*) rel=${rel#*/} ;;
-                      *) rel="" ;;
-                    esac
-                  done
                   if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
                     echo "::error title=fetch_release::output parent directory cannot be resolved"
                     return 2
