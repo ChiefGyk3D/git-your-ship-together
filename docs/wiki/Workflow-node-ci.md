@@ -43,8 +43,9 @@ Require `ci / CI green` in branch protection.
 ## What it refuses to do
 
 - It accepts no `egress-policy` or `egress-policy-secretless` value other than exact `audit` or `block`.
-- It accepts no `working-directory` that is absolute, starts with `-`, contains `..`, contains newlines, or uses
-  characters outside letters, digits, `.`, `_`, `-` and `/`.
+- It accepts no `working-directory` that is absolute, starts with `-`, contains `..`, contains newlines, uses
+  characters outside letters, digits, `.`, `_`, `-` and `/`, traverses or is a symbolic link, or resolves outside the
+  repository workspace.
 - It accepts no Node version outside digits and dots (`22`, `24`, `22.23.5`).
 - It refuses an empty or whitespace-only `test-command`, and `CI green` fails if `test` is skipped (for example from an
   empty `node-versions` or `runners` array) or if an enabled optional job is skipped.

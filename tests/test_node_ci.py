@@ -36,6 +36,20 @@ def _run_validation(job_name: str, directory: str, node: str) -> subprocess.Comp
     )
 
 
+def _run_workspace_check(job_name: str, directory: str, workspace: Path) -> subprocess.CompletedProcess[str]:
+    step = _step(job_name, "Verify working-directory stays inside the workspace")
+    env = {**os.environ, "IN_DIR": directory}
+    return subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", step["run"]],
+        cwd=workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+
 def _run_test_step(command: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     step = _step("test", "Run tests")
     env = {**os.environ, "COMMAND": command}
@@ -159,6 +173,38 @@ def test_validation_accepts_good_values(job_name, directory, node):
 def test_validation_rejects_hostile_values(job_name, directory, node):
     done = _run_validation(job_name, directory, node)
     assert done.returncode == 1, f"expected refusal for ({directory!r}, {node!r})"
+
+
+@pytest.mark.parametrize("job_name", ["test", "lint", "typecheck"])
+def test_workspace_confinement_accepts_real_dirs_and_rejects_symlinks_and_files(job_name, tmp_path):
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (workspace / "packages" / "app").mkdir(parents=True)
+    (workspace / "escape").symlink_to(outside)
+    (workspace / "nested").mkdir()
+    (workspace / "nested" / "link").symlink_to(outside)
+    (workspace / "intra").symlink_to(workspace / "packages")
+    (workspace / "dangling").symlink_to(tmp_path / "does-not-exist")
+    (workspace / "regular.txt").write_text("not a dir\n")
+
+    assert _run_workspace_check(job_name, ".", workspace).returncode == 0
+    assert _run_workspace_check(job_name, "packages/app", workspace).returncode == 0
+
+    for bad in ("escape", "nested/link", "intra/app", "dangling", "regular.txt", "missing", "../outside"):
+        done = _run_workspace_check(job_name, bad, workspace)
+        assert done.returncode == 1, f"{job_name}: expected refusal for {bad!r}: {done.stdout}{done.stderr}"
+
+    steps = JOBS[job_name]["steps"]
+    checkout_idx = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@"))
+    verify_idx = next(
+        i for i, s in enumerate(steps) if s.get("name") == "Verify working-directory stays inside the workspace"
+    )
+    first_wd_idx = next(
+        i for i, s in enumerate(steps) if s.get("working-directory") == "${{ inputs.working-directory }}"
+    )
+    assert checkout_idx < verify_idx < first_wd_idx
 
 
 def test_run_tests_step_executes_fixture_and_fails_closed():

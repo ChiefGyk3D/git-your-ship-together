@@ -170,6 +170,51 @@ jobs:
           node-version: ${{ matrix.node-version }}
           package-manager-cache: false
 
+      - name: Verify working-directory stays inside the workspace
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          NODE_OPTIONS="" node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const workspace = fs.realpathSync(process.cwd());
+          const rel = process.env.IN_DIR || "";
+          if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
+            console.log("::error title=working-directory::working-directory must be a clean repository-relative path");
+            process.exit(1);
+          }
+          const parts = rel.split("/").filter((p) => p !== "" && p !== ".");
+          if (parts.some((p) => p === "..")) {
+            console.log("::error title=working-directory::working-directory must not contain '..'");
+            process.exit(1);
+          }
+          let cur = workspace;
+          for (const part of parts) {
+            cur = path.join(cur, part);
+            let st;
+            try {
+              st = fs.lstatSync(cur);
+            } catch {
+              console.log("::error title=working-directory::working-directory does not exist inside the repository workspace");
+              process.exit(1);
+            }
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              console.log("::error title=working-directory::working-directory must be a real directory with no symbolic link components");
+              process.exit(1);
+            }
+          }
+          const resolved = fs.realpathSync(cur);
+          const relResolved = path.relative(workspace, resolved);
+          if (relResolved === ".." || relResolved.startsWith(".." + path.sep) || path.isAbsolute(relResolved)) {
+            console.log("::error title=working-directory::working-directory resolves outside the repository workspace");
+            process.exit(1);
+          }
+          JS
+
       - name: Install dependencies
         if: inputs.install-command != ''
         shell: bash
@@ -258,6 +303,51 @@ jobs:
           node-version: ${{ inputs.lint-node-version }}
           package-manager-cache: false
 
+      - name: Verify working-directory stays inside the workspace
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          NODE_OPTIONS="" node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const workspace = fs.realpathSync(process.cwd());
+          const rel = process.env.IN_DIR || "";
+          if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
+            console.log("::error title=working-directory::working-directory must be a clean repository-relative path");
+            process.exit(1);
+          }
+          const parts = rel.split("/").filter((p) => p !== "" && p !== ".");
+          if (parts.some((p) => p === "..")) {
+            console.log("::error title=working-directory::working-directory must not contain '..'");
+            process.exit(1);
+          }
+          let cur = workspace;
+          for (const part of parts) {
+            cur = path.join(cur, part);
+            let st;
+            try {
+              st = fs.lstatSync(cur);
+            } catch {
+              console.log("::error title=working-directory::working-directory does not exist inside the repository workspace");
+              process.exit(1);
+            }
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              console.log("::error title=working-directory::working-directory must be a real directory with no symbolic link components");
+              process.exit(1);
+            }
+          }
+          const resolved = fs.realpathSync(cur);
+          const relResolved = path.relative(workspace, resolved);
+          if (relResolved === ".." || relResolved.startsWith(".." + path.sep) || path.isAbsolute(relResolved)) {
+            console.log("::error title=working-directory::working-directory resolves outside the repository workspace");
+            process.exit(1);
+          }
+          JS
+
       - name: Install linters
         if: inputs.lint-install-command != ''
         shell: bash
@@ -339,6 +429,51 @@ jobs:
         with:
           node-version: ${{ inputs.lint-node-version }}
           package-manager-cache: false
+
+      - name: Verify working-directory stays inside the workspace
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          NODE_OPTIONS="" node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const workspace = fs.realpathSync(process.cwd());
+          const rel = process.env.IN_DIR || "";
+          if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
+            console.log("::error title=working-directory::working-directory must be a clean repository-relative path");
+            process.exit(1);
+          }
+          const parts = rel.split("/").filter((p) => p !== "" && p !== ".");
+          if (parts.some((p) => p === "..")) {
+            console.log("::error title=working-directory::working-directory must not contain '..'");
+            process.exit(1);
+          }
+          let cur = workspace;
+          for (const part of parts) {
+            cur = path.join(cur, part);
+            let st;
+            try {
+              st = fs.lstatSync(cur);
+            } catch {
+              console.log("::error title=working-directory::working-directory does not exist inside the repository workspace");
+              process.exit(1);
+            }
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              console.log("::error title=working-directory::working-directory must be a real directory with no symbolic link components");
+              process.exit(1);
+            }
+          }
+          const resolved = fs.realpathSync(cur);
+          const relResolved = path.relative(workspace, resolved);
+          if (relResolved === ".." || relResolved.startsWith(".." + path.sep) || path.isAbsolute(relResolved)) {
+            console.log("::error title=working-directory::working-directory resolves outside the repository workspace");
+            process.exit(1);
+          }
+          JS
 
       - name: Install type-check dependencies
         if: inputs.typecheck-install-command != ''

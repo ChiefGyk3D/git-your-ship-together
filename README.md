@@ -1585,7 +1585,8 @@ Inputs of `token-drift.yml`:
 `["22", "24"]`) and runner matrix (`runners`, defaulting to `["ubuntu-24.04"]`), with optional `lint` and `typecheck` jobs,
 `workflow-lint` over the caller's own `.github/workflows`, and the same `CI green` gate branch protection watches across
 every language workflow. Every command reaches bash through an environment variable, never by template interpolation into a
-`run:` script. `working-directory` and Node version strings are validated before checkout. No job holds a secret or any write
+`run:` script. `working-directory` and Node version strings are validated before checkout, and after checkout
+`working-directory` is verified to be a real directory inside the workspace with no symbolic link components. No job holds a secret or any write
 permission (`contents: read` on the work jobs, `permissions: {}` on `ci-green` and at workflow top level), and `ci-green`
 fails closed if `test` is skipped (including an empty version or runner matrix) or if any enabled optional job is skipped.
 
