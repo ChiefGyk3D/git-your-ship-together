@@ -645,15 +645,43 @@ def test_the_guard_accepts_a_sarif_upload_and_a_read_only_job():
 # cannot pass (tests/test_hygiene.py holds that).
 
 
+def _step_verifies_cache_dir(step: dict, cache_path: str) -> bool:
+    """True when `step` binds `CACHE_DIR` to `cache_path` and runs a fatal `sha256sum -c -` on a file inside it."""
+    env = step.get("env") or {}
+    if not cache_path or env.get("CACHE_DIR") != cache_path:
+        return False
+    run = str(step.get("run", ""))
+    # Strip any inlined fetch_release helper block so we inspect only the step's own commands.
+    run = re.sub(r"(?ms)^[ \t]*# BEGIN fetch_release$.*?^[ \t]*# END fetch_release$", "", run)
+    cache_vars = set(re.findall(r'(?m)^\s*([A-Za-z_]\w*)="?\$\{?CACHE_DIR\}?/', run))
+    for line in run.splitlines():
+        if re.search(r"sha256sum\s+-c\s+-$", line) and "--status" not in line:
+            if "$CACHE_DIR/" in line or "${CACHE_DIR}/" in line:
+                return True
+            if any(f"${v}" in line or f"${{{v}}}" in line for v in cache_vars):
+                return True
+    return False
+
+
 def cache_sites(job: dict):
     """(step name, kind, expression) for every cache a job can restore or save."""
-    run_text = "\n".join(str(s.get("run", "")) for s in job.get("steps") or [])
-    for step in job.get("steps") or []:
+    steps = job.get("steps") or []
+    for index, step in enumerate(steps):
         uses = str(step.get("uses", ""))
         with_ = step.get("with") or {}
         label = step.get("name") or uses
         if uses.startswith("actions/cache"):
-            if str(with_.get("key", "")).startswith("tool-") and "sha256sum -c" in run_text:
+            key = str(with_.get("key", ""))
+            cache_path = str(with_.get("path", ""))
+            next_step = steps[index + 1] if index + 1 < len(steps) else None
+            if (
+                key.startswith("tool-")
+                and "restore-keys" not in with_
+                and "sha256" in key.lower()
+                and next_step is not None
+                and (next_step.get("if") is None or step.get("if") == next_step.get("if"))
+                and _step_verifies_cache_dir(next_step, cache_path)
+            ):
                 yield label, "hash-verified tool cache", None
             else:
                 yield label, "actions/cache", step.get("if")
@@ -706,19 +734,68 @@ def test_no_cache_is_used_when_the_job_is_audit(path, name, job, steps):
 
 
 def test_the_cache_guard_bites():
+    tool_path = "${{ runner.temp }}/tool-cache/x"
     job = {
         "steps": [
             {"name": "py", "uses": "actions/setup-python@x", "with": {"cache": "pip"}},
             {"name": "buildx", "uses": "docker/build-push-action@x", "with": {"cache-to": "type=gha"}},
             {"name": "dl", "uses": "actions/cache@x", "with": {"key": "arduino-packages-1"}},
-            {"name": "tool", "uses": "actions/cache@x", "with": {"key": "tool-x-1"}},
-            {"name": "verify", "run": "echo x | sha256sum -c -"},
+            {"name": "tool-no-sha", "uses": "actions/cache@x", "with": {"key": "tool-x-1", "path": tool_path}},
+            {
+                "name": "tool-fallback",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "path": tool_path, "restore-keys": "tool-x-"},
+            },
+            # Unrelated sha256sum later in the job must NOT exempt a tool cache with no paired verify step.
+            {"name": "tool-unpaired", "uses": "actions/cache@x", "with": {"key": "tool-x-1-sha256", "path": tool_path}},
+            {"name": "unrelated", "run": "echo ok"},
+            # Next step binds the wrong CACHE_DIR -> must NOT qualify.
+            {
+                "name": "tool-wrong-path",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "path": tool_path},
+            },
+            {
+                "name": "verify-wrong-path",
+                "env": {"CACHE_DIR": "${{ runner.temp }}/tool-cache/other"},
+                "run": 'echo "$SHA  $CACHE_DIR/x" | sha256sum -c -',
+            },
+            # Next step hashes an unrelated file (not under $CACHE_DIR) -> must NOT qualify.
+            {
+                "name": "tool-unrelated-hash",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "path": tool_path},
+            },
+            {
+                "name": "verify-unrelated-file",
+                "env": {"CACHE_DIR": tool_path},
+                "run": 'echo "$SHA  /tmp/other" | sha256sum -c -',
+            },
+            # Unconditional cache whose paired verify step is conditional (`if:`) -> must NOT qualify.
+            {
+                "name": "tool-cond-mismatch",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "path": tool_path},
+            },
+            {
+                "name": "verify-conditional",
+                "if": "inputs.binary == 'tofu'",
+                "env": {"CACHE_DIR": tool_path},
+                "run": 'echo "$SHA  $CACHE_DIR/x" | sha256sum -c -',
+            },
+            # Properly paired cache + immediately following step verifying $CACHE_DIR/x -> exempt.
+            {"name": "tool", "uses": "actions/cache@x", "with": {"key": "tool-x-1-sha256", "path": tool_path}},
+            {
+                "name": "verify",
+                "env": {"CACHE_DIR": tool_path},
+                "run": 'echo "$SHA  $CACHE_DIR/x" | sha256sum -c -',
+            },
         ]
     }
     policy = "${{ inputs.a == 'audit' && 'audit' || 'block' }}"
-    assert len(uncached_problems("w.yml", job, policy)) == 3
+    assert len(uncached_problems("w.yml", job, policy)) == 9
     job["steps"][0]["with"]["cache"] = "${{ (inputs.a == 'audit' && 'audit' || 'block') == 'block' && 'pip' || '' }}"
-    assert len(uncached_problems("w.yml", job, policy)) == 2
+    assert len(uncached_problems("w.yml", job, policy)) == 8
 
 
 def test_every_cache_site_in_the_workflows_was_seen():
