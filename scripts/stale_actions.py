@@ -58,7 +58,7 @@ USES = re.compile(
 )
 VERSION_COMMENT = re.compile(r"^\s*#\s*(v?\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?)(?:\s|$)")
 BLOCK_SCALAR_START = re.compile(
-    r"^(?P<indent> *)(?:(?:-\s+)?[A-Za-z0-9_.-]+\s*:|-)\s+"
+    r"^(?P<indent> *)(?:(?:-\s+)?(?:[A-Za-z0-9_.-]+|\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*')\s*:|-)\s+"
     r"(?:(?:&[^\s,\[\]{}]+|![^\s,\[\]{}]+)\s+)*"
     r"[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?\s*$"
 )
@@ -233,6 +233,13 @@ def _open_dir_nofollow(parent_fd: int, name: str, rel_display: str) -> int | Non
         raise ScanError(f"{q(rel_display)}: cannot open directory ({type(exc).__name__})") from exc
 
 
+def _safe_close(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def _read_regular_file_nofollow(parent_fd: int, name: str, rel_display: str) -> str:
     """Open a regular file with O_NOFOLLOW | O_NONBLOCK, verify fstat S_ISREG, and read bounded UTF-8."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -242,26 +249,32 @@ def _read_regular_file_nofollow(parent_fd: int, name: str, rel_display: str) -> 
         if exc.errno == errno.ELOOP:
             raise ScanError(f"{q(rel_display)}: symlink refused") from exc
         raise ScanError(f"{q(rel_display)}: cannot open file ({type(exc).__name__})") from exc
+    close_attempted = False
     try:
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ScanError(f"{q(rel_display)}: non-regular file refused")
-            chunks: list[bytes] = []
-            total = 0
-            while total <= MAX_FILE_BYTES:
-                chunk = os.read(fd, min(65536, MAX_FILE_BYTES + 1 - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-            if total > MAX_FILE_BYTES:
-                raise ScanError(f"{q(rel_display)}: larger than {MAX_FILE_BYTES} bytes")
-            raw = b"".join(chunks)
-        except OSError as exc:
-            raise ScanError(f"{q(rel_display)}: cannot read file ({type(exc).__name__})") from exc
-    finally:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ScanError(f"{q(rel_display)}: non-regular file refused")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_FILE_BYTES:
+            chunk = os.read(fd, min(65536, MAX_FILE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_FILE_BYTES:
+            raise ScanError(f"{q(rel_display)}: larger than {MAX_FILE_BYTES} bytes")
+        raw = b"".join(chunks)
+        close_attempted = True
         os.close(fd)
+    except OSError as exc:
+        if not close_attempted:
+            _safe_close(fd)
+        raise ScanError(f"{q(rel_display)}: cannot read file ({type(exc).__name__})") from exc
+    except BaseException:
+        if not close_attempted:
+            _safe_close(fd)
+        raise
     if b"\x00" in raw:
         raise ScanError(f"{q(rel_display)}: NUL byte refused")
     try:
@@ -341,7 +354,7 @@ def collect_files(
                     try:
                         walk_actions(sub_fd, rel_entry, depth + 1)
                     finally:
-                        os.close(sub_fd)
+                        _safe_close(sub_fd)
             elif entry in ACTION_FILENAMES:
                 if not check_file_cap(rel_entry):
                     return
@@ -381,7 +394,7 @@ def collect_files(
                             continue
                         files.append((rel_entry, text))
                 finally:
-                    os.close(wf_fd)
+                    _safe_close(wf_fd)
 
             try:
                 act_fd = _open_dir_nofollow(gh_fd, "actions", ".github/actions")
@@ -392,11 +405,11 @@ def collect_files(
                 try:
                     walk_actions(act_fd, ".github/actions", 1)
                 finally:
-                    os.close(act_fd)
+                    _safe_close(act_fd)
         finally:
-            os.close(gh_fd)
+            _safe_close(gh_fd)
     finally:
-        os.close(root_fd)
+        _safe_close(root_fd)
 
     files.sort(key=lambda item: item[0])
     return files, errors
@@ -735,26 +748,29 @@ def write_summary(path: Path, markdown: str) -> None:
         if exc.errno == errno.ELOOP:
             raise ScanError(f"summary path {q(str(path))}: symlink refused") from exc
         raise ScanError(f"summary path {q(str(path))}: cannot open ({type(exc).__name__})") from exc
+    close_attempted = False
     try:
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ScanError(f"summary path {q(str(path))}: non-regular file refused")
-            data = markdown.encode("utf-8")
-            view = memoryview(data)
-            written = 0
-            while written < len(data):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise ScanError(f"summary path {q(str(path))}: short write")
-                written += n
-        except OSError as exc:
-            raise ScanError(f"summary path {q(str(path))}: write failed ({type(exc).__name__})") from exc
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ScanError(f"summary path {q(str(path))}: non-regular file refused")
+        data = markdown.encode("utf-8")
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise ScanError(f"summary path {q(str(path))}: short write")
+            written += n
+        close_attempted = True
+        os.close(fd)
+    except OSError as exc:
+        if not close_attempted:
+            _safe_close(fd)
+        raise ScanError(f"summary path {q(str(path))}: write failed ({type(exc).__name__})") from exc
+    except BaseException:
+        if not close_attempted:
+            _safe_close(fd)
+        raise
 
 
 def exit_code(report: Report, *, fail_on_stale: bool) -> int:

@@ -302,6 +302,12 @@ def test_scan_ignores_uses_lines_inside_yaml_block_scalars() -> None:
         "      - name: Tagged scalar\n"
         "        run: !!str |-\n"
         f"          uses: fake/tagged@{SHA_A} # v0.1.0\n"
+        "      - name: Double quoted key\n"
+        '        "run": |\n'
+        f"          uses: fake/double-quoted@{SHA_A} # v0.1.0\n"
+        "      - name: Single quoted key\n"
+        "        'run': |-\n"
+        f"          uses: fake/single-quoted@{SHA_A} # v0.1.0\n"
         f"      - uses: actions/checkout@{SHA_B} # v4.1.0\n"
     )
     assert mod.scan_text(text) == [("actions/checkout", "v4.1.0")]
@@ -393,6 +399,44 @@ def test_write_summary_enospc_returns_exit_2(tmp_path: Path, monkeypatch: pytest
 
     code = mod.main(["--root", str(tmp_path), "--summary", str(summary)])
     assert code == 2
+
+
+def test_write_summary_close_eio_returns_exit_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno as errno_mod
+
+    write(tmp_path, "on: push\n")
+    summary = tmp_path / "summary.md"
+    real_close = os.close
+
+    def fail_close(fd: int) -> None:
+        real_close(fd)
+        raise OSError(errno_mod.EIO, "Input/output error")
+
+    monkeypatch.setattr(mod.os, "close", fail_close)
+    with pytest.raises(mod.ScanError, match="write failed"):
+        mod.write_summary(summary, "hello\n")
+
+    code = mod.main(["--root", str(tmp_path), "--summary", str(summary)])
+    assert code == 2
+
+
+def test_read_close_eio_produces_scan_error_exit_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno as errno_mod
+
+    write(tmp_path, uses(), ".github/workflows/ci.yml")
+    real_close = os.close
+    calls = {"count": 0}
+
+    def fail_first_close(fd: int) -> None:
+        real_close(fd)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError(errno_mod.EIO, "Input/output error")
+
+    monkeypatch.setattr(mod.os, "close", fail_first_close)
+    report = mod.run(tmp_path, FakeFetcher({}))
+    assert any("cannot read file" in err for err in report.errors), report.errors
+    assert mod.exit_code(report, fail_on_stale=False) == 2
 
 
 def test_markdown_escaping_neutralizes_control_chars_pipes_and_backticks() -> None:
