@@ -58,7 +58,9 @@ USES = re.compile(
 )
 VERSION_COMMENT = re.compile(r"^\s*#\s*(v?\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?)(?:\s|$)")
 BLOCK_SCALAR_START = re.compile(
-    r"^(?P<indent> *)(?:(?:-\s+)?[A-Za-z0-9_.-]+\s*:|-)\s+[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?\s*$"
+    r"^(?P<indent> *)(?:(?:-\s+)?[A-Za-z0-9_.-]+\s*:|-)\s+"
+    r"(?:(?:&[^\s,\[\]{}]+|![^\s,\[\]{}]+)\s+)*"
+    r"[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?\s*$"
 )
 SEMVER_TAG = re.compile(r"^[vV]?(\d+(?:\.\d+){0,3})(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$")
 
@@ -70,6 +72,7 @@ RETRY_BACKOFF = (0.5, 1.5)
 MAX_BODY_BYTES = 1 << 20
 MAX_FILE_BYTES = 4 << 20
 MAX_FILES = 500
+MAX_DIR_ENTRIES = 2000
 MAX_ACTION_DEPTH = 16
 MAX_LOOKUPS = 200
 TOTAL_SECONDS = 120.0
@@ -240,20 +243,23 @@ def _read_regular_file_nofollow(parent_fd: int, name: str, rel_display: str) -> 
             raise ScanError(f"{q(rel_display)}: symlink refused") from exc
         raise ScanError(f"{q(rel_display)}: cannot open file ({type(exc).__name__})") from exc
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ScanError(f"{q(rel_display)}: non-regular file refused")
-        chunks: list[bytes] = []
-        total = 0
-        while total <= MAX_FILE_BYTES:
-            chunk = os.read(fd, min(65536, MAX_FILE_BYTES + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total > MAX_FILE_BYTES:
-            raise ScanError(f"{q(rel_display)}: larger than {MAX_FILE_BYTES} bytes")
-        raw = b"".join(chunks)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ScanError(f"{q(rel_display)}: non-regular file refused")
+            chunks: list[bytes] = []
+            total = 0
+            while total <= MAX_FILE_BYTES:
+                chunk = os.read(fd, min(65536, MAX_FILE_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise ScanError(f"{q(rel_display)}: larger than {MAX_FILE_BYTES} bytes")
+            raw = b"".join(chunks)
+        except OSError as exc:
+            raise ScanError(f"{q(rel_display)}: cannot read file ({type(exc).__name__})") from exc
     finally:
         os.close(fd)
     if b"\x00" in raw:
@@ -264,13 +270,19 @@ def _read_regular_file_nofollow(parent_fd: int, name: str, rel_display: str) -> 
         raise ScanError(f"{q(rel_display)}: invalid UTF-8") from exc
 
 
-def collect_files(root: Path, max_files: int = MAX_FILES) -> tuple[list[tuple[str, str]], list[str]]:
+def collect_files(
+    root: Path,
+    max_files: int = MAX_FILES,
+    max_entries: int = MAX_DIR_ENTRIES,
+) -> tuple[list[tuple[str, str]], list[str]]:
     """Read workflow and composite action files under `root` safely without following symlinks.
 
     Returns `(files, errors)` where `files` is a sorted list of `(relative_posix_path, text)`.
     """
     files: list[tuple[str, str]] = []
     errors: list[str] = []
+    entries_seen = 0
+    entry_cap_hit = False
     try:
         root_fd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
     except OSError as exc:
@@ -282,13 +294,31 @@ def collect_files(root: Path, max_files: int = MAX_FILES) -> tuple[list[tuple[st
             return False
         return True
 
-    def walk_actions(dir_fd: int, rel_prefix: str, depth: int) -> None:
+    def list_bounded(dir_fd: int, rel_prefix: str) -> list[str]:
+        nonlocal entries_seen, entry_cap_hit
+        if entry_cap_hit:
+            return []
+        names: list[str] = []
         try:
-            names = sorted(os.listdir(dir_fd))
+            with os.scandir(dir_fd) as it:
+                for entry in it:
+                    entries_seen += 1
+                    if entries_seen > max_entries:
+                        entry_cap_hit = True
+                        errors.append(f"{q(rel_prefix)}: exceeds maximum directory entry cap ({max_entries})")
+                        return []
+                    names.append(entry.name)
         except OSError as exc:
             errors.append(f"{q(rel_prefix)}: cannot list directory ({type(exc).__name__})")
-            return
+            return []
+        names.sort()
+        return names
+
+    def walk_actions(dir_fd: int, rel_prefix: str, depth: int) -> None:
+        names = list_bounded(dir_fd, rel_prefix)
         for entry in names:
+            if entry_cap_hit:
+                return
             rel_entry = f"{rel_prefix}/{entry}"
             try:
                 st = os.lstat(entry, dir_fd=dir_fd)
@@ -337,7 +367,7 @@ def collect_files(root: Path, max_files: int = MAX_FILES) -> tuple[list[tuple[st
                 wf_fd = None
             if wf_fd is not None:
                 try:
-                    for entry in sorted(os.listdir(wf_fd)):
+                    for entry in list_bounded(wf_fd, ".github/workflows"):
                         suffix = Path(entry).suffix.lower()
                         if suffix not in WORKFLOW_SUFFIXES:
                             continue
@@ -350,8 +380,6 @@ def collect_files(root: Path, max_files: int = MAX_FILES) -> tuple[list[tuple[st
                             errors.append(str(exc))
                             continue
                         files.append((rel_entry, text))
-                except OSError as exc:
-                    errors.append(f"{q('.github/workflows')}: cannot list directory ({type(exc).__name__})")
                 finally:
                     os.close(wf_fd)
 
@@ -564,10 +592,11 @@ def run(
     max_lookups: int = MAX_LOOKUPS,
     deadline: float = TOTAL_SECONDS,
     max_files: int = MAX_FILES,
+    max_entries: int = MAX_DIR_ENTRIES,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> Report:
     """Scan `root`, query latest releases for unique repos, and build a `Report`."""
-    files, errors = collect_files(root, max_files=max_files)
+    files, errors = collect_files(root, max_files=max_files, max_entries=max_entries)
     if not files and not errors:
         return Report(
             files_scanned=0,
@@ -707,19 +736,25 @@ def write_summary(path: Path, markdown: str) -> None:
             raise ScanError(f"summary path {q(str(path))}: symlink refused") from exc
         raise ScanError(f"summary path {q(str(path))}: cannot open ({type(exc).__name__})") from exc
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ScanError(f"summary path {q(str(path))}: non-regular file refused")
-        data = markdown.encode("utf-8")
-        view = memoryview(data)
-        written = 0
-        while written < len(data):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise ScanError(f"summary path {q(str(path))}: short write")
-            written += n
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ScanError(f"summary path {q(str(path))}: non-regular file refused")
+            data = markdown.encode("utf-8")
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise ScanError(f"summary path {q(str(path))}: short write")
+                written += n
+        except OSError as exc:
+            raise ScanError(f"summary path {q(str(path))}: write failed ({type(exc).__name__})") from exc
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def exit_code(report: Report, *, fail_on_stale: bool) -> int:

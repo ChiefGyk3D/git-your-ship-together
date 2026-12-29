@@ -296,9 +296,26 @@ def test_scan_ignores_uses_lines_inside_yaml_block_scalars() -> None:
         "      - name: Description folded\n"
         "        description: >2-\n"
         f"          uses: fake/folded@{SHA_A} # v0.1.0\n"
+        "      - name: Anchored and tagged block scalars\n"
+        "        run: &example |\n"
+        f"          - uses: fake/anchored@{SHA_A} # v0.1.0\n"
+        "      - name: Tagged scalar\n"
+        "        run: !!str |-\n"
+        f"          uses: fake/tagged@{SHA_A} # v0.1.0\n"
         f"      - uses: actions/checkout@{SHA_B} # v4.1.0\n"
     )
     assert mod.scan_text(text) == [("actions/checkout", "v4.1.0")]
+
+
+def test_directory_entry_cap_stops_unbounded_non_action_entries(tmp_path: Path) -> None:
+    write(tmp_path, uses(), ".github/workflows/ci.yml")
+    noise_dir = tmp_path / ".github" / "actions" / "noise"
+    noise_dir.mkdir(parents=True)
+    for i in range(10):
+        (noise_dir / f"junk{i}.txt").write_text("x", encoding="utf-8")
+    report = mod.run(tmp_path, FakeFetcher({"actions/checkout": "v4.1.0"}), max_entries=5)
+    assert any("maximum directory entry cap" in err for err in report.errors), report.errors
+    assert mod.exit_code(report, fail_on_stale=False) == 2
 
 
 # --- token host pinning & summary safety (K1, X1, F1, E1) -------------------
@@ -359,6 +376,23 @@ def test_write_summary_refuses_symlink_and_fifo(tmp_path: Path) -> None:
     os.mkfifo(fifo)
     with pytest.raises(mod.ScanError):
         mod.write_summary(fifo, "after\n")
+
+
+def test_write_summary_enospc_returns_exit_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno as errno_mod
+
+    write(tmp_path, "on: push\n")
+    summary = tmp_path / "summary.md"
+
+    def fail_write(_fd: int, _buf: object) -> int:
+        raise OSError(errno_mod.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(mod.os, "write", fail_write)
+    with pytest.raises(mod.ScanError, match="write failed"):
+        mod.write_summary(summary, "hello\n")
+
+    code = mod.main(["--root", str(tmp_path), "--summary", str(summary)])
+    assert code == 2
 
 
 def test_markdown_escaping_neutralizes_control_chars_pipes_and_backticks() -> None:
