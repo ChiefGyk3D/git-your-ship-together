@@ -1010,7 +1010,9 @@ WGET_CMD_RE = re.compile(r"\bwget\b")
 WGET_SPIDER_RE = re.compile(r"(?<!\S)--spider\b")
 WGET_TIMEOUT_RE = re.compile(r"(?<!\S)(?:-\w*T(?:\d+(?:\.\d+)?|[ \t]+\S)|--timeout(?:=|[ \t]+)\S)")
 NODE_CMD_RE = re.compile(r"\bnode\b")
-VCS_CMD_RE = re.compile(r"\b(?:git[ \t]+(?:-\S+[ \t]+(?:(?![-])\S+[ \t]+)?)*ls-remote|gh[ \t]+api)\b")
+GIT_CMD_RE = re.compile(r"(?<![\w-])git(?=[ \t])")
+LS_REMOTE_RE = re.compile(r"\bls-remote\b")
+GH_API_RE = re.compile(r"\bgh[ \t]+api\b")
 STDOUT_NULL_RE = re.compile(r"(?<![0-9])(?:1|&)?>[ \t]*['\"]?(?:/dev/null|(?i:nul))['\"]?(?=\s|[;|&)]|$)")
 
 CANARY_MECHANISMS = (
@@ -1042,7 +1044,8 @@ CURL_BODY_DISCARDED = re.compile(
 CURL_TIMEOUT_BOUND = re.compile(
     r"(?<!\S)(?:--connect-timeout|--max-time)(?:=|[ \t]+)|(?<!\S)-\w*m(?:\d+(?:\.\d+)?|[ \t]+\S)"
 )
-CURL_UNDER_TIMEOUT = re.compile(r"\btimeout[ \t]+(?:-\S+(?:[ \t]+(?![-])\S+)?[ \t]+)*\d+(?:\.\d+)?[smhd]?[ \t]+curl\b")
+TIMEOUT_CMD_RE = re.compile(r"(?<![\w-])timeout[ \t]+")
+CURL_AFTER_DURATION_RE = re.compile(r"(?<!\S)\d+(?:\.\d+)?[smhd]?[ \t]+curl\b")
 CURL_HEADERS_ONLY = re.compile(
     r"(?<!\S)-\w*I\w*(?=\s|$)|(?<!\S)--head\b|(?<!\S)(?:-X[ \t]*|--request(?:=|[ \t]+))['\"]?(?i:HEAD)['\"]?(?=\s|$)"
 )
@@ -1217,18 +1220,26 @@ def probe_matches(text: str, *, exempt_lines: dict[str, int] | None = None, is_j
                 cmd = IWR_CMD_RE.search(seg)
                 if cmd is not None and METHOD_HEAD_RE.search(seg, cmd.end()) is not None:
                     found.append("powershell head probe: " + seg.strip()[:60])
+            if "curl" in seg and "timeout" in seg:
+                t_cmd = TIMEOUT_CMD_RE.search(seg)
+                if t_cmd is not None and CURL_AFTER_DURATION_RE.search(seg, t_cmd.end()) is not None:
+                    found.append("curl probe: " + seg.strip()[:60])
         for seg in VCS_SEP_RE.split(line):
-            if "ls-remote" in seg or "gh" in seg:
-                cmd = VCS_CMD_RE.search(seg)
-                if cmd is not None and STDOUT_NULL_RE.search(seg, cmd.end()) is not None:
+            if "ls-remote" in seg:
+                g_cmd = GIT_CMD_RE.search(seg)
+                if g_cmd is not None:
+                    sub = LS_REMOTE_RE.search(seg, g_cmd.end())
+                    if sub is not None and STDOUT_NULL_RE.search(seg, sub.end()) is not None:
+                        found.append("vcs probe: " + seg.strip()[:60])
+            if "gh" in seg:
+                gh_cmd = GH_API_RE.search(seg)
+                if gh_cmd is not None and STDOUT_NULL_RE.search(seg, gh_cmd.end()) is not None:
                     found.append("vcs probe: " + seg.strip()[:60])
         if (
             "curl" in line
             and re.search(r"\bcurl\b", line)
             and (
-                CURL_UNDER_TIMEOUT.search(line)
-                or CURL_HEADERS_ONLY.search(line)
-                or (CURL_BODY_DISCARDED.search(line) and CURL_TIMEOUT_BOUND.search(line))
+                CURL_HEADERS_ONLY.search(line) or (CURL_BODY_DISCARDED.search(line) and CURL_TIMEOUT_BOUND.search(line))
             )
         ):
             found.append("curl probe: " + line.strip()[:60])
@@ -1698,6 +1709,8 @@ def test_curl_wget_and_vcs_probe_variants():
         "curl -XHEAD https://github.com",
         "curl --request HEAD https://github.com",
         "curl telnet://github.com:443",
+        "timeout 3 curl -sS https://github.com",
+        "timeout -k 5 3s curl -sS https://github.com",
         "wget -T 3 -qO- https://github.com",
         "wget -T 3 -O /dev/null https://github.com",
         "wget -T 3 -O NUL https://github.com",
@@ -1729,13 +1742,18 @@ def test_nc_z_with_no_port_is_caught_independently_of_nc_host_port():
 
 
 def test_probe_matches_is_linear_on_long_non_matching_lines():
-    # Regression guard for quadratic regex scanning on long repeated-command lines without flags:
-    # linear O(N) finishes in milliseconds; restoring a quadratic `cmd[^\n;|&]*flag` matcher exceeds 1.0s.
-    for token in ("nc ", "ssh ", "wget ", "node ", "gh api ", "iwr "):
+    # Regression guard for quadratic/exponential regex scanning on long repeated-token lines:
+    # linear O(N) finishes in milliseconds; restoring nested-quantifier or quadratic matchers exceeds 1.0s.
+    cases = [
+        *(token * 10000 for token in ("nc ", "ssh ", "wget ", "node ", "gh api ", "iwr ")),
+        "git " + "-!\t" * 5000,
+        "timeout " + "\t-!" * 5000,
+    ]
+    for line in cases:
         start = time.perf_counter()
-        assert probe_matches(token * 10000) == []
+        assert probe_matches(line) == []
         elapsed = time.perf_counter() - start
-        assert elapsed < 1.0, f"probe_matches took {elapsed:.2f}s on 10000x {token!r} (expected linear < 1.0s)"
+        assert elapsed < 1.0, f"probe_matches took {elapsed:.2f}s on {line[:30]!r}... (expected linear < 1.0s)"
 
 
 def test_the_canary_guard_does_not_flag_a_download_or_a_port_bind():
