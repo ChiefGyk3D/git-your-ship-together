@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -908,3 +909,123 @@ def test_non_group_writable_python_copies_group_writable_toolcache_and_refuses_f
         )
         assert fifo_proc.returncode != 0
         assert "refusing to copy special file" in fifo_proc.stdout
+
+
+# --- self-audit: GYST coverage gate and mypy for scripts/ (issue #448) -----------------------------------------
+
+
+def test_pyproject_declares_mypy_and_coverage_threshold_for_scripts():
+    config = tomllib.loads((WORKFLOWS.parent.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    mypy_cfg = config["tool"]["mypy"]
+    assert mypy_cfg["files"] == ["scripts"]
+    assert mypy_cfg["check_untyped_defs"] is True
+
+    cov_run = config["tool"]["coverage"]["run"]
+    assert cov_run["source"] == ["scripts"]
+    assert cov_run["relative_files"] is True
+
+    fail_under = config["tool"]["coverage"]["report"]["fail_under"]
+    assert isinstance(fail_under, (int, float)) and not isinstance(fail_under, bool)
+    assert 0 < fail_under < 67.1, "measured 67.1% across scripts/ on 2026-12-29; keep a few points of slack"
+
+
+def test_ci_locks_and_runs_mypy_and_sharded_coverage_gate():
+    repo_root = WORKFLOWS.parent.parent
+    dev_in = (repo_root / "requirements-dev.in").read_text(encoding="utf-8")
+    dev_lock = (repo_root / "requirements-dev.txt").read_text(encoding="utf-8")
+    for pkg in ("mypy==", "pytest-cov=="):
+        assert pkg in dev_in, f"{pkg} missing from requirements-dev.in"
+        assert pkg in dev_lock, f"{pkg} missing from requirements-dev.txt"
+
+    ci_doc = load(WORKFLOWS / "ci.yml")
+    ci_jobs = jobs(ci_doc)
+    test_job = ci_jobs["test"]
+    shards = test_job["strategy"]["matrix"]["shard"]
+
+    lint_step = next(s for s in steps_of(test_job) if s.get("name") == "Lint and type-check")
+    lint_run = str(lint_step["run"])
+    assert "ruff check tests/ scripts/" in lint_run
+    assert "ruff format --check tests/ scripts/" in lint_run
+    assert re.search(r"^mypy\b", lint_run, re.M)
+
+    run_step = next(s for s in steps_of(test_job) if s.get("name") == "Run the tests")
+    assert "--cov=scripts" in str(run_step["run"])
+    assert "--cov-fail-under=0" in str(run_step["run"])
+    assert run_step["env"]["COVERAGE_FILE"] == "${{ runner.temp }}/coverage/coverage.db"
+
+    upload_step = next(s for s in steps_of(test_job) if s.get("name") == "Upload shard coverage")
+    assert str(upload_step["uses"]).startswith("actions/upload-artifact@")
+    assert upload_step["with"]["name"] == "coverage-shard-${{ matrix.shard }}"
+    assert upload_step["with"]["path"] == "${{ runner.temp }}/coverage/coverage.db"
+    assert upload_step["with"]["include-hidden-files"] is False
+    assert upload_step["with"]["if-no-files-found"] == "error"
+
+    cov_job = ci_jobs["coverage"]
+    assert cov_job["needs"] == ["test"]
+    assert cov_job["permissions"] == {"contents": "read"}
+    combine_step = next(s for s in steps_of(cov_job) if s.get("name") == "Combine shard coverage and check threshold")
+    assert combine_step["env"]["EXPECTED_SHARDS"] == str(len(shards))
+    assert "${{" not in str(combine_step["run"])
+    assert "coverage combine" in str(combine_step["run"])
+    assert "coverage report" in str(combine_step["run"])
+    assert "coverage" in ci_jobs["ci-green"]["needs"]
+
+
+def test_ci_coverage_combine_step_fails_closed_when_a_shard_is_missing(tmp_path: Path):
+    """Run the real coverage combine step from ci.yml against a stub `coverage` binary."""
+    ci_doc = load(WORKFLOWS / "ci.yml")
+    cov_job = jobs(ci_doc)["coverage"]
+    combine_step = next(s for s in steps_of(cov_job) if s.get("name") == "Combine shard coverage and check threshold")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log_file = tmp_path / "cov.log"
+    stub = fake_bin / "coverage"
+    stub.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$COV_LOG"\nexit 0\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    cov_dir = tmp_path / "cov"
+    for i in range(3):
+        shard_dir = cov_dir / f"coverage-shard-{i}"
+        shard_dir.mkdir(parents=True)
+        if i != 1:
+            (shard_dir / "coverage.db").write_text("stub", encoding="utf-8")
+
+    env = {
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "COVERAGE_DIR": str(cov_dir),
+        "EXPECTED_SHARDS": "3",
+        "COVERAGE_FILE": str(tmp_path / "combined.coverage"),
+        "COV_LOG": str(log_file),
+    }
+    missing = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", str(combine_step["run"])],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        stdin=subprocess.DEVNULL,
+    )
+    assert missing.returncode != 0
+    assert "missing coverage data for shard 1" in missing.stdout
+    assert not log_file.exists(), "coverage must not run when a shard file is missing"
+
+    # Provide the missing shard and confirm combine + report both run with all 3 files.
+    (cov_dir / "coverage-shard-1" / "coverage.db").write_text("stub", encoding="utf-8")
+    present = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", str(combine_step["run"])],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        stdin=subprocess.DEVNULL,
+    )
+    assert present.returncode == 0, present.stdout + present.stderr
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("combine --keep ")
+    assert all(f"coverage-shard-{i}/coverage.db" in lines[0] for i in range(3))
+    assert lines[1] == "report"

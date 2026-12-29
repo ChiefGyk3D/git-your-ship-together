@@ -153,9 +153,10 @@ def verdict(
             problems.append(f"{classifier}: the classifier cannot skip itself")
             area_map = {}
     cls = needs.get(classifier) if classifier else None
-    cls_result = cls.get("result") if isinstance(cls, dict) else None
+    cls_dict = cls if isinstance(cls, dict) else None
+    cls_result = cls_dict.get("result") if cls_dict is not None else None
     cls_ok = type(cls_result) is str and cls_result == "success"
-    raw_outputs = cls.get("outputs") if cls_ok else None
+    raw_outputs = cls_dict.get("outputs") if cls_dict is not None and cls_ok else None
     cls_outputs = raw_outputs if isinstance(raw_outputs, dict) else {}
     docs_only_val = cls_outputs.get("docs-only")
     skip_allowed = cls_ok and not classifier_self_skip and type(docs_only_val) is str and docs_only_val == "true"

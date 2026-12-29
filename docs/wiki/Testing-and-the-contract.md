@@ -39,6 +39,7 @@ lock.
 | `tests/test_wait_ci.py` | `scripts/wait-ci.sh` run under bash against a fake `gh` and a fake clock: the pinned head, abort and reset on a push, no checks and a context that has not reported are not green, exact context matching, failed and cancelled are red, another workflow's red or open check refuses or waits (with an allow-list), timeout, hung, a pinned squash merge with a bounded retry, a head that moves between the last check and the merge, the token never printed, bad input, and the composite action's step run end to end |
 | `tests/test_distro_apt_retry.py` | the default `distro-setup-command` of `bash-ci.yml` and `python-ci.yml` run under bash against a fake `apt-get`: a healthy mirror takes one pass with no pause, a mirror mid-sync (Kali's "File has unexpected size") is retried up to six times with the lists cleared and a 20 to 60 s pause, and one that never settles exits non-zero with apt's error shown |
 | `tests/test_doppler_gate.py` | The Doppler "decide" script run under bash for push, schedule, dispatch, pull request and other non-PR events across the ref shapes it lists: trusted refs fetch, untrusted get a notice and never fail, a fork's `pull_request` never fetches (`pull_request_target` with the gate off is pinned as it is), a refused tag fails a job that asked for a secret |
+| `tests/test_doppler_ci_set.py` | `scripts/doppler-ci-set.sh` run under bash against a stub `doppler`: argument, secret-name, config-name and project-name validation fail closed with exit 2; `--from-file` reads single-line and multi-line values (such as PEM keys) from regular readable files and rejects missing, empty, newline-only, directory, symlink and unreadable paths; interactive prompts require hidden confirmation; the secret reaches `doppler` only on stdin (never argv), `doppler` stdout is discarded, and the secret never appears in output; default/custom projects and partial failures are verified |
 | `tests/test_doppler_outputs.py` | The Doppler action's `export` and `names` inputs run under bash against a stub `curl`: `outputs` mode writes nothing to `GITHUB_ENV`, the allow-list exports only what is named, a missing name fails, values are masked before they are written, and awkward values (multi-line, quotes, `$`, backticks, `::`) neither break the JSON nor inject a command |
 | `tests/test_audit_baseline.py` | The audit fed a passing repository and a broken one per criterion, including `open-alerts` against `baseline/severity-policy.yaml` (counts-only output, overdue Critical/High exit 1, bounded pagination, malformed/unreadable fail closed); a 403 is UNKNOWN, never PASS |
 | `tests/test_audit_workflow.py` | The weekly audit workflow's shape and token handling |
@@ -113,7 +114,8 @@ That is deliberate: a new write permission is a **review decision**, recorded wi
 ```sh
 pip install -r requirements-dev.txt
 pytest
-ruff check tests/ scripts/ fixture/ && ruff format --check tests/ fixture/
+ruff check tests/ scripts/ fixture/ && ruff format --check tests/ scripts/ fixture/
+mypy
 actionlint          # https://github.com/rhysd/actionlint
 zizmor --offline .  # https://docs.zizmor.sh
 ```
