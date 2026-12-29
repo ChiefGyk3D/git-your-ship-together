@@ -69,3 +69,14 @@ updates:
     cooldown:
       default-days: 7
     labels: [dependencies, docker]
+
+  # wrangler lockfile for pages-deploy.yml. A bump updates package.json and package-lock.json here, which fails
+  # tests/test_pages_deploy.py until the inlined lockfile and defaults in pages-deploy.yml are synced to match.
+  - package-ecosystem: npm
+    directory: /.github/npm/wrangler
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    labels: [dependencies, npm]

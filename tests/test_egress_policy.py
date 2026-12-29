@@ -396,6 +396,8 @@ KEPT_BLOCK = {
     ("pin-comments.yml", "pin-comments"),  # the job token goes to the GitHub API lookups
     ("project-sync.yml", "sync"),  # id-token, Doppler, a GitHub App token
     ("repin.yml", "repin"),  # a GitHub App token that can push workflow files and open pull requests
+    ("pages-deploy.yml", "build"),  # runs caller code; its artifact is deployed by `deploy`
+    ("pages-deploy.yml", "deploy"),  # id-token, Doppler, the Cloudflare token
     ("python-ci.yml", "coverage"),  # id-token, Doppler, the Codecov upload
     ("python-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
     ("tofu-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
@@ -437,6 +439,7 @@ MUST_STAY_BLOCK = {
     ("wiki-publish.yml", "publish"),  # contents: write
     ("project-sync.yml", "sync"),  # GitHub App token, Doppler
     ("repin.yml", "repin"),  # GitHub App token with contents, pull-requests and workflows write
+    ("pages-deploy.yml", "deploy"),  # id-token, Doppler, the Cloudflare token
     ("upstream-sync.yml", "plan"),  # the job token reads the API
     ("upstream-sync.yml", "publish"),  # contents and pull-requests: write
     ("verify-published.yml", "verify"),  # the job token goes to gh attestation verify
@@ -1061,6 +1064,7 @@ EGRESS_POLICY_BASELINE = {
     "parallel-ci.yml": "block",
     "pin-comments.yml": "block",
     "node-typecheck.yml": "block",
+    "pages-deploy.yml": "audit",
     "pr-title-lint.yml": "block",
     "project-sync.yml": "block",
     "python-ci.yml": "audit",
@@ -1083,8 +1087,8 @@ EGRESS_POLICY_BASELINE = {
 # Callers pass the input, so dropping a declaration fails their validation, and a new one needs a reviewed decision.
 SECRETLESS_BASELINE = {
     "agent-scan.yml", "arduino-ci.yml", "base-image-digest.yml", "bash-ci.yml", "ci-gate.yml",
-    "container-release.yml", "dast.yml", "node-typecheck.yml", "parallel-ci.yml", "pin-comments.yml",
-    "pr-title-lint.yml",
+    "container-release.yml", "dast.yml", "node-typecheck.yml", "pages-deploy.yml", "parallel-ci.yml",
+    "pin-comments.yml", "pr-title-lint.yml",
     "python-ci.yml", "python-docker-release.yml", "python-fuzz.yml", "python-package-release.yml",
     "security.yml", "threat-model.yml", "tofu-ci.yml", "token-drift.yml", "vendored-drift.yml",
     "verify-published.yml",
