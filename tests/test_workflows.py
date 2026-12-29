@@ -1164,7 +1164,7 @@ sys.exit(os.environ["FAIL_PIN"] in pins)
         return result, calls
 
 
-@pytest.mark.parametrize("fail_pin", ["", "numpy==2.4.6"])
+@pytest.mark.parametrize("fail_pin", ["", "numpy==2.6.0"])
 def test_security_self_audits_fixture_and_every_tool_lock(fail_pin):
     command = jobs(load(WORKFLOWS / "security-self.yml"))["security"]["with"]["audit-command"]
     result, calls = run_lock_audit(["/bin/bash", "-eo", "pipefail", "-c", command], fail_pin)
