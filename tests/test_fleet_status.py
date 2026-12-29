@@ -1156,6 +1156,84 @@ def test_unhashable_ci_conclusion_and_malformed_protection_checks_fail_closed(tm
     assert doc["totals"]["unprotected"] is None
 
 
+def test_ci_interleaved_sha_on_page1_still_finds_failure_on_page2_via_head_sha(tmp_path):
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    routes = fleet()
+
+    def interleaved_ci(params):
+        page = int(params.get("page", "1"))
+        if "head_sha" not in params:
+            return Reply(
+                200,
+                {"workflow_runs": [run("success", sha=sha_a), run("success", sha=sha_b)]},
+                {"link": f'<https://api.github.com/repos/{OWNER}/current/actions/runs?page=2>; rel="next"'},
+            )
+        assert params["head_sha"] == sha_a
+        if page == 1:
+            return Reply(
+                200,
+                {"workflow_runs": [run("success", sha=sha_a)]},
+                {"link": f'<https://api.github.com/repos/{OWNER}/current/actions/runs?page=2>; rel="next"'},
+            )
+        return Reply(
+            200,
+            {"workflow_runs": [run("failure", sha=sha_a)]},
+            {"link": f'<https://api.github.com/repos/{OWNER}/current/actions/runs?page=1>; rel="prev"'},
+        )
+
+    routes[f"/repos/{OWNER}/current/actions/runs"] = interleaved_ci
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["ci"] == "failure"
+
+
+def test_malformed_check_list_elements_return_unknown(tmp_path):
+    routes = fleet()
+    routes[f"/repos/{OWNER}/current/branches/main/protection"] = Reply(
+        200, {"required_status_checks": {"contexts": [42]}}
+    )
+    routes[f"/repos/{OWNER}/unprotected/rules/branches/main"] = Reply(
+        200, [{"type": "required_status_checks", "parameters": {"required_status_checks": [42]}}]
+    )
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["protection"] == {"status": "unknown", "required_checks": []}
+    assert by_name(doc)["unprotected"]["protection"] == {"status": "unknown", "required_checks": []}
+
+
+def test_backup_bounds_existing_file_size_and_rollback_preserves_mode(tmp_path, monkeypatch):
+    # Oversized existing target is refused before backup copy.
+    big = tmp_path / "big.md"
+    big.write_text("x" * 64)
+    monkeypatch.setattr(fs, "MAX_RESPONSE_BYTES", 16)
+    with pytest.raises(OSError, match="size limit"):
+        fs.write_outputs_atomic([(str(big), "small")])
+    assert big.read_text() == "x" * 64
+
+    # Rollback preserves original file mode (0644).
+    monkeypatch.setattr(fs, "MAX_RESPONSE_BYTES", 10 * 1024 * 1024)
+    first = tmp_path / "first.md"
+    second = tmp_path / "second.json"
+    first.write_text("old-first")
+    second.write_text("old-second")
+    first.chmod(0o644)
+    real_replace = fs.os.replace
+    calls = {"n": 0}
+
+    def fail_second(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("replace failed")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(fs.os, "replace", fail_second)
+    with pytest.raises(OSError):
+        fs.write_outputs_atomic([(str(first), "new-first"), (str(second), "new-second")])
+    assert first.read_text() == "old-first"
+    assert (first.stat().st_mode & 0o777) == 0o644
+
+
 def test_a_bad_owner_or_no_token_is_handled(tmp_path, capsys):
     code, fake, _, _ = go(tmp_path, extra=["--owner", "bad owner/../x"])
     assert code == 1 and not fake.calls

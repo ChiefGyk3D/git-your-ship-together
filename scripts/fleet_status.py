@@ -357,8 +357,14 @@ def read_protection(client: Client, full: str, branch: str) -> tuple[dict, bool]
             return {"status": "unknown", "required_checks": []}, False
         contexts = required.get("contexts")
         checks = required.get("checks")
-        if (contexts is not None and not isinstance(contexts, list)) or (
-            checks is not None and not isinstance(checks, list)
+        if (
+            contexts is not None and (not isinstance(contexts, list) or any(not isinstance(v, str) for v in contexts))
+        ) or (
+            checks is not None
+            and (
+                not isinstance(checks, list)
+                or any(not isinstance(c, dict) or not isinstance(c.get("context"), str) for c in checks)
+            )
         ):
             return {"status": "unknown", "required_checks": []}, False
         return {"status": "protected", "required_checks": check_names(contexts, checks)}, False
@@ -390,41 +396,48 @@ def read_protection(client: Client, full: str, branch: str) -> tuple[dict, bool]
             req_checks = parameters.get("required_status_checks")
             if req_checks is None:
                 continue
-            if not isinstance(req_checks, list):
+            if not isinstance(req_checks, list) or any(
+                not isinstance(c, dict) or not isinstance(c.get("context"), str) for c in req_checks
+            ):
                 return {"status": "unknown", "required_checks": []}, False
-            names += [c.get("context") for c in req_checks if isinstance(c, dict)]
+            names += [c["context"] for c in req_checks]
     return {"status": "ruleset", "required_checks": check_names(names, None)}, truncated
 
 
 def read_ci(client: Client, full: str, branch: str) -> str:
     """The newest default-branch push: `failure` if any workflow failed, `success` if all completed green."""
     repo = quote_repo(full)
-    head_sha = ""
-    newest: list[dict] = []
-    truncated = False
-    for page in range(1, MAX_PAGES + 1):
-        query = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100, "page": page})
-        status, headers, body = client.get_with_headers(f"/repos/{repo}/actions/runs?{query}")
-        if status != 200 or not isinstance(body, dict):
-            return "n/a"
-        raw_runs = body.get("workflow_runs")
-        if not isinstance(raw_runs, list) or any(not isinstance(r, dict) for r in raw_runs):
-            return "n/a"
-        if page == 1:
-            if not raw_runs:
-                return "none"
-            first_sha = raw_runs[0].get("head_sha")
-            if not isinstance(first_sha, str) or not first_sha:
+    first_query = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100, "page": 1})
+    status, headers, body = client.get_with_headers(f"/repos/{repo}/actions/runs?{first_query}")
+    if status != 200 or not isinstance(body, dict):
+        return "n/a"
+    raw_runs = body.get("workflow_runs")
+    if not isinstance(raw_runs, list) or any(not isinstance(r, dict) for r in raw_runs):
+        return "n/a"
+    if not raw_runs:
+        return "none"
+    head_sha = raw_runs[0].get("head_sha")
+    if not isinstance(head_sha, str) or not head_sha:
+        return "n/a"
+    fetch_next, truncated = _pagination_step(headers, len(raw_runs), 1)
+    if not fetch_next and not truncated:
+        newest = [r for r in raw_runs if r.get("head_sha") == head_sha]
+    else:
+        newest = []
+        for page in range(1, MAX_PAGES + 1):
+            query = urllib.parse.urlencode(
+                {"branch": branch, "event": "push", "head_sha": head_sha, "per_page": 100, "page": page}
+            )
+            status, headers, body = client.get_with_headers(f"/repos/{repo}/actions/runs?{query}")
+            if status != 200 or not isinstance(body, dict):
                 return "n/a"
-            head_sha = first_sha
-        matching = [r for r in raw_runs if r.get("head_sha") == head_sha]
-        newest.extend(matching)
-        fetch_next, truncated = _pagination_step(headers, len(raw_runs), page)
-        if raw_runs and raw_runs[-1].get("head_sha") != head_sha:
-            truncated = False
-            break
-        if not fetch_next:
-            break
+            page_runs = body.get("workflow_runs")
+            if not isinstance(page_runs, list) or any(not isinstance(r, dict) for r in page_runs):
+                return "n/a"
+            newest.extend(r for r in page_runs if r.get("head_sha") == head_sha)
+            fetch_next, truncated = _pagination_step(headers, len(page_runs), page)
+            if not fetch_next:
+                break
     conclusions: set[str | None] = set()
     incomplete = False
     for r in newest:
@@ -784,6 +797,9 @@ def _backup_existing(path: str) -> str | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"refusing to back up non-regular file: {path}")
+        if st.st_size > MAX_RESPONSE_BYTES:
+            raise OSError(f"existing file exceeds backup size limit: {path}")
+        orig_mode = stat.S_IMODE(st.st_mode)
         parent = os.path.dirname(os.path.abspath(path))
         backup_path = ""
         try:
@@ -793,10 +809,15 @@ def _backup_existing(path: str) -> str | None:
             ):
                 fd = -1
                 backup_path = dst.name
+                os.fchmod(dst.fileno(), orig_mode)
+                copied = 0
                 while True:
                     chunk = src.read(65536)
                     if not chunk:
                         break
+                    copied += len(chunk)
+                    if copied > MAX_RESPONSE_BYTES:
+                        raise OSError(f"existing file exceeded backup size limit while reading: {path}")
                     dst.write(chunk)
                 dst.flush()
                 os.fsync(dst.fileno())
