@@ -298,6 +298,7 @@ Inputs of `python-ci.yml`:
 | `distro-egress-policy` | `block` | harden-runner policy for the `distro` job only; `audit` for a distribution whose mirrors are not on the list |
 | `distro-allowed-endpoints` | the measured list | The `distro` job's own allow-list, kept apart from `allowed-endpoints`: Docker Hub's image pull (registry, auth, CDN and the S3 blob host), the Debian, Ubuntu, Kali and Parrot mirrors, and PyPI. `extra-allowed-endpoints` is appended to it |
 | `distro-continue-on-error` | `false` | Let a failing distro run leave the gate green, for a suite that assumes a non-root user or a newer Python than the distribution ships. |
+| `distro-user` | `""` (root) | Non-root user for the `distro` job's install and test commands (setup still runs as root for `apt-get`/`dnf`). Empty preserves root execution; set `runner` to use the host runner's non-zero UID:GID or a numeric `uid:gid` in `1..2147483647`. Creates an atomic `0700` temp directory with private `HOME`, `TMPDIR` and `venv` subdirectories inside the container and drops privileges before install and test; `0` or any invalid value fails closed before `docker run` |
 | `pr-python-versions` | `""` (off) | JSON array of versions the `test` matrix runs on a pull request, e.g. `'["3.11", "3.15"]'` (oldest and newest). Empty runs `python-versions` on every event, so a caller that sets nothing sees no change. Push, schedule and dispatch always run the full `python-versions`; add a `schedule` trigger for a weekly full run. Entries must be in `python-versions`, and with `coverage-threshold` set `coverage-python-version` must be one of them (a bad value fails the job). `CI green` is unchanged |
 | `skip-docs-only` | `false` | Leave `test` and `distro` out of a pull request that changes only markdown, with no wiring in your `ci.yml`. A built-in `classify` job (the same classifier as the `classify-changes` action) reads the changed files from the API. Off by default because a workflow cannot read whether a repository is private. Every caller grants `pull-requests: read` in its `permissions:`, whether or not it sets this input; the classifier reads the changed files with it, and without it the classifier fails closed and every job runs. Lint and the security scans never skip, and `CI green` still fails on any failed job |
 | `docs-only-patterns` | `*.md` and `docs/**/*.md` | Globs for the paths that make the tests unnecessary, used with `skip-docs-only`. Anchored at the root, `*` stops at `/`, `**` crosses it |
@@ -308,6 +309,7 @@ Inputs of `python-ci.yml`:
 | `coverage-test-command` | `""` (off) | Run instead of `test-command` on the coverage leg only (`coverage-python-version`, first runner), so other legs skip coverage overhead. Empty runs `test-command` on every leg, so a caller that sets nothing sees no change. Reaches the shell through `env:`, never interpolated |
 | `xdist` | `false` | Run the `test` job's pytest in parallel: installs `pytest-xdist` after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step only. The command runs as written, so a command that chains scripts before `pytest` is unchanged and every `pytest` in it is parallel. The `distro` job does not use it. Tests must not share state (a port, a file) to run under it, and test ids must be the same on every worker (no memory addresses in a parametrize id). See [Docs-only fast path and parallel CI](docs/wiki/Docs-only-fast-path.md) |
 | `xdist-workers` | `auto` | With `xdist`: `auto`, `logical` or a whole number of workers; anything else fails the job |
+| `non-group-writable-python` | `false` | Run the `test` job with a Python interpreter whose full directory chain (including symlink targets and `sys.base_prefix`) has no group-writable or world-writable components, working under `disable-sudo: true`. Copies a group-writable toolcache installation into a `0700` directory under `$HOME`, builds a clean virtual environment, verifies every path component and the live interpreter, and fails closed on Windows or misconfigured permissions |
 | `coverage-file` | `coverage.xml` | Uploaded as an artifact when present |
 | `coverage-threshold` | empty (no check) | Minimum total line coverage as a percentage, e.g. `85`. The `test` job fails below it, judged from the `line-rate` of `coverage-file` (Cobertura XML, as coverage.py and pytest-cov write it) on the leg that uploads it; the test command must write that file |
 | `codecov` | `false` | Also upload to Codecov over GitHub OIDC; no token, the repository just has to be enabled in the Codecov GitHub App |
@@ -352,6 +354,10 @@ runner, with `distros` and `distro-runners`; putting `ubuntu-24.04-arm` in
 Each image gets the workspace mounted, the install and test commands as
 environment variables and a fresh virtual environment, after
 `distro-setup-command` has installed Python and git with `apt-get` or `dnf`.
+Set `distro-user: runner` (to match the host runner's non-zero UID:GID) or a
+numeric `uid:gid` to drop privileges before creating the virtual environment
+and running `install-command` and `test-command`, with `0700` `HOME` and
+`TMPDIR` inside the container.
 
 | To cover | Use |
 |---|---|
@@ -1665,7 +1671,7 @@ each tag to its SHA and `first_seen`. A tag never seen is recorded and held. A t
 `first_seen`, the job prints a `::warning::` and holds again, and no pull request is opened for it in that run. The record is
 written with one bounded, idempotent, never forced push of that branch; the tag is resolved again right before the pull
 request is opened, and the job fails if the SHA moved. Every input is checked against a strict pattern and reaches the script
-through an environment variable. Three jobs keep your commands away from the write token: `plan` reads the releases, `build` runs your commands (`contents: read`, no token in any step) and hands over only the pin file and the declared `commit-paths` as an artifact, and `publish` (the write scopes) validates it file by file and opens the pull request. It runs only from a `schedule` or a `workflow_dispatch` on the default branch (`dry-run: true` may run from any event and then runs the plan only). The jobs that hold a token are always `block` with a fixed allow-list; `egress-policy` and the endpoint inputs apply to `build` only. A leftover branch from an earlier run is reused with a lease on the inspected tip, never deleted, and only when no pull request uses it and the job created it. A recorded first sight in the future or before the release was published is not believed and the hold starts over. The record branch is a precondition: with `require-protected-record` (default `true`) a pull request is opened only when GitHub reports the `upstream-seen` branch protected; otherwise the first sight is recorded, the run stays a hold and warns you to protect the branch like the default branch (no force pushes, restricted pushes). `runner` accepts only the GitHub-hosted `ubuntu-22.04`, `ubuntu-22.04-arm`, `ubuntu-24.04`, `ubuntu-24.04-arm` and `ubuntu-latest` labels. Git runs in a neutral environment, and the token reaches it only through a credential helper that reads the environment. Only this repository's own bot's open pull request for the branch counts as already open. The script is `scripts/upstream_sync.py`, inlined in the workflow byte for byte (once per job). A pull
+through an environment variable. Three jobs keep your commands away from the write token: `plan` reads the releases, `build` runs your commands (`contents: read`, no token in any step) and hands over only the pin file and the declared `commit-paths` as an artifact, and `publish` (the write scopes) validates it file by file and opens the pull request. It runs only from a `schedule` or a `workflow_dispatch` on the default branch (`dry-run: true` may run from any event and then runs the plan only). The jobs that hold a token are always `block` with a fixed allow-list; `egress-policy` and the endpoint inputs apply to `build` only. A leftover branch from an earlier run is reused with a lease on the inspected tip, never deleted, and only when no pull request uses it and both the commit metadata and authenticated repository activity (`GET /repos/{owner}/{repo}/activity`, within `contents: read`) confirm `github-actions[bot]` pushed that exact tip, with a final open-pull-request, activity, and tip recheck immediately before pushing (GitHub does not make PR creation and `git push` atomic, so keep `branch-prefix` reserved for this job and optionally guard `<branch-prefix>*` with a branch ruleset). A recorded first sight in the future or before the release was published is not believed and the hold starts over. The record branch is a precondition: with `require-protected-record` (default `true`) a pull request is opened only when GitHub reports the `upstream-seen` branch protected and active branch ruleset rules enforce both `deletion` and `non_fast_forward` (checked within `contents: read`; classic branch protection alone cannot be verified with `contents: read`); otherwise the first sight is recorded, the run stays a hold and warns you to protect the branch with a ruleset. When a moved tag leaves an older open pull request of this job, the plan fails closed by default after the new commit's hold ends; opt-in `refresh-stale-pr: true` (default `false`) refreshes that single bot pull request only if no other pull request uses the branch and authenticated repository activity confirms `github-actions[bot]` pushed the tip (blocking spoofed bot commit authors), rechecking immediately before the leased push. `runner` accepts only the GitHub-hosted `ubuntu-22.04`, `ubuntu-22.04-arm`, `ubuntu-24.04`, `ubuntu-24.04-arm` and `ubuntu-latest` labels. Git runs in a neutral environment, and the token reaches it only through a credential helper that reads the environment. Only this repository's own bot's open pull request for the branch counts as already open. The script is `scripts/upstream_sync.py`, inlined in the workflow byte for byte (once per job). A pull
 request opened with the job token starts no checks of its own (a GitHub rule). Run the caller from the default branch.
 
 ```yaml
@@ -1709,7 +1715,8 @@ Inputs of `upstream-sync.yml`:
 | `branch-prefix` | `upstream/` | Pull request branch is `<prefix><tag>`; a leftover branch of that name with no open pull request is replaced |
 | `pr-title-template` | `Update {repo} to {tag}` | Pull request title and commit message; only `{tag}` and `{repo}` are replaced |
 | `runner` | `ubuntu-24.04` | The runner label: `ubuntu-22.04`, `ubuntu-22.04-arm`, `ubuntu-24.04`, `ubuntu-24.04-arm` or `ubuntu-latest` only |
-| `require-protected-record` | `true` | A pull request is opened only when the `upstream-seen` branch exists and is protected; otherwise the run holds and warns. `false` opts out (not recommended) |
+| `require-protected-record` | `true` | A pull request is opened only when the `upstream-seen` branch exists, is protected, and has active ruleset rules enforcing `deletion` and `non_fast_forward`; otherwise the run holds and warns. `false` opts out (not recommended) |
+| `refresh-stale-pr` | `false` | Opt in to refreshing a single stale open pull request of this job when a moved tag's new commit finishes its hold (only if the branch tip is still created by this job); `false` fails closed and asks you to close it |
 | `dry-run` | `false` | Plan, build and check; write no record, no branch and no pull request |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner for the `build` job only (the token jobs are fixed `block`); add the hosts a build command reaches to the extra list |
 | `timeout-minutes` | `15` | Job timeout |
@@ -1993,7 +2000,7 @@ jobs:
       contents: read
       id-token: write       # PyPI Trusted Publishing; the OIDC token names THIS workflow
     steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
           allowed-endpoints: api.github.com:443 files.pythonhosted.org:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 pkg-containers.githubusercontent.com:443 productionresultssa12.blob.core.windows.net:443 pypi.org:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tuf-repo-cdn.sigstore.dev:443 upload.pypi.org:443 uploads.github.com:443
@@ -2338,17 +2345,32 @@ jobs:
 ```
 
 - Two jobs. `generate` has `contents: read`, runs `install-command` and
-  `generate-command` and keeps the tree as an artifact; it runs on pull requests
-  too, so a broken generator fails the review. `publish` has `contents: write`,
-  checks nothing out and runs none of your commands, so the write token never
-  sits beside your code. The token reaches git as a one-command header, never
-  in a remote URL.
-- The generator writes pages as flat files into `$OUT_DIR` (the `out-dir`
-  input, inside the repository) and may read `$SOURCE_SHA`. An empty tree is
-  refused, because publishing it would empty the wiki.
+  `generate-command`, validates every file in the generated tree, computes a
+  canonical SHA-256 digest over the file manifest, and keeps the tree as a
+  per-run artifact (`wiki-tree-<run_id>-<run_attempt>`); it runs on pull
+  requests too, so a broken generator fails the review. `publish` has
+  `contents: write`, checks out only the wiki and runs none of your commands,
+  so the write token never sits beside your code. Before touching the wiki
+  clone, `publish` re-validates every entry (regular non-hidden wiki pages or
+  images only, no symlinks, no `.git` or other dot-paths, no path escapes, no
+  case-insensitive collisions, bounded count, depth and size) and verifies the
+  tree digest against `generate`'s output.
+- The generator writes pages into `$OUT_DIR` (the `out-dir` input, a relative
+  directory inside the repository) and may read `$SOURCE_SHA`. An empty tree,
+  hidden files, symlinks, non-regular files, unexpected binaries, or files with
+  disallowed extensions are refused in both jobs.
 - `publish` runs only from the default branch, whatever started the run, and
   never from a pull request. The commit is by `github-actions[bot]` and names
-  the source commit. Nothing is pushed when the tree is unchanged. The fixed
+  the source commit. Nothing is pushed when the tree is unchanged. When
+  `expected-sha` is set, `publish` checks it strictly as a 40-character
+  lowercase hex SHA and compares it against the default branch's live head
+  before mutating the clone and again immediately after `git commit` and before
+  `git push`, failing closed on any mismatch or lookup error so an older run
+  cannot overwrite a newer commit. Because GitHub provides no atomic
+  cross-repository compare-and-swap between the main repository's default
+  branch and `.wiki.git`, `expected-sha` is a best-effort freshness guard;
+  callers needing strict freshness should serialize or re-run on concurrent
+  pushes. Callers that omit `expected-sha` keep the default behavior. The fixed
   concurrency group `wiki` runs one publish at a time and never cancels one
   halfway through a push.
 - **The repository owner does one thing once, and GitHub offers it only in the
@@ -2364,6 +2386,7 @@ jobs:
 | `python-version` | `3.11` | Python the install and generate commands run on |
 | `install-command` | empty (installs nothing) | Run before the generator |
 | `publish` | `true` | Push to the wiki. `false` generates and keeps the tree only |
+| `expected-sha` | empty | Optional 40-char lowercase hex commit SHA compared against the default branch's live head before modifying the clone and immediately before pushing (best-effort freshness guard; GitHub has no atomic cross-repo CAS between the main repo and `.wiki.git`); fails closed on malformed value, lookup error, or mismatch |
 | `egress-policy` | `audit` | harden-runner on every job |
 | `allowed-endpoints` | `api.github.com`, `files.pythonhosted.org`, `github.com`, `pypi.org` | The allow-list for `block`; not yet measured against a caller |
 | `extra-allowed-endpoints` | empty | Appended to the list |
@@ -2652,12 +2675,13 @@ jobs:
 
 #### A security-only repository still needs a `CI green` gate
 
-`security.yml` has no gate job of its own, so a repository whose only GYST caller is the one above produces no single
-check that branch protection can require, and a merge there is not gated. Keep the `gate` job in the example: it calls
-[`ci-gate.yml`](#ci-gate) over `security`, and the check run is named `gate / CI green`. `if: always()` is what makes it
-run, and fail, when `security` failed; without it a red scan leaves the gate skipped, which branch protection reads as
-passed. A repository that also calls `python-ci.yml` or `bash-ci.yml` already has `ci / CI green`; list `security` in the
-`needs` of one gate job (`ci-gate.yml`) instead of adding a second gate, or require both checks.
+`security.yml` includes its own internal `security-gate` (`Security green`) job that never skips and fails closed,
+including on the `skip-docs-only` fast path. A repository whose only GYST caller is the one above still keeps the outer
+`gate` job in the example: it calls [`ci-gate.yml`](#ci-gate) over `security` and produces the uniform `gate / CI green`
+check that the weekly baseline audit expects in branch protection. `if: always()` is what makes it run, and fail, when
+`security` failed; without it a red scan leaves the gate skipped, which branch protection reads as passed. A repository
+that also calls `python-ci.yml` or `bash-ci.yml` already has `ci / CI green`; list `security` in the `needs` of one gate
+job (`ci-gate.yml`) instead of adding a second gate, or require both checks.
 
 Then require it. Default-branch protection with the required check `gate / CI green` is a repository settings write, so it
 is a separate, approved step for each repository, not part of adding the caller. `scripts/audit_baseline.py` (the weekly
@@ -2698,6 +2722,9 @@ Inputs of `security.yml`:
 | `semgrep-allowed-endpoints` | the measured list | The Semgrep job's own allow-list: PyPI for the pip install, `semgrep.dev` for the rule registry, and GitHub for the SARIF upload. `extra-allowed-endpoints` is appended to it, for a private rule registry or a config fetched from another host |
 | `runs-on` | `'"ubuntu-latest"'` | Runner for every job, as a JSON string (`runs-on` takes a string, an array or an object), e.g. `'["self-hosted","linux"]'`; see the workflow header for harden-runner on self-hosted runners |
 | `allow-self-hosted` | `false` | On a runner that is not GitHub-hosted the jobs fail unless this is `true`, the caller's attestation that the runner is ephemeral, one job per VM, and isolated from secrets and the network. A self-hosted runner takes only push, schedule, workflow_dispatch, release and same-repository pull_request events, whatever this says |
+| `skip-docs-only` | `false` | Opt in to skipping heavy scans (`codeql`, `dependency-audit`, `dependency-review`, `semgrep`) on a pull request that changes only documentation. Off by default (`false`), so existing callers are unchanged. A least-privilege `classify` job (`contents: read`, `pull-requests: read`, already covered by `pull-requests: write`) reads changed paths from the GitHub API and fails closed on any doubt. `gitleaks` (secret scan) and `advanced-security-check` never skip, non-pull-request events (`push`, `schedule`, `workflow_dispatch`) never skip, and `security-gate` (`Security green`, `if: always()`) always runs and records the `docs-only` reason when heavy scans were skipped |
+| `docs-only-patterns` | `*.md`, `docs/**/*.md` | Newline-separated root-anchored globs for paths that allow heavy scans to skip when `skip-docs-only` is true. Catch-all patterns are refused |
+| `never-skip-patterns` | empty | Newline-separated globs that always run every scan, on top of `.github/**`. Used with `skip-docs-only` |
 | `snyk` | `false` | Snyk Code and Snyk Open Source; needs `SNYK_TOKEN` in the Doppler config. Runs only on a trusted ref, never on a pull request |
 | `snyk-on` | `schedule` | When Snyk runs: `schedule` is the weekly cron and `workflow_dispatch` only; `push` adds every push to the default branch and every tag. Snyk's free plan meters tests per month across the whole account, one Code and one Open Source test per run, and ten repositories on `push` spent a month's Code tests in a day. Never on a pull request |
 | `snyk-install-command` | empty | For a repository with no lock (`pip-audit-requirements: ""`) that declares its dependencies in `pyproject.toml`: the install Snyk Open Source scans a freeze of, such as `pip install .`. Empty with no lock leaves Snyk's discovery, which reads no PEP 621 `pyproject.toml` and ends in a "nothing to scan" warning |

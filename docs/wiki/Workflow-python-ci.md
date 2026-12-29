@@ -19,7 +19,7 @@ exist. See [Why GYST exists](Why-GYST-exists.md).
 | `typecheck` | `contents: read` | Only when `typecheck-command` is set; part of the gate |
 | `workflow-lint` | `contents: read` | actionlint and zizmor over *your* `.github/workflows`; turn off on one job when another already runs it |
 | `test` | `contents: read`, **no OIDC token** | Runs your tests and everything they import. It never holds a token, because that code could mint one |
-| `distro` | `contents: read` | Only when `distros` is non-empty. Runs your install and test commands as root in a throwaway container of a distribution's official image, under its own egress list. The container shares the job's network namespace, so the egress block still applies |
+| `distro` | `contents: read` | Only when `distros` is non-empty. Runs `distro-setup-command` as root in a throwaway container of a distribution's official image under its own egress list, then runs install and test as root by default or drops to `distro-user` when set. The container shares the job's network namespace, so the egress block still applies |
 | `coverage` | `contents: read`, `id-token: write` | Downloads the report artifact and uploads to Codecov over OIDC. Never runs on a pull request, so nothing your tests execute ever runs beside a token. Coverage therefore appears per push to the default branch, not per pull request |
 | `smoke` | `contents: read` | Installs the project and runs `smoke-command` |
 | `docker` | `contents: read` | Builds the image for one platform, never pushes, runs `docker-test-command` against it |
@@ -89,6 +89,21 @@ row, and a test checks that the example grants every permission the workflow dec
   worth turning on without a script of your own.
 - **Workflow lint under `block`** needs `registry.npmjs.org` for actionlint, so the default list carries it; before that
   it was an entry every caller added by hand (issue #65).
+- **Non-root distro container tests (`distro-user`).** Official distribution images start as root so `distro-setup-command`
+  can install packages with `apt-get` or `dnf`. A test suite that checks POSIX `chmod 000` errors or enforces a non-root
+  guard can set `distro-user: runner` (matches the host runner's non-zero UID:GID so `/src` stays owned by that user) or a
+  numeric `uid:gid` (both IDs in `1..2147483647`). After setup completes, the container creates an atomic `0700` directory
+  under `/tmp` with private `0700` `home`, `tmp`, and `venv` subdirectories owned by that user (using `O_NOFOLLOW`
+  descriptors), ensures `/etc/passwd` and `/etc/group` entries exist, and drops privileges irreversibly before creating the
+  virtual environment and running `install-command` and `test-command`. Empty (the default) preserves root execution for
+  backwards compatibility; `0` or any malformed value fails closed before `docker run`.
+- **Non-group-writable Python path (`non-group-writable-python`).** Hosted runner toolcache directories can sit under a
+  group-writable parent, which causes strict child-process path checks to refuse the interpreter. Set
+  `non-group-writable-python: true` (off by default) to prepare a verified interpreter and virtual environment under a `0700`
+  directory inside `$HOME` without needing `sudo`: if the active Python installation sits under a group- or world-writable
+  path, the step copies its base prefix cleanly with group/world write bits removed, creates a fresh virtual environment,
+  verifies every traversed directory and symlink target plus the live interpreter, and exports it via `GITHUB_PATH` and
+  `GITHUB_ENV`. Windows runners or any group-/world-writable ancestor fail closed.
 
 <!-- inputs -->
 

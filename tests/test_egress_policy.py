@@ -20,19 +20,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_actions, collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
-
-
-def collect_workflows(root: Path) -> list[Path]:
-    """GitHub reads both `.yml` and `.yaml` from the workflows directory; so does every guard here."""
-    return sorted([*root.glob("*.yml"), *root.glob("*.yaml")])
-
-
-def collect_actions(root: Path) -> list[Path]:
-    """Both spellings of a composite action's file (`action.yml` and `action.yaml`), at any depth: a nested action
-    (`actions/network/probe/action.yml`) is called by `uses: ./.github/actions/network/probe` all the same."""
-    return sorted([*root.rglob("action.yml"), *root.rglob("action.yaml")])
 
 
 SCRIPT_SUFFIXES = (".sh", ".bash", ".py", ".ps1")
@@ -412,6 +402,7 @@ KEPT_BLOCK = {
     ("python-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
     ("tofu-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
     ("bash-ci.yml", "classify"),  # likewise
+    ("security.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#462)
     ("python-package-release.yml", "build"),  # builds the distribution that is published
     ("python-package-release.yml", "github-release"),  # contents: write, id-token, attestations
     ("security.yml", "snyk"),  # id-token, Doppler, SNYK_TOKEN
@@ -1002,7 +993,7 @@ def canary_leftovers(workflows: list[Path], actions: Path, script_roots: list[Pa
     collection (every yml and yaml, every action manifest at any depth, every script file, the raw text); the
     assertion is strict."""
     found = []
-    manifests = [*workflows, *collect_actions(actions)]
+    manifests = [*workflows, *collect_actions(actions, missing_ok=True)]
     for path in sorted(manifests):
         text = path.read_text()
         if "canary_probe" in text:
