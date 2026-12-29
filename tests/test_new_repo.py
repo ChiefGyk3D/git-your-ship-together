@@ -332,7 +332,7 @@ def test_tofu_auto_detection_root_and_multi_dir_with_terraform_dependabot(tmp_pa
     assert "test" not in job["with"], "tofu test stays opt-in until mocked providers are confirmed"
     assert "workflow-lint" not in job["with"], "solo tofu job keeps workflow-lint on"
     ci_text = caller_text(out, "ci.yml")
-    assert "# test: true" in ci_text and "# policy-directories: policies" in ci_text
+    assert "# test: true" in ci_text and "# policy-directories: 'policies'" in ci_text
     assert audit.expected_gates(ci_text) == {"tofu / CI green"}
     assert '"checks": [{"context": "tofu / CI green"}]' in stdout
     assert "languages:    tofu" in stdout
@@ -662,6 +662,38 @@ def test_hostile_cli_inputs_are_rejected_cleanly(tmp_path, extra_args, expected_
     result = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True, check=False)
     assert result.returncode != 0
     assert expected_err in result.stderr
+
+
+def test_unicode_line_separator_in_shell_test_name_cannot_inject_yaml(tmp_path):
+    evil = "tests/ok\u2028  pwn:\u2028    runs-on: ubuntu-latest.sh"
+    tree = write(tmp_path / "tree", {evil: "#!/bin/sh\necho hi\n", "bin/app.sh": "#!/bin/sh\necho ok\n"})
+    out = tmp_path / "out"
+    adopt(tree, out)
+    text = caller_text(out, "ci.yml")
+    assert "\u2028" not in text
+    assert "pwn" not in text
+    assert set(workflow(out, "ci.yml")["jobs"]) == {"ci"}
+
+
+def test_yaml_scalar_like_directory_names_remain_strings(tmp_path):
+    tree = write(
+        tmp_path / "tree",
+        {
+            "true/main.tf": "terraform {}\n",
+            "123/app.ino": "void setup() {}\n",
+            "hugo.toml": 'baseURL = "https://example.org/"\npublishDir = "true"\n',
+        },
+    )
+    out = tmp_path / "out"
+    adopt(tree, out)
+    ci = workflow(out, "ci.yml")
+    assert ci["jobs"]["tofu"]["with"]["directories"] == "true"
+    assert type(ci["jobs"]["tofu"]["with"]["directories"]) is str
+    assert ci["jobs"]["firmware"]["with"]["sketches"] == "123"
+    assert type(ci["jobs"]["firmware"]["with"]["sketches"]) is str
+    assert ci["jobs"]["site"]["with"]["output-dir"] == "true"
+    assert type(ci["jobs"]["site"]["with"]["output-dir"]) is str
+    _assert_matches_live_contracts(out)
 
 
 def test_new_repo_script_passes_bash_syntax_and_generated_workflows_pass_zizmor(tmp_path):

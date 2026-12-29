@@ -219,6 +219,7 @@ is_safe_file() {
 
 is_safe_rel_dir() {
   # A relative directory path safe to place in a space-separated workflow input.
+  local LC_ALL=C
   local d=$1
   [ "$d" = "." ] && return 0
   [[ $d =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
@@ -448,6 +449,7 @@ PY
 
 detect_bash() {
   # The indent the scripts already write: two or four spaces, by majority.
+  local LC_ALL=C
   local two=0 four=0 c f
   local -a runners=()
   while IFS= read -r -d '' f; do
@@ -461,7 +463,7 @@ detect_bash() {
     esac
     case "$f" in
       test/*.sh | test/*.bash | test/*.bats | tests/*.sh | tests/*.bash | tests/*.bats)
-        if [ ${#runners[@]} -lt 5 ] && [[ ! $f =~ [[:cntrl:]] ]]; then
+        if [ ${#runners[@]} -lt 5 ] && [[ $f =~ ^[A-Za-z0-9._/-]+$ ]]; then
           runners+=("$f")
         fi
         ;;
@@ -739,14 +741,14 @@ write_ci() {
       echo "    secrets:"
       echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
       echo "    with:"
-      echo "      directories: $tofu_dirs"
+      echo "      directories: '$tofu_dirs'"
       if $tofu_test_hint; then
         echo "      # OpenTofu tests (*.tftest.hcl) seen; enable when tests use mocked providers:"
         echo "      # test: true"
       fi
       if [ -n "$tofu_policy_dirs" ]; then
         echo "      # Rego policy directories seen: $tofu_policy_dirs"
-        echo "      # policy-directories: $tofu_policy_dirs"
+        echo "      # policy-directories: '$tofu_policy_dirs'"
       fi
       if $has_workflow_lint; then
         echo "      workflow-lint: false   # an earlier job above already lints the workflow files"
@@ -765,7 +767,7 @@ write_ci() {
       echo "    permissions:"
       echo "      contents: read"
       echo "    with:"
-      echo "      sketches: $arduino_sketches"
+      echo "      sketches: '$arduino_sketches'"
       echo "      # Set fqbn and cores for your board (defaults: arduino:avr:uno and arduino:avr@1.8.8)."
       echo "      # For non-Arduino cores, also set additional-urls and extra-allowed-endpoints."
       if $has_workflow_lint; then
@@ -785,12 +787,12 @@ write_ci() {
       echo "    secrets:"
       echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
       echo "    with:"
-      echo "      project-name: $pages_project"
+      echo "      project-name: '$pages_project'"
       echo "      build-command: hugo --minify"
-      echo "      output-dir: $pages_output_dir"
-      echo "      branch: $default_branch"
+      echo "      output-dir: '$pages_output_dir'"
+      echo "      branch: '$default_branch'"
       echo "      egress-policy: block"
-      echo "      doppler-project: $pages_project"
+      echo "      doppler-project: '$pages_project'"
       echo "      doppler-config: ci"
       echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
       if ! $has_workflow_lint; then
@@ -1229,6 +1231,9 @@ if ! $dry_run; then
   resolve_pin
   clone_if_needed
   default_branch=$(gh api "repos/$repo" --jq .default_branch)
+  if ! LC_ALL=C bash -c '[[ $1 =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]{0,99}$ ]]' _ "$default_branch"; then
+    die "unexpected default branch '$default_branch'"
+  fi
 else
   [ -n "$pin" ] || pin="v0.0.0"
   [ -n "$sha" ] || sha="0000000000000000000000000000000000000000"
