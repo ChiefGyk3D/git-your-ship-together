@@ -394,6 +394,7 @@ KEPT_BLOCK = {
     ("docs-pages.yml", "deploy"),  # pages: write, id-token
     ("lory-audit.yml", "audit"),  # LORY_PIPELINE_TOKEN, a third-party bearer token
     ("pin-comments.yml", "pin-comments"),  # the job token goes to the GitHub API lookups
+    ("stale-actions.yml", "stale-actions"),  # the job token goes to api.github.com for release lookups
     ("project-sync.yml", "sync"),  # id-token, Doppler, a GitHub App token
     ("repin.yml", "repin"),  # a GitHub App token that can push workflow files and open pull requests
     ("pages-deploy.yml", "build"),  # runs caller code; its artifact is deployed by `deploy`
@@ -1073,6 +1074,7 @@ EGRESS_POLICY_BASELINE = {
     "python-package-release.yml": "block",
     "repin.yml": "block",
     "security.yml": "block",
+    "stale-actions.yml": "block",
     "threat-model.yml": "audit",
     "tofu-ci.yml": "audit",
     "token-drift.yml": "block",
@@ -1090,7 +1092,7 @@ SECRETLESS_BASELINE = {
     "container-release.yml", "dast.yml", "node-typecheck.yml", "pages-deploy.yml", "parallel-ci.yml",
     "pin-comments.yml", "pr-title-lint.yml",
     "python-ci.yml", "python-docker-release.yml", "python-fuzz.yml", "python-package-release.yml",
-    "security.yml", "threat-model.yml", "tofu-ci.yml", "token-drift.yml", "vendored-drift.yml",
+    "security.yml", "stale-actions.yml", "threat-model.yml", "tofu-ci.yml", "token-drift.yml", "vendored-drift.yml",
     "verify-published.yml",
 }  # fmt: skip
 

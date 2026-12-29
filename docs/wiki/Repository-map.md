@@ -74,6 +74,7 @@ publish).
 | `upstream-sync.yml` | [Automation](Workflow-upstream-sync.md) | Scheduled: pin an upstream release by commit SHA, hold it N days from when this job first saw it (record on the `upstream-seen` branch), build, open a pull request |
 | `repin.yml` | [Automation](Which-workflow-do-I-need.md) | Scheduled: open one pin-only pull request when a caller's GYST pins are behind the latest release ([repin](Workflow-repin.md)) |
 | `pin-comments.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a `# vX.Y.Z` comment on a SHA-pinned `uses:` does not name the pinned commit |
+| `stale-actions.yml` | [Automation](Which-workflow-do-I-need.md) | Report SHA-pinned third-party actions whose `# vX.Y.Z` comment is behind the latest GitHub release in the job summary (advisory by default) |
 | `base-image-digest.yml` | [Release](Which-workflow-do-I-need.md) | Scheduled: fail when a pinned base-image digest has a fixable finding its tag's current digest fixes |
 | `python-package-release.yml` | [Release](Which-workflow-do-I-need.md) | Build, check, publish to the GitHub release (PyPI via a direct pypa publish step in the caller's own job) |
 | `artifact-release.yml` | [Release](Which-workflow-do-I-need.md) | Build any file, sign it, attach it to the release |
@@ -138,6 +139,7 @@ publish).
 | `scripts/check_vendored_drift.py` | The drift check `vendored-drift.yml` inlines byte for byte; also runnable locally |
 | `scripts/upstream_sync.py` | The release watcher, first-seen record and pin writer `upstream-sync.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pin_comments.py` | The pin-comment check `pin-comments.yml` inlines byte for byte; also runnable locally |
+| `scripts/stale_actions.py` | The stale-action report `stale-actions.yml` inlines byte for byte (REST only, stdlib only); also runnable locally |
 | `scripts/base_image_digest.py` | The pin reader and report comparison `base-image-digest.yml` inlines byte for byte |
 | `scripts/fetch-release.sh` | `fetch_release URL OUT SHA256`: the one release-asset download `bash-ci`, `tofu-ci`, `arduino-ci`, `security`, `container-release`, `python-package-release`, `base-image-digest` and `verify-published` inline byte for byte: at most 5 tries with backoff and jitter inside 170 s, the pinned SHA-256 mandatory and fatal, the job token sent to github.com only where a job already holds one |
 | `scripts/trivy_sarif_summary.py` | The failed-scan diagnostic `container-release.yml` inlines byte for byte: rule id, path and count per hit and the totals by severity from the scan's SARIF (never the matched text); also runnable locally |

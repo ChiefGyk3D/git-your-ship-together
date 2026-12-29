@@ -68,6 +68,7 @@ REUSABLE = [
         "agent-scan.yml",
         "vendored-drift.yml",
         "pin-comments.yml",
+        "stale-actions.yml",
         "pr-title-lint.yml",
         "token-drift.yml",
         "base-image-digest.yml",
@@ -106,6 +107,7 @@ DOPPLER = [
         "agent-scan.yml",
         "vendored-drift.yml",
         "pin-comments.yml",
+        "stale-actions.yml",
         "pr-title-lint.yml",
         "token-drift.yml",
         "base-image-digest.yml",
@@ -174,7 +176,7 @@ def all_steps(path: Path):
 
 
 def test_there_is_something_to_check():
-    assert len(REUSABLE) == 30, "expected the thirty callable workflows"
+    assert len(REUSABLE) == 31, "expected the thirty-one callable workflows"
     assert len(DOPPLER) == 6, "expected six of them to fetch CI secrets"
     assert [p.name for p in LANGUAGE_CI] == [
         "arduino-ci.yml",

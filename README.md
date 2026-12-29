@@ -76,6 +76,7 @@ Twenty-four reusable workflows and five composite actions:
 | `.github/workflows/upstream-sync.yml` | Opt-in upstream watcher: follows another repository's stable releases, pins one by full commit SHA (tags dereferenced), holds each release for N days counted from when the job FIRST SAW it (a record on the `upstream-seen` branch, never git dates), runs your build command and opens a pull request. Never merges. Needs `contents: write` and `pull-requests: write`; see [Upstream sync](#upstream-sync) |
 | `.github/workflows/repin.yml` | Opt-in scheduled re-pin: when a caller's pins of these workflows are behind the latest release, opens ONE pin-only pull request (SHA and `# vX.Y.Z` comment only), refuses and names it when the release changes an input the caller uses, never merges. Needs a GitHub App (Contents, Pull requests, Workflows: write) whose private key is fetched from Doppler; without one it reports only. See [Scheduled re-pin](#scheduled-re-pin) |
 | `.github/workflows/pin-comments.yml` | Opt-in check that the `# vX.Y.Z` comment on each SHA-pinned `uses:` line names the pinned commit (GitHub API lookup, bounded; an unverifiable lookup fails unless `unverified: warn`). Script: `scripts/check_pin_comments.py`. |
+| `.github/workflows/stale-actions.yml` | Opt-in stale-action report: lists SHA-pinned third-party actions whose `# vX.Y.Z` comment is behind the latest GitHub release in a Markdown table and job summary without failing by default (`fail-on-stale: false`). Script: `scripts/stale_actions.py`. |
 | `.github/workflows/token-drift.yml` | Opt-in check that a vendored file (brand tokens) still equals its pin, and with `check-live` that the pin still equals the source repository's file at one resolved commit (public source, `api.github.com` only). Read-only, no secret |
 | `.github/workflows/node-typecheck.yml` | Opt-in TypeScript type-check for a Node project with a lockfile: `npm ci --ignore-scripts --no-audit --no-fund` then `npx --no-install tsc -p .` from one directory. The commands and the egress list (`github.com`, `api.github.com`, `registry.npmjs.org`) are fixed; no secret, `contents: read` |
 | `.github/workflows/pr-title-lint.yml` | Opt-in pull request title check: a configurable Python regular expression, length ceiling and prefix bypass list. Reads only the event payload, checks out no code and holds no token |
@@ -1746,6 +1747,40 @@ Inputs of `pin-comments.yml`:
 | Input | Default | Meaning |
 |---|---|---|
 | `unverified` | `fail` | `fail` or `warn`: what a lookup that could not be completed does |
+| `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner; the job holds the job token, so it follows `egress-policy` |
+| `egress-policy-secretless` | `block` | Validated but unused: this job holds the job token, so it follows `egress-policy` |
+| `timeout-minutes` | `10` | Job timeout |
+
+### Stale action report
+
+`stale-actions.yml` lists SHA-pinned third-party actions (in `.github/workflows/*.yml|yaml` and
+`.github/actions/**/action.yml|yaml`) whose `# vX.Y.Z` version comment is behind the repository's latest GitHub release.
+Each unique `owner/repo` is queried once through the GitHub Releases REST API (`/repos/{owner}/{repo}/releases/latest`)
+with bounded timeouts, retries, response-size cap, and lookup budget; `GITHUB_TOKEN` is sent only to
+`https://api.github.com` and all redirects are refused. Repositories with no GitHub Release or a non-semver release tag
+are reported as skipped rather than stale. The workflow prints a Markdown table (names and counts only) to stdout and
+appends it to the GitHub job summary without failing by default (`fail-on-stale: false`). Scan errors (no workflow files,
+symlinks, escapes, unreadable files) and unverified API lookups exit `2` so an unreachable API never reads as clean.
+The script is `scripts/stale_actions.py`, inlined in the workflow byte for byte, so you can also run it locally.
+
+```yaml
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  stale-actions:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/stale-actions.yml@<sha> # vX.Y.Z
+    permissions:
+      contents: read
+```
+
+Inputs of `stale-actions.yml`:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `fail-on-stale` | `false` | Fail the job (exit `1`) when any SHA-pinned action is behind its latest release |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner; the job holds the job token, so it follows `egress-policy` |
 | `egress-policy-secretless` | `block` | Validated but unused: this job holds the job token, so it follows `egress-policy` |
 | `timeout-minutes` | `10` | Job timeout |
