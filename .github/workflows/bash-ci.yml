@@ -221,7 +221,7 @@ on:
                 exit 1
               fi
               if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-                dpkg --configure -a >/dev/null 2>&1 || true
+                _run_bounded 60 dpkg --configure -a >/dev/null 2>&1 || true
               fi
               rm -rf /var/lib/apt/lists/*
               sleep $((attempt * 20 > 60 ? 60 : attempt * 20))

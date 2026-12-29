@@ -244,7 +244,44 @@ exec "$@"
     assert proc.returncode == 0, proc.stderr
     calls = log.read_text(encoding="utf-8").splitlines()
     assert "apt-get attempt 1 of 6 failed (exit 124)" in proc.stderr
+    assert "timeout -k 10 60 dpkg --configure -a" in calls
     assert "dpkg --configure -a" in calls
+    assert any(c.startswith("rm -rf /var/lib/apt/lists/") for c in calls)
+    assert "sleep 20" in calls
+    assert any(" install " in c for c in calls if c.startswith("apt-get "))
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS)
+def test_setup_continues_retrying_when_dpkg_recovery_itself_times_out(tmp_path: Path, workflow: str) -> None:
+    counter = tmp_path / "attempt.txt"
+    counter.write_text("0", encoding="utf-8")
+    env, log = _setup_env(
+        tmp_path,
+        apt_body='echo "apt-get $*" >> "$LOG_FILE"\nexit 0\n',
+        timeout_body=f"""echo "timeout $*" >> "$LOG_FILE"
+if [ "${{4:-}}" = "dpkg" ]; then
+  exit 124
+fi
+n=$(( $(cat "{counter}") + 1 ))
+echo "$n" > "{counter}"
+if [ "$n" -eq 1 ]; then
+  exit 124
+fi
+shift 3
+exec "$@"
+""",
+    )
+    proc = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", 'eval "$SETUP"'],
+        env={**env, "SETUP": _default_setup(workflow)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert "timeout -k 10 60 dpkg --configure -a" in calls
     assert any(c.startswith("rm -rf /var/lib/apt/lists/") for c in calls)
     assert "sleep 20" in calls
     assert any(" install " in c for c in calls if c.startswith("apt-get "))
