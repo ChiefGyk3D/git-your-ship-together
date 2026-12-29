@@ -162,6 +162,8 @@ def good_answers() -> dict[str, tuple[int, dict | list]]:
             200,
             {"name": "DOPPLER_IDENTITY_ID", "value": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"},
         ),
+        f"{r}/dependabot/alerts?state=open&per_page=100": (200, []),
+        f"{r}/code-scanning/alerts?state=open&per_page=100": (200, []),
     }
 
 
@@ -299,6 +301,7 @@ def test_a_compliant_repository_passes_every_check():
         "dependabot-ecosystem",
         "doppler-identity",
         "pre-commit-hook",
+        "open-alerts",
         "auto-merge-enabled",
         "tag-ruleset",
     }
@@ -2878,3 +2881,511 @@ def test_risk_exceptions_rejects_missing_or_malformed_where(where):
         entry["where"] = where
     result = audit.check_risk_exceptions(REPO_NAME, {("pip-audit", "PYSEC-2026-3740")}, [entry], today=TODAY)
     assert result.status == audit.FAIL and "not for pip-audit" in result.detail
+
+
+# --- open alerts age check and baseline/severity-policy.yaml (#443) ----------
+
+ALERT_NOW = audit.dt.datetime(2026, 12, 29, 12, 0, 0, tzinfo=audit.dt.UTC)
+DEPENDABOT_ALERTS_URL = f"/repos/{REPO_NAME}/dependabot/alerts?state=open&per_page=100"
+CODE_SCANNING_ALERTS_URL = f"/repos/{REPO_NAME}/code-scanning/alerts?state=open&per_page=100"
+
+
+def _ts_ago(**delta_kwargs) -> str:
+    return (ALERT_NOW - audit.dt.timedelta(**delta_kwargs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _dep_alert(severity: str, created_at: str, **extra) -> dict:
+    return {
+        "number": 42,
+        "state": "open",
+        "created_at": created_at,
+        "html_url": "https://github.com/ChiefGyk3D/example/security/dependabot/42",
+        "dependency": {"package": {"name": "secret-pkg-name"}},
+        "security_advisory": {
+            "ghsa_id": "GHSA-9999-8888-7777",
+            "cve_id": "CVE-2026-99999",
+            "severity": severity,
+            "summary": "Remote code execution via crafted payload in secret-pkg-name",
+        },
+        **extra,
+    }
+
+
+def _cs_alert(severity: str | None, created_at: str, rule_severity: str = "error", **extra) -> dict:
+    rule = {
+        "id": "py/sql-injection",
+        "severity": rule_severity,
+        "security_severity_level": severity,
+        "description": "SQL injection in src/private/handler.py",
+    }
+    return {
+        "number": 17,
+        "state": "open",
+        "created_at": created_at,
+        "html_url": "https://github.com/ChiefGyk3D/example/security/code-scanning/17",
+        "rule": rule,
+        "most_recent_instance": {"location": {"path": "src/private/handler.py"}},
+        **extra,
+    }
+
+
+def test_shipped_severity_policy_matches_schema_and_safo_shape():
+    import yaml
+
+    raw_path = REPO / "baseline" / "severity-policy.yaml"
+    raw = yaml.safe_load(raw_path.read_text(encoding="utf-8"))
+    policy = audit.load_severity_policy()
+
+    assert raw["version"] == 1
+    assert set(raw) == {"version", "bounds_days"}
+    assert set(raw["bounds_days"]) == {"critical", "high", "medium", "low"}
+    assert policy.version == raw["version"]
+    assert policy.bounds_days == raw["bounds_days"]
+    assert type(policy.critical) is int and policy.critical >= 1
+    assert type(policy.high) is int and policy.high >= 1
+
+
+@pytest.mark.parametrize("severity", ["critical", "high"])
+@pytest.mark.parametrize("source", ["dependabot", "code-scanning"])
+def test_open_alerts_enforces_exact_bounds_from_policy_file(severity, source, monkeypatch, capsys):
+    import yaml
+
+    raw = yaml.safe_load((REPO / "baseline" / "severity-policy.yaml").read_text(encoding="utf-8"))
+    bound_days = raw["bounds_days"][severity]
+    monkeypatch.setattr(audit, "_now", lambda: ALERT_NOW)
+
+    def make_answers(created_at: str) -> dict:
+        answers = good_answers()
+        if source == "dependabot":
+            answers[DEPENDABOT_ALERTS_URL] = (200, [_dep_alert(severity, created_at)])
+        else:
+            answers[CODE_SCANNING_ALERTS_URL] = (200, [_cs_alert(severity, created_at)])
+        return answers
+
+    # Exact bound passes.
+    at_bound = make_answers(_ts_ago(days=bound_days))
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(at_bound)))["open-alerts"]
+    assert status == audit.PASS, detail
+
+    # One second past the policy bound fails, and main() exits with code 1.
+    past_bound = make_answers(_ts_ago(days=bound_days, seconds=1))
+    monkeypatch.setattr(audit, "github_fetcher", lambda _tok: fetcher(past_bound))
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    code = audit.main([REPO_NAME])
+    out = capsys.readouterr().out
+    assert code == 1, out
+    assert f"overdue open alerts: {severity}=1 (>{bound_days}d)" in out
+
+
+def test_open_alerts_enforces_custom_policy_file_not_hardcoded_bounds(tmp_path):
+    policy_file = tmp_path / "severity-policy.yaml"
+    policy_file.write_text("version: 1\nbounds_days:\n  critical: 2\n  high: 5\n  medium: 10\n  low: null\n")
+    policy = audit.load_severity_policy(policy_file, root=tmp_path)
+    assert policy.bounds_days == {"critical": 2, "high": 5, "medium": 10, "low": None}
+
+    answers = {
+        DEPENDABOT_ALERTS_URL: (200, [_dep_alert("critical", _ts_ago(days=3))]),
+        CODE_SCANNING_ALERTS_URL: (200, [_cs_alert("high", _ts_ago(days=5))]),
+    }
+    result = audit.check_open_alerts(REPO_NAME, fetcher(answers), policy=policy, now=ALERT_NOW)
+    assert result.status == audit.FAIL
+    assert "critical=1 (>2d)" in result.detail
+    assert "high=" not in result.detail.split(";")[0]
+
+
+def test_open_alerts_reports_counts_only_and_never_leaks_alert_details(monkeypatch, capsys):
+    monkeypatch.setattr(audit, "_now", lambda: ALERT_NOW)
+    answers = good_answers()
+    answers[DEPENDABOT_ALERTS_URL] = (200, [_dep_alert("critical", _ts_ago(days=15))])
+    answers[CODE_SCANNING_ALERTS_URL] = (200, [_cs_alert("high", _ts_ago(days=45))])
+
+    monkeypatch.setattr(audit, "github_fetcher", lambda _tok: fetcher(answers))
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    code = audit.main([REPO_NAME])
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert code == 1
+    assert "critical=1 (>7d), high=1 (>30d)" in combined
+    assert "open: critical=1, high=1, medium=0, low=0" in combined
+    for forbidden in (
+        "GHSA-9999-8888-7777",
+        "CVE-2026-99999",
+        "secret-pkg-name",
+        "Remote code execution",
+        "py/sql-injection",
+        "src/private/handler.py",
+        "SQL injection",
+        "/security/dependabot/42",
+        "/security/code-scanning/17",
+    ):
+        assert forbidden not in combined, f"leaked {forbidden!r} in audit output"
+
+
+def test_open_alerts_passes_within_bounds_and_non_blocking_medium_low():
+    policy = audit.load_severity_policy()
+    answers = {
+        DEPENDABOT_ALERTS_URL: (
+            200,
+            [
+                _dep_alert("critical", (ALERT_NOW - audit.dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S+00:00")),
+                _dep_alert("moderate", _ts_ago(days=120)),
+                _dep_alert("low", _ts_ago(days=400)),
+                _dep_alert("critical", _ts_ago(days=90), state="dismissed"),
+            ],
+        ),
+        CODE_SCANNING_ALERTS_URL: (
+            200,
+            [
+                _cs_alert("high", (ALERT_NOW - audit.dt.timedelta(days=10)).isoformat()),
+                _cs_alert(None, _ts_ago(days=200), rule_severity="warning"),
+                _cs_alert(None, _ts_ago(days=200), rule_severity="note"),
+                _cs_alert("critical", _ts_ago(days=90), state="fixed"),
+            ],
+        ),
+    }
+    result = audit.check_open_alerts(REPO_NAME, fetcher(answers), policy=policy, now=ALERT_NOW)
+    assert result.status == audit.PASS, result.detail
+    assert "open: critical=1, high=1, medium=2, low=2" in result.detail
+    assert "overdue non-blocking: medium=2 (>90d)" in result.detail
+
+
+def test_open_alerts_code_scanning_error_without_security_level_counts_as_high():
+    policy = audit.load_severity_policy()
+    answers = {
+        DEPENDABOT_ALERTS_URL: (200, []),
+        CODE_SCANNING_ALERTS_URL: (200, [_cs_alert(None, _ts_ago(days=40), rule_severity="error")]),
+    }
+    result = audit.check_open_alerts(REPO_NAME, fetcher(answers), policy=policy, now=ALERT_NOW)
+    assert result.status == audit.FAIL
+    assert "high=1 (>30d)" in result.detail
+
+
+def test_open_alerts_handles_timezone_offsets_in_utc():
+    policy = audit.load_severity_policy()
+    # 2026-12-22T14:00:00+02:00 == 2026-12-22T12:00:00Z -> exactly 7 days old -> PASS.
+    at_bound = {
+        DEPENDABOT_ALERTS_URL: (200, [_dep_alert("critical", "2026-12-22T14:00:00+02:00")]),
+        CODE_SCANNING_ALERTS_URL: (200, []),
+    }
+    assert audit.check_open_alerts(REPO_NAME, fetcher(at_bound), policy=policy, now=ALERT_NOW).status == audit.PASS
+    # 2026-12-22T13:59:59+02:00 == 2026-12-22T11:59:59Z -> 7 days + 1s -> FAIL.
+    past_bound = {
+        DEPENDABOT_ALERTS_URL: (200, [_dep_alert("critical", "2026-12-22T13:59:59+02:00")]),
+        CODE_SCANNING_ALERTS_URL: (200, []),
+    }
+    assert audit.check_open_alerts(REPO_NAME, fetcher(past_bound), policy=policy, now=ALERT_NOW).status == audit.FAIL
+
+
+@pytest.mark.parametrize(
+    ("dep_answer", "cs_answer", "expect_text"),
+    [
+        ((403, {"message": "Resource not accessible by integration"}), (200, []), "Dependabot alerts: read"),
+        ((200, []), (403, {"message": "Resource not accessible by integration"}), "Code scanning alerts: read"),
+        ((404, {"message": "Not Found"}), (200, []), "HTTP 404"),
+        ((200, []), (500, {"message": "Server Error"}), "HTTP 500"),
+        ((599, {"message": "transport error: URLError"}), (200, []), "HTTP 599"),
+        ((200, {"unexpected": "object"}), (200, []), "dependabot"),
+        ((200, []), (200, {"unexpected": "object"}), "code-scanning"),
+    ],
+)
+def test_open_alerts_unreadable_endpoints_fail_closed_to_unknown_exit_2(
+    dep_answer, cs_answer, expect_text, monkeypatch, capsys
+):
+    monkeypatch.setattr(audit, "_now", lambda: ALERT_NOW)
+    answers = good_answers()
+    answers[DEPENDABOT_ALERTS_URL] = dep_answer
+    answers[CODE_SCANNING_ALERTS_URL] = cs_answer
+    monkeypatch.setattr(audit, "github_fetcher", lambda _tok: fetcher(answers))
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+
+    code = audit.main([REPO_NAME])
+    out = capsys.readouterr().out
+    assert code == 2, out
+    assert "UNKNOWN" in out and expect_text in out
+
+
+def test_open_alerts_confirmed_overdue_fail_is_not_masked_by_other_source_403():
+    policy = audit.load_severity_policy()
+    answers = {
+        DEPENDABOT_ALERTS_URL: (200, [_dep_alert("critical", _ts_ago(days=10))]),
+        CODE_SCANNING_ALERTS_URL: (403, {"message": "Forbidden"}),
+    }
+    result = audit.check_open_alerts(REPO_NAME, fetcher(answers), policy=policy, now=ALERT_NOW)
+    assert result.status == audit.FAIL
+    assert "critical=1 (>7d)" in result.detail and "unreadable: code-scanning" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("source", "bad_item"),
+    [
+        ("dependabot", "not-a-dict"),
+        ("dependabot", {"state": "open", "security_advisory": {"severity": "critical"}}),
+        ("dependabot", _dep_alert("critical", "2026-12-01")),
+        ("dependabot", _dep_alert("critical", "2026-12-01T00:00:00")),
+        ("dependabot", _dep_alert("critical", "2026-02-30T00:00:00Z")),
+        ("dependabot", _dep_alert("critical", "2027-01-15T00:00:00Z")),
+        ("dependabot", _dep_alert("urgent", _ts_ago(days=1))),
+        ("dependabot", {**_dep_alert("critical", _ts_ago(days=1)), "state": "snoozed"}),
+        (
+            "dependabot",
+            {
+                "state": "open",
+                "created_at": _ts_ago(days=1),
+                "security_advisory": {"severity": "bogus"},
+                "security_vulnerability": {"severity": "low"},
+            },
+        ),
+        (
+            "dependabot",
+            {
+                "state": "open",
+                "created_at": _ts_ago(days=1),
+                "security_advisory": "bad",
+                "security_vulnerability": {"severity": "low"},
+            },
+        ),
+        ("code-scanning", {"state": "open", "created_at": _ts_ago(days=1), "rule": None}),
+        ("code-scanning", _cs_alert("urgent", _ts_ago(days=1))),
+        ("code-scanning", _cs_alert(None, _ts_ago(days=1), rule_severity="unknown")),
+    ],
+)
+def test_open_alerts_malformed_items_fail_closed_without_echoing_payload(source, bad_item):
+    policy = audit.load_severity_policy()
+    answers = {
+        DEPENDABOT_ALERTS_URL: (200, [bad_item] if source == "dependabot" else []),
+        CODE_SCANNING_ALERTS_URL: (200, [bad_item] if source == "code-scanning" else []),
+    }
+    result = audit.check_open_alerts(REPO_NAME, fetcher(answers), policy=policy, now=ALERT_NOW)
+    assert result.status == audit.UNKNOWN, result.detail
+    assert "malformed alert payload" in result.detail
+    assert "bogus" not in result.detail and "urgent" not in result.detail and "snoozed" not in result.detail
+
+
+class _RespWithHeaders(_Resp):
+    def __init__(self, body: bytes, headers: dict[str, str] | None = None):
+        super().__init__(body)
+        self.headers = headers or {}
+
+
+def test_open_alerts_follows_dependabot_link_cursor_and_never_sends_page_param(monkeypatch):
+    seen_urls: list[str] = []
+    next_link = (
+        f'<https://api.github.com/repos/{REPO_NAME}/dependabot/alerts?state=open&per_page=100&after=cur1>; rel="next"'
+    )
+    pages = {
+        f"{audit.API}/repos/{REPO_NAME}/dependabot/alerts?state=open&per_page=100": (
+            [_dep_alert("low", _ts_ago(days=1))],
+            {"Link": next_link},
+        ),
+        f"{audit.API}/repos/{REPO_NAME}/dependabot/alerts?state=open&per_page=100&after=cur1": (
+            [_dep_alert("critical", _ts_ago(days=10))],
+            {},
+        ),
+        f"{audit.API}/repos/{REPO_NAME}/code-scanning/alerts?state=open&per_page=100": ([], {}),
+    }
+
+    def opened(req, timeout):
+        seen_urls.append(req.full_url)
+        body, headers = pages[req.full_url]
+        return _RespWithHeaders(json.dumps(body).encode(), headers)
+
+    monkeypatch.setattr(audit._OPENER, "open", opened)
+    result = audit.check_open_alerts(REPO_NAME, audit.github_fetcher("tok"), now=ALERT_NOW)
+    assert result.status == audit.FAIL, result.detail
+    assert "critical=1 (>7d)" in result.detail
+    assert any("after=cur1" in u for u in seen_urls)
+    assert all("dependabot/alerts" not in u or "page=" not in u.split("per_page=100")[1] for u in seen_urls)
+
+
+@pytest.mark.parametrize(
+    "bad_link",
+    [
+        f'<https://evil.example/repos/{REPO_NAME}/dependabot/alerts?state=open&after=c1>; rel="next"',
+        f'<http://api.github.com/repos/{REPO_NAME}/dependabot/alerts?state=open&after=c1>; rel="next"',
+        '<https://api.github.com/repos/other/repo/dependabot/alerts?state=open&after=c1>; rel="next"',
+        f'<https://api.github.com/repos/{REPO_NAME}/dependabot/alerts?after=c1>; rel="next"',
+        f'<https://api.github.com/repos/{REPO_NAME}/dependabot/alerts?state=open&page=2>; rel="next"',
+        f'<https://api.github.com/repos/{REPO_NAME}/dependabot/alerts?state=open&after=c1>; rel="next", '
+        f'<https://api.github.com/repos/{REPO_NAME}/dependabot/alerts?state=open&after=c2>; rel="next"',
+        'not-a-valid-link; rel="next"',
+    ],
+)
+def test_open_alerts_rejects_hostile_link_headers_without_following(monkeypatch, bad_link):
+    seen_urls: list[str] = []
+
+    def opened(req, timeout):
+        seen_urls.append(req.full_url)
+        if "dependabot/alerts" in req.full_url:
+            return _RespWithHeaders(b"[]", {"Link": bad_link})
+        return _RespWithHeaders(b"[]", {})
+
+    monkeypatch.setattr(audit._OPENER, "open", opened)
+    result = audit.check_open_alerts(REPO_NAME, audit.github_fetcher("tok"), now=ALERT_NOW)
+    assert result.status == audit.UNKNOWN
+    assert "invalid Link header" in result.detail
+    assert len(seen_urls) == 2
+    assert all(u.startswith(audit.API + f"/repos/{REPO_NAME}/") for u in seen_urls)
+
+
+def test_open_alerts_stops_on_repeated_cursor_and_truncation(monkeypatch):
+    # Repeated cursor fails closed to UNKNOWN.
+    same_link = (
+        f'<https://api.github.com/repos/{REPO_NAME}/dependabot/alerts?state=open&per_page=100&after=loop>; rel="next"'
+    )
+
+    def opened_loop(req, timeout):
+        if "dependabot/alerts" in req.full_url:
+            return _RespWithHeaders(b"[]", {"Link": same_link})
+        return _RespWithHeaders(b"[]", {})
+
+    monkeypatch.setattr(audit._OPENER, "open", opened_loop)
+    res_loop = audit.check_open_alerts(REPO_NAME, audit.github_fetcher("tok"), now=ALERT_NOW)
+    assert res_loop.status == audit.UNKNOWN and "repeated pagination cursor" in res_loop.detail
+
+    # Exceeding MAX_ALERT_PAGES fails closed as truncated.
+    counter = {"n": 0}
+
+    def opened_many(req, timeout):
+        if "dependabot/alerts" in req.full_url:
+            counter["n"] += 1
+            nxt = (
+                f"<https://api.github.com/repos/{REPO_NAME}/dependabot/alerts"
+                f'?state=open&per_page=100&after=c{counter["n"]}>; rel="next"'
+            )
+            return _RespWithHeaders(b"[]", {"Link": nxt})
+        return _RespWithHeaders(b"[]", {})
+
+    monkeypatch.setattr(audit._OPENER, "open", opened_many)
+    res_trunc = audit.check_open_alerts(REPO_NAME, audit.github_fetcher("tok"), now=ALERT_NOW)
+    assert res_trunc.status == audit.UNKNOWN and "truncated" in res_trunc.detail
+    assert counter["n"] == audit.MAX_ALERT_PAGES
+
+
+def test_open_alerts_headerless_full_dependabot_page_truncates_and_code_scanning_paginates():
+    policy = audit.load_severity_policy()
+    # Full 100-item Dependabot page without Link headers fails closed as truncated.
+    full_dep = {
+        DEPENDABOT_ALERTS_URL: (200, [_dep_alert("low", _ts_ago(days=1))] * 100),
+        CODE_SCANNING_ALERTS_URL: (200, []),
+    }
+    res_dep = audit.check_open_alerts(REPO_NAME, fetcher(full_dep), policy=policy, now=ALERT_NOW)
+    assert res_dep.status == audit.UNKNOWN and "truncated" in res_dep.detail
+
+    # Code-scanning follows page=2 when page 1 is full (100 items) and catches overdue High on page 2.
+    paged_cs = {
+        DEPENDABOT_ALERTS_URL: (200, []),
+        CODE_SCANNING_ALERTS_URL: (200, [_cs_alert("low", _ts_ago(days=1))] * 100),
+        f"{CODE_SCANNING_ALERTS_URL}&page=2": (200, [_cs_alert("high", _ts_ago(days=40))]),
+    }
+    res_cs = audit.check_open_alerts(REPO_NAME, fetcher(paged_cs), policy=policy, now=ALERT_NOW)
+    assert res_cs.status == audit.FAIL and "high=1 (>30d)" in res_cs.detail
+
+
+@pytest.mark.parametrize("bad_repo", ["noslash", "../evil", "owner/repo?state=closed", "owner/a/b", "owner/.."])
+def test_open_alerts_rejects_malformed_repo_names_without_calling_api(bad_repo):
+    called = []
+
+    def fail_if_called(path, payload=None):
+        called.append(path)
+        return 200, []
+
+    res = audit.check_open_alerts(bad_repo, fail_if_called, policy=audit.load_severity_policy(), now=ALERT_NOW)
+    assert res.status == audit.UNKNOWN and "invalid repository name" in res.detail
+    assert not called
+
+
+@pytest.mark.parametrize(
+    "bad_yaml",
+    [
+        "",
+        "- just-a-list\n",
+        "version: 2\nbounds_days:\n  critical: 7\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: true\nbounds_days:\n  critical: 7\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: 7\n  high: 30\n  medium: 90\n",
+        "version: 1\nbounds_days:\n  critical: 7\n  high: 30\n  medium: 90\n  low: null\n  extra: 5\n",
+        "version: 1\nextra: 1\nbounds_days:\n  critical: 7\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: null\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: 7\n  high: null\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: true\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: 7.5\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: '7'\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: 0\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: -7\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: 9999\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: 7\n  high: 30\n  medium: false\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: 7\n  high: 30\n  medium: 90\n  low: -1\n",
+        "version: 1\nbounds_days:\n  critical: 7\n  critical: 14\n  high: 30\n  medium: 90\n  low: null\n",
+        "base: &a\n  critical: 7\nversion: 1\nbounds_days:\n  <<: *a\n  high: 30\n  medium: 90\n  low: null\n",
+        "version: 1\nbounds_days:\n  critical: &c 7\n  high: *c\n  medium: 90\n  low: null\n",
+        'version: 1\nbounds_days:\n  critical: !!int "7"\n  high: 30\n  medium: 90\n  low: null\n',
+        "---\nversion: 1\nbounds_days:\n  critical: 7\n  high: 30\n  medium: 90\n  low: null\n---\n{}\n",
+        "version: 1\nbounds_days: [\n",
+    ],
+)
+def test_load_severity_policy_rejects_malformed_and_hostile_yaml(tmp_path, bad_yaml):
+    path = tmp_path / "severity-policy.yaml"
+    path.write_text(bad_yaml, encoding="utf-8")
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(path, root=tmp_path)
+
+
+def test_load_severity_policy_rejects_oversize_nul_symlinks_traversal_and_fifo(tmp_path):
+    valid = "version: 1\nbounds_days:\n  critical: 7\n  high: 30\n  medium: 90\n  low: null\n"
+    real = tmp_path / "real.yaml"
+    real.write_text(valid, encoding="utf-8")
+
+    # Oversize
+    big = tmp_path / "big.yaml"
+    big.write_text(valid + "#" + "x" * audit.MAX_POLICY_BYTES, encoding="utf-8")
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(big, root=tmp_path)
+
+    # NUL byte
+    nul = tmp_path / "nul.yaml"
+    nul.write_bytes(valid.encode() + b"\x00")
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(nul, root=tmp_path)
+
+    # Symlink leaf
+    link = tmp_path / "link.yaml"
+    link.symlink_to(real)
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(link, root=tmp_path)
+
+    # Symlink directory ancestor
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "p.yaml").write_text(valid, encoding="utf-8")
+    symdir = tmp_path / "symdir"
+    symdir.symlink_to(sub)
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(symdir / "p.yaml", root=tmp_path)
+
+    # Traversal and root escape
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(tmp_path / "sub" / ".." / "real.yaml", root=tmp_path)
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(real, root=sub)
+
+    # Missing file and directory
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(tmp_path / "missing.yaml", root=tmp_path)
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(sub, root=tmp_path)
+
+    # FIFO must be refused without blocking
+    fifo = tmp_path / "policy.fifo"
+    audit.os.mkfifo(fifo)
+    with pytest.raises(audit.SeverityPolicyError):
+        audit.load_severity_policy(fifo, root=tmp_path)
+
+
+def test_main_fails_closed_on_invalid_severity_policy(tmp_path, monkeypatch, capsys):
+    bad = tmp_path / "severity-policy.yaml"
+    bad.write_text("version: 1\nbounds_days:\n  critical: -1\n  high: 30\n  medium: 90\n  low: null\n")
+    monkeypatch.setattr(audit, "SEVERITY_POLICY", bad)
+    monkeypatch.setattr(audit, "github_fetcher", lambda _tok: fetcher(good_answers()))
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    code = audit.main([REPO_NAME])
+    err = capsys.readouterr().err
+    assert code == 1 and "severity policy error" in err

@@ -116,6 +116,7 @@ publish).
 | `baseline/repos.txt` | Which repositories the baseline covers |
 | `baseline/selected-actions.json` | The Actions allow-list every repository sets |
 | `baseline/risk-register.yaml` | Every advisory a pipeline ignores, with reason and expiry |
+| `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity, shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
 | `baseline/credential-schedule.yaml` | Non-secret rotation metadata for tracked credentials (store, project, owner, cadence, and due date) |
 | `scripts/audit_baseline.py` | Reads repository settings from the API: PASS / FAIL / UNKNOWN |
 | `scripts/audit_locks.py` | Audits every version in the fixture and tool locks, including pins for other Python versions and platforms |

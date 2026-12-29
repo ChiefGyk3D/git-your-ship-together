@@ -38,7 +38,7 @@ it can be read back. Each section closes one of those.
 | Workflows | Every action pinned to a SHA with a version comment; every reference to these workflows names its tag; Dependabot configured with a cooldown of at least 7 days on every ecosystem (the value is read, not just the key), with the `uv` ecosystem for a universal uv lock | A new release is held a week in case it is compromised; the cooldown never delays a security update. A universal lock updated by `pip` drops marker-gated lines and then fails `--require-hashes` on part of the matrix. Start from [`examples/dependabot-template.yml`](../../examples/dependabot-template.yml) | `workflows-pinned`, `uses-shared-workflows`, `dependabot-config`, `dependabot-ecosystem` |
 | Caller inputs | Keep egress blocking, scan failures, non-root checks, signing and the Doppler gate enabled | [Workflow requirements](../../BASELINE.md#4-workflows) list the inputs the audit checks | `caller-opt-outs` |
 | Actions settings | `GITHUB_TOKEN` read-only and unable to approve pull requests; every outside contributor's run needs approval; only GitHub-owned actions plus the named list in `baseline/selected-actions.json` may run | The pins say which commit runs; this says which actions may run at all. A pull request adding one outside the list fails at workflow start | `workflow-token-read-only`, `fork-pr-approval`, `actions-allowlist` |
-| Scanning | Secret scanning, push protection, Dependabot security updates, private vulnerability reporting on; `.githooks/pre-commit` present and byte-identical to the shared gitleaks hook | Push protection stops a known credential shape at push time, before gitleaks sees it. The hook stops it earlier, at commit time, but only in a checkout that enabled it with `git config core.hooksPath .githooks`; push protection and the CI scan are the two that always run, which is why the hook is checked for presence and not relied on | `secret-scanning`, `push-protection`, `dependabot-security-updates`, `private-vulnerability-reporting`, `pre-commit-hook` |
+| Scanning | Secret scanning, push protection, Dependabot security updates, private vulnerability reporting on; `.githooks/pre-commit` present and byte-identical to the shared gitleaks hook; open Dependabot and code-scanning alerts within `baseline/severity-policy.yaml` age bounds | Push protection stops a known credential shape at push time, before gitleaks sees it. The hook stops it earlier, at commit time, but only in a checkout that enabled it with `git config core.hooksPath .githooks`; push protection and the CI scan are the two that always run, which is why the hook is checked for presence and not relied on. `open-alerts` fails on overdue Critical or High alerts (counts only) and reports UNKNOWN if either alert feed is unreadable | `secret-scanning`, `push-protection`, `dependabot-security-updates`, `private-vulnerability-reporting`, `pre-commit-hook`, `open-alerts` |
 | Security policy | Every repository has a `SECURITY.md` copied from `baseline/SECURITY.template.md`, with its latest supported tag and project-specific scope | OpenSSF Scorecard's SecurityPolicy check looks for a security policy; the private reporting link must point to an enabled repository setting | |
 | Risk exceptions | Every ignored advisory is in the register, for that repository, unexpired | An exception cannot be taken quietly or forgotten | `risk-exceptions`, `trivyignore` |
 
@@ -85,6 +85,18 @@ unexpired entry covering that repository and naming `trivy` in `where`.
 `tests/test_risk_register.py` checks the file's shape and fails the day an entry expires,
 and the audit's `register-issues` job opens one issue per entry within 21 days of its
 review date, reusing an open one so a renewal never opens a second.
+
+## The severity policy
+
+[`baseline/severity-policy.yaml`](../../baseline/severity-policy.yaml) sets the maximum
+age in days for open GitHub Dependabot and code-scanning alerts by severity (`critical`:
+7, `high`: 30, `medium`: 90, `low`: `null`). Both `scripts/audit_baseline.py`
+(`open-alerts`) and SAFO read the same file. `open-alerts` fails (exit 1) when any open
+Critical or High alert exceeds its bound, reports counts only (no advisory IDs, package
+names, rule descriptions, or file paths), and fails closed to UNKNOWN (exit 2) when
+either endpoint is unreadable, truncated, or malformed. It is separate from
+`baseline/risk-register.yaml`: a pipeline risk-register entry does not exempt an open
+GitHub alert; fix or formally dismiss the alert in GitHub so it is no longer `state=open`.
 
 ## The credential rotation schedule
 
@@ -151,7 +163,8 @@ A repository under a user account has none of these rows. A field the token cann
 `UNKNOWN` and names the permission it needs.
 
 - **#89, the audit reads organization repositories.** A GitHub App (read-only: Repository
-  Administration, Contents, Variables, Secrets, Metadata; Organization Administration, Members) replaces
+  Administration, Contents, Variables, Secrets, Dependabot alerts, Code scanning alerts, Metadata;
+  Organization Administration, Members) replaces
   the personal token. `audit.yml` mints one token per owner with `actions/create-github-app-token`.
 - **#95, owners are not outsiders.** For an organization repository the collaborators check
   reads direct and outside collaborators and treats `role=admin` members as the owners.

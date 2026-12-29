@@ -127,6 +127,7 @@ And what keeps the callers honest:
 | `baseline/SECURITY.template.md` | The private vulnerability reporting policy copied and filled in as `SECURITY.md` in each calling repository |
 | `baseline/selected-actions.json` | The allowed-actions policy every repository sets: GitHub-owned plus the named third parties these workflows use, subdirectory forms included |
 | `baseline/risk-register.yaml` | Every advisory a pipeline is told to ignore, with the reason, the mitigation, an owner and an expiry. See [Risk register](#risk-register) |
+| `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity (`critical`, `high`, `medium`, `low`), shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
 | `scripts/audit_baseline.py` | Reads each repository's settings and workflows from the API and reports PASS, FAIL or UNKNOWN per baseline item. Exit 0 only when every check passed |
 | `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that, commits on a branch and opens the pull request, applies every BASELINE setting, appends to `baseline/repos.txt`. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
 | `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
@@ -3733,6 +3734,12 @@ run".
    - Repository **Secrets: read** lets `repository-secrets` check the count
      returned by `GET /repos/{owner}/{repo}/actions/secrets`. The report
      omits secret names and values.
+   - Repository **Dependabot alerts: read** lets `open-alerts` check the age of
+     open Dependabot alerts (`GET /repos/{owner}/{repo}/dependabot/alerts?state=open`)
+     against `baseline/severity-policy.yaml`. The report prints counts only.
+   - Repository **Code scanning alerts: read** lets `open-alerts` check the age
+     of open code-scanning alerts (`GET /repos/{owner}/{repo}/code-scanning/alerts?state=open`)
+     against `baseline/severity-policy.yaml`. The report prints counts only.
    - Repository **Variables: read**: `DOPPLER_IDENTITY_ID` on each repository
    - Repository **Metadata: read** (always granted): the repository,
      collaborators, rulesets and private vulnerability reporting
@@ -3742,8 +3749,7 @@ run".
    - Organization **Members: read**: the organization's owners
      (`/orgs/{org}/members?role=admin`)
 
-   The App needs no write permissions, Actions permission or code scanning
-   alerts permission. Generate a private key (a `.pem`) and note the App's **Client ID**.
+   The App needs no write permissions or Actions permission. Generate a private key (a `.pem`) and note the App's **Client ID**.
 2. **GitHub:** install the App on the user account `ChiefGyk3D` (only the
    repository permissions apply there) and on the organization
    `Renegade-Penguin` (approve the organization permissions), choosing
