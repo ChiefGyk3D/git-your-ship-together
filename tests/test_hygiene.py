@@ -165,31 +165,33 @@ def test_every_download_restores_a_cache_first_and_hashes_what_is_on_disk(name, 
     env = step["env"]
     version_input = next(i for i in tools.values() if f"inputs.{i} " in env["VERSION"])
     tool = next(t for t, i in tools.items() if i == version_input)
+    sha_input = version_input.removesuffix("-version") + "-sha256"
     caches = [s for s in steps[:index] if str(s.get("uses", "")).startswith(CACHE)]
     assert caches, f"{name}: job {job_name!r} downloads {tool} without restoring a cache first"
+    assert "restore-keys" not in caches[0]["with"], f"{name}: {tool} cache must not use restore-keys"
     key = caches[0]["with"]["key"]
-    for part in (tool, f"inputs.{version_input}", "runner.os", "runner.arch"):
+    for part in (tool, f"inputs.{version_input}", f"inputs.{sha_input}", "runner.os", "runner.arch"):
         assert part in key, f"{name}: the {tool} cache key {key!r} lacks {part}"
     assert caches[0]["with"]["path"] == env["CACHE_DIR"], f"{name}: {tool} caches a different path than it reads"
     body = step["run"]
     # the download is the fetch_release call (scripts/fetch-release.sh, inlined above it), not the curl inside it
     curl_line = next(line for line in body.splitlines() if line.lstrip().startswith("fetch_release "))
-    # The last hash check is outside the `if [ ! -f ]` that guards the download,
+    # The last hash check runs unconditionally after fetch_release (at the same or outer indent),
     # so it runs on the cached archive and the fresh one alike.
     check_lines = [line for line in body.splitlines() if re.search(r"sha256sum -c -$", line)]
     last = check_lines[-1]
     assert body.index(last) > body.index(curl_line)
     assert "--status" not in last, f"{name}: the final hash check must be the one that fails the job"
     indent = lambda line: len(line) - len(line.lstrip())  # noqa: E731
-    assert indent(last) < indent(curl_line), f"{name}: the hash check of {tool} runs only when it downloads"
+    assert indent(last) <= indent(curl_line), f"{name}: the hash check of {tool} is nested deeper than fetch_release"
     assert "SHA256" in last and "$CACHE_DIR/" in last
 
 
 def test_the_cache_action_is_pinned_and_never_reaches_a_publishing_workflow():
     for name in ("python-package-release.yml", "artifact-release.yml"):
         assert CACHE not in (WORKFLOWS / name).read_text(), f"{name} publishes; it must not restore a cache"
-    for name in CACHED_DOWNLOADS:
-        for line in (WORKFLOWS / name).read_text().splitlines():
+    for path in WORKFLOW_FILES:
+        for line in path.read_text().splitlines():
             if CACHE in line:
                 assert re.search(r"actions/cache@[0-9a-f]{40} # v\d+\.\d+\.\d+$", line.strip().removeprefix("uses: "))
 
