@@ -49,7 +49,7 @@ def test_docs_pages_defaults_are_the_documented_ones():
     inputs = calls("docs-pages.yml")["inputs"]
     assert inputs["build-command"]["default"] == "mkdocs build --strict"
     assert inputs["install-command"]["default"] == 'pip install -e ".[docs]"'
-    assert inputs["python-version"]["default"] == "3.11"
+    assert inputs["python-version"]["default"] == "3.13"
     assert inputs["deploy"]["default"] is True
 
 
@@ -320,6 +320,7 @@ def wiki_env(tmp_path: Path):
             )
             if post_commit_hook is not None:
                 hook = workspace / "wiki" / ".git" / "hooks" / "post-commit"
+                hook.parent.mkdir(parents=True, exist_ok=True)
                 hook.write_text(post_commit_hook, encoding="utf-8")
                 hook.chmod(0o755)
 

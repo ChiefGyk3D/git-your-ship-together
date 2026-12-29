@@ -1,7 +1,6 @@
 {
-  "_comment": "The one list of CPython versions this repository supports. Read by scripts/python_support.py, scripts/tool_locks.py and tests/test_python_support.py; the workflow defaults and the README repeat it and the tests hold them equal. security_end is the end of CPython security support (the devguide's end-of-life month, taken as the last day of that month); bugfix_end is the end of bugfix releases (null when it ended before this list began). Source: https://devguide.python.org/versions/ and PEP 664, 693, 719, 745, 790. Drop a version here, and from every default the tests name, once its security_end has passed.",
+  "_comment": "The one list of CPython versions this repository supports (floor: CPython 3.12+ in security support). Read by scripts/python_support.py, scripts/tool_locks.py and tests/test_python_support.py; the workflow defaults and the README repeat it and the tests hold them equal. security_end is the end of CPython security support (the devguide's end-of-life month, taken as the last day of that month); bugfix_end is the end of bugfix releases (null when it ended before this list began). Source: https://devguide.python.org/versions/ and PEP 693, 719, 745, 790. Drop a version here, and from every default the tests name, once its security_end has passed.",
   "versions": [
-    {"version": "3.11", "bugfix_end": null, "security_end": "2027-10-31"},
     {"version": "3.12", "bugfix_end": null, "security_end": "2028-10-31"},
     {"version": "3.13", "bugfix_end": "2026-10-01", "security_end": "2029-10-31"},
     {"version": "3.14", "bugfix_end": "2027-10-01", "security_end": "2030-10-31"},

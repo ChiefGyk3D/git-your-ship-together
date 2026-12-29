@@ -40,7 +40,21 @@ jobs:
       codeql-languages: python,actions
       pip-audit-requirements: requirements-dev.txt
       # Semgrep is LGPL-2.1-or-later and its lock is a manifest the review reads; it is a CLI this
-      # repository runs, not code it links or ships.
-      dependency-review-allow-dependencies-licenses: pkg:pypi/semgrep
+      # repository runs, not code it links or ships. The @img/sharp-libvips-* packages are optional
+      # LGPL-3.0-or-later prebuilt binaries pulled transitively by wrangler -> miniflare -> sharp in
+      # .github/npm/wrangler/package-lock.json; wrangler is also a CI-only CLI, never linked or shipped.
+      # License-only exemptions; advisories still fail the review, and security.yml's default stays empty.
+      dependency-review-allow-dependencies-licenses: >-
+        pkg:pypi/semgrep,
+        pkg:npm/%40img/sharp-libvips-darwin-arm64,
+        pkg:npm/%40img/sharp-libvips-darwin-x64,
+        pkg:npm/%40img/sharp-libvips-linux-arm,
+        pkg:npm/%40img/sharp-libvips-linux-arm64,
+        pkg:npm/%40img/sharp-libvips-linux-ppc64,
+        pkg:npm/%40img/sharp-libvips-linux-riscv64,
+        pkg:npm/%40img/sharp-libvips-linux-s390x,
+        pkg:npm/%40img/sharp-libvips-linux-x64,
+        pkg:npm/%40img/sharp-libvips-linuxmusl-arm64,
+        pkg:npm/%40img/sharp-libvips-linuxmusl-x64
       audit-command: python3 scripts/audit_locks.py fixture/requirements.txt .github/requirements/*.txt
       scorecard: true

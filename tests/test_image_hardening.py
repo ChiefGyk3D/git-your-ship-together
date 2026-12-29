@@ -99,7 +99,7 @@ def test_the_fixture_exercises_the_hardening():
     assert with_["docker-test-command"].strip() == 'docker run --rm "$IMAGE" --version'
     assert with_["probe-read-only"] is True and with_["probe-command"] == "--version"
     assert "trivy-exit-code" not in with_, "the fixture runs under the default gate"
-    assert with_["trivyignores"] == "fixture/.trivyignore"
+    assert "trivyignores" not in with_, "the fixture runs without a .trivyignore"
 
 
 def test_the_cache_is_restored_only_outside_the_job_that_pushes_the_image():
@@ -130,10 +130,22 @@ def test_trivyignores_is_an_input_defaulting_empty_and_passed_to_the_action():
     assert step["with"]["trivyignores"] == "${{ inputs.trivyignores }}"
 
 
-def test_the_fixture_trivyignore_names_its_reason_and_a_review_date():
+def test_the_fixture_has_no_unregistered_trivyignore():
     root = WORKFLOWS.parents[1]
-    text = (root / "fixture" / ".trivyignore").read_text()
-    entries = yaml.safe_load((root / "baseline" / "risk-register.yaml").read_text())["entries"]
-    entry = next(item for item in entries if item["id"] == "CVE-2026-103111")
-    assert entry["id"] in text and entry["package"] in text
-    assert entry["review_by"].isoformat() in text
+    ignore = root / "fixture" / ".trivyignore"
+    entries = yaml.safe_load((root / "baseline" / "risk-register.yaml").read_text())["entries"] or []
+    fixture_entries = [
+        item for item in entries if "ChiefGyk3D/git-your-ship-together" in item["repos"] and "trivy" in item["where"]
+    ]
+    if not ignore.exists():
+        assert not fixture_entries, "fixture/.trivyignore is absent while a Trivy register entry remains"
+        return
+    text = ignore.read_text()
+    ids = [line.split("#", 1)[0].strip() for line in text.splitlines() if line.split("#", 1)[0].strip()]
+    assert ids, "remove fixture/.trivyignore instead of keeping an empty ignore file"
+    by_id = {item["id"]: item for item in fixture_entries}
+    for advisory in ids:
+        assert advisory in by_id, f"{advisory} in fixture/.trivyignore is not registered for this repo"
+        entry = by_id[advisory]
+        assert entry["package"] in text
+        assert entry["review_by"].isoformat() in text

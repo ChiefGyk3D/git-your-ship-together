@@ -1,4 +1,0 @@
-# The fixture base originally lacked Debian's deb13u3 fix for libpcre2-8-0.
-# Review by 2027-01-04. Scan the rebuilt fixture without this ignore and
-# remove it and its risk register entry once the scan clears this advisory.
-CVE-2026-103111

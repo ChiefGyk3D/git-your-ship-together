@@ -42,16 +42,16 @@ jobs:
       egress-policy: block
 ```
 
-**Which Pythons the default tests.** The default `python-versions` is every CPython still in security support: 3.11 to 3.15
-as of 2026-10-30, each with its end date in `.github/python-support.json` (3.11 to 2027-10-31, 3.12 to 2028-10-31, 3.13 to
+**Which Pythons the default tests.** The default `python-versions` is every supported CPython (floor 3.12+ in security support): 3.12 to 3.15,
+each with its end date in `.github/python-support.json` (3.12 to 2028-10-31, 3.13 to
 2029-10-31, 3.14 to 2030-10-31, 3.15 to 2031-10-31, from the [devguide](https://devguide.python.org/versions/)). Each
-version is one `Test` job per runner, so the default is five jobs on one runner and ten on two. A caller that must keep
+version is one `Test` job per runner, so the default is four jobs on one runner and eight on two. A caller that must keep
 supporting an older Python lists it in `python-versions`; nothing here stops it. `tests/test_python_support.py` fails when a
 listed version is past its end date, so the default shrinks on schedule, and it holds every workflow default and the README
 equal to the file. The tool locks behind `security.yml` and `agent-scan.yml` stop at 3.14: some locked packages publish
 no 3.15 wheel yet.
 
-**A smaller matrix on pull requests.** Set `pr-python-versions: '["3.11", "3.15"]'` (the oldest and newest) and a pull request
+**A smaller matrix on pull requests.** Set `pr-python-versions: '["3.12", "3.15"]'` (the oldest and newest) and a pull request
 runs only those `Test` legs, while push, schedule and dispatch keep running the full `python-versions`. Add `on: schedule` to the
 caller for a weekly full run. The default is empty, which changes nothing. Each entry must be in `python-versions`, and with
 `coverage-threshold` set `coverage-python-version` must be an entry too; the job fails with an error otherwise. `CI green` still
