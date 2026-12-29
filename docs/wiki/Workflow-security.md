@@ -97,7 +97,10 @@ shared classifier rules and threat notes.
 `security.yml` now carries `security-gate` (`Security green`) inside the reusable workflow, while a repository whose
 only GYST caller is `security.yml` still adds a `gate` job that calls [ci-gate](Workflow-ci-gate.md) over `security`
 (`if: always()`, `permissions: {}`), and requires `gate / CI green` in branch protection so the weekly baseline audit's
-`<job> / CI green` convention holds uniformly. The README's Security caller example has it.
+`<job> / CI green` convention holds uniformly. The README's Security caller example has it, and
+[`examples/config-notes-dotfiles-caller.yml`](../../examples/config-notes-dotfiles-caller.yml) packages that minimal
+caller for config, notes, and dotfile repositories (`codeql-languages: actions`, `pip-audit-requirements: ""`,
+`egress-policy: block`, and no Doppler setup required).
 
 ## The same scan before a commit
 
