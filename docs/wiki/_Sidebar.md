@@ -69,6 +69,7 @@
 - [upstream-sync](Workflow-upstream-sync.md)
 - [repin](Workflow-repin.md)
 - [pin-comments](Workflow-pin-comments.md)
+- [stale-actions](Workflow-stale-actions.md)
 
 **Tools**
 
