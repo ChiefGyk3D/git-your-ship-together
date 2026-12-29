@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "upstream_sync.py"
@@ -1663,12 +1664,12 @@ def test_a_release_with_no_usable_publish_time_is_an_error():
 FIXTURE = REPO / ".github" / "workflows" / "fixture-upstream-sync.yml"
 
 
-def callers_of_upstream_sync():
+def callers_of_upstream_sync(workflows_dir: Path = REPO / ".github" / "workflows"):
     found = []
-    for path in sorted((REPO / ".github" / "workflows").glob("*.y*ml")):
+    for path in collect_workflows(workflows_dir):
         doc = yaml.safe_load(path.read_text())
         for name, job in (doc.get("jobs") or {}).items():
-            if str(job.get("uses", "")).split("@")[0].endswith("upstream-sync.yml"):
+            if str(job.get("uses", "")).split("@")[0].endswith(("upstream-sync.yml", "upstream-sync.yaml")):
                 found.append((path, name, doc))
     return found
 

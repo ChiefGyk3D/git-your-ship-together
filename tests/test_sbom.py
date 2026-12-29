@@ -19,8 +19,7 @@ import re
 from pathlib import Path
 
 import yaml
-from cyclonedx.schema import SchemaVersion
-from cyclonedx.validation.json import JsonStrictValidator
+from workflow_files import collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOWS = REPO / ".github" / "workflows"
@@ -49,6 +48,9 @@ def sbom_dir() -> Path:
 
 def validate(text: str):
     """Validate against the schema version the document itself declares."""
+    from cyclonedx.schema import SchemaVersion
+    from cyclonedx.validation.json import JsonStrictValidator
+
     version = json.loads(text).get("specVersion", "")
     return JsonStrictValidator(SchemaVersion.from_version(version)).validate_str(text)
 
@@ -76,15 +78,22 @@ def test_syft_is_pinned_by_version_and_sha256_and_checked_before_it_runs():
     assert names("build").index(download["name"]) < names("build").index(generate["name"])
 
 
-def test_there_is_one_syft_pin_in_the_repository():
-    for path in sorted(WORKFLOWS.glob("*.yml")):
-        if path == PACKAGE:
+def syft_pin_violations(workflows_dir: Path = WORKFLOWS, allowed: Path = PACKAGE) -> list[str]:
+    problems: list[str] = []
+    for path in collect_workflows(workflows_dir):
+        if path == allowed:
             continue
         text = path.read_text()
-        assert "anchore/syft/releases" not in text, f"{path.name} downloads syft with a pin of its own"
+        if "anchore/syft/releases" in text:
+            problems.append(f"{path.name} downloads syft with a pin of its own")
         for line in text.splitlines():
             if "syft-version" in line and not line.lstrip().startswith("#"):
-                raise AssertionError(f"{path.name} sets a syft version of its own: {line.strip()}")
+                problems.append(f"{path.name} sets a syft version of its own: {line.strip()}")
+    return problems
+
+
+def test_there_is_one_syft_pin_in_the_repository():
+    assert syft_pin_violations() == []
 
 
 def test_sbom_files_stay_out_of_the_pypi_upload_and_into_the_release():

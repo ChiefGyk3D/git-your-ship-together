@@ -254,7 +254,7 @@ detect() {
 
 detect_python() {
   local pp="$path/pyproject.toml"
-  # Versions: the classifiers when present, else from requires-python to 3.13.
+  # Versions: the classifiers when present, else from requires-python (clamped to 3.12) to 3.15.
   if [ -f "$pp" ]; then
     py_versions=$(
       python3 - "$pp" <<'PY'
@@ -264,13 +264,13 @@ project = data.get("project", {})
 versions = sorted({m.group(1) for c in project.get("classifiers", []) for m in [re.search(r"Python :: (3\.\d+)$", c)] if m}, key=lambda v: int(v.split(".")[1]))
 if not versions:
     m = re.search(r">=\s*3\.(\d+)", project.get("requires-python", ""))
-    low = int(m.group(1)) if m else 11
-    versions = [f"3.{n}" for n in range(max(low, 9), 16)]
+    low = int(m.group(1)) if m else 12
+    versions = [f"3.{n}" for n in range(max(low, 12), 16)]
 print(", ".join(f'"{v}"' for v in versions))
 PY
     )
   fi
-  [ -n "$py_versions" ] || py_versions='"3.11", "3.12", "3.13", "3.14", "3.15"'
+  [ -n "$py_versions" ] || py_versions='"3.12", "3.13", "3.14", "3.15"'
 
   # Install: a hash-pinned dev lock, a dev extra, or the project itself.
   if [ -f "$path/requirements-dev.txt" ]; then
@@ -368,7 +368,7 @@ uses_line() {
 
 # The pinned harden-runner of the PyPI publish job below; keep it equal to the
 # pin in python-package-release.yml (tests/test_new_repo.py checks they agree).
-HARDEN_RUNNER="step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0"
+HARDEN_RUNNER="step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1"
 PYPI_HOSTS="api.github.com:443 files.pythonhosted.org:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 pkg-containers.githubusercontent.com:443 productionresultssa12.blob.core.windows.net:443 pypi.org:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tuf-repo-cdn.sigstore.dev:443 upload.pypi.org:443 uploads.github.com:443"
 
 write_ci() {

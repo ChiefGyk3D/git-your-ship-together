@@ -49,7 +49,7 @@ def test_docs_pages_defaults_are_the_documented_ones():
     inputs = calls("docs-pages.yml")["inputs"]
     assert inputs["build-command"]["default"] == "mkdocs build --strict"
     assert inputs["install-command"]["default"] == 'pip install -e ".[docs]"'
-    assert inputs["python-version"]["default"] == "3.11"
+    assert inputs["python-version"]["default"] == "3.13"
     assert inputs["deploy"]["default"] is True
 
 

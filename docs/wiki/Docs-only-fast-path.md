@@ -172,7 +172,7 @@ the `test` and `distro` jobs leave a markdown-only pull request. The decision ru
   private repositories) per docs-only pull request push.
 
 **`pr-python-versions`.** Its default stays `""`. A reduced matrix changes what a pull request proves, and an existing caller
-that re-pins must not get a thinner matrix without choosing it. Set `pr-python-versions: '["3.11", "3.15"]'` (oldest and
+that re-pins must not get a thinner matrix without choosing it. Set `pr-python-versions: '["3.12", "3.15"]'` (oldest and
 newest) with `skip-docs-only: true` for the two cheapest cuts. Moving the default would be a breaking change for a major release.
 
 ## Threat notes
