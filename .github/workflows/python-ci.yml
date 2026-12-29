@@ -1707,7 +1707,7 @@ jobs:
             esac
           }
           docker_pull_transient() {
-            grep -Eqi '(^|[ :[(])(408|425|429|5[0-9]{2})( |]|\)|$)|context deadline exceeded|i/o timeout|timed out|failed to copy|download failed after attempts|connection reset|connection refused|temporarily unavailable|unexpected EOF|TLS handshake timeout|Client\.Timeout|broken pipe|temporary failure in name resolution|server misbehaving|toomanyrequests|INTERNAL_ERROR|stream error' <<< "$1"
+            grep -Eqi '(^|[ :[(])(408|425|429|5[0-9]{2})( |]|\)|$)|context deadline exceeded|i/o timeout|timed out|failed to copy|download failed after attempts|connection reset|connection refused|temporarily unavailable|unexpected EOF|(^|[^[:alnum:]_])EOF([^[:alnum:]_]|$)|TLS handshake timeout|Client\.Timeout|broken pipe|temporary failure in name resolution|server misbehaving|toomanyrequests|INTERNAL_ERROR|stream error' <<< "$1"
           }
           docker_mirror_not_found() {
             grep -Eqi 'manifest unknown|not found|name unknown|pull access denied|requested access to the resource is denied|(^|[ :[(])404( |]|\)|$)' <<< "$1"

@@ -178,6 +178,7 @@ def test_distro_pull_refuses_hostile_or_malformed_image_refs(tmp_path, workflow,
         "failed to copy: httpReadSeeker: failed open: i/o timeout",
         "Error response from daemon: Get https://mirror.gcr.io/v2/: net/http: TLS handshake timeout",
         "error pulling image configuration: download failed after attempts=6: unexpected EOF",
+        "Error response from daemon: Get https://mirror.gcr.io/v2/: read tcp 10.1.0.4:52344->34.120.0.1:443: EOF",
         "received unexpected HTTP status: 503 Service Unavailable",
         "toomanyrequests: You have reached your pull rate limit (429)",
     ],
@@ -218,10 +219,18 @@ exit 1
 
 
 @pytest.mark.parametrize("workflow", ["python-ci.yml", "bash-ci.yml"])
-def test_distro_pull_fails_fast_on_non_retryable_error(tmp_path, workflow):
-    docker_body = """
+@pytest.mark.parametrize(
+    "permanent_msg",
+    [
+        "Error response from daemon: unauthorized: authentication required",
+        "Error response from daemon: repository GEOFF/app denied",
+        "Error response from daemon: invalid reference EOF_MARKER",
+    ],
+)
+def test_distro_pull_fails_fast_on_non_retryable_error(tmp_path, workflow, permanent_msg):
+    docker_body = f"""
 echo "$*" >> "$DOCKER_LOG"
-echo "Error response from daemon: unauthorized: authentication required" >&2
+echo '{permanent_msg}' >&2
 exit 1
 """
     proc, pulls, sleeps, outputs = run_distro_pull(tmp_path, workflow, "ghcr.io/owner/private:1.0", docker_body)
@@ -303,13 +312,15 @@ exit 1
     assert pulls[0] == "pull mirror.gcr.io/uncached-org/legacy-s3:1"
     assert pulls[1] == "pull uncached-org/legacy-s3:1"
     assert outputs == {}
-    assert "::error title=docker hub egress::" in proc.stdout
-    assert "production.cloudfront.docker.com" in proc.stdout
-    assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com" in proc.stdout
-    assert "#474" in proc.stdout
-    assert "ghcr.io:443" in proc.stdout
-    assert "pkg-containers.githubusercontent.com:443" in proc.stdout
-    assert "extra-allowed-endpoints" in proc.stdout
+    expected_error = (
+        "::error title=docker hub egress::fallback pull of uncached-org/legacy-s3:1 failed after "
+        "mirror.gcr.io miss; default block egress guarantees pulls via mirror.gcr.io or "
+        "production.cloudfront.docker.com and intentionally excludes "
+        "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com (#474). Mirror the image to "
+        "ghcr.io and add ghcr.io:443 pkg-containers.githubusercontent.com:443 to "
+        "extra-allowed-endpoints (preferred), or opt in to legacy S3 via extra-allowed-endpoints."
+    )
+    assert any(line == expected_error for line in proc.stdout.splitlines()), proc.stdout
 
 
 # --- base-image-digest.yml mirror & retry behavior ---------------------------
@@ -436,7 +447,11 @@ fi
         "buildx imagetools inspect python:3.14-slim --format {{json .Manifest}}",
         "buildx imagetools inspect python:3.14-slim --format {{json .Manifest}}",
     ]
-    assert not any("mirror.gcr.io" in line for line in dlog)
+    assert not any(
+        tok.split("=")[-1].split("/", 1)[0].partition(":")[0] == "mirror.gcr.io"
+        for line in dlog
+        for tok in line.split()
+    )
     # Digest-pinned Trivy scans use mirror.gcr.io first, falling back to python@D1 if mirror evicted it
     assert any(line.endswith(f"mirror.gcr.io/library/python@{D1}") for line in tlog)
     assert any(line.endswith(f"python@{D1}") for line in tlog)
@@ -493,19 +508,20 @@ exit 1
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert any(line.endswith(f"mirror.gcr.io/uncached-org/legacy-s3@{D1}") for line in tlog)
     assert any(line.endswith(f"uncached-org/legacy-s3@{D1}") for line in tlog)
-    assert "::error title=docker hub egress::" in proc.stdout
-    assert "production.cloudfront.docker.com" in proc.stdout
-    assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com" in proc.stdout
-    assert "#474" in proc.stdout
-    assert "ghcr.io (already allowed by default" in proc.stdout
-    assert "extra-allowed-endpoints" in proc.stdout
+    expected_error = (
+        f"::error title=docker hub egress::fallback scan of uncached-org/legacy-s3@{D1} failed after "
+        "mirror.gcr.io miss; default block egress guarantees pulls via mirror.gcr.io or "
+        "production.cloudfront.docker.com and intentionally excludes "
+        "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com (#474). Mirror the image to "
+        "ghcr.io (already allowed by default, preferred) or opt in to legacy S3 via extra-allowed-endpoints."
+    )
+    assert any(line == expected_error for line in proc.stdout.splitlines()), proc.stdout
     # Confirm base-image-digest.yml really allows GHCR by default while distro jobs do not.
     base_eps = set(wf_inputs(load_wf("base-image-digest.yml"))["allowed-endpoints"]["default"].split())
     assert {"ghcr.io:443", "pkg-containers.githubusercontent.com:443"} <= base_eps
     for distro_wf in ("python-ci.yml", "bash-ci.yml"):
         distro_eps = set(wf_inputs(load_wf(distro_wf))["distro-allowed-endpoints"]["default"].split())
-        assert "ghcr.io:443" not in distro_eps
-        assert "pkg-containers.githubusercontent.com:443" not in distro_eps
+        assert distro_eps.isdisjoint({"ghcr.io:443", "pkg-containers.githubusercontent.com:443"})
 
 
 def test_base_image_digest_leaves_non_docker_hub_registries_untouched(tmp_path):
@@ -519,6 +535,61 @@ def test_base_image_digest_leaves_non_docker_hub_registries_untouched(tmp_path):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert dlog == ["buildx imagetools inspect ghcr.io/chiefgyk3d/base:1.0 --format {{json .Manifest}}"]
+    assert tlog == []
+    assert slog == []
+
+
+def test_base_image_digest_retries_bare_eof_error(tmp_path):
+    docker_body = f"""
+echo "$*" >> "$DOCKER_LOG"
+n=0
+[ -f "$STATE_DIR/d_n" ] && n=$(cat "$STATE_DIR/d_n")
+n=$((n + 1))
+echo "$n" > "$STATE_DIR/d_n"
+if [ "$n" -eq 1 ]; then
+  echo "read tcp 10.1.0.4:52344->34.120.0.1:443: EOF" >&2
+  exit 1
+fi
+echo '{{"digest": "{D1}"}}'
+"""
+    trivy_body = 'echo "$*" >> "$TRIVY_LOG"\nexit 0\n'
+    proc, dlog, tlog, slog, _ = run_base_image_compare(
+        tmp_path,
+        f"FROM python:3.14-slim@{D1}\n",
+        docker_body,
+        trivy_body,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert dlog == [
+        "buildx imagetools inspect python:3.14-slim --format {{json .Manifest}}",
+        "buildx imagetools inspect python:3.14-slim --format {{json .Manifest}}",
+    ]
+    assert tlog == []
+    assert slog == ["5"]
+
+
+@pytest.mark.parametrize(
+    "permanent_msg",
+    [
+        "ERROR: repository GEOFF/python denied",
+        "ERROR: invalid marker EOF_MARKER",
+    ],
+)
+def test_base_image_digest_does_not_retry_non_standalone_eof_tokens(tmp_path, permanent_msg):
+    docker_body = f"""
+echo "$*" >> "$DOCKER_LOG"
+echo '{permanent_msg}' >&2
+exit 1
+"""
+    trivy_body = 'echo "$*" >> "$TRIVY_LOG"\nexit 0\n'
+    proc, dlog, tlog, slog, _ = run_base_image_compare(
+        tmp_path,
+        f"FROM python:3.14-slim@{D1}\n",
+        docker_body,
+        trivy_body,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert dlog == ["buildx imagetools inspect python:3.14-slim --format {{json .Manifest}}"]
     assert tlog == []
     assert slog == []
 
@@ -564,15 +635,22 @@ def run_container_release_pull(
     return proc, dlog, slog
 
 
-def test_container_release_pull_retries_transient_failure_and_recovers(tmp_path):
-    docker_body = """
+@pytest.mark.parametrize(
+    "transient_msg",
+    [
+        "failed to copy: i/o timeout",
+        "read tcp 10.1.0.4:52344->34.120.0.1:443: EOF",
+    ],
+)
+def test_container_release_pull_retries_transient_failure_and_recovers(tmp_path, transient_msg):
+    docker_body = f"""
 echo "$*" >> "$DOCKER_LOG"
 case "$1" in
   buildx)
     if [ "$4" = "--raw" ]; then
-      echo '{"config":{},"layers":[]}'
+      echo '{{"config":{{}},"layers":[]}}'
     else
-      echo '{"os":"linux","architecture":"amd64"}'
+      echo '{{"os":"linux","architecture":"amd64"}}'
     fi
     exit 0
     ;;
@@ -582,7 +660,7 @@ case "$1" in
     n=$((n + 1))
     echo "$n" > "$STATE_DIR/pull_n"
     if [ "$n" -le 2 ]; then
-      echo "failed to copy: i/o timeout" >&2
+      echo '{transient_msg}' >&2
       exit 1
     fi
     exit 0
@@ -600,20 +678,28 @@ exit 1
     assert f"tag ghcr.io/owner/img@{D1} release-candidate:local" in dlog
 
 
-def test_container_release_pull_fails_fast_on_non_retryable_error(tmp_path):
-    docker_body = """
+@pytest.mark.parametrize(
+    "permanent_msg",
+    [
+        "Error response from daemon: unauthorized",
+        "Error response from daemon: repository GEOFF/img denied",
+        "Error response from daemon: invalid tag EOF_MARKER",
+    ],
+)
+def test_container_release_pull_fails_fast_on_non_retryable_error(tmp_path, permanent_msg):
+    docker_body = f"""
 echo "$*" >> "$DOCKER_LOG"
 case "$1" in
   buildx)
     if [ "$4" = "--raw" ]; then
-      echo '{"config":{},"layers":[]}'
+      echo '{{"config":{{}},"layers":[]}}'
     else
-      echo '{"os":"linux","architecture":"amd64"}'
+      echo '{{"os":"linux","architecture":"amd64"}}'
     fi
     exit 0
     ;;
   pull)
-    echo "Error response from daemon: unauthorized" >&2
+    echo '{permanent_msg}' >&2
     exit 1
     ;;
 esac
@@ -710,8 +796,8 @@ def test_no_workflow_default_allow_list_contains_s3_host_and_mirror_is_allowed()
     ]
     for wf_name, input_name in required_mirror:
         endpoints = wf_inputs(load_wf(wf_name))[input_name]["default"].split()
-        assert "mirror.gcr.io:443" in endpoints, f"{wf_name}:{input_name} missing mirror.gcr.io:443"
-        assert S3_HOST not in endpoints, f"{wf_name}:{input_name} still carries shared S3 host"
+        assert any(e == "mirror.gcr.io:443" for e in endpoints), f"{wf_name}:{input_name} missing mirror.gcr.io:443"
+        assert not any(e == S3_HOST for e in endpoints), f"{wf_name}:{input_name} still carries shared S3 host"
         assert not any("*" in e for e in endpoints), f"{wf_name}:{input_name} contains wildcard"
 
 
