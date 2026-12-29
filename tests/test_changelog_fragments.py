@@ -485,23 +485,32 @@ def test_release_keeps_fragments_if_atomic_write_fails(tmp_path: Path, monkeypat
     rc = CF.main(["release", "--root", str(tmp_path), "--version", "v1.0.0", "--date", "2026-12-29"])
     assert rc == 2
     assert frag.exists()
+    assert "Feature." in frag.read_text(encoding="utf-8")
+    # Rollback must leave zero staging directories behind.
+    assert [p.name for p in (tmp_path / "changelog.d").iterdir() if p.name.startswith(".release-stage.")] == []
 
 
-def test_release_refuses_to_unlink_fragment_replaced_before_removal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    frag = _write_fragment(tmp_path, "1.md", "### Added\n\n- Feature.\n")
+def test_release_preserves_concurrent_replacement_at_original_fragment_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R2-1 (F1/L1): a file created at changelog.d/1.md after staging is never unlinked by release."""
+    frag = _write_fragment(tmp_path, "1.md", "### Added\n\n- Original feature.\n")
     orig_write = CF.atomic_write_file_fd
 
-    def swap_during_write(parent_fd: int, basename: str, content: bytes, mode: int) -> None:
+    def create_replacement_during_write(parent_fd: int, basename: str, content: bytes, mode: int) -> None:
         orig_write(parent_fd, basename, content, mode)
-        # Swap fragment with a brand new file (different inode) before unlink happens.
-        frag.unlink()
+        # External writer drops a brand-new fragment at the same filename while release is running.
+        assert not frag.exists(), "consumed fragment must already be isolated in private staging dir"
         frag.write_text("### Added\n\n- Replaced concurrently.\n", encoding="utf-8")
 
-    monkeypatch.setattr(CF, "atomic_write_file_fd", swap_during_write)
+    monkeypatch.setattr(CF, "atomic_write_file_fd", create_replacement_during_write)
     rc = CF.main(["release", "--root", str(tmp_path), "--version", "v1.0.0", "--date", "2026-12-29"])
-    assert rc == 2
+    assert rc == 0
+    assert "Original feature." in (tmp_path / "CHANGELOG.md").read_text(encoding="utf-8")
+    # The external writer's new fragment at changelog.d/1.md MUST survive untouched.
     assert frag.exists()
-    assert "Replaced concurrently" in frag.read_text(encoding="utf-8")
+    assert "Replaced concurrently." in frag.read_text(encoding="utf-8")
+    assert [p.name for p in (tmp_path / "changelog.d").iterdir() if p.name.startswith(".release-stage.")] == []
 
 
 # ---------------------------------------------------------------------------
@@ -844,32 +853,71 @@ def test_r1_f4_check_pr_fails_closed_when_pr_deletes_fragments_dir(tmp_path: Pat
 
 
 def test_r1_f5_release_refuses_to_unlink_fragment_rewritten_in_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Finding 5 (L1): truncating/rewriting a fragment in place (same inode, size, mtime) must stop unlink."""
+    """Finding 5 (L1): truncating/rewriting a staged fragment in place (same inode, size, mtime) must stop unlink."""
     orig_bytes = b"### Added\n\n- Original text A.\n"
     new_bytes = b"### Added\n\n- Modified text B.\n"
     assert len(orig_bytes) == len(new_bytes)
-    frag = _write_fragment(tmp_path, "1.md", orig_bytes.decode("utf-8"))
-    orig_st = frag.stat()
+    _write_fragment(tmp_path, "1.md", orig_bytes.decode("utf-8"))
     orig_write = CF.atomic_write_file_fd
+    staged_ref: list[Path] = []
 
-    def overwrite_in_place(parent_fd: int, basename: str, content: bytes, mode: int) -> None:
+    def overwrite_staged_in_place(parent_fd: int, basename: str, content: bytes, mode: int) -> None:
         orig_write(parent_fd, basename, content, mode)
-        with frag.open("wb") as fh:
+        stage_dirs = [p for p in (tmp_path / "changelog.d").iterdir() if p.name.startswith(".release-stage.")]
+        assert len(stage_dirs) == 1
+        staged_file = stage_dirs[0] / "1.md"
+        orig_st = staged_file.stat()
+        with staged_file.open("wb") as fh:
             fh.write(new_bytes)
-        os.utime(frag, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
-        cur_st = frag.stat()
+        os.utime(staged_file, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        cur_st = staged_file.stat()
         assert (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) == (
             orig_st.st_dev,
             orig_st.st_ino,
             orig_st.st_size,
             orig_st.st_mtime_ns,
         )
+        staged_ref.append(staged_file)
 
-    monkeypatch.setattr(CF, "atomic_write_file_fd", overwrite_in_place)
+    monkeypatch.setattr(CF, "atomic_write_file_fd", overwrite_staged_in_place)
     rc = CF.main(["release", "--root", str(tmp_path), "--version", "v1.0.0", "--date", "2026-12-29"])
     assert rc == 2
-    assert frag.exists()
-    assert frag.read_bytes() == new_bytes
+    assert len(staged_ref) == 1 and staged_ref[0].exists()
+    assert staged_ref[0].read_bytes() == new_bytes
+
+
+def test_r2_f2_release_locks_changelog_parent_across_distinct_fragment_dirs(tmp_path: Path):
+    """Finding R2-2 (L1): concurrent release using a different --dir on the same --changelog must fail closed."""
+    import fcntl
+
+    frag = _write_fragment(tmp_path, "1.md", "### Added\n\n- From second dir.\n", subdir="other.d")
+    (tmp_path / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+
+    # Simulate another release holding LOCK_EX on the changelog parent directory (`tmp_path`).
+    lock_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res = run_cli(
+            "release",
+            "--root",
+            str(tmp_path),
+            "--dir",
+            "other.d",
+            "--changelog",
+            "CHANGELOG.md",
+            "--version",
+            "v1.0.0",
+            "--date",
+            "2026-12-29",
+        )
+        assert res.returncode == 2
+        assert "another release is currently locking" in res.stderr
+        assert (tmp_path / "CHANGELOG.md").read_text(encoding="utf-8") == "# Changelog\n"
+        assert frag.exists()
+        assert [p.name for p in (tmp_path / "other.d").iterdir() if p.name.startswith(".release-stage.")] == []
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
 
 
 def test_r1_f6_semver_and_date_reject_non_ascii_digits(tmp_path: Path):

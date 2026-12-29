@@ -938,6 +938,76 @@ def cmd_assemble(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _lock_dirs_ordered(fds: Sequence[tuple[str, int]]) -> list[int]:
+    """Acquire non-blocking exclusive flock on unique directories in canonical (dev, ino) order."""
+    by_id: dict[tuple[int, int], tuple[str, int]] = {}
+    for label, fd in fds:
+        st = os.fstat(fd)
+        key = (st.st_dev, st.st_ino)
+        if key not in by_id:
+            by_id[key] = (label, fd)
+
+    locked: list[int] = []
+    try:
+        for _key, (label, fd) in sorted(by_id.items()):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise UsageOrRuntimeError(f"another release is currently locking {q(label)}") from exc
+            except OSError as exc:
+                raise UsageOrRuntimeError(f"cannot lock {q(label)}: {exc.strerror}") from exc
+            locked.append(fd)
+        return locked
+    except BaseException:
+        for fd in reversed(locked):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        raise
+
+
+def _create_stage_dir(dir_fd: int) -> tuple[str, int]:
+    """Create a private 0700 staging subdirectory inside `dir_fd` and open it with O_NOFOLLOW."""
+    for _ in range(16):
+        candidate = f".release-stage.{secrets.token_hex(8)}"
+        try:
+            os.mkdir(candidate, 0o700, dir_fd=dir_fd)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise UsageOrRuntimeError(f"cannot create release staging directory: {exc.strerror}") from exc
+        try:
+            stage_fd = os.open(candidate, _dir_open_flags(), dir_fd=dir_fd)
+            st = os.fstat(stage_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                os.close(stage_fd)
+                raise UsageOrRuntimeError("release staging directory is not a directory")
+            return candidate, stage_fd
+        except OSError as exc:
+            raise UsageOrRuntimeError(f"cannot open release staging directory: {exc.strerror}") from exc
+    raise UsageOrRuntimeError("could not allocate a unique release staging directory")
+
+
+def _rollback_staged_files(dir_fd: int, stage_fd: int, stage_name: str, staged_names: Sequence[str]) -> None:
+    """Restore staged fragment files back to `dir_fd` without overwriting any newly created files."""
+    left_behind = False
+    for name in staged_names:
+        try:
+            os.link(name, name, src_dir_fd=stage_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+            os.unlink(name, dir_fd=stage_fd)
+        except FileExistsError:
+            # A concurrent writer created a new file at `name`; keep the staged copy instead of clobbering it.
+            left_behind = True
+        except OSError:
+            left_behind = True
+    if not left_behind:
+        try:
+            os.rmdir(stage_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+
+
 def cmd_release(args: argparse.Namespace) -> int:
     dir_rel = validate_relpath(args.dir, "--dir", allow_trailing_slash=True)
     changelog_rel = validate_relpath(args.changelog, "--changelog")
@@ -947,34 +1017,14 @@ def cmd_release(args: argparse.Namespace) -> int:
     version = validate_semver(args.version)
     release_date = validate_iso_date(args.date) if args.date is not None else datetime.now(UTC).date().isoformat()
 
+    changelog_parts = changelog_rel.split("/")
+    changelog_basename = changelog_parts[-1]
+    changelog_parent_rel = "/".join(changelog_parts[:-1])
+
     root_fd = open_root_dir(args.root)
     try:
         dir_fd = open_rel_dir(root_fd, dir_rel, missing_is_check_failure=True)
-        locked = False
         try:
-            if not args.dry_run:
-                try:
-                    fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = True
-                except BlockingIOError as exc:
-                    raise UsageOrRuntimeError(f"another release is currently locking {q(dir_rel)}") from exc
-                except OSError as exc:
-                    raise UsageOrRuntimeError(f"cannot lock {q(dir_rel)}: {exc.strerror}") from exc
-
-            fragments, errors = load_fragments_fd(dir_fd, dir_rel)
-            if errors:
-                for err in errors:
-                    print(f"FAIL {err}", file=sys.stderr)
-                return EXIT_FAIL
-            if not fragments:
-                print(f"FAIL no changelog fragments found in {q(dir_rel)}", file=sys.stderr)
-                return EXIT_FAIL
-
-            section = render_fragments(fragments, version=version, release_date=release_date)
-
-            changelog_parts = changelog_rel.split("/")
-            changelog_basename = changelog_parts[-1]
-            changelog_parent_rel = "/".join(changelog_parts[:-1])
             try:
                 parent_fd = open_rel_dir(root_fd, changelog_parent_rel) if changelog_parent_rel else os.dup(root_fd)
             except FileNotFoundError as exc:
@@ -982,73 +1032,151 @@ def cmd_release(args: argparse.Namespace) -> int:
                     f"parent directory for --changelog {q(changelog_rel)} does not exist"
                 ) from exc
             try:
-                existing_text: str | None = None
-                target_mode = 0o644
+                locked_fds: list[int] = []
+                if not args.dry_run:
+                    parent_label = changelog_parent_rel or "."
+                    locked_fds = _lock_dirs_ordered([(dir_rel, dir_fd), (parent_label, parent_fd)])
+
                 try:
-                    raw_changelog, st = read_regular_file_fd(
-                        parent_fd, changelog_basename, MAX_CHANGELOG_BYTES, q(changelog_rel)
-                    )
+                    pre_fragments, pre_errors = load_fragments_fd(dir_fd, dir_rel)
+                    if pre_errors:
+                        for err in pre_errors:
+                            print(f"FAIL {err}", file=sys.stderr)
+                        return EXIT_FAIL
+                    if not pre_fragments:
+                        print(f"FAIL no changelog fragments found in {q(dir_rel)}", file=sys.stderr)
+                        return EXIT_FAIL
+
+                    if args.dry_run:
+                        section = render_fragments(pre_fragments, version=version, release_date=release_date)
+                        existing_text: str | None = None
+                        try:
+                            raw_changelog, _st = read_regular_file_fd(
+                                parent_fd, changelog_basename, MAX_CHANGELOG_BYTES, q(changelog_rel)
+                            )
+                            try:
+                                existing_text = raw_changelog.decode("utf-8")
+                            except UnicodeDecodeError as exc:
+                                raise CheckFailure(f"{q(changelog_rel)}: invalid UTF-8 ({exc.reason})") from exc
+                        except FileNotFoundError:
+                            existing_text = None
+                        updated_bytes = insert_release_section(existing_text, version, section).encode("utf-8")
+                        if len(updated_bytes) > MAX_CHANGELOG_BYTES:
+                            raise CheckFailure(
+                                f"{q(changelog_rel)}: updated file would exceed limit of {MAX_CHANGELOG_BYTES} bytes"
+                            )
+                        print(f"dry-run: would prepend {version} ({release_date}) to {q(changelog_rel)}")
+                        print(f"dry-run: would remove {len(pre_fragments)} fragment(s):")
+                        for frag in pre_fragments:
+                            print(f"  - {dir_rel}/{frag.filename}")
+                        print("")
+                        sys.stdout.write(section)
+                        return EXIT_OK
+
+                    # Move fragments into a private 0700 staging directory BEFORE reading their final
+                    # bytes for CHANGELOG.md so an external process replacing a filename in `dir_rel`
+                    # can never have its replacement unlinked or diverge from the written release notes.
+                    stage_name, stage_fd = _create_stage_dir(dir_fd)
+                    staged_names: list[str] = []
+                    changelog_written = False
                     try:
-                        existing_text = raw_changelog.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        raise CheckFailure(f"{q(changelog_rel)}: invalid UTF-8 ({exc.reason})") from exc
-                    target_mode = stat.S_IMODE(st.st_mode) & 0o666
-                except FileNotFoundError:
-                    existing_text = None
+                        for frag in pre_fragments:
+                            try:
+                                os.rename(frag.filename, frag.filename, src_dir_fd=dir_fd, dst_dir_fd=stage_fd)
+                                staged_names.append(frag.filename)
+                            except OSError as exc:
+                                raise UsageOrRuntimeError(
+                                    f"failed to stage fragment {q(frag.filename)}: {exc.strerror}"
+                                ) from exc
 
-                updated_text = insert_release_section(existing_text, version, section)
-                updated_bytes = updated_text.encode("utf-8")
-                if len(updated_bytes) > MAX_CHANGELOG_BYTES:
-                    raise CheckFailure(
-                        f"{q(changelog_rel)}: updated file would exceed limit of {MAX_CHANGELOG_BYTES} bytes"
-                    )
+                        fragments, errors = load_fragments_fd(stage_fd, dir_rel)
+                        if errors:
+                            for err in errors:
+                                print(f"FAIL {err}", file=sys.stderr)
+                            _rollback_staged_files(dir_fd, stage_fd, stage_name, staged_names)
+                            return EXIT_FAIL
+                        if not fragments:
+                            print(f"FAIL no changelog fragments found in {q(dir_rel)}", file=sys.stderr)
+                            _rollback_staged_files(dir_fd, stage_fd, stage_name, staged_names)
+                            return EXIT_FAIL
 
-                if args.dry_run:
-                    print(f"dry-run: would prepend {version} ({release_date}) to {q(changelog_rel)}")
-                    print(f"dry-run: would remove {len(fragments)} fragment(s):")
-                    for frag in fragments:
-                        print(f"  - {dir_rel}/{frag.filename}")
-                    print("")
-                    sys.stdout.write(section)
-                    return EXIT_OK
+                        section = render_fragments(fragments, version=version, release_date=release_date)
 
-                atomic_write_file_fd(parent_fd, changelog_basename, updated_bytes, target_mode)
+                        existing_text = None
+                        target_mode = 0o644
+                        try:
+                            raw_changelog, st = read_regular_file_fd(
+                                parent_fd, changelog_basename, MAX_CHANGELOG_BYTES, q(changelog_rel)
+                            )
+                            try:
+                                existing_text = raw_changelog.decode("utf-8")
+                            except UnicodeDecodeError as exc:
+                                raise CheckFailure(f"{q(changelog_rel)}: invalid UTF-8 ({exc.reason})") from exc
+                            target_mode = stat.S_IMODE(st.st_mode) & 0o666
+                        except FileNotFoundError:
+                            existing_text = None
+
+                        updated_text = insert_release_section(existing_text, version, section)
+                        updated_bytes = updated_text.encode("utf-8")
+                        if len(updated_bytes) > MAX_CHANGELOG_BYTES:
+                            raise CheckFailure(
+                                f"{q(changelog_rel)}: updated file would exceed limit of {MAX_CHANGELOG_BYTES} bytes"
+                            )
+
+                        atomic_write_file_fd(parent_fd, changelog_basename, updated_bytes, target_mode)
+                        changelog_written = True
+
+                        # Remove staged fragments ONLY after CHANGELOG.md was atomically replaced,
+                        # operating exclusively inside the private 0700 staging directory.
+                        for frag in fragments:
+                            try:
+                                cur_raw, cur_st = read_regular_file_fd(
+                                    stage_fd, frag.filename, MAX_FRAGMENT_BYTES, q(f"{dir_rel}/{frag.filename}")
+                                )
+                            except (FileNotFoundError, CheckFailure, UsageOrRuntimeError, OSError) as exc:
+                                raise UsageOrRuntimeError(
+                                    f"updated {q(changelog_rel)} but could not verify staged fragment "
+                                    f"{q(frag.filename)}: {exc}"
+                                ) from exc
+                            cur_sha = hashlib.sha256(cur_raw).hexdigest()
+                            if (
+                                (cur_st.st_dev, cur_st.st_ino) != (frag.dev, frag.ino)
+                                or cur_st.st_size != frag.size
+                                or cur_st.st_mtime_ns != frag.mtime_ns
+                                or cur_sha != frag.sha256
+                            ):
+                                raise UsageOrRuntimeError(
+                                    f"updated {q(changelog_rel)} but staged fragment {q(frag.filename)} "
+                                    "changed before removal"
+                                )
+                            try:
+                                os.unlink(frag.filename, dir_fd=stage_fd)
+                            except OSError as exc:
+                                raise UsageOrRuntimeError(
+                                    f"updated {q(changelog_rel)} but failed to remove staged fragment "
+                                    f"{q(frag.filename)}: {exc.strerror}"
+                                ) from exc
+                        try:
+                            os.rmdir(stage_name, dir_fd=dir_fd)
+                        except OSError as exc:
+                            raise UsageOrRuntimeError(
+                                f"updated {q(changelog_rel)} but failed to remove staging directory: {exc.strerror}"
+                            ) from exc
+                    except BaseException:
+                        if not changelog_written:
+                            _rollback_staged_files(dir_fd, stage_fd, stage_name, staged_names)
+                        raise
+                    finally:
+                        os.close(stage_fd)
+                finally:
+                    for fd in reversed(locked_fds):
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
             finally:
                 os.close(parent_fd)
-
-            # Remove consumed fragments ONLY after CHANGELOG.md was atomically replaced,
-            # verifying device, inode, size, mtime, and SHA-256 against the loaded snapshot.
-            for frag in fragments:
-                try:
-                    cur_raw, cur_st = read_regular_file_fd(
-                        dir_fd, frag.filename, MAX_FRAGMENT_BYTES, q(f"{dir_rel}/{frag.filename}")
-                    )
-                except (FileNotFoundError, CheckFailure, UsageOrRuntimeError, OSError) as exc:
-                    raise UsageOrRuntimeError(
-                        f"updated {q(changelog_rel)} but could not verify fragment {q(frag.filename)}: {exc}"
-                    ) from exc
-                cur_sha = hashlib.sha256(cur_raw).hexdigest()
-                if (
-                    (cur_st.st_dev, cur_st.st_ino) != (frag.dev, frag.ino)
-                    or cur_st.st_size != frag.size
-                    or cur_st.st_mtime_ns != frag.mtime_ns
-                    or cur_sha != frag.sha256
-                ):
-                    raise UsageOrRuntimeError(
-                        f"updated {q(changelog_rel)} but fragment {q(frag.filename)} changed before removal"
-                    )
-                try:
-                    os.unlink(frag.filename, dir_fd=dir_fd)
-                except OSError as exc:
-                    raise UsageOrRuntimeError(
-                        f"updated {q(changelog_rel)} but failed to remove {q(frag.filename)}: {exc.strerror}"
-                    ) from exc
         finally:
-            if locked:
-                try:
-                    fcntl.flock(dir_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
             os.close(dir_fd)
     finally:
         os.close(root_fd)
