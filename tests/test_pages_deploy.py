@@ -469,6 +469,41 @@ def test_the_public_build_variables_are_loaded_and_the_dangerous_names_refused(t
         assert result.returncode != 0 and written == "", value
 
 
+def test_build_env_refuses_multiple_json_documents(tmp_path):
+    """R1-01: concatenated JSON documents or multiline keys cannot slip past jq validation."""
+    for value in (
+        '{"A":"safe\\nPATH=/tmp/attacker"}{"B":"ok"}',
+        '{"A":"safe\\nPATH=/tmp/attacker"}\n{"B":"ok"}',
+        '{"A":"ok"}{"B":"ok"}',
+        '{"PATH":"/tmp/evil"}{"B":"ok"}',
+        '{"A\\nB":"ok"}',
+        "   ",
+    ):
+        result, written = build_env(tmp_path, value)
+        assert result.returncode != 0 and written == "", value
+
+
+def test_output_dir_check_refuses_symlink_in_any_path_component(tmp_path):
+    """R1-04: symlinks in intermediate or trailing-dot output-dir components must be refused."""
+    ws = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "secret.txt").write_text("secret")
+    (outside / "sub" / "index.html").write_text("ok")
+    (ws / "site").mkdir(parents=True)
+    (ws / "site" / "link").symlink_to(outside)
+    (ws / "clean").mkdir(parents=True)
+    (ws / "clean" / "index.html").write_text("ok")
+    (ws / "with_inner_link").mkdir(parents=True)
+    (ws / "with_inner_link" / "inner").symlink_to(outside / "secret.txt")
+
+    check = ("build", "Check the build wrote the output directory")
+    assert run_script(*check, {"OUTPUT_DIR": "clean"}, cwd=ws).returncode == 0
+    for hostile in ("site/link/.", "site/link/", "site/link", "site/link/sub", "with_inner_link", ".", "./", ""):
+        res = run_script(*check, {"OUTPUT_DIR": hostile}, cwd=ws)
+        assert res.returncode != 0, hostile
+
+
 def stub_bin(tmp_path: Path, curl: str) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -523,6 +558,22 @@ def test_the_live_check_treats_the_needle_as_a_fixed_string(tmp_path):
     curl = SAVE_BODY + 'echo "abcd" > "$out"'
     env = {**VERIFY_ENV, "NEEDLE": "a.c", "ATTEMPTS": "1"}
     assert run_script(*VERIFY, env, path_dir=stub_bin(tmp_path, curl)).returncode != 0
+
+
+def test_verify_grep_refuses_newlines_and_control_characters(tmp_path):
+    """R1-02: a newline in verify-grep must not make grep -F match an empty pattern."""
+    ok = {**VALID, "VERIFY_URL": "https://example.test/", "VERIFY_GREP": "abc"}
+    curl = SAVE_BODY + 'echo "completely different body" > "$out"'
+    for i, needle in enumerate(("missing\n", "\n", "a\nb", "a\rb", "a\x1b[31m")):
+        assert run_script("build", "Validate the inputs", {**ok, "VERIFY_GREP": needle}).returncode != 0, needle
+        case_dir = tmp_path / f"case{i}"
+        case_dir.mkdir()
+        res = run_script(
+            *VERIFY,
+            {**VERIFY_ENV, "NEEDLE": needle, "ATTEMPTS": "1"},
+            path_dir=stub_bin(case_dir, curl),
+        )
+        assert res.returncode != 0, needle
 
 
 def test_the_download_guard_exemption_covers_the_live_check_only_and_only_while_it_stays_one():
@@ -854,6 +905,11 @@ def test_an_interpreter_run_on_the_fetched_body_loses_the_exemption(interp, form
         "curl --version",
         'python3 -c "print(1)"',
         "helper() { :; }",
+        "n=$((1 + $(printf 1; touch /tmp/proof) ))",
+        'n=$((1 + $(cat "$body") ))',
+        "n=$((1 + `id`))",
+        "n=$((a[0]))",
+        "[[ a ]]\nid\n[[ b ]]",
     ],
 )
 def test_every_other_use_of_the_body_or_any_other_command_loses_the_exemption(extra):

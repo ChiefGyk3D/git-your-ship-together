@@ -237,7 +237,7 @@ jobs:
           [[ "$WRANGLER_INTEGRITY" =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || fail "wrangler-integrity must be a sha512- npm integrity value"
           if [ -n "$VERIFY_URL" ]; then
             [[ "$VERIFY_URL" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/?=\&%:@+,\;-]*)?$ ]] || fail "verify-url must be an https:// URL with a plain host name"
-            [ -n "$VERIFY_GREP" ] || fail "verify-grep is required when verify-url is set"
+            [ -n "$VERIFY_GREP" ] && [[ "$VERIFY_GREP" != *[[:cntrl:]]* ]] || fail "verify-grep is required and must be a single line with no control characters when verify-url is set"
             [[ "$VERIFY_ATTEMPTS" =~ ^[0-9]+$ ]] && [ "$VERIFY_ATTEMPTS" -ge 1 ] && [ "$VERIFY_ATTEMPTS" -le 30 ] || fail "verify-attempts must be 1 to 30"
             [[ "$VERIFY_DELAY" =~ ^[0-9]+$ ]] && [ "$VERIFY_DELAY" -le 60 ] || fail "verify-delay-seconds must be 0 to 60"
           fi
@@ -256,8 +256,12 @@ jobs:
           BUILD_ENV: ${{ inputs.build-env }}
         run: |
           set -euo pipefail
-          if ! jq -e 'type == "object" and all(.[]; type == "string")' <<<"$BUILD_ENV" >/dev/null 2>&1; then
-            echo "::error title=Pages deploy::build-env must be a JSON object whose values are all strings"
+          if ! jq -s -e 'length == 1 and (.[0] | type == "object" and all(.[]; type == "string"))' <<<"$BUILD_ENV" >/dev/null 2>&1; then
+            echo "::error title=Pages deploy::build-env must be a single JSON object whose values are all strings"
+            exit 1
+          fi
+          if jq -s -e '.[0] | (keys_unsorted + [.[]]) | any(.[]; explode | any(. < 32 or . == 127))' <<<"$BUILD_ENV" >/dev/null; then
+            echo "::error title=Pages deploy::a build-env name or value holds a control character or a newline"
             exit 1
           fi
           bad=0
@@ -267,13 +271,9 @@ jobs:
               echo "::error title=Pages deploy::build-env name $name is not allowed"
               bad=1
             fi
-          done < <(jq -r 'keys_unsorted[]' <<<"$BUILD_ENV")
+          done < <(jq -s -r '.[0] | keys_unsorted[]' <<<"$BUILD_ENV")
           [ "$bad" -eq 0 ] || exit 1
-          if jq -e 'any(.[]; explode | any(. < 32 or . == 127))' <<<"$BUILD_ENV" >/dev/null; then
-            echo "::error title=Pages deploy::a build-env value holds a control character or a newline"
-            exit 1
-          fi
-          jq -r 'to_entries[] | "\(.key)=\(.value)"' <<<"$BUILD_ENV" >> "$GITHUB_ENV"
+          jq -s -r '.[0] | to_entries[] | "\(.key)=\(.value)"' <<<"$BUILD_ENV" >> "$GITHUB_ENV"
 
       - name: Install the build tools
         if: inputs.install-command != ''
@@ -291,11 +291,38 @@ jobs:
           OUTPUT_DIR: ${{ inputs.output-dir }}
         run: |
           set -euo pipefail
-          if [ ! -d "$OUTPUT_DIR" ] || [ -L "$OUTPUT_DIR" ] || [ -z "$(ls -A "$OUTPUT_DIR")" ]; then
+          case "$OUTPUT_DIR" in
+            ""|/*|-*|*$'\n'*)
+              echo "::error title=Pages deploy::'$OUTPUT_DIR' must be a single-line relative path"
+              exit 1 ;;
+          esac
+          cur="."
+          IFS='/' read -r -a parts <<<"$OUTPUT_DIR"
+          for part in "${parts[@]}"; do
+            if [ -z "$part" ] || [ "$part" = "." ]; then
+              continue
+            fi
+            if [ "$part" = ".." ]; then
+              echo "::error title=Pages deploy::'$OUTPUT_DIR' must not contain a '..' segment"
+              exit 1
+            fi
+            cur="$cur/$part"
+            if [ -L "$cur" ]; then
+              echo "::error title=Pages deploy::'$OUTPUT_DIR' traverses a symbolic link at '$cur'; the deploy would follow it"
+              exit 1
+            fi
+          done
+          if [ "$cur" = "." ] || [ ! -d "$cur" ] || [ -L "$cur" ] || [ -z "$(ls -A -- "$cur")" ]; then
             echo "::error title=Pages deploy::build-command did not write anything to '$OUTPUT_DIR'; set output-dir to the directory the build writes"
             exit 1
           fi
-          if [ -n "$(find "$OUTPUT_DIR" -type l -print -quit)" ]; then
+          real_ws=$(pwd -P)
+          real_out=$(cd -- "$cur" && pwd -P)
+          if [[ "$real_out" != "$real_ws/"* ]]; then
+            echo "::error title=Pages deploy::'$OUTPUT_DIR' resolves outside the workspace"
+            exit 1
+          fi
+          if [ -n "$(find "$cur" -type l -print -quit)" ]; then
             echo "::error title=Pages deploy::'$OUTPUT_DIR' holds a symbolic link; the deploy would follow it"
             exit 1
           fi
@@ -2533,7 +2560,7 @@ jobs:
         run: |
           set -uo pipefail
           if [[ ! "$URL" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/?=\&%:@+,\;-]*)?$ ]] \
-            || [ -z "$NEEDLE" ] \
+            || [ -z "$NEEDLE" ] || [[ "$NEEDLE" == *[[:cntrl:]]* ]] \
             || [[ ! "$ATTEMPTS" =~ ^[0-9]+$ ]] || [ "$ATTEMPTS" -lt 1 ] || [ "$ATTEMPTS" -gt 30 ] \
             || [[ ! "$DELAY" =~ ^[0-9]+$ ]] || [ "$DELAY" -gt 60 ]; then
             echo "::error title=Pages deploy::verify-url, verify-grep, verify-attempts or verify-delay-seconds is not valid"

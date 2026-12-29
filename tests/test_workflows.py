@@ -1089,10 +1089,10 @@ def live_check_allowlist_problems(body: str) -> list[str]:
     if re.search(r"\$\{?body\b|\$\{!?body", stripped):
         problems.append("the fetched file is used outside --output, grep -qF and the cleanup trap")
     code = code.replace("body=$(mktemp)", "body=MKTEMP")
-    code = re.sub(r"\$\(\(.*?\)\)", "0", code)
+    code = re.sub(r"\$\(\([A-Za-z0-9_ +-]+\)\)", "0", code)
     if re.search(r"`|\$\(|<\(|>\(|<<", code):
         problems.append("a command substitution, process substitution or here-document is not part of the pinned shape")
-    code = re.sub(r"\[\[\s.*?\s\]\]", " TEST ", code, flags=re.S)
+    code = re.sub(r"\[\[\s[^\n]*?\s\]\]", " TEST ", code)
     trap = re.search(r"^\s*trap\s+('rm -f -- \"\$body\"')\s+EXIT\s*$", code, re.M)
     if not trap or len(re.findall(r"\btrap\b", code)) != 1:
         problems.append("the cleanup is not exactly: trap 'rm -f -- \"$body\"' EXIT")
