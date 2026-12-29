@@ -1,0 +1,61 @@
+# Starter caller for config, notes, and dotfile repositories (no Python, Node, OpenTofu, Arduino, or shell build).
+# Copy it to .github/workflows/ci.yml in the target repository.
+#
+# What it runs:
+#   - security (security.yml): CodeQL over GitHub Actions workflows (`actions`), gitleaks secret scanning,
+#     Semgrep (`p/github-actions` and `p/secrets`), and dependency review on pull requests. Needs no Doppler
+#     setup and no repository secrets.
+#   - gate (ci-gate.yml): produces the required `gate / CI green` status check. Runs with `if: always()` so a
+#     failed, cancelled, or unexpectedly skipped security scan makes the gate fail instead of passing as skipped.
+#
+# Before or right after adopting:
+#   1. Keep both pins at the same commit SHA and `# vX.Y.Z` tag of ChiefGyk3D/git-your-ship-together. Pair this
+#      workflow with examples/dependabot-gyst.yml as .github/dependabot.yml (or run scripts/repin.sh) so updates
+#      move both pins together after the 7-day cooldown.
+#   2. On a private repository without GitHub Advanced Security, uncomment `advanced-security: "false"` below.
+#      gitleaks and Semgrep still run and still fail on findings; SARIF uploads, CodeQL, and dependency review skip.
+#   3. Require `gate / CI green` in default-branch protection.
+#   4. Keep all four permissions on the `security` job even when `snyk` and `scorecard` stay off: GitHub checks
+#      reusable workflow permissions statically at parse time, and omitting one ends every run in `startup_failure`.
+#   5. If the repository later gains shell scripts, add a `shell` job calling `bash-ci.yml` and add `shell` to
+#      `gate.needs` (or require both gates in branch protection).
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]  # adjust if your default branch has another name
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1" # Monday, 06:17 UTC: new scanner rules reach an unchanged repository
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@9199d2f35321dafa6f0b38fd8698372892e2681f # v1.45.0
+    permissions:
+      contents: read
+      security-events: write  # CodeQL, gitleaks, and Semgrep SARIF uploads
+      pull-requests: write    # dependency-review PR summary comment
+      id-token: write         # statically required by security.yml (Snyk / Scorecard jobs)
+    with:
+      codeql-languages: actions
+      pip-audit-requirements: ""
+      egress-policy: block
+      timeout-minutes: 15
+      # advanced-security: "false"  # required on a private repository without GitHub Advanced Security
+
+  gate:
+    if: always()
+    needs: [security]
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@9199d2f35321dafa6f0b38fd8698372892e2681f # v1.45.0
+    permissions: {}
+    with:
+      needs-json: ${{ toJSON(needs) }}
+      egress-policy: block

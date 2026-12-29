@@ -389,7 +389,7 @@ Every cache and artifact that can cross a trust class, with the decision:
 | `python-ci` `docker` | buildx `cache-from` and `cache-to` `type=gha` | off when audit |
 | `container-release` `build` | buildx `type=gha` cache, only on a non-publishing build, scope per architecture | off when audit (it was already off for a publishing build) |
 | `arduino-ci` `compile` | Actions cache of the core and library downloads (`arduino-packages-*`) | step skipped when audit |
-| `arduino-ci`, `bash-ci`, `container-release`, `tofu-ci` | tool-download caches (`tool-*`) | kept: every restore is verified against a pinned SHA-256 |
+| `arduino-ci`, `base-image-digest`, `bash-ci`, `container-release`, `security`, `tofu-ci`, `verify-published` | tool-download caches (`tool-*`, keyed by version, SHA-256, OS, and arch with no `restore-keys`) | kept: every restore is verified against a pinned SHA-256 |
 | `ci.yml` (this repository's own CI, always audit) | setup-python `cache: pip` in four jobs | removed: `audit.yml` (block, Doppler) restores the same key |
 | `audit.yml` | setup-python `cache: pip` | kept: both jobs are hardcoded `block` |
 | `python-package-release` `build`, `artifact-release` `build` | none (a publishing build never reads a cache; a test holds this) | no change |

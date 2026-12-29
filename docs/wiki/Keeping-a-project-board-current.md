@@ -57,13 +57,17 @@ to a user-owned project, and safo refuses a `/users/` URL before any API call.
 
 ## Why the caller uses `pull_request_target`
 
-A `pull_request` run from a fork gets a read-only token and no secrets, so a fork's pull request
-could never reach the board. `pull_request_target` runs the caller's workflow file from the
-**base** branch, with secrets. It is dangerous only when the job then checks out and runs the
-pull request's code. This job does neither: it has no checkout at all, and its one step is the
-safo Action (pinned by commit), which reads the event payload as JSON data and never
-expands it into a shell. The pull request's title and body are never read. Do not copy that
-trigger into a caller that checks out the pull request.
+`pull_request_target` runs the caller's workflow file from the **base** branch with access to
+secrets, without checking out PR code, so same-repository pull requests sync to the board
+immediately. Since `safo v0.2.0`, safo refuses to mint a GitHub App token for a fork's pull
+request under `pull_request_target` (unless `allow-fork-pull-request-target` is enabled,
+which `project-sync.yml` intentionally does not expose) or in a repository that is itself a
+fork; fork pull requests reach the board on the next scheduled reconcile instead.
+`pull_request_target` is dangerous when a job checks out and runs the pull request's code.
+This job does neither: it has no checkout at all, and its one step is the safo Action (pinned
+by commit), which reads the event payload as JSON data and never expands it into a shell. The
+pull request's title and body are never read. Do not copy that trigger into a caller that
+checks out the pull request.
 
 Two measured consequences, both from the first live callers on 2026-10-05:
 

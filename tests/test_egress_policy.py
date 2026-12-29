@@ -14,8 +14,11 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
+import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -23,15 +26,52 @@ import yaml
 from workflow_files import collect_actions, collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
+YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
-SCRIPT_SUFFIXES = (".sh", ".bash", ".py", ".ps1")
+def _load_yaml(text: str):
+    return yaml.load(text, Loader=YAML_LOADER)
 
 
-def collect_scripts(roots: list[Path]) -> list[Path]:
-    """Every shell, Python and PowerShell file under the given roots (`.github/` and `scripts/`): a workflow can run
-    one by path, so a probe there is as much a canary as one inlined in a `run:` block."""
-    return sorted({p for root in roots for p in root.rglob("*") if p.is_file() and p.suffix in SCRIPT_SUFFIXES})
+SCRIPT_SUFFIXES = (".sh", ".bash", ".py", ".ps1", ".js", ".mjs", ".rb", ".yaml", ".yml")
+SKIP_WALK_DIRS = frozenset({".git", ".venv", ".pytest_cache", ".ruff_cache", "__pycache__"})
+REPO_EXCLUDE_DIRS = frozenset({REPO / "tests", REPO / "docs"})
+
+
+def _is_executable_script(path: Path, st: os.stat_result) -> bool:
+    """True when a regular file is executable (mode bit or `#!` shebang), regardless of suffix."""
+    if st.st_mode & 0o111:
+        return True
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def collect_scripts(roots: list[Path], *, exclude_dirs: set[Path] | frozenset[Path] | None = None) -> list[Path]:
+    """Every script or YAML file (`.sh`, `.bash`, `.py`, `.ps1`, `.js`, `.mjs`, `.rb`, `.yaml`, `.yml`) and every
+    executable or shebang-bearing script (with or without a suffix) under the given roots: a workflow can invoke any
+    of them by path, so a probe there is as much a canary as one inlined in a `run:` block."""
+    excluded = {d.resolve() for d in (exclude_dirs or ())}
+    found: set[Path] = set()
+    for root in roots:
+        if not root.exists():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            current = Path(dirpath)
+            dirnames[:] = [d for d in dirnames if d not in SKIP_WALK_DIRS and (current / d).resolve() not in excluded]
+            for name in filenames:
+                p = current / name
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if p.suffix.lower() in SCRIPT_SUFFIXES or _is_executable_script(p, st):
+                    found.add(p)
+    return sorted(found)
 
 
 WORKFLOWS = collect_workflows(REPO / ".github" / "workflows")
@@ -645,15 +685,43 @@ def test_the_guard_accepts_a_sarif_upload_and_a_read_only_job():
 # cannot pass (tests/test_hygiene.py holds that).
 
 
+def _step_verifies_cache_dir(step: dict, cache_path: str) -> bool:
+    """True when `step` binds `CACHE_DIR` to `cache_path` and runs a fatal `sha256sum -c -` on a file inside it."""
+    env = step.get("env") or {}
+    if not cache_path or env.get("CACHE_DIR") != cache_path:
+        return False
+    run = str(step.get("run", ""))
+    # Strip any inlined fetch_release helper block so we inspect only the step's own commands.
+    run = re.sub(r"(?ms)^[ \t]*# BEGIN fetch_release$.*?^[ \t]*# END fetch_release$", "", run)
+    cache_vars = set(re.findall(r'(?m)^\s*([A-Za-z_]\w*)="?\$\{?CACHE_DIR\}?/', run))
+    for line in run.splitlines():
+        if re.search(r"sha256sum\s+-c\s+-$", line) and "--status" not in line:
+            if "$CACHE_DIR/" in line or "${CACHE_DIR}/" in line:
+                return True
+            if any(f"${v}" in line or f"${{{v}}}" in line for v in cache_vars):
+                return True
+    return False
+
+
 def cache_sites(job: dict):
     """(step name, kind, expression) for every cache a job can restore or save."""
-    run_text = "\n".join(str(s.get("run", "")) for s in job.get("steps") or [])
-    for step in job.get("steps") or []:
+    steps = job.get("steps") or []
+    for index, step in enumerate(steps):
         uses = str(step.get("uses", ""))
         with_ = step.get("with") or {}
         label = step.get("name") or uses
         if uses.startswith("actions/cache"):
-            if str(with_.get("key", "")).startswith("tool-") and "sha256sum -c" in run_text:
+            key = str(with_.get("key", ""))
+            cache_path = str(with_.get("path", ""))
+            next_step = steps[index + 1] if index + 1 < len(steps) else None
+            if (
+                key.startswith("tool-")
+                and "restore-keys" not in with_
+                and "sha256" in key.lower()
+                and next_step is not None
+                and (next_step.get("if") is None or step.get("if") == next_step.get("if"))
+                and _step_verifies_cache_dir(next_step, cache_path)
+            ):
                 yield label, "hash-verified tool cache", None
             else:
                 yield label, "actions/cache", step.get("if")
@@ -706,19 +774,68 @@ def test_no_cache_is_used_when_the_job_is_audit(path, name, job, steps):
 
 
 def test_the_cache_guard_bites():
+    tool_path = "${{ runner.temp }}/tool-cache/x"
     job = {
         "steps": [
             {"name": "py", "uses": "actions/setup-python@x", "with": {"cache": "pip"}},
             {"name": "buildx", "uses": "docker/build-push-action@x", "with": {"cache-to": "type=gha"}},
             {"name": "dl", "uses": "actions/cache@x", "with": {"key": "arduino-packages-1"}},
-            {"name": "tool", "uses": "actions/cache@x", "with": {"key": "tool-x-1"}},
-            {"name": "verify", "run": "echo x | sha256sum -c -"},
+            {"name": "tool-no-sha", "uses": "actions/cache@x", "with": {"key": "tool-x-1", "path": tool_path}},
+            {
+                "name": "tool-fallback",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "path": tool_path, "restore-keys": "tool-x-"},
+            },
+            # Unrelated sha256sum later in the job must NOT exempt a tool cache with no paired verify step.
+            {"name": "tool-unpaired", "uses": "actions/cache@x", "with": {"key": "tool-x-1-sha256", "path": tool_path}},
+            {"name": "unrelated", "run": "echo ok"},
+            # Next step binds the wrong CACHE_DIR -> must NOT qualify.
+            {
+                "name": "tool-wrong-path",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "path": tool_path},
+            },
+            {
+                "name": "verify-wrong-path",
+                "env": {"CACHE_DIR": "${{ runner.temp }}/tool-cache/other"},
+                "run": 'echo "$SHA  $CACHE_DIR/x" | sha256sum -c -',
+            },
+            # Next step hashes an unrelated file (not under $CACHE_DIR) -> must NOT qualify.
+            {
+                "name": "tool-unrelated-hash",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "path": tool_path},
+            },
+            {
+                "name": "verify-unrelated-file",
+                "env": {"CACHE_DIR": tool_path},
+                "run": 'echo "$SHA  /tmp/other" | sha256sum -c -',
+            },
+            # Unconditional cache whose paired verify step is conditional (`if:`) -> must NOT qualify.
+            {
+                "name": "tool-cond-mismatch",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "path": tool_path},
+            },
+            {
+                "name": "verify-conditional",
+                "if": "inputs.binary == 'tofu'",
+                "env": {"CACHE_DIR": tool_path},
+                "run": 'echo "$SHA  $CACHE_DIR/x" | sha256sum -c -',
+            },
+            # Properly paired cache + immediately following step verifying $CACHE_DIR/x -> exempt.
+            {"name": "tool", "uses": "actions/cache@x", "with": {"key": "tool-x-1-sha256", "path": tool_path}},
+            {
+                "name": "verify",
+                "env": {"CACHE_DIR": tool_path},
+                "run": 'echo "$SHA  $CACHE_DIR/x" | sha256sum -c -',
+            },
         ]
     }
     policy = "${{ inputs.a == 'audit' && 'audit' || 'block' }}"
-    assert len(uncached_problems("w.yml", job, policy)) == 3
+    assert len(uncached_problems("w.yml", job, policy)) == 9
     job["steps"][0]["with"]["cache"] = "${{ (inputs.a == 'audit' && 'audit' || 'block') == 'block' && 'pip' || '' }}"
-    assert len(uncached_problems("w.yml", job, policy)) == 2
+    assert len(uncached_problems("w.yml", job, policy)) == 8
 
 
 def test_every_cache_site_in_the_workflows_was_seen():
@@ -927,99 +1044,343 @@ ACTIONS = REPO / ".github" / "actions"
 
 # The canary's mechanism, whatever its steps, functions or files are called: a fail-fast probe of whether a host
 # answers. Matched on the raw text of every workflow and action manifest (so every `run:` block) and of every
-# .sh/.bash/.py/.ps1 file under .github/ and scripts/ (backslash continuations joined for the curl rule). Every
-# pattern was run against that whole tree when this guard was written; none matches a canary-like line there.
+# .sh/.bash/.py/.ps1/.js/.mjs/.rb/.yaml/.yml file and executable/shebang script across the repository outside tests/
+# and docs/ (backslash continuations joined before matching). Every pattern was run against that whole tree when
+# this guard was written; none matches a canary-like line there.
 # What it deliberately does NOT flag:
-#   - curl that downloads (writes to a file or a pipe, `-o "$tmp"`, `-O`, `-K -`, `-w` plus a file): the release and
-#     tool downloads (fetch-release.sh, the pinned-hash steps) use `--connect-timeout` and `--max-time` only as retry
-#     bounds and never discard the body or ask for headers only;
-#   - `gh api`, `git ls-remote` and other API helpers (they carry a payload and use the answer);
+#   - curl or wget that downloads to a real output file (`curl -o "$tmp"`, `wget --timeout=3 -O release.tgz`, or
+#     `2>/dev/null` stderr-only redirection): the release and tool downloads (fetch-release.sh, the pinned-hash steps,
+#     pre-commit) use `--connect-timeout` / `--max-time` / `--timeout` only as retry bounds and never discard stdout
+#     or ask for headers/spider only;
+#   - `gh api` / `git ls-remote` that use their stdout (`2>/dev/null` stderr redirection is fine; `safe_git ls-remote`
+#     in upstream-sync.yml checks remote branch existence on origin); discarding stdout to `/dev/null` or `NUL` is
+#     flagged;
 #   - Python `socket.socket()` with `bind` (dast.yml picks a free local port; it never connects out);
-#   - Python `urlopen` whose answer is used (`with ... urlopen(...) as r`, `x = urlopen(...)`: tool_locks.py reads
-#     the PyPI JSON, audit_baseline.py reads the GitHub API); only a bare `urlopen(..., timeout=...)` whose answer is
-#     thrown away is a probe. The one such line, dast.yml waiting for its own loopback target (`urlopen(sys.argv[1],
-#     timeout=3, context=c)`), is exempt by exact text in LOOPBACK_READINESS;
+#   - Python `urlopen(...)` is flagged in EVERY form (bare, assigned, under `with`, multiline, positional timeout)
+#     EXCEPT two exact, single-occurrence, file-scoped lines:
+#       1. `LOOPBACK_READINESS` in `.github/workflows/dast.yml`, job `scan`, step `Start the service and wait for it`;
+#       2. `TOOL_LOCKS_PYPI_URLOPEN` in top-level `scripts/tool_locks.py` (PyPI metadata lookup).
 #   - `dig`, `nc`, `host`, `ping` and `openssl` as part of a longer word or path, or `host` anywhere but at the start
 #     of a command (a word boundary and command position are required).
 # A legitimate future use is scoped here on purpose, not waved through.
-CANARY_MECHANISM = re.compile(
-    r"/dev/tcp/"  # bash TCP probe
-    r"|getent\s+ahosts"  # resolver probe
-    r"|\b(?:nc|ncat|netcat)\b(?:\s+-\w+(?:\s+\d+)?)*\s+-\w*z\w*"  # nc -z, -zv, -vz, -w3 -z
-    r"|\b(?:nc|ncat|netcat)\s+(?:-\w+\s+(?:\d+\s+)?)*[\w.$\"{}-]+\s+\d+\b"  # nc [-w 3] host port
-    r"|(?:^|[;&|({`]|\$\()[ \t]*host\s+[\w.$\"'{}-]+"  # `host name`, only at the start of a command
-    r"|\bdig\s|\bnslookup\s"  # DNS probes
-    r"|\bping\s+(?:-\w+\s+)*-\w*c"  # ping -c N
-    r"|(?:^|[;&|(])[ \t]*telnet\s+\S"  # telnet host port
-    r"|Test-NetConnection"  # PowerShell
-    r"|\bwget\b[^\n]*--spider"  # wget --spider
-    r"|\bopenssl\s+s_client\b"  # TLS handshake probe
-    r"|\bcreate_connection\b|\.connect(?:_ex)?\("  # Python connect (a bind is not a probe)
-    r"|\bHTTPS?Connection\(",  # Python http.client
-    re.MULTILINE,
+NC_CMD_RE = re.compile(r"\b(?:nc|ncat|netcat)\b")
+FLAG_Z_RE = re.compile(r"(?<!\S)-\w*z\w*(?=\s|$)")
+NC_HOST_PORT_PATTERN = (
+    r"\b(?:nc|ncat|netcat)[ \t]+(?:-(?!\w*z)\w+[ \t]+(?:\d+[ \t]+)?)*[\w.$\"{}][\w.$\"{}-]*[ \t]+\d+\b"
 )
-CURL_BODY_DISCARDED = re.compile(r"(?:-o|--output)[\s=]*/dev/null|>\s*/dev/null")
-CURL_TIMEOUT_BOUND = re.compile(r"--connect-timeout|--max-time|(?<!\S)-m\s")
-CURL_UNDER_TIMEOUT = re.compile(r"\btimeout\s+\d+\s+curl\b")
-CURL_HEADERS_ONLY = re.compile(r"(?<!\S)-\w*I\w*(?=\s)|(?<!\S)--head\b")
-URLOPEN = re.compile(r"\burlopen\(")
-URLOPEN_ANSWER_USED = re.compile(r"(?:\bwith\s|=\s*|\breturn\s|\bload\()[\w.\s]*$")
-LOOPBACK_READINESS = "urllib.request.urlopen(sys.argv[1], timeout=3, context=c)"  # dast.yml, its own loopback target
+NC_HOST_PORT_RE = re.compile(NC_HOST_PORT_PATTERN)
+
+CMD_SEP_RE = re.compile(r"[;|&]+")
+VCS_SEP_RE = re.compile(r"&&|[;|]+")
+SSH_CMD_RE = re.compile(r"\bssh\b")
+FLAG_T_RE = re.compile(r"(?<!\S)-\w*T\w*(?=\s|$)")
+IWR_CMD_RE = re.compile(r"\b(?:Invoke-WebRequest|iwr)\b", re.IGNORECASE)
+METHOD_HEAD_RE = re.compile(r"-Method(?:[ \t]+|:)['\"]?Head['\"]?(?=\s|$)", re.IGNORECASE)
+WGET_CMD_RE = re.compile(r"\bwget\b")
+WGET_SPIDER_RE = re.compile(r"(?<!\S)--spider\b")
+WGET_TIMEOUT_RE = re.compile(r"(?<!\S)(?:-\w*T(?:\d+(?:\.\d+)?|[ \t]+\S)|--timeout(?:=|[ \t]+)\S)")
+NODE_CMD_RE = re.compile(r"\bnode\b")
+GIT_CMD_RE = re.compile(r"(?<![\w-])git(?=[ \t])")
+LS_REMOTE_RE = re.compile(r"\bls-remote\b")
+GH_API_RE = re.compile(r"\bgh[ \t]+api\b")
+STDOUT_NULL_RE = re.compile(r"(?<![0-9])(?:1|&)?>[ \t]*['\"]?(?:/dev/null|(?i:nul))['\"]?(?=\s|[;|&)]|$)")
+
+CANARY_MECHANISMS = (
+    re.compile(r"/dev/tcp/"),  # bash TCP probe
+    re.compile(r"\bgetent[ \t]+a?hosts\w*"),  # resolver probe (hosts, ahosts, ahostsv4, ahostsv6)
+    NC_HOST_PORT_RE,  # nc [-w 3] host port (never shadows nc -z)
+    re.compile(r"(?:^|[;&|({`]|\$\()[ \t]*host[ \t]+[\w.$\"'{}-]+", re.MULTILINE),  # `host name` at command start
+    re.compile(r"\bdig[ \t]|\bnslookup[ \t]"),  # DNS probes
+    re.compile(r"\bping[ \t]+(?:-\w+[ \t]+)*-\w*c"),  # ping -c N
+    re.compile(r"(?:^|[;&|(])[ \t]*telnet[ \t]+\S", re.MULTILINE),  # telnet host port
+    re.compile(r"\btelnet://", re.IGNORECASE),  # curl telnet://host:port (or any telnet URL probe)
+    re.compile(r"\bTest-NetConnection\b", re.IGNORECASE),  # PowerShell TCP probe
+    re.compile(r"\bResolve-DnsName\b", re.IGNORECASE),  # PowerShell DNS probe
+    re.compile(r"\bsocat[ \t]"),  # socat TCP/TLS probe
+    re.compile(r"\bnmap[ \t]"),  # nmap port/host probe
+    re.compile(r"\btraceroute[ \t]"),  # traceroute network probe
+    re.compile(r"\bopenssl[ \t]+s_client\b"),  # TLS handshake probe
+    re.compile(r"\bcreate_connection\b|\.connect(?:_ex)?\("),  # Python socket connect (a bind is not a probe)
+    re.compile(r"\bopen_connection\s*\("),  # Python asyncio.open_connection
+    re.compile(r"\bHTTPS?Connection\s*\("),  # Python http.client
+    re.compile(r"\burlopen\s*\("),  # Python urllib.request.urlopen (all forms: bare, assigned, with, multiline, pos)
+    re.compile(r"\brequests\.head\s*\("),  # Python requests.head
+    re.compile(r"\bfetch\s*\([ \t]*['\"`]https?://"),  # JS fetch("https://...") e.g. in a heredoc
+)
+CURL_BODY_DISCARDED = re.compile(
+    r"(?<!\S)(?:-o[ \t]*|--output(?:=|[ \t]+))['\"]?(?:/dev/null|(?i:nul))['\"]?(?=\s|[;|&)]|$)"
+    r"|(?<![0-9])(?:1|&)?>[ \t]*['\"]?(?:/dev/null|(?i:nul))['\"]?(?=\s|[;|&)]|$)"
+)
+CURL_TIMEOUT_BOUND = re.compile(
+    r"(?<!\S)(?:--connect-timeout|--max-time)(?:=|[ \t]+)|(?<!\S)-\w*m(?:\d+(?:\.\d+)?|[ \t]+\S)"
+)
+TIMEOUT_CMD_RE = re.compile(r"(?<![\w-])timeout[ \t]+")
+CURL_AFTER_DURATION_RE = re.compile(r"(?<!\S)\d+(?:\.\d+)?[smhd]?[ \t]+curl\b")
+CURL_HEADERS_ONLY = re.compile(
+    r"(?<!\S)-\w*I\w*(?=\s|$)|(?<!\S)--head\b|(?<!\S)(?:-X[ \t]*|--request(?:=|[ \t]+))['\"]?(?i:HEAD)['\"]?(?=\s|$)"
+)
+JS_FETCH = re.compile(r"\bfetch\s*\(")
+NODE_SHEBANG = re.compile(r"^#![^\n]*\bnode\b")
 
 
-def probe_matches(text: str) -> list[str]:
-    """Every probe shape in `text`: the mechanisms above; a curl whose body is thrown away under a time bound
-    (`curl --connect-timeout 3 -o /dev/null host`), run as `timeout N curl`, or asking for headers only (`-I`,
-    `--head`, `-fsSI`); and a bare `urlopen(..., timeout=...)` whose answer is discarded."""
-    found = [m.group(0).strip() for m in CANARY_MECHANISM.finditer(text)]
-    joined = re.sub(r"\\\n\s*", " ", text)
+def match_nc_z(segment: str) -> str | None:
+    """Linear-time `nc ... -z` match on one command segment (no quadratic scan on repeated `nc ` tokens)."""
+    cmd = NC_CMD_RE.search(segment)
+    if cmd is None:
+        return None
+    flag = FLAG_Z_RE.search(segment, cmd.end())
+    if flag is None:
+        return None
+    return segment[cmd.start() : flag.end()]
+
+
+def _strip_shell_comment(segment: str) -> str | None:
+    """Return `segment` up to an unquoted POSIX `#` comment (start of word), or `None` on unbalanced quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(segment):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or segment[idx - 1].isspace()):
+            return segment[:idx]
+    if in_single or in_double:
+        return None
+    return segment
+
+
+def _wget_writes_to_file(segment: str) -> bool:
+    """True when shell-parsed `wget` options (before `#` comments and `--`) set `-O` / `--output-document` to a real
+    file (not empty, `-`, `/dev/null`, or `NUL`). Unbalanced quotes or parse errors fail closed (`False`)."""
+    code = _strip_shell_comment(segment)
+    if code is None:
+        return False
+    try:
+        tokens = shlex.split(code, comments=False, posix=True)
+    except ValueError:
+        return False
+    try:
+        idx = tokens.index("wget")
+    except ValueError:
+        return False
+    target: str | None = None
+    i = idx + 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "--output-document":
+            target = tokens[i + 1] if i + 1 < len(tokens) else ""
+            i += 2
+            continue
+        if tok.startswith("--output-document="):
+            target = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and "O" in tok[1:]:
+            pos = tok.index("O", 1)
+            if tok[1:pos].isalpha() or pos == 1:
+                if pos == len(tok) - 1:
+                    target = tokens[i + 1] if i + 1 < len(tokens) else ""
+                    i += 2
+                    continue
+                target = tok[pos + 1 :]
+        i += 1
+    return target is not None and target.strip().lower() not in ("", "-", "/dev/null", "nul")
+
+
+# Exact whole stripped lines allowed in their one reviewed file/step (never by substring, never elsewhere).
+# .github/workflows/dast.yml, job `scan`, step `Start the service and wait for it`
+LOOPBACK_READINESS = (
+    "if python3 -c 'import ssl, sys, urllib.request; c = ssl.create_default_context(); "
+    "c.check_hostname = False; c.verify_mode = ssl.CERT_NONE; "
+    'urllib.request.urlopen(sys.argv[1], timeout=3, context=c)\' "$url" 2> /dev/null; then'
+)
+# scripts/tool_locks.py, PyPI metadata lookup
+TOOL_LOCKS_PYPI_URLOPEN = (
+    'with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/{version}/json", timeout=60) as response:'
+)
+
+
+def _join_continuations(text: str) -> str:
+    """Join shell backslash-newline continuations into single logical lines."""
+    return re.sub(r"[ \t]*\\\r?\n[ \t]*", " ", text)
+
+
+def _dast_loopback_exemption_valid(doc: object) -> bool:
+    """True only when `LOOPBACK_READINESS` appears as an exact stripped logical line once in `dast.yml`,
+    specifically inside `jobs.scan.steps["Start the service and wait for it"].run` and in no other step."""
+    if not isinstance(doc, dict):
+        return False
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        return False
+    target_hits = 0
+    other_hits = 0
+    for job_name, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            run = step.get("run")
+            if not isinstance(run, str):
+                continue
+            hits = sum(1 for line in _join_continuations(run).splitlines() if line.strip() == LOOPBACK_READINESS)
+            if job_name == "scan" and step.get("name") == "Start the service and wait for it":
+                target_hits += hits
+            else:
+                other_hits += hits
+    return target_hits == 1 and other_hits == 0
+
+
+def _strip_exempt_lines(joined: str, exempt_lines: dict[str, int] | None) -> str:
+    """Replace at most `count` exact whole stripped lines with blank lines (preserving line boundaries)."""
+    if not exempt_lines:
+        return joined
+    remaining = dict(exempt_lines)
+    kept = []
     for line in joined.splitlines():
-        if re.search(r"\bcurl\b", line) and (
-            CURL_UNDER_TIMEOUT.search(line)
-            or CURL_HEADERS_ONLY.search(line)
-            or (CURL_BODY_DISCARDED.search(line) and CURL_TIMEOUT_BOUND.search(line))
+        stripped = line.strip()
+        if remaining.get(stripped, 0) > 0:
+            remaining[stripped] -= 1
+            kept.append("")
+        else:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def probe_matches(text: str, *, exempt_lines: dict[str, int] | None = None, is_js: bool = False) -> list[str]:
+    """Every probe shape in `text`: the mechanisms above; a curl whose body is thrown away under a time bound
+    (`curl --connect-timeout 3 -o /dev/null host`, `-m3`, `-o NUL`), run as `timeout N curl`, or asking for headers
+    only (`-I`, `--head`, `-fsSI`, `-X HEAD`); `urlopen(...)` in any form; and `fetch(...)` in JS/Node scripts."""
+    joined = _join_continuations(text)
+    scannable = _strip_exempt_lines(joined, exempt_lines)
+    mechanism_hits = [m for pattern in CANARY_MECHANISMS for m in pattern.finditer(scannable)]
+    found = [m.group(0).strip() for m in mechanism_hits]
+    if is_js:
+        covered_starts = {m.start() for m in mechanism_hits}
+        found += [m.group(0).strip() for m in JS_FETCH.finditer(scannable) if m.start() not in covered_starts]
+    for line in scannable.splitlines():
+        for seg in CMD_SEP_RE.split(line):
+            nc_hit = match_nc_z(seg)
+            if nc_hit is not None:
+                found.append(nc_hit)
+            if "ssh" in seg:
+                cmd = SSH_CMD_RE.search(seg)
+                if cmd is not None and FLAG_T_RE.search(seg, cmd.end()) is not None:
+                    found.append("ssh probe: " + seg.strip()[:60])
+            if "wget" in seg:
+                cmd = WGET_CMD_RE.search(seg)
+                if cmd is not None:
+                    spider = WGET_SPIDER_RE.search(seg, cmd.end())
+                    if spider is not None:
+                        found.append(seg[cmd.start() : spider.end()])
+                    elif WGET_TIMEOUT_RE.search(seg, cmd.end()) is not None and not _wget_writes_to_file(seg):
+                        found.append("wget probe: " + seg.strip()[:60])
+            if "node" in seg:
+                cmd = NODE_CMD_RE.search(seg)
+                if cmd is not None and JS_FETCH.search(seg, cmd.end()) is not None:
+                    found.append("node fetch probe: " + seg.strip()[:60])
+            low_seg = seg.lower()
+            if "invoke-webrequest" in low_seg or "iwr" in low_seg:
+                cmd = IWR_CMD_RE.search(seg)
+                if cmd is not None and METHOD_HEAD_RE.search(seg, cmd.end()) is not None:
+                    found.append("powershell head probe: " + seg.strip()[:60])
+            if "curl" in seg and "timeout" in seg:
+                t_cmd = TIMEOUT_CMD_RE.search(seg)
+                if t_cmd is not None and CURL_AFTER_DURATION_RE.search(seg, t_cmd.end()) is not None:
+                    found.append("curl probe: " + seg.strip()[:60])
+        for seg in VCS_SEP_RE.split(line):
+            if "ls-remote" in seg:
+                g_cmd = GIT_CMD_RE.search(seg)
+                if g_cmd is not None:
+                    sub = LS_REMOTE_RE.search(seg, g_cmd.end())
+                    if sub is not None and STDOUT_NULL_RE.search(seg, sub.end()) is not None:
+                        found.append("vcs probe: " + seg.strip()[:60])
+            if "gh" in seg:
+                gh_cmd = GH_API_RE.search(seg)
+                if gh_cmd is not None and STDOUT_NULL_RE.search(seg, gh_cmd.end()) is not None:
+                    found.append("vcs probe: " + seg.strip()[:60])
+        if (
+            "curl" in line
+            and re.search(r"\bcurl\b", line)
+            and (
+                CURL_HEADERS_ONLY.search(line) or (CURL_BODY_DISCARDED.search(line) and CURL_TIMEOUT_BOUND.search(line))
+            )
         ):
             found.append("curl probe: " + line.strip()[:60])
-        for m in URLOPEN.finditer(line):
-            if "timeout=" in line[m.end() :] and not URLOPEN_ANSWER_USED.search(line[: m.start()]):
-                if LOOPBACK_READINESS not in line:
-                    found.append("urlopen probe: " + line.strip()[:60])
     return found
 
 
-def canary_leftovers(workflows: list[Path], actions: Path, script_roots: list[Path] | None = None) -> list[str]:
-    """Every place under .github (and scripts/) that still carries an `Egress canary` step, the `canary_probe`
-    function, the canary's mechanism under any name (`probe_matches`), or an action directory of that name. Loose
-    collection (every yml and yaml, every action manifest at any depth, every script file, the raw text); the
-    assertion is strict."""
+def canary_leftovers(
+    workflows: list[Path],
+    actions: Path,
+    script_roots: list[Path] | None = None,
+    *,
+    exclude_dirs: set[Path] | frozenset[Path] | None = None,
+) -> list[str]:
+    """Every place under `.github`, `scripts`, `.githooks`, `examples`, `fixture`, or any other non-test/doc
+    directory that still carries an `Egress canary` step, the `canary_probe` function, the canary's mechanism under
+    any name (`probe_matches`), or an action directory of that name. Loose collection; strict assertion."""
     found = []
+    workflow_set = {p.resolve() for p in workflows}
     manifests = [*workflows, *collect_actions(actions, missing_ok=True)]
+    seen_manifests = {p.resolve() for p in manifests}
     for path in sorted(manifests):
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        doc = _load_yaml(text)
+        exempt: dict[str, int] | None = None
+        if path.resolve() in workflow_set and path.name == "dast.yml" and _dast_loopback_exemption_valid(doc):
+            exempt = {LOOPBACK_READINESS: 1}
         if "canary_probe" in text:
             found.append(f"{path.name}: canary_probe")
-        found += [f"{path.name}: network probe {m!r}" for m in probe_matches(text)]
-        doc = yaml.safe_load(text)
-        jobs = (doc.get("jobs") or {}).values() if "jobs" in doc else [doc.get("runs") or {}]
-        for job in jobs:
-            for step in job.get("steps") or []:
-                if str(step.get("name", "")).lower().startswith("egress canary"):
-                    found.append(f"{path.name}: step {step['name']!r}")
-    for path in collect_scripts(script_roots or []):
-        text = path.read_text()
+        found += [f"{path.name}: network probe {m!r}" for m in probe_matches(text, exempt_lines=exempt)]
+        if isinstance(doc, dict):
+            jobs = (doc.get("jobs") or {}).values() if "jobs" in doc else [doc.get("runs") or {}]
+            for job in jobs:
+                if not isinstance(job, dict):
+                    continue
+                for step in job.get("steps") or []:
+                    if isinstance(step, dict) and str(step.get("name", "")).lower().startswith("egress canary"):
+                        found.append(f"{path.name}: step {step['name']!r}")
+    effective_excludes = REPO_EXCLUDE_DIRS if exclude_dirs is None else exclude_dirs
+    resolved_actions = actions.resolve()
+    repo_root = (
+        resolved_actions.parent.parent
+        if resolved_actions.name == "actions" and resolved_actions.parent.name == ".github"
+        else None
+    )
+    allowed_tool_locks = (repo_root / "scripts" / "tool_locks.py").resolve() if repo_root is not None else None
+    for path in collect_scripts(script_roots or [], exclude_dirs=effective_excludes):
+        if path.resolve() in seen_manifests:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        exempt = {TOOL_LOCKS_PYPI_URLOPEN: 1} if allowed_tool_locks and path.resolve() == allowed_tool_locks else None
+        is_js = path.suffix.lower() in (".js", ".mjs") or bool(NODE_SHEBANG.match(text))
         if "canary_probe" in text:
             found.append(f"{path.name}: canary_probe")
-        found += [f"{path.name}: network probe {m!r}" for m in probe_matches(text)]
+        found += [f"{path.name}: network probe {m!r}" for m in probe_matches(text, exempt_lines=exempt, is_js=is_js)]
     found += [f"{d.name}: action directory" for d in actions.rglob("*canary*")]
     return found
 
 
-SCRIPT_ROOTS = [REPO / ".github", REPO / "scripts"]
+SCRIPT_ROOTS = [REPO]
 
 
 def test_no_egress_canary_is_left():
     assert len(WORKFLOWS) > 20 and len(collect_actions(ACTIONS)) >= 4, "the guard collected nothing"
-    assert len(collect_scripts(SCRIPT_ROOTS)) >= 15, "the guard collected too few scripts"
+    scripts = collect_scripts(SCRIPT_ROOTS, exclude_dirs=REPO_EXCLUDE_DIRS)
+    assert len(scripts) >= 30, "the guard collected too few scripts"
+    assert REPO / ".githooks" / "pre-commit" in scripts, "extensionless executable outside .github/scripts was missed"
     assert canary_leftovers(WORKFLOWS, ACTIONS, SCRIPT_ROOTS) == []
 
 
@@ -1183,23 +1544,53 @@ def test_every_harden_runner_step_blocks_unless_the_policy_says_exactly_audit():
 
 MECHANISMS = {
     "nc": "nc -z -w 3 github.com 443",
+    "nc-z-no-port": "nc -z github.com",
+    "nc-z-flag-no-port": "nc -z -w 3 github.com",
     "curl-connect-timeout": "curl -sS --connect-timeout 3 -o /dev/null https://github.com",
+    "curl-attached-m": "curl -sS -m3 -o /dev/null https://github.com",
+    "curl-o-nul": "curl -sS -m3 -o NUL https://github.com",
+    "curl-x-head": "curl -sS -X HEAD https://github.com",
+    "curl-telnet": "curl telnet://github.com:443",
     "curl-under-timeout": "timeout 3 curl -sS https://github.com || exit 1",
     "python-socket": "python3 -c 'import socket; socket.create_connection((\"github.com\", 443), 3)'",
     "dig": "dig +short github.com",
     "openssl": "openssl s_client -connect github.com:443 </dev/null",
     "getent": "getent ahostsv4 github.com",
+    "getent-hosts": "getent hosts github.com",
     "dev-tcp": 'timeout 3 bash -c "exec 3<>/dev/tcp/github.com/443"',
     "nc-zv": "nc -zv github.com 443",
     "nc-host-port": "nc -w 3 github.com 443",
     "curl-head": "curl -fsSI --max-time 3 https://github.com",
     "wget-spider": "wget --spider --timeout=3 https://github.com",
+    "wget-timeout": "wget -T 3 -qO- https://github.com",
+    "ssh-t": "ssh -o BatchMode=yes -T git@github.com",
+    "socat": "socat - TCP:github.com:443,connect-timeout=3",
+    "nmap": "nmap -p 443 github.com",
+    "traceroute": "traceroute -m 5 github.com",
+    "git-ls-remote-devnull": "git ls-remote https://github.com/ChiefGyk3D/git-your-ship-together > /dev/null",
+    "gh-api-devnull": "gh api /zen > /dev/null",
     "host": "host github.com",
     "ping": "ping -c1 github.com",
     "telnet": "telnet github.com 443",
     "python-urlopen": "python3 -c 'import urllib.request; urllib.request.urlopen(\"https://github.com\", timeout=3)'",
+    "python-urlopen-assigned": (
+        "python3 -c 'import urllib.request; r = urllib.request.urlopen(\"https://github.com\", timeout=3)'"
+    ),
+    "python-urlopen-with": (
+        "python3 -c 'import urllib.request\\nwith urllib.request.urlopen(\"https://github.com\", timeout=3) as r: pass'"
+    ),
+    "python-urlopen-positional": (
+        "python3 -c 'import urllib.request; urllib.request.urlopen(\"https://github.com\", None, 3)'"
+    ),
     "python-httpsconnection": "python3 -c 'import http.client; http.client.HTTPSConnection(\"github.com\", timeout=3)'",
+    "python-requests-head": "python3 -c 'import requests; requests.head(\"https://github.com\", timeout=3)'",
+    "python-asyncio-open-connection": (
+        "python3 -c 'import asyncio; asyncio.run(asyncio.open_connection(\"github.com\", 443))'"
+    ),
+    "node-fetch": "node -e 'fetch(\"https://github.com\")'",
     "test-netconnection": "Test-NetConnection github.com -Port 443",
+    "resolve-dnsname": "Resolve-DnsName github.com",
+    "invoke-webrequest-head": "Invoke-WebRequest -Method Head https://github.com",
 }
 
 
@@ -1210,19 +1601,18 @@ def copy_real_workflows(dest: Path) -> list[Path]:
 
 
 class Tree:
-    """A copy of the real `.github/` and `scripts/` in a temp dir, and the real guard pointed at it."""
+    """A copy of the real `.github/`, `scripts/` and `.githooks/` in a temp dir, and the real guard pointed at it."""
 
     def __init__(self, root: Path):
         self.root = root
         shutil.copytree(REPO / ".github", root / ".github", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(REPO / "scripts", root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REPO / ".githooks", root / ".githooks", ignore=shutil.ignore_patterns("__pycache__"))
         self.workflows = root / ".github" / "workflows"
         self.actions = root / ".github" / "actions"
 
     def leftovers(self) -> list[str]:
-        return canary_leftovers(
-            collect_workflows(self.workflows), self.actions, [self.root / ".github", self.root / "scripts"]
-        )
+        return canary_leftovers(collect_workflows(self.workflows), self.actions, [self.root])
 
 
 @pytest.mark.parametrize("mechanism", sorted(MECHANISMS))
@@ -1268,24 +1658,206 @@ def test_a_script_with_a_probe_called_from_a_workflow_fails_the_guard(tmp_path):
     assert tree.leftovers() == ["egress-check.sh: network probe 'nc -zv'"], tree.leftovers()
 
 
-@pytest.mark.parametrize("name", ["egress-check.py", "probe.bash", "probe.ps1"])
-def test_every_script_suffix_under_github_and_scripts_is_scanned(tmp_path, name):
+@pytest.mark.parametrize(
+    "relpath,content",
+    [
+        (".github/egress-check.py", "nc -zv github.com 443\n"),
+        (".github/probe.bash", "nc -zv github.com 443\n"),
+        (".github/probe.ps1", "Resolve-DnsName github.com\n"),
+        (".github/probe.yaml", "run: nc -zv github.com 443\n"),
+        ("scripts/probe.js", "await fetch(targetUrl)\n"),
+        ("scripts/probe.mjs", "fetch(endpoint)\n"),
+        ("scripts/probe.rb", "system('nc -z github.com')\n"),
+        ("tools/probe.sh", "ssh -T git@github.com\n"),
+        ("node_modules/probe.js", 'fetch("https://github.com")\n'),
+    ],
+)
+def test_every_script_suffix_and_directory_is_scanned(tmp_path, relpath, content):
     tree = Tree(tmp_path)
-    (tree.root / ".github" / name).write_text("nc -zv github.com 443\n")
-    assert [f for f in tree.leftovers() if f.startswith(name)], tree.leftovers()
+    target = tree.root / relpath
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content)
+    assert [f for f in tree.leftovers() if f.startswith(target.name)], tree.leftovers()
 
 
-def test_the_urlopen_rule_flags_a_bare_probe_and_spares_a_used_answer():
+def test_extensionless_executable_scripts_are_scanned(tmp_path):
+    tree = Tree(tmp_path)
+    # 1. Executable mode bit with no extension
+    exe = tree.root / "scripts" / "probe-bin"
+    exe.write_text("nc -z github.com\n")
+    exe.chmod(0o755)
+    assert [f for f in tree.leftovers() if f.startswith("probe-bin:")], tree.leftovers()
+    exe.unlink()
+    # 2. Shebang with no extension (even without +x)
+    shebang = tree.root / ".github" / "probe-shebang"
+    shebang.write_text("#!/usr/bin/env bash\ngetent hosts github.com\n")
+    shebang.chmod(0o644)
+    assert [f for f in tree.leftovers() if f.startswith("probe-shebang:")], tree.leftovers()
+    shebang.unlink()
+    # 3. Node shebang with no extension using bare fetch(url)
+    node_exe = tree.root / "tools" / "probe-node"
+    node_exe.parent.mkdir(parents=True, exist_ok=True)
+    node_exe.write_text("#!/usr/bin/env node\nawait fetch(url)\n")
+    node_exe.chmod(0o755)
+    assert [f for f in tree.leftovers() if f.startswith("probe-node:")], tree.leftovers()
+    node_exe.unlink()
+    # 4. Executable or shebang script with a non-script suffix (.txt)
+    txt_exe = tree.root / "tools" / "probe.txt"
+    txt_exe.write_text("#!/usr/bin/env bash\nnc -z github.com\n")
+    txt_exe.chmod(0o755)
+    assert [f for f in tree.leftovers() if f.startswith("probe.txt:")], tree.leftovers()
+
+
+def test_the_urlopen_rule_flags_every_form_including_assigned_with_multiline_and_positional():
     assert probe_matches('urllib.request.urlopen("https://github.com", timeout=3)') != []
-    assert probe_matches('with urllib.request.urlopen(f"https://pypi.org/{n}", timeout=60) as r:') == []
-    assert probe_matches("with urllib.request.urlopen(req, timeout=30) as resp:") == []
-    assert probe_matches("r = urllib.request.urlopen(req, timeout=30)") == []
-    assert probe_matches(f"x; {LOOPBACK_READINESS}") == []
+    assert probe_matches('with urllib.request.urlopen("https://github.com", timeout=3) as r:') != []
+    assert probe_matches("r = urllib.request.urlopen(req, timeout=30)") != []
+    assert probe_matches('urllib.request.urlopen(\n    "https://github.com",\n    timeout=3,\n)') != []
+    assert probe_matches('urllib.request.urlopen("https://github.com", None, 3)') != []
+    assert probe_matches('urlopen("https://github.com")') != []
+
+
+def test_loopback_readiness_exemption_is_scoped_to_dast_exact_line(tmp_path):
+    # Raw probe_matches without the dast.yml exemption rejects LOOPBACK_READINESS and any augmented line.
+    assert probe_matches(LOOPBACK_READINESS) != []
+    assert probe_matches(f"{LOOPBACK_READINESS} # trailing comment", exempt_lines={LOOPBACK_READINESS: 1}) != []
+    assert probe_matches(f"x; {LOOPBACK_READINESS}", exempt_lines={LOOPBACK_READINESS: 1}) != []
+    assert probe_matches(f"{LOOPBACK_READINESS}; echo ok", exempt_lines={LOOPBACK_READINESS: 1}) != []
+    assert probe_matches(f"{LOOPBACK_READINESS}\n{LOOPBACK_READINESS}", exempt_lines={LOOPBACK_READINESS: 1}) != []
+
+    # 1. Trailing comment in dast.yml is rejected.
+    tree = Tree(tmp_path / "comment")
+    dast = tree.workflows / "dast.yml"
+    orig = dast.read_text()
+    assert LOOPBACK_READINESS in orig
+    dast.write_text(orig.replace(LOOPBACK_READINESS, f"{LOOPBACK_READINESS} # ok", 1))
+    assert any(f.startswith("dast.yml: network probe") for f in tree.leftovers()), tree.leftovers()
+
+    # 2. Second statement on the line in dast.yml is rejected.
+    tree = Tree(tmp_path / "second-stmt")
+    dast = tree.workflows / "dast.yml"
+    dast.write_text(orig.replace(LOOPBACK_READINESS, f"true; {LOOPBACK_READINESS}", 1))
+    assert any(f.startswith("dast.yml: network probe") for f in tree.leftovers()), tree.leftovers()
+
+    # 3. Copy of LOOPBACK_READINESS in another workflow is rejected.
+    tree = Tree(tmp_path / "other-wf")
+    other = tree.workflows / "pin-comments.yml"
+    marker = "      - uses: actions/checkout"
+    step = f"      - name: Wait\n        run: |\n          {LOOPBACK_READINESS}\n            true\n          fi\n"
+    other.write_text(other.read_text().replace(marker, step + marker, 1))
+    assert any(f.startswith("pin-comments.yml: network probe") for f in tree.leftovers()), tree.leftovers()
+
+    # 4. Second copy of LOOPBACK_READINESS in another step of dast.yml is rejected.
+    tree = Tree(tmp_path / "other-step")
+    dast = tree.workflows / "dast.yml"
+    dast.write_text(orig.replace(marker, step + marker, 1))
+    assert any(f.startswith("dast.yml: network probe") for f in tree.leftovers()), tree.leftovers()
+
+    # 5. Moving LOOPBACK_READINESS out of its approved step inside dast.yml is rejected.
+    tree = Tree(tmp_path / "wrong-step")
+    dast = tree.workflows / "dast.yml"
+    moved = orig.replace("      - name: Start the service and wait for it\n", "      - name: Other step\n", 1)
+    assert moved != orig
+    dast.write_text(moved)
+    assert any(f.startswith("dast.yml: network probe") for f in tree.leftovers()), tree.leftovers()
+
+    # 5b. Wrapping the exact approved line across shell continuation lines in dast.yml stays exempted,
+    # while continuing another statement onto the approved line is still rejected.
+    tree = Tree(tmp_path / "continuation-ok")
+    dast = tree.workflows / "dast.yml"
+    wrapped = LOOPBACK_READINESS.replace('\' "$url"', '\' \\\n              "$url"', 1)
+    assert wrapped != LOOPBACK_READINESS
+    dast.write_text(orig.replace(LOOPBACK_READINESS, wrapped, 1))
+    assert tree.leftovers() == [], tree.leftovers()
+
+    tree = Tree(tmp_path / "continuation-smuggle")
+    dast = tree.workflows / "dast.yml"
+    dast.write_text(orig.replace(LOOPBACK_READINESS, f"{LOOPBACK_READINESS} \\\n              && true", 1))
+    assert any(f.startswith("dast.yml: network probe") for f in tree.leftovers()), tree.leftovers()
+
+    # 6. Copy of TOOL_LOCKS_PYPI_URLOPEN in another script or nested scripts/tool_locks.py is rejected.
+    tree = Tree(tmp_path / "tool-locks-copy")
+    (tree.root / "scripts" / "other.py").write_text(f"{TOOL_LOCKS_PYPI_URLOPEN}\n    pass\n")
+    assert any(f.startswith("other.py: network probe") for f in tree.leftovers()), tree.leftovers()
+
+    tree = Tree(tmp_path / "tool-locks-nested")
+    nested_tl = tree.root / ".github" / "scripts" / "tool_locks.py"
+    nested_tl.parent.mkdir(parents=True, exist_ok=True)
+    nested_tl.write_text(f"{TOOL_LOCKS_PYPI_URLOPEN}\n    pass\n")
+    assert any(f.startswith("tool_locks.py: network probe") for f in tree.leftovers()), tree.leftovers()
+    # Even when script_roots is narrowed to `.github`, `.github/scripts/tool_locks.py` is never exempted.
+    narrowed = canary_leftovers([], tree.actions, [tree.root / ".github"])
+    assert any(f.startswith("tool_locks.py: network probe") for f in narrowed), narrowed
+
+
+def test_curl_wget_and_vcs_probe_variants():
+    for cmd in (
+        "curl -sS -m3 -o /dev/null https://github.com",
+        "curl -sSm3 -o/dev/null https://github.com",
+        "curl -m3 -o NUL https://github.com",
+        "curl --max-time 3 -o nul https://github.com",
+        "curl -X HEAD https://github.com",
+        "curl -XHEAD https://github.com",
+        "curl --request HEAD https://github.com",
+        "curl telnet://github.com:443",
+        "timeout 3 curl -sS https://github.com",
+        "timeout -k 5 3s curl -sS https://github.com",
+        "wget -T 3 -qO- https://github.com",
+        "wget -T 3 -O /dev/null https://github.com",
+        "wget -T 3 -O NUL https://github.com",
+        "wget -T3 https://github.com",
+        "wget --timeout=3 https://github.com",
+        "wget --timeout=3 -O release.tgz -O /dev/null https://github.com",
+        "wget -T3 --tries=1 -O /dev/null https://github.com # -O release.tgz",
+        "wget -T3 https://github.com # -O release.tgz",
+        'wget -T3 --header="X: -O release.tgz" https://github.com',
+        "wget -T3 -- -O release.tgz https://github.com",
+        'wget -T3 -O /dev/null "unterminated # -O release.tgz',
+        "git -C repo ls-remote https://github.com/org/repo >/dev/null",
+        "gh api /zen &>/dev/null",
+    ):
+        assert probe_matches(cmd) != [], cmd
+
+
+def test_nc_z_with_no_port_is_caught_independently_of_nc_host_port():
+    # nc -z with no port must match match_nc_z and must NOT be shadowed by NC_HOST_PORT_RE.
+    for cmd in ("nc -z github.com", "nc -z -w 3 github.com", "nc -z -w 3 github.com 443", "nc -zv github.com 443"):
+        assert match_nc_z(cmd) is not None, cmd
+        assert NC_HOST_PORT_RE.search(cmd) is None, f"NC_HOST_PORT_RE shadowed match_nc_z on {cmd!r}"
+        assert probe_matches(cmd) != [], cmd
+    # Plain nc host port (without -z) still matches NC_HOST_PORT_RE and not match_nc_z.
+    for cmd in ("nc github.com 443", "nc -w 3 github.com 443"):
+        assert match_nc_z(cmd) is None, cmd
+        assert NC_HOST_PORT_RE.search(cmd) is not None, cmd
+        assert probe_matches(cmd) != [], cmd
+
+
+def test_probe_matches_is_linear_on_long_non_matching_lines():
+    # Regression guard for quadratic/exponential regex scanning on long repeated-token lines:
+    # linear O(N) finishes in milliseconds; restoring nested-quantifier or quadratic matchers exceeds 1.0s.
+    cases = [
+        *(token * 10000 for token in ("nc ", "ssh ", "wget ", "node ", "gh api ", "iwr ")),
+        "git " + "-!\t" * 5000,
+        "timeout " + "\t-!" * 5000,
+    ]
+    for line in cases:
+        start = time.perf_counter()
+        assert probe_matches(line) == []
+        elapsed = time.perf_counter() - start
+        assert elapsed < 1.0, f"probe_matches took {elapsed:.2f}s on {line[:30]!r}... (expected linear < 1.0s)"
 
 
 def test_the_canary_guard_does_not_flag_a_download_or_a_port_bind():
     download = 'curl -q -sSfL --connect-timeout 10 --max-time "$cap" -K - -w "%{http_code}" -o "$tmp" "$url"'
     assert probe_matches(download) == []
+    assert probe_matches("wget --timeout=3 -O release.tgz https://example.com/release.tgz") == []
+    assert probe_matches("wget --timeout=3 --output-document=release.tgz https://example.com/release.tgz") == []
+    assert probe_matches("wget --timeout=3 'https://example.com/a # b' -O release.tgz") == []
+    assert probe_matches("wget --timeout=3 https://example.com/file#anchor -O release.tgz") == []
+    assert probe_matches('curl -sSfL --max-time 120 -o "$part" "$url" 2>/dev/null') == []
+    assert probe_matches('gh api "repos/$repo" --jq .id 2>/dev/null') == []
+    assert probe_matches('safe_git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" > /dev/null') == []
+    assert probe_matches("def fetch(zap, common, as_user):\n    return fetch(zap, common, True)") == []
     assert probe_matches("probe = socket.socket()\nprobe.bind(('0.0.0.0', port))") == []
     assert probe_matches("curl \\\n  --connect-timeout 10 \\\n  -o out.tgz https://example.invalid/x") == []
 
@@ -1300,7 +1872,7 @@ def test_a_yaml_spelling_is_collected_and_guarded(tmp_path):
     )
     seen = collect_workflows(tmp_path)
     assert tmp_path / "bypass.yaml" in seen and len(seen) == len(copies) + 1
-    assert any("bypass.yaml" in f for f in canary_leftovers(seen, ACTIONS, SCRIPT_ROOTS))
+    assert canary_leftovers(seen, ACTIONS) == ["bypass.yaml: network probe 'nc -z'"]
     assert any("bypass.yaml: no baseline" in p for p in policy_default_problems(policy_defaults(seen)))
     actions = tmp_path / "actions"
     (actions / "probe").mkdir(parents=True)

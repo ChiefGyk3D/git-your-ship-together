@@ -69,13 +69,15 @@ You do not have to write callers by hand. From a checkout of this repository:
 scripts/new-repo.sh OWNER/NAME
 ```
 
-It reads the repository (a `pyproject.toml`, requirements files, a
-`Dockerfile`, shell scripts and their indent, an `ansible/` directory, the
-workflows already there), then writes callers for what it found, commits them
-on a branch `ci/git-your-ship-together`, pushes, opens the pull request,
-applies the repository settings in [BASELINE.md](../../BASELINE.md) through
-the API, and appends the repository to `baseline/repos.txt`. Look first
-without changing anything:
+It reads the repository: a `pyproject.toml`, requirements files, a
+`Dockerfile`, shell scripts and their indent, `*.tf` modules, `*.ino`
+sketches, a root `hugo.toml`, an `ansible/` directory, and the workflows
+already there. Pass `--language` or `--lang` to override detection. Then it
+writes callers for what it found, commits them on a branch
+`ci/git-your-ship-together`, pushes, opens the pull request, applies the
+repository settings in [BASELINE.md](../../BASELINE.md) through the API, and
+appends the repository to `baseline/repos.txt`. Look first without changing
+anything:
 
 ```sh
 scripts/new-repo.sh OWNER/NAME --dry-run --path ./a-checkout --out /tmp/preview
@@ -92,13 +94,39 @@ For a Python project with a Dockerfile, the files that appear are:
 | `.github/dependabot.yml` | Weekly bumps with a seven-day cooldown |
 
 A repository with shell scripts also gets a `shell:` job calling `bash-ci.yml`;
-one with a playbook or Terraform gets the matching job. One caller job per
-language, each ending in its own `CI green`.
+one with `*.tf` files gets a `tofu:` job calling `tofu-ci.yml`; one with
+`*.ino` sketches gets a `firmware:` job calling `arduino-ci.yml`; and one with
+`hugo.toml` gets a `site:` job calling `pages-deploy.yml` paired with a `gate:`
+job calling `ci-gate.yml` (plus a `workflow-lint:` job calling `bash-ci.yml`
+when no other language job runs workflow linting). One caller job per language,
+each ending in its own `CI green`.
 
 What it cannot do is the Doppler side: the service account and identity are
 made in the Doppler dashboard. It prints those steps and takes the identity's
 UUID back with `--doppler-identity`. A project that needs no secrets can skip
 Doppler entirely. See [Secrets: Doppler and OIDC](Secrets-Doppler-and-OIDC.md).
+
+## Config, notes, and dotfile repositories
+
+Repositories with no Python, Node, OpenTofu, Arduino, or shell build pipeline do
+not need a language CI workflow, but they still need secret scanning, workflow
+analysis, and a `CI green` gate that branch protection can require. Start from
+[`examples/config-notes-dotfiles-caller.yml`](../../examples/config-notes-dotfiles-caller.yml):
+
+1. Copy [`examples/config-notes-dotfiles-caller.yml`](../../examples/config-notes-dotfiles-caller.yml)
+   to `.github/workflows/ci.yml` and keep both pins on the same GYST release
+   commit (`@{{latest_pin}} # {{latest_release}}`).
+2. Copy [`examples/dependabot-gyst.yml`](../../examples/dependabot-gyst.yml) to
+   `.github/dependabot.yml` so Dependabot moves both pins together with a
+   seven-day cooldown.
+3. On a private repository without GitHub Advanced Security, uncomment
+   `advanced-security: "false"` so CodeQL, dependency review, and SARIF uploads
+   skip while gitleaks and Semgrep still run and fail on findings.
+4. Require `gate / CI green` in default-branch protection.
+
+No Doppler setup or repository secrets are required. If the repository later
+adds shell scripts, add a `shell` job calling `bash-ci.yml` and list it in
+`gate.needs` (or require both gates).
 
 ## What happens on the first push
 

@@ -90,9 +90,9 @@ on:
         type: string
         default: block
       allowed-endpoints:
-        description: harden-runner allow-list for `block`, space-separated host:port entries. The default covers the Trivy download and database, GitHub, Docker Hub and GHCR; wildcards are not supported.
+        description: harden-runner allow-list for `block`, space-separated host:port entries. Covers the Trivy download and database, GitHub, GHCR (`ghcr.io:443` and `pkg-containers.githubusercontent.com:443`), `mirror.gcr.io:443` (used for digest-pinned layer scans), and Docker Hub registry/auth/CloudFront CDN (`registry-1.docker.io:443`, `auth.docker.io:443`, `production.cloudfront.docker.com:443`). Under default `block` egress, Docker Hub layer pulls are guaranteed only for images served through `mirror.gcr.io` or `production.cloudfront.docker.com`; the retargetable shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally excluded (#474) and legacy S3-redirected uncached blobs require mirroring to `ghcr.io` (already allowed by default) or explicit caller opt-in via `extra-allowed-endpoints`. Wildcards are not supported.
         type: string
-        default: "api.github.com:443 auth.docker.io:443 docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 index.docker.io:443 mirror.gcr.io:443 pkg-containers.githubusercontent.com:443 production.cloudfront.docker.com:443 raw.githubusercontent.com:443 registry-1.docker.io:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tmaproduction.blob.core.windows.net:443 tuf-repo-cdn.sigstore.dev:443"
+        default: "api.github.com:443 auth.docker.io:443 fulcio.sigstore.dev:443 ghcr.io:443 github.com:443 index.docker.io:443 mirror.gcr.io:443 pkg-containers.githubusercontent.com:443 production.cloudfront.docker.com:443 raw.githubusercontent.com:443 registry-1.docker.io:443 rekor.sigstore.dev:443 release-assets.githubusercontent.com:443 timestamp.sigstore.dev:443 tmaproduction.blob.core.windows.net:443 tuf-repo-cdn.sigstore.dev:443"
       extra-allowed-endpoints:
         description: Appended to `allowed-endpoints`, for the registry of a base image that is not on Docker Hub or GHCR (`quay.io:443`, `cdn01.quay.io:443`). Same format.
         type: string
@@ -152,11 +152,20 @@ jobs:
       # The binary is pinned by hash; no action and no new egress host is
       # involved (github.com redirects to release-assets.githubusercontent.com,
       # and the vulnerability database comes from mirror.gcr.io or ghcr.io,
-      # all already on the list).
+      # all already on the list). The cache holds only the downloaded archive,
+      # keyed by version, SHA-256, OS, and architecture, and checked against
+      # the pinned hash on disk before extraction.
+      - name: Restore the cached Trivy archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tool-cache/trivy
+          key: tool-trivy-${{ inputs.trivy-version }}-${{ inputs.trivy-sha256 }}-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install Trivy
         env:
           TRIVY_VERSION: ${{ inputs.trivy-version }}
           TRIVY_SHA256: ${{ inputs.trivy-sha256 }}
+          CACHE_DIR: ${{ runner.temp }}/tool-cache/trivy
         run: |
           set -euo pipefail
           # BEGIN fetch_release
@@ -171,26 +180,122 @@ jobs:
           _fetch_release() {
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
-            local start=$SECONDS n=0 left cap pause step tmp code rc have
+            local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
+            local parent rtemp real_temp real_parent walk walk_real rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
               ;;
             esac
+            case $url in
+              *[[:cntrl:][:space:]]*)
+                echo "::error title=fetch_release::the URL contains whitespace or control characters"
+                return 2
+                ;;
+            esac
             if [ -z "$out" ]; then
               echo "::error title=fetch_release::no output file given"
               return 2
             fi
+            case $out in
+              *[[:cntrl:]]* | -* | / | . | .. | */ | */. | */.. | ../* | */../*)
+                echo "::error title=fetch_release::invalid output file path"
+                return 2
+                ;;
+            esac
             case $want in *[!0-9a-fA-F]*) want="" ;; esac
             if [ "${#want}" -ne 64 ]; then
               echo "::error title=fetch_release::a SHA-256 of exactly 64 hex digits is required for $url"
               return 2
             fi
+            want_lc=$(printf '%s' "$want" | tr 'A-F' 'a-f')
             case $budget in '' | *[!0-9]*) budget=170 ;; esac
             case $delay in '' | *[!0-9]*) delay=2 ;; esac
             if [ "$budget" -gt 170 ]; then budget=170; fi
             case $url in https://github.com/*) ;; *) token="" ;; esac
             case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+            case $out in
+              */*) parent=${out%/*} ;;
+              *) parent="." ;;
+            esac
+            if [ -z "$parent" ]; then parent="/"; fi
+            if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+              echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
+              return 2
+            fi
+            case $parent in
+              /*)
+                walk=""
+                rel=${parent#/}
+                ;;
+              *)
+                walk="."
+                rel=$parent
+                ;;
+            esac
+            while [ -n "$rel" ]; do
+              seg=${rel%%/*}
+              if [ -n "$seg" ]; then
+                walk="$walk/$seg"
+                if [ -L "$walk" ]; then
+                  case $walk in
+                    /tmp | /var | /etc)
+                      walk_real=$(cd -P -- "$walk" 2>/dev/null && pwd -P) || walk_real=""
+                      if [ "$walk_real" != "/private$walk" ]; then
+                        echo "::error title=fetch_release::output directory component must not be a symlink"
+                        return 2
+                      fi
+                      ;;
+                    *)
+                      echo "::error title=fetch_release::output directory component must not be a symlink"
+                      return 2
+                      ;;
+                  esac
+                elif [ ! -d "$walk" ]; then
+                  echo "::error title=fetch_release::output directory component is not a directory"
+                  return 2
+                fi
+              fi
+              case $rel in
+                */*) rel=${rel#*/} ;;
+                *) rel="" ;;
+              esac
+            done
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              rtemp=${RUNNER_TEMP%/}
+              if [ -z "$rtemp" ]; then rtemp="/"; fi
+              if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+                echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+                return 2
+              fi
+              if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+                echo "::error title=fetch_release::output parent directory cannot be resolved"
+                return 2
+              fi
+              case $real_parent in
+                "$real_temp" | "$real_temp"/*) ;;
+                *)
+                  echo "::error title=fetch_release::output parent directory must be inside RUNNER_TEMP"
+                  return 2
+                  ;;
+              esac
+            fi
+            if [ -f "$out" ] && [ ! -L "$out" ]; then
+              if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
+                return 0
+              fi
+              echo "fetch_release: cached file did not match expected SHA-256; removing and re-downloading" >&2
+              rm -f -- "$out"
+            elif [ -L "$out" ]; then
+              echo "fetch_release: cached path is a symlink; removing and re-downloading" >&2
+              rm -f -- "$out"
+            elif [ -d "$out" ]; then
+              echo "::error title=fetch_release::output path is a directory"
+              return 2
+            elif [ -e "$out" ]; then
+              echo "fetch_release: cached path is not a regular file; removing and re-downloading" >&2
+              rm -f -- "$out"
+            fi
             tmp=$(mktemp "${out}.XXXXXX") || return 1
             step=$delay
             while [ "$n" -lt "$tries" ]; do
@@ -206,13 +311,13 @@ jobs:
                 rc=$?
               fi
               if [ "$rc" -eq 0 ]; then
-                have=$(sha256sum "$tmp" | cut -d' ' -f1)
-                if [ "$have" != "$(printf '%s' "$want" | tr 'A-F' 'a-f')" ]; then
-                  rm -f "$tmp"
+                have=$(sha256sum <"$tmp" | cut -d' ' -f1)
+                if [ "$have" != "$want_lc" ]; then
+                  rm -f -- "$tmp"
                   echo "::error title=fetch_release::SHA-256 mismatch for $url: expected $want, got $have"
                   return 1
                 fi
-                mv -f "$tmp" "$out"
+                mv -f -- "$tmp" "$out"
                 return 0
               fi
               echo "fetch_release: attempt $n of $tries failed for $url (curl exit $rc, HTTP ${code:-none})" >&2
@@ -225,15 +330,17 @@ jobs:
               sleep "$pause"
               step=$((step * 2))
             done
-            rm -f "$tmp"
+            rm -f -- "$tmp"
             echo "::error title=fetch_release::could not download $url after $n tries (last curl exit ${rc:-none}); nothing was written to the output file"
             return 1
           }
           # END fetch_release
-          archive="$RUNNER_TEMP/trivy.tar.gz"
+          CACHE_DIR="${CACHE_DIR:-$RUNNER_TEMP/tool-cache/trivy}"
+          mkdir -p "$CACHE_DIR"
+          archive="$CACHE_DIR/trivy.tar.gz"
           fetch_release "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "$archive" "${TRIVY_SHA256}"
           echo "${TRIVY_SHA256}  ${archive}" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/trivy-bin"
+          mkdir -p "$RUNNER_TEMP/trivy-bin"
           tar -xzf "$archive" -C "$RUNNER_TEMP/trivy-bin" trivy
           "$RUNNER_TEMP/trivy-bin/trivy" --version
 
@@ -497,6 +604,7 @@ jobs:
         run: |
           set -u +e
           set -o pipefail
+          shopt -u nocasematch
           helper="$RUNNER_TEMP/base_image_digest.py"
           trivy="$RUNNER_TEMP/trivy-bin/trivy"
           out="$RUNNER_TEMP/base-image"
@@ -507,6 +615,93 @@ jobs:
           if [ -n "$TRIVYIGNORES" ]; then common+=(--ignorefile "$GITHUB_WORKSPACE/$TRIVYIGNORES"); fi
           status=0
           bump=0
+
+          mirror_dockerhub_ref() {
+            local ref=$1 name_and_tag digest_part first rest first_lower
+            name_and_tag="${ref%%@*}"
+            digest_part=""
+            if [[ "$ref" == *@* ]]; then
+              digest_part="@${ref#*@}"
+            fi
+            if [ -z "$name_and_tag" ] || [[ "$name_and_tag" == */ ]] || [[ "$name_and_tag" == *//* ]]; then
+              return 1
+            fi
+            if [[ "$name_and_tag" != */* ]]; then
+              printf '%s\n' "mirror.gcr.io/library/${name_and_tag}${digest_part}"
+              return 0
+            fi
+            first="${name_and_tag%%/*}"
+            rest="${name_and_tag#*/}"
+            if [ -z "$first" ] || [ -z "$rest" ]; then
+              return 1
+            fi
+            first_lower="$(printf '%s' "$first" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$first" != *.* ]] && [[ "$first" != *:* ]] && [ "$first_lower" != "localhost" ]; then
+              printf '%s\n' "mirror.gcr.io/${first}/${rest}${digest_part}"
+              return 0
+            fi
+            case "$first_lower" in
+              docker.io | index.docker.io | registry-1.docker.io)
+                if [[ "$rest" != */* ]]; then
+                  printf '%s\n' "mirror.gcr.io/library/${rest}${digest_part}"
+                else
+                  printf '%s\n' "mirror.gcr.io/${rest}${digest_part}"
+                fi
+                ;;
+              *)
+                printf '%s\n' "$ref"
+                ;;
+            esac
+          }
+          docker_pull_transient() {
+            grep -Eqi '(^|[ :[(])(408|425|429|5[0-9]{2})( |]|\)|$)|context deadline exceeded|i/o timeout|timed out|failed to copy|download failed after attempts|connection reset|connection refused|temporarily unavailable|unexpected EOF|(^|[^[:alnum:]_])EOF([^[:alnum:]_]|$)|TLS handshake timeout|Client\.Timeout|broken pipe|temporary failure in name resolution|server misbehaving|toomanyrequests|INTERNAL_ERROR|stream error' <<< "$1"
+          }
+          docker_mirror_not_found() {
+            grep -Eqi 'manifest unknown|not found|name unknown|pull access denied|requested access to the resource is denied|(^|[ :[(])404( |]|\)|$)' <<< "$1"
+          }
+          PULL_OUT=""
+          PULL_ERR=""
+          docker_pull_retry() {
+            local max_attempts=4 base_delay="${DOCKER_PULL_BACKOFF_SECONDS:-5}" n=1 rc errf delay
+            case "$base_delay" in '' | *[!0-9]*) base_delay=5 ;; esac
+            if [ "$base_delay" -gt 30 ]; then base_delay=30; fi
+            while :; do
+              rc=0
+              errf="$(mktemp "${RUNNER_TEMP:-/tmp}/docker-pull.XXXXXX")"
+              PULL_OUT="$("$@" 2> "$errf")" || rc=$?
+              PULL_ERR="$(< "$errf")"
+              rm -f "$errf"
+              if [ -n "$PULL_ERR" ]; then
+                printf '%s\n' "$PULL_ERR" >&2
+              fi
+              if [ "$rc" -eq 0 ]; then
+                return 0
+              fi
+              if docker_pull_transient "$PULL_ERR" && [ "$n" -lt "$max_attempts" ]; then
+                delay=$((base_delay * (1 << (n - 1))))
+                echo "::warning title=docker pull retry::attempt ${n} of ${max_attempts} failed with a transient error; retrying in ${delay}s" >&2
+                if [ "$delay" -gt 0 ]; then
+                  sleep "$delay"
+                fi
+                n=$((n + 1))
+                continue
+              fi
+              return "$rc"
+            done
+          }
+          scan_digest_with_fallback() {
+            local out_file=$1 preferred_repo=$2 orig_repo=$3 digest=$4 rc=0
+            docker_pull_retry "$trivy" image "${common[@]}" --output "$out_file" "${preferred_repo}@${digest}" || rc=$?
+            if [ "$rc" -ne 0 ] && [ "$preferred_repo" != "$orig_repo" ] && ! docker_pull_transient "$PULL_ERR" && docker_mirror_not_found "$PULL_ERR"; then
+              echo "::notice title=registry mirror::${preferred_repo}@${digest} not cached on mirror.gcr.io; falling back to ${orig_repo}@${digest}"
+              rc=0
+              docker_pull_retry "$trivy" image "${common[@]}" --output "$out_file" "${orig_repo}@${digest}" || rc=$?
+              if [ "$rc" -ne 0 ] && { docker_pull_transient "$PULL_ERR" || grep -Eqi 'domain not allowed|docker-images-prod\.s3|no such host|operation not permitted' <<< "$PULL_ERR"; }; then
+                echo "::error title=docker hub egress::fallback scan of ${orig_repo}@${digest} failed after mirror.gcr.io miss; default block egress guarantees pulls via mirror.gcr.io or production.cloudfront.docker.com and intentionally excludes docker-images-prod.s3.dualstack.us-east-1.amazonaws.com (#474). Mirror the image to ghcr.io (already allowed by default, preferred) or opt in to legacy S3 via extra-allowed-endpoints."
+              fi
+            fi
+            return "$rc"
+          }
 
           flags=(list "$GITHUB_WORKSPACE/$DOCKERFILE")
           if [ "$ALLOW_UNPINNED" = "true" ]; then flags+=(--allow-unpinned); fi
@@ -523,7 +718,23 @@ jobs:
             repo="$(jq -r ".[$i].repo" "$out/pins.json")"
             pinned="$(jq -r ".[$i].digest" "$out/pins.json")"
             echo "::group::$image"
-            current="$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r '.digest')"
+            if ! mirrored_repo="$(mirror_dockerhub_ref "$repo")"; then
+              echo "::endgroup::"
+              echo "::error title=base image::refusing malformed image repository $repo"
+              status=1
+              continue
+            fi
+            # Resolve the tracked tag directly from the authoritative upstream registry (metadata-only,
+            # no layer/S3 blob download) so a yanked or updated upstream tag is never masked by a stale
+            # mirror cache entry. Use mirror.gcr.io only for digest-pinned layer scans below.
+            inspect_rc=0
+            docker_pull_retry docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' || inspect_rc=$?
+            current=""
+            if [ "$inspect_rc" -eq 0 ]; then
+              if parsed="$(printf '%s\n' "$PULL_OUT" | jq -r '.digest // empty' 2>/dev/null)"; then
+                current="$parsed"
+              fi
+            fi
             if ! [[ "$current" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "::endgroup::"
               echo "::error title=base image::could not resolve today's digest of $image"
@@ -537,8 +748,8 @@ jobs:
             fi
             echo "$image: the tag moved from $pinned to $current"
             ok=1
-            "$trivy" image "${common[@]}" --output "$out/pinned-$i.json" "$repo@$pinned" || ok=0
-            "$trivy" image "${common[@]}" --output "$out/current-$i.json" "$repo@$current" || ok=0
+            scan_digest_with_fallback "$out/pinned-$i.json" "$mirrored_repo" "$repo" "$pinned" || ok=0
+            scan_digest_with_fallback "$out/current-$i.json" "$mirrored_repo" "$repo" "$current" || ok=0
             if [ "$ok" -ne 1 ]; then
               echo "::endgroup::"
               echo "::error title=base image::Trivy failed on $image, so nothing was compared"

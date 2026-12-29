@@ -345,8 +345,24 @@ instead of claiming a version is supported. Keep the upstream-project boundary
 in the template. The private-reporting link works only when private
 vulnerability reporting is enabled below.
 
+**Open security alerts stay within their age bounds.** [`baseline/severity-policy.yaml`](baseline/severity-policy.yaml)
+defines the maximum age in days for open GitHub Dependabot and code-scanning
+alerts by severity (`critical`: 7 days, `high`: 30 days, `medium`: 90 days,
+`low`: `null`, meaning no hard bound); SAFO reads the same file. The
+`open-alerts` check queries open Dependabot alerts and open code-scanning alerts
+with bounded pagination, fails (exit 1) if any open Critical or High alert is
+older than its configured bound, and reports **counts only** (no advisory IDs,
+package names, rule descriptions, or file paths). If either endpoint cannot be
+read, is truncated, or returns malformed timestamps or payloads, the check
+reports UNKNOWN (exit 2), taking precedence over partial alert counts. The audit App needs repository **Dependabot alerts:
+read** and **Code scanning alerts: read**. This policy is separate from
+`baseline/risk-register.yaml` (which covers CI scanner ignores for `pip-audit`,
+`dependency-review`, and `trivy`): a risk-register entry does not exempt an open
+GitHub security alert; fix the alert or formally dismiss it in GitHub so it is
+no longer `state=open`.
+
 Checked: `secret-scanning`, `push-protection`, `dependabot-security-updates`,
-`private-vulnerability-reporting`, `pre-commit-hook`.
+`private-vulnerability-reporting`, `pre-commit-hook`, `open-alerts`.
 
 Set with:
 
