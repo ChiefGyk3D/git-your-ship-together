@@ -1088,10 +1088,17 @@ def live_check_allowlist_problems(body: str) -> list[str]:
         stripped = stripped.replace(use, "")
     if re.search(r"\$\{?body\b|\$\{!?body", stripped):
         problems.append("the fetched file is used outside --output, grep -qF and the cleanup trap")
-    code = code.replace("body=$(mktemp)", "body=MKTEMP")
-    code = re.sub(r"\$\(\([A-Za-z0-9_ +-]+\)\)", "0", code)
+    code = re.sub(r"(?m)^(\s*)body=\$\(mktemp\)\s*$", r"\1body=MKTEMP", code)
+    init_m = re.search(r"(?m)^n=[0-9]+\s*$", code)
+    inc_m = re.search(r"(?m)^\s*n=\$\(\(n \+ 1\)\)\s*$", code)
+    if inc_m and (not init_m or init_m.start() > inc_m.start()):
+        problems.append("loop counter n must be initialized to a literal integer before incrementing")
+    code = re.sub(r"(?m)^(\s*)n=\$\(\(n \+ 1\)\)\s*$", r"\1n=0", code)
     if re.search(r"`|\$\(|<\(|>\(|<<", code):
         problems.append("a command substitution, process substitution or here-document is not part of the pinned shape")
+    for match in re.finditer(r"\[\[\s([^\n]*?)\s\]\]", code):
+        if not re.fullmatch(r'(?:!\s+)?"\$[A-Z_]+" (?:=~|==) \S+', match.group(1)):
+            problems.append("[[ ... ]] is only for single-variable =~ or == checks")
     code = re.sub(r"\[\[\s[^\n]*?\s\]\]", " TEST ", code)
     trap = re.search(r"^\s*trap\s+('rm -f -- \"\$body\"')\s+EXIT\s*$", code, re.M)
     if not trap or len(re.findall(r"\btrap\b", code)) != 1:

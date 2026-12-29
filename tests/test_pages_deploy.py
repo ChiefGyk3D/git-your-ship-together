@@ -909,6 +909,10 @@ def test_an_interpreter_run_on_the_fetched_body_loses_the_exemption(interp, form
         'n=$((1 + $(cat "$body") ))',
         "n=$((1 + `id`))",
         "n=$((a[0]))",
+        "n=$((NEEDLE + 1))",
+        "n=$((ATTEMPTS + 1))",
+        '[[ "$NEEDLE" -eq 0 ]]',
+        "[[ -v a[NEEDLE] ]]",
         "[[ a ]]\nid\n[[ b ]]",
     ],
 )
@@ -916,3 +920,9 @@ def test_every_other_use_of_the_body_or_any_other_command_loses_the_exemption(ex
     from test_workflows import live_check_problems
 
     assert live_check_problems(live_body() + "\n" + extra), extra
+
+
+def test_live_check_uninitialized_counter_loses_the_exemption():
+    from test_workflows import live_check_problems
+
+    assert live_check_problems(live_body().replace("n=1\n", "", 1))
