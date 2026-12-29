@@ -2821,8 +2821,10 @@ code in all of them. The source of each is `.github/requirements/<tool>.in`
 (one exact version) and `<tool>.txt` (its lock: universal, so it covers every
 marker, pruned to the x86_64 and aarch64 Linux and CPython 3.12 to 3.14 wheels the jobs
 use). `python scripts/tool_locks.py` copies the files into `security.yml`,
-`--check` fails on a difference and `--relock` resolves again with `uv` (the
-script's docstring has the throwaway-venv commands). Dependabot watches the
+`--check` fails on a difference and `--relock` resolves again with `uv` under a
+built-in 7-day `--exclude-newer` UTC cooldown by default (override with
+`--cooldown-days N` or `--exclude-newer <YYYY-MM-DD|YYYY-MM-DDTHH:MM:SSZ>`). The
+script's docstring has the throwaway-venv commands. Dependabot watches the
 `.in` files; its bump fails `tests/test_tool_locks.py` until `--relock` puts
 the pruned lock back. `semgrep-version` is deprecated for the same reason: an input
 cannot change a version the hashes fix, so it may only restate it.
