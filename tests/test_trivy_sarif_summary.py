@@ -331,6 +331,24 @@ def test_failed_scan_with_empty_sarif_points_to_scanner_log(tmp_path):
     assert "No results in the SARIF." in out.stdout
 
 
+def test_non_string_rule_id_and_uri_objects_are_not_stringified(tmp_path):
+    doc = sarif(
+        [],
+        [
+            {
+                "ruleId": {"message": {"text": LEAK}},
+                "level": "warning",
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": {"snippet": {"text": LEAK}}}}}],
+            }
+        ],
+    )
+    out = run(tmp_path, doc)
+    assert out.returncode == 0
+    assert "MEDIUM=1" in out.stdout
+    assert "(no rule)" in out.stdout and "(no path)" in out.stdout
+    assert LEAK not in out.stdout + out.stderr
+
+
 def test_non_finite_scores_and_unhashable_fields_do_not_crash(tmp_path):
     rules = [
         {"id": ["bad-id"], "properties": {"tags": ["HIGH"]}},
@@ -338,6 +356,7 @@ def test_non_finite_scores_and_unhashable_fields_do_not_crash(tmp_path):
         {"id": "r-nan", "properties": {"security-severity": "nan"}},
         {"id": "r-bool", "properties": {"security-severity": True}},
         {"id": "r-oob", "properties": {"security-severity": "11.0"}},
+        {"id": "r-huge", "properties": {"security-severity": 10**309}},
     ]
     results = [
         {"ruleId": {"bad": 1}, "level": ["error"]},
@@ -345,10 +364,12 @@ def test_non_finite_scores_and_unhashable_fields_do_not_crash(tmp_path):
         {"ruleId": "r-nan", "level": "note"},
         {"ruleId": "r-bool", "level": "note"},
         {"ruleId": "r-oob", "level": "note"},
+        {"ruleId": "r-huge", "level": "note"},
     ]
     out = run(tmp_path, sarif(rules, results))
     assert out.returncode == 0
-    assert "CRITICAL=0 HIGH=0 MEDIUM=0 LOW=4 UNKNOWN=1 (total 5)" in out.stdout
+    assert "CRITICAL=0 HIGH=0 MEDIUM=0 LOW=5 UNKNOWN=1 (total 6)" in out.stdout
+    assert "(no rule)" in out.stdout and "(no path)" in out.stdout
     assert "Traceback" not in out.stdout + out.stderr
 
 

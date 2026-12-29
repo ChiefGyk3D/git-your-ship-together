@@ -75,7 +75,7 @@ def score_severity(raw):
         return None, None
     try:
         score = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, None
     if not math.isfinite(score) or score < 0.0 or score > 10.0:
         return None, None
@@ -160,11 +160,21 @@ def is_secret(rule):
     return "secret" in tags_of(rule)[1]
 
 
+def rule_id_of(result):
+    raw = result.get("ruleId")
+    if isinstance(raw, str) and raw:
+        return raw, raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw, str(raw)
+    return None, "(no rule)"
+
+
 def location_of(result):
     try:
-        return str(result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"])
+        uri = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
     except (KeyError, IndexError, TypeError):
         return "(no path)"
+    return uri if isinstance(uri, str) and uri else "(no path)"
 
 
 def parse_gate_severity(raw):
@@ -206,13 +216,13 @@ def summarize(doc, gate_severity="", scan_failed=False, limit_sarif=None):
         for result in run.get("results") or []:
             if not isinstance(result, dict):
                 continue
-            rule_id = result.get("ruleId")
-            rule = rules.get(rule_id) if isinstance(rule_id, (str, int)) and not isinstance(rule_id, bool) else None
+            rule_key, rule_label = rule_id_of(result)
+            rule = rules.get(rule_key) if rule_key is not None else None
             rule = rule or {}
             sev, signals = severity_signals(rule, result)
             totals[sev] += 1
             path = location_of(result)
-            key = (str(rule_id), path, is_secret(rule), sev)
+            key = (rule_label, path, is_secret(rule), sev)
             hits[key] = hits.get(key, 0) + 1
             higher = [
                 (lbl, s)
@@ -220,7 +230,7 @@ def summarize(doc, gate_severity="", scan_failed=False, limit_sarif=None):
                 if SEV_RANK[s] < SEV_RANK[sev] or (selected and s in selected and sev not in selected)
             ]
             if higher:
-                ekey = (str(rule_id), path, sev)
+                ekey = (rule_label, path, sev)
                 elevated.setdefault(ekey, set()).update(higher)
     lines = ["Trivy scan diagnostic (rule ids and paths only; matched text is never printed)"]
     counts = " ".join(f"{s}={totals[s]}" for s in SEVERITIES)
