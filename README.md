@@ -60,7 +60,7 @@ Read in this order. Each one is short.
 
 ## What is in the repository
 
-Twenty-four reusable workflows and five composite actions:
+Thirty-one reusable workflows and five composite actions:
 
 | File | What it does |
 |---|---|
@@ -1586,7 +1586,9 @@ Inputs of `token-drift.yml`:
 `workflow-lint` over the caller's own `.github/workflows`, and the same `CI green` gate branch protection watches across
 every language workflow. Every command reaches bash through an environment variable, never by template interpolation into a
 `run:` script. `working-directory` and Node version strings are validated before checkout, and after checkout
-`working-directory` is verified to be a real directory inside the workspace with no symbolic link components. No job holds a secret or any write
+`working-directory` is verified to be a real directory inside the workspace with no symbolic link components. Every job
+also refuses self-hosted runners by default (`allow-self-hosted: false`), and even with attestation allows only `push`,
+`schedule`, `workflow_dispatch`, `release` and same-repository `pull_request` events. No job holds a secret or any write
 permission (`contents: read` on the work jobs, `permissions: {}` on `ci-green` and at workflow top level), and `ci-green`
 fails closed if `test` is skipped (including an empty version or runner matrix) or if any enabled optional job is skipped.
 
@@ -1623,6 +1625,7 @@ Inputs of `node-ci.yml`:
 | `allowed-endpoints` | GitHub, `nodejs.org`, `registry.npmjs.org`, PyPI, GHCR | harden-runner allow-list for `block`, one space-separated sorted line of `host:port` |
 | `extra-allowed-endpoints` | empty | Additional `host:port` entries appended to `allowed-endpoints` |
 | `timeout-minutes` | `10` | Per-job timeout |
+| `allow-self-hosted` | `false` | Attest that a self-hosted runner is ephemeral and isolated; even when `true`, only `push`, `schedule`, `workflow_dispatch`, `release` and same-repository `pull_request` events are allowed |
 
 ### Node type-check
 

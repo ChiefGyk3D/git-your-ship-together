@@ -43,9 +43,12 @@ Require `ci / CI green` in branch protection.
 ## What it refuses to do
 
 - It accepts no `egress-policy` or `egress-policy-secretless` value other than exact `audit` or `block`.
-- It accepts no `working-directory` that is absolute, starts with `-`, contains `..`, contains newlines, uses
+- It accepts no `working-directory` that is absolute, starts with `-`, has a `..` segment, contains newlines, uses
   characters outside letters, digits, `.`, `_`, `-` and `/`, traverses or is a symbolic link, or resolves outside the
   repository workspace.
+- It refuses any runner that is not GitHub-hosted unless `allow-self-hosted: true` is set, and even then refuses fork
+  pull requests, pull requests with an unnamed head repository, and events outside `push`, `schedule`,
+  `workflow_dispatch`, `release` and same-repository `pull_request`.
 - It accepts no Node version outside digits and dots (`22`, `24`, `22.23.5`).
 - It refuses an empty or whitespace-only `test-command`, and `CI green` fails if `test` is skipped (for example from an
   empty `node-versions` or `runners` array) or if an enabled optional job is skipped.

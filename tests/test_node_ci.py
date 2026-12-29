@@ -101,6 +101,7 @@ def test_defaults_and_matrix_shape():
     assert INPUTS["workflow-lint"]["default"] is True
     assert INPUTS["egress-policy"]["default"] == "block"
     assert INPUTS["egress-policy-secretless"]["default"] == "block"
+    assert INPUTS["allow-self-hosted"]["default"] is False
 
     test_job = JOBS["test"]
     assert test_job["runs-on"] == "${{ matrix.runner }}"
@@ -321,6 +322,91 @@ def test_ci_green_gate_fails_on_red_cancelled_missing_or_unexpected_skip(needs, 
     done = _run_gate(needs, **kwargs)
     assert done.returncode == 1, done.stdout + done.stderr
     assert expected_token in done.stdout
+
+
+def _run_self_hosted_guard(
+    job_name: str,
+    *,
+    runner_env: str,
+    event_name: str,
+    head_repo: str = "",
+    this_repo: str = "ChiefGyk3D/example",
+    allow_self_hosted: str = "false",
+) -> subprocess.CompletedProcess[str]:
+    step = _step(job_name, "Refuse an untrusted self-hosted runner")
+    env = {
+        **os.environ,
+        "RUNNER_ENV": runner_env,
+        "EVENT_NAME": event_name,
+        "HEAD_REPO": head_repo,
+        "THIS_REPO": this_repo,
+        "ALLOW_SELF_HOSTED": allow_self_hosted,
+    }
+    return subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", step["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+
+def test_every_job_has_the_canonical_self_hosted_guard_third():
+    bash_ci = yaml.safe_load((REPO / ".github" / "workflows" / "bash-ci.yml").read_text())
+    canonical = next(
+        s["run"] for s in bash_ci["jobs"]["test"]["steps"] if s.get("name") == "Refuse an untrusted self-hosted runner"
+    )
+    expected_env = {
+        "RUNNER_ENV": "${{ runner.environment }}",
+        "EVENT_NAME": "${{ github.event_name }}",
+        "HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name }}",
+        "THIS_REPO": "${{ github.repository }}",
+        "ALLOW_SELF_HOSTED": "${{ inputs.allow-self-hosted }}",
+    }
+    for job_name, job in JOBS.items():
+        steps = job["steps"]
+        assert steps[2]["name"] == "Refuse an untrusted self-hosted runner", job_name
+        guard = steps[2]
+        assert guard["shell"] == "bash"
+        assert guard["timeout-minutes"] == 1
+        assert "if" not in guard
+        assert guard.get("continue-on-error") in (None, False)
+        assert guard["env"] == expected_env
+        assert guard["run"] == canonical
+
+
+@pytest.mark.parametrize(
+    ("runner_env", "event_name", "head_repo", "allow_self_hosted", "expected_rc"),
+    [
+        ("github-hosted", "pull_request", "fork/example", "false", 0),
+        ("GitHub-Hosted", "pull_request_target", "fork/example", "false", 0),
+        ("self-hosted", "push", "", "false", 1),
+        ("self-hosted", "push", "", "true", 0),
+        ("self-hosted", "schedule", "", "true", 0),
+        ("self-hosted", "workflow_dispatch", "", "true", 0),
+        ("self-hosted", "release", "", "true", 0),
+        ("self-hosted", "pull_request", "ChiefGyk3D/example", "true", 0),
+        ("self-hosted", "pull_request", "chiefgyk3d/EXAMPLE", "true", 0),
+        ("self-hosted", "pull_request", "ChiefGyk3D/example", "false", 1),
+        ("self-hosted", "pull_request", "fork/example", "true", 1),
+        ("self-hosted", "pull_request", "", "true", 1),
+        ("self-hosted", "pull_request_target", "ChiefGyk3D/example", "true", 1),
+        ("self-hosted", "workflow_run", "ChiefGyk3D/example", "true", 1),
+        ("self-hosted", "issue_comment", "ChiefGyk3D/example", "true", 1),
+        ("self-hosted", "merge_group", "", "true", 1),
+        ("", "push", "", "false", 1),
+    ],
+)
+def test_self_hosted_guard_behavior(runner_env, event_name, head_repo, allow_self_hosted, expected_rc):
+    done = _run_self_hosted_guard(
+        "test",
+        runner_env=runner_env,
+        event_name=event_name,
+        head_repo=head_repo,
+        allow_self_hosted=allow_self_hosted,
+    )
+    assert done.returncode == expected_rc, done.stdout + done.stderr
 
 
 def test_ci_yml_dogfoods_node_ci_and_gates_on_it():
