@@ -585,7 +585,18 @@ jobs:
               pages = gh_json(["--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/files?per_page=100"])
               if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
                   raise RuntimeError("the pull request file listing could not be read")
-              files = [f for page in pages for f in page]
+              files: list[dict] = []
+              for page in pages:
+                  for entry in page:
+                      if not isinstance(entry, dict):
+                          raise RuntimeError("the pull request file listing contains a non-object entry")
+                      filename = entry.get("filename")
+                      if not isinstance(filename, str) or not filename:
+                          raise RuntimeError("the pull request file listing entry has an invalid filename")
+                      previous = entry.get("previous_filename")
+                      if previous is not None and (not isinstance(previous, str) or not previous):
+                          raise RuntimeError("the pull request file listing entry has an invalid previous_filename")
+                      files.append(entry)
               final = read_meta()
               if final.get("head", {}).get("sha") != head_sha:
                   raise RuntimeError("the pull request head moved while its files were being listed")
