@@ -1,10 +1,12 @@
 # The body of a caller's `CI green` job: every needed job succeeded, with deliberate skips counted.
 #
-# A thin wrapper: the rule lives in scripts/ci_gate.py. A job passes only when its result is `success`; the one
-# exception is a job named in `skippable-jobs` that is `skipped` while the classify-changes job (`classifier-job`)
-# succeeded with docs-only=true. A skip for any other reason, a failure, a cancellation, or a job missing from
-# `needs` fails. Use it in a job that has `if: always()`, lists every other job in `needs`, and holds no
-# permissions. tests/test_docs_only_fast_path.py runs this script.
+# A thin wrapper: the rule lives in scripts/ci_gate.py. A job passes only when its result is `success`; explicit
+# skip excuses are a job named in `skippable-jobs` while `classifier-job` succeeded with docs-only=true, a job
+# mapped in `area-skippable-jobs` (`<job_id>:<output_key>`) while `classifier-job` succeeded with
+# `<output_key>=false`, or a job named in `fork-skippable-jobs` when `fork-pull-request` is `true`. A skip for any
+# other reason, a failure, a cancellation, or a job missing from `needs` fails. Use it in a job that has
+# `if: always()`, lists every other job in `needs`, and holds no permissions. tests/test_docs_only_fast_path.py runs
+# this script.
 name: CI gate
 description: Fail unless every needed job succeeded; a skip counts only when the classifier ruled it deliberate.
 inputs:
@@ -25,7 +27,11 @@ inputs:
     required: false
     default: ""
   classifier-job:
-    description: The job id of the job that ran classify-changes and exposes its `docs-only` output. Required with `skippable-jobs`, and it must be in `needs`.
+    description: The job id of the job that ran classify-changes and exposes its `docs-only` and area outputs. Required with `skippable-jobs` or `area-skippable-jobs`, and it must be in `needs`.
+    required: false
+    default: ""
+  area-skippable-jobs:
+    description: Space-separated `<job_id>:<output_key>` pairs that may be left out when `classifier-job` succeeded and reported `<output_key>=false`. Empty means no per-area skips.
     required: false
     default: ""
   fork-skippable-jobs:
@@ -46,6 +52,7 @@ runs:
         GATE_REQUIRED: ${{ inputs.required-jobs }}
         GATE_SKIPPABLE: ${{ inputs.skippable-jobs }}
         GATE_CLASSIFIER: ${{ inputs.classifier-job }}
+        GATE_AREA_SKIPPABLE: ${{ inputs.area-skippable-jobs }}
         GATE_FORK_SKIPPABLE: ${{ inputs.fork-skippable-jobs }}
         GATE_FORK_PR: ${{ inputs.fork-pull-request }}
       run: |
