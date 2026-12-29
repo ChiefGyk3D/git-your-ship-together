@@ -67,12 +67,13 @@ jobs:
             CHANGELOG.md
           # The test files gated jobs run or import (.github/ and fixture/ are never docs only already):
           # pytest loads tests/conftest.py for every pytest-based gated job; dast-live runs tests/test_dast.py,
-          # which imports tests/test_workflows.py; rescan-live runs tests/test_verify_published.py; fixture-sbom
-          # runs tests/test_sbom.py; tests/fixtures/ holds their samples.
+          # which imports tests/test_workflows.py (and tests/workflow_files.py); rescan-live runs
+          # tests/test_verify_published.py; fixture-sbom runs tests/test_sbom.py; tests/fixtures/ holds their samples.
           never-skip-patterns: |
             **/*.sh
             **/*.bash
             tests/conftest.py
+            tests/workflow_files.py
             tests/test_dast.py
             tests/test_verify_published.py
             tests/test_workflows.py
