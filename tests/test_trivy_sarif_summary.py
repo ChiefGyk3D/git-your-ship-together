@@ -66,20 +66,31 @@ CVE = rule("CVE-2026-0001", "vulnerability", "CRITICAL", "9.8")
 
 
 def run(
-    tmp_path: Path, doc: object | None, *, raw: str | None = None, gate: str = "", outcome: str = ""
+    tmp_path: Path,
+    doc: object | None,
+    *,
+    raw: str | None = None,
+    gate: str = "",
+    outcome: str = "",
+    limit_sarif: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     target = tmp_path / "trivy-results.sarif"
     if raw is not None:
         target.write_text(raw)
     elif doc is not None:
         target.write_text(json.dumps(doc))
+    env = {**os.environ, "TRIVY_GATE_SEVERITY": gate, "TRIVY_SCAN_OUTCOME": outcome}
+    if limit_sarif is None:
+        env.pop("TRIVY_LIMIT_SEVERITIES_FOR_SARIF", None)
+    else:
+        env["TRIVY_LIMIT_SEVERITIES_FOR_SARIF"] = limit_sarif
     return subprocess.run(
         [sys.executable, "-I", str(SCRIPT), str(target)],
         capture_output=True,
         text=True,
         check=False,
         timeout=60,
-        env={**os.environ, "TRIVY_GATE_SEVERITY": gate, "TRIVY_SCAN_OUTCOME": outcome},
+        env=env,
     )
 
 
@@ -234,6 +245,7 @@ def test_the_step_runs_only_after_a_failure_reads_only_the_sarif_and_cannot_chan
         assert step["env"] == {
             "TRIVY_GATE_SEVERITY": "${{ inputs.trivy-severity }}",
             "TRIVY_SCAN_OUTCOME": "${{ steps.trivy_scan.outcome }}",
+            "TRIVY_LIMIT_SEVERITIES_FOR_SARIF": "${{ inputs.trivy-limit-severities-for-sarif }}",
         }, name
         assert steps[scan]["id"] == "trivy_scan"
         assert "with" not in step, name
@@ -247,12 +259,123 @@ def test_the_step_runs_only_after_a_failure_reads_only_the_sarif_and_cannot_chan
 
 def test_failed_scan_with_only_medium_explains_the_discrepancy(tmp_path):
     medium = rule("CVE-medium", "vulnerability", "MEDIUM")
-    doc = sarif([medium], [result("CVE-medium", APP)])
+    doc = sarif([medium], [result("CVE-medium", APP, level="warning")])
     out = run(tmp_path, doc, gate="CRITICAL,HIGH", outcome="failure")
     assert "CRITICAL=0 HIGH=0 MEDIUM=1 LOW=0 UNKNOWN=0" in out.stdout
-    assert "No findings at or above the gate severity" in out.stdout
+    assert "No findings at or above the gate severity (CRITICAL,HIGH)" in out.stdout
     assert "vendor severity different from the SARIF level" in out.stdout
     assert "SARIF run scanning all severities" in out.stdout
     assert "trivy-limit-severities-for-sarif" in out.stdout
+    assert "Findings with higher severity metadata" not in out.stdout
     assert "No findings at or above" not in run(tmp_path, doc, gate="HIGH", outcome="success").stdout
+    assert "No findings matching" not in run(tmp_path, doc, gate="HIGH", outcome="success").stdout
     assert "No findings at or above" not in run(tmp_path, doc, gate="MEDIUM", outcome="failure").stdout
+    assert "No findings matching" not in run(tmp_path, doc, gate="MEDIUM", outcome="failure").stdout
+
+
+def test_medium_sarif_with_high_security_severity_score_identifies_trigger(tmp_path):
+    cve = rule("CVE-2026-4444", "vulnerability", "MEDIUM", "7.8")
+    doc = sarif([cve], [result("CVE-2026-4444", APP, level="warning")])
+    out = run(tmp_path, doc, gate="CRITICAL,HIGH", outcome="failure", limit_sarif="false")
+    assert out.returncode == 0
+    assert "CRITICAL=0 HIGH=0 MEDIUM=1 LOW=0 UNKNOWN=0" in out.stdout
+    assert "No findings at or above the gate severity (CRITICAL,HIGH)" in out.stdout
+    assert "Findings with higher severity metadata in SARIF" in out.stdout
+    assert "CVE-2026-4444" in out.stdout and "SARIF=MEDIUM" in out.stdout
+    assert "security-severity=7.8 (HIGH)" in out.stdout
+    assert LEAK not in out.stdout + out.stderr
+
+
+def test_vendor_severity_metadata_identifies_source_and_sanitizes_vendor_key(tmp_path):
+    cve = rule("CVE-2026-5555", "vulnerability", "MEDIUM", "5.3")
+    cve["properties"]["vendorSeverity"] = {
+        "redhat": "HIGH",
+        "nvd": 3,
+        "debian": "MEDIUM",
+        "evil\n::error::injected": "CRITICAL",
+    }
+    doc = sarif([cve], [result("CVE-2026-5555", "usr/lib/libfoo.so", level="warning")])
+    out = run(tmp_path, doc, gate="CRITICAL,HIGH", outcome="failure", limit_sarif="true")
+    assert out.returncode == 0
+    assert "CRITICAL=0 HIGH=0 MEDIUM=1 LOW=0 UNKNOWN=0" in out.stdout
+    assert "trivy-limit-severities-for-sarif is enabled" in out.stdout
+    assert "SARIF run scanning all severities" not in out.stdout
+    assert "vendor:redhat (HIGH)" in out.stdout
+    assert "vendor:nvd (HIGH)" in out.stdout
+    assert "vendor (CRITICAL)" in out.stdout
+    assert "evil" not in out.stdout and not [ln for ln in out.stdout.splitlines() if ln.startswith("::")]
+    assert LEAK not in out.stdout + out.stderr
+
+
+def test_disjoint_and_invalid_gate_severities(tmp_path):
+    medium = rule("CVE-medium", "vulnerability", "MEDIUM")
+    doc_med = sarif([medium], [result("CVE-medium", APP, level="warning")])
+    out_disjoint = run(tmp_path, doc_med, gate="CRITICAL,LOW", outcome="failure")
+    assert "No findings matching the gate severity (CRITICAL,LOW)" in out_disjoint.stdout
+
+    doc_crit = sarif([CVE], [result("CVE-2026-0001", APP, level="error")])
+    out_high_only = run(tmp_path, doc_crit, gate="HIGH", outcome="failure")
+    assert "No findings matching the gate severity (HIGH)" in out_high_only.stdout
+
+    out_invalid = run(tmp_path, doc_med, gate="HIGH\n::error::injected", outcome="failure")
+    assert out_invalid.returncode == 0
+    assert "TRIVY_GATE_SEVERITY is not a valid severity list" in out_invalid.stdout
+    assert "injected" not in out_invalid.stdout
+    assert not [ln for ln in out_invalid.stdout.splitlines() if ln.startswith("::")]
+
+
+def test_failed_scan_with_empty_sarif_points_to_scanner_log(tmp_path):
+    out = run(tmp_path, sarif([], []), gate="CRITICAL,HIGH", outcome="failure")
+    assert out.returncode == 0
+    assert "SARIF contains no findings; check the Trivy step log" in out.stdout
+    assert "No results in the SARIF." in out.stdout
+
+
+def test_non_finite_scores_and_unhashable_fields_do_not_crash(tmp_path):
+    rules = [
+        {"id": ["bad-id"], "properties": {"tags": ["HIGH"]}},
+        {"id": "r-inf", "properties": {"security-severity": "inf"}},
+        {"id": "r-nan", "properties": {"security-severity": "nan"}},
+        {"id": "r-bool", "properties": {"security-severity": True}},
+        {"id": "r-oob", "properties": {"security-severity": "11.0"}},
+    ]
+    results = [
+        {"ruleId": {"bad": 1}, "level": ["error"]},
+        {"ruleId": "r-inf", "level": "note"},
+        {"ruleId": "r-nan", "level": "note"},
+        {"ruleId": "r-bool", "level": "note"},
+        {"ruleId": "r-oob", "level": "note"},
+    ]
+    out = run(tmp_path, sarif(rules, results))
+    assert out.returncode == 0
+    assert "CRITICAL=0 HIGH=0 MEDIUM=0 LOW=4 UNKNOWN=1 (total 5)" in out.stdout
+    assert "Traceback" not in out.stdout + out.stderr
+
+
+def test_symlink_and_fifo_sarif_are_refused(tmp_path):
+    real = tmp_path / "real.sarif"
+    real.write_text(json.dumps(sarif([CVE], [result("CVE-2026-0001", APP)])))
+    link = tmp_path / "link.sarif"
+    link.symlink_to(real)
+    out_link = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), str(link)], capture_output=True, text=True, check=False, timeout=10
+    )
+    assert out_link.returncode == 0
+    assert "refusing symlink" in out_link.stdout
+    assert "CVE-2026-0001" not in out_link.stdout
+
+    fifo = tmp_path / "pipe.sarif"
+    os.mkfifo(fifo)
+    out_fifo = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), str(fifo)], capture_output=True, text=True, check=False, timeout=10
+    )
+    assert out_fifo.returncode == 0
+    assert "is not a regular file" in out_fifo.stdout
+
+
+def test_elevated_findings_section_is_bounded(tmp_path):
+    rules = [rule(f"CVE-2026-{i:04d}", "vulnerability", "MEDIUM", "7.8") for i in range(30)]
+    results = [result(f"CVE-2026-{i:04d}", f"pkg/f{i}.py", level="warning") for i in range(30)]
+    out = run(tmp_path, sarif(rules, results), gate="CRITICAL,HIGH", outcome="failure")
+    assert out.returncode == 0
+    assert "and 10 more findings with higher severity metadata" in out.stdout
