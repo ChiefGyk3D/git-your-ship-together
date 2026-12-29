@@ -5,8 +5,9 @@ its reason (the incident or threat) and the test that fails the build if it is
 broken. All tests are offline and read only this repository's files. A rule
 without a test is not on this list, and each test was broken on purpose once to
 confirm it goes red with a message naming the fix. See
-[Releases and supply chain](Releases-and-supply-chain.md) for the release rules
-and [Secrets: Doppler and OIDC](Secrets-Doppler-and-OIDC.md) for the secret ones.
+[Releases and supply chain](Releases-and-supply-chain.md) for the release rules,
+[Secrets: Doppler and OIDC](Secrets-Doppler-and-OIDC.md) for the secret ones, and
+[Exit codes](Exit-codes.md) for the script exit-code convention and its exceptions.
 
 The tests live in [`tests/`](../../tests): `test_workflows.py` is the main
 contract, with `test_hygiene.py`, `test_doppler_gate.py`, `test_security_jobs.py`
