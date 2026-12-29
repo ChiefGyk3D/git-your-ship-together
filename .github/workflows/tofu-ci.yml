@@ -633,6 +633,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
+            local parent rtemp real_temp real_parent walk rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -649,7 +650,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */..)
+              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -665,6 +666,55 @@ jobs:
             if [ "$budget" -gt 170 ]; then budget=170; fi
             case $url in https://github.com/*) ;; *) token="" ;; esac
             case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+            case $out in
+              */*) parent=${out%/*} ;;
+              *) parent="." ;;
+            esac
+            if [ -z "$parent" ]; then parent="/"; fi
+            if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+              echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
+              return 2
+            fi
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              rtemp=${RUNNER_TEMP%/}
+              if [ -z "$rtemp" ]; then rtemp="/"; fi
+              case $parent in
+                "$rtemp" | "$rtemp"/*)
+                  if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+                    return 2
+                  fi
+                  walk=$rtemp
+                  rel=${parent#"$rtemp"}
+                  rel=${rel#/}
+                  while [ -n "$rel" ]; do
+                    seg=${rel%%/*}
+                    if [ -n "$seg" ]; then
+                      walk="$walk/$seg"
+                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
+                        echo "::error title=fetch_release::cache directory component must not be a symlink"
+                        return 2
+                      fi
+                    fi
+                    case $rel in
+                      */*) rel=${rel#*/} ;;
+                      *) rel="" ;;
+                    esac
+                  done
+                  if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::output parent directory cannot be resolved"
+                    return 2
+                  fi
+                  case $real_parent in
+                    "$real_temp" | "$real_temp"/*) ;;
+                    *)
+                      echo "::error title=fetch_release::output parent directory escapes RUNNER_TEMP"
+                      return 2
+                      ;;
+                  esac
+                  ;;
+              esac
+            fi
             if [ -f "$out" ] && [ ! -L "$out" ]; then
               if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
                 return 0
@@ -679,7 +729,7 @@ jobs:
                 rm -rf -- "$out"
               fi
             fi
-            tmp=$(mktemp -- "${out}.XXXXXX") || return 1
+            tmp=$(mktemp "${out}.XXXXXX") || return 1
             step=$delay
             while [ "$n" -lt "$tries" ]; do
               n=$((n + 1))
@@ -860,6 +910,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
+            local parent rtemp real_temp real_parent walk rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -876,7 +927,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */..)
+              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -892,6 +943,55 @@ jobs:
             if [ "$budget" -gt 170 ]; then budget=170; fi
             case $url in https://github.com/*) ;; *) token="" ;; esac
             case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+            case $out in
+              */*) parent=${out%/*} ;;
+              *) parent="." ;;
+            esac
+            if [ -z "$parent" ]; then parent="/"; fi
+            if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+              echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
+              return 2
+            fi
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              rtemp=${RUNNER_TEMP%/}
+              if [ -z "$rtemp" ]; then rtemp="/"; fi
+              case $parent in
+                "$rtemp" | "$rtemp"/*)
+                  if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+                    return 2
+                  fi
+                  walk=$rtemp
+                  rel=${parent#"$rtemp"}
+                  rel=${rel#/}
+                  while [ -n "$rel" ]; do
+                    seg=${rel%%/*}
+                    if [ -n "$seg" ]; then
+                      walk="$walk/$seg"
+                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
+                        echo "::error title=fetch_release::cache directory component must not be a symlink"
+                        return 2
+                      fi
+                    fi
+                    case $rel in
+                      */*) rel=${rel#*/} ;;
+                      *) rel="" ;;
+                    esac
+                  done
+                  if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::output parent directory cannot be resolved"
+                    return 2
+                  fi
+                  case $real_parent in
+                    "$real_temp" | "$real_temp"/*) ;;
+                    *)
+                      echo "::error title=fetch_release::output parent directory escapes RUNNER_TEMP"
+                      return 2
+                      ;;
+                  esac
+                  ;;
+              esac
+            fi
             if [ -f "$out" ] && [ ! -L "$out" ]; then
               if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
                 return 0
@@ -906,7 +1006,7 @@ jobs:
                 rm -rf -- "$out"
               fi
             fi
-            tmp=$(mktemp -- "${out}.XXXXXX") || return 1
+            tmp=$(mktemp "${out}.XXXXXX") || return 1
             step=$delay
             while [ "$n" -lt "$tries" ]; do
               n=$((n + 1))
@@ -1222,6 +1322,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
+            local parent rtemp real_temp real_parent walk rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -1238,7 +1339,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */..)
+              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -1254,6 +1355,55 @@ jobs:
             if [ "$budget" -gt 170 ]; then budget=170; fi
             case $url in https://github.com/*) ;; *) token="" ;; esac
             case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+            case $out in
+              */*) parent=${out%/*} ;;
+              *) parent="." ;;
+            esac
+            if [ -z "$parent" ]; then parent="/"; fi
+            if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+              echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
+              return 2
+            fi
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              rtemp=${RUNNER_TEMP%/}
+              if [ -z "$rtemp" ]; then rtemp="/"; fi
+              case $parent in
+                "$rtemp" | "$rtemp"/*)
+                  if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+                    return 2
+                  fi
+                  walk=$rtemp
+                  rel=${parent#"$rtemp"}
+                  rel=${rel#/}
+                  while [ -n "$rel" ]; do
+                    seg=${rel%%/*}
+                    if [ -n "$seg" ]; then
+                      walk="$walk/$seg"
+                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
+                        echo "::error title=fetch_release::cache directory component must not be a symlink"
+                        return 2
+                      fi
+                    fi
+                    case $rel in
+                      */*) rel=${rel#*/} ;;
+                      *) rel="" ;;
+                    esac
+                  done
+                  if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::output parent directory cannot be resolved"
+                    return 2
+                  fi
+                  case $real_parent in
+                    "$real_temp" | "$real_temp"/*) ;;
+                    *)
+                      echo "::error title=fetch_release::output parent directory escapes RUNNER_TEMP"
+                      return 2
+                      ;;
+                  esac
+                  ;;
+              esac
+            fi
             if [ -f "$out" ] && [ ! -L "$out" ]; then
               if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
                 return 0
@@ -1268,7 +1418,7 @@ jobs:
                 rm -rf -- "$out"
               fi
             fi
-            tmp=$(mktemp -- "${out}.XXXXXX") || return 1
+            tmp=$(mktemp "${out}.XXXXXX") || return 1
             step=$delay
             while [ "$n" -lt "$tries" ]; do
               n=$((n + 1))
@@ -1448,6 +1598,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
+            local parent rtemp real_temp real_parent walk rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -1464,7 +1615,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */..)
+              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -1480,6 +1631,55 @@ jobs:
             if [ "$budget" -gt 170 ]; then budget=170; fi
             case $url in https://github.com/*) ;; *) token="" ;; esac
             case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+            case $out in
+              */*) parent=${out%/*} ;;
+              *) parent="." ;;
+            esac
+            if [ -z "$parent" ]; then parent="/"; fi
+            if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+              echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
+              return 2
+            fi
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              rtemp=${RUNNER_TEMP%/}
+              if [ -z "$rtemp" ]; then rtemp="/"; fi
+              case $parent in
+                "$rtemp" | "$rtemp"/*)
+                  if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+                    return 2
+                  fi
+                  walk=$rtemp
+                  rel=${parent#"$rtemp"}
+                  rel=${rel#/}
+                  while [ -n "$rel" ]; do
+                    seg=${rel%%/*}
+                    if [ -n "$seg" ]; then
+                      walk="$walk/$seg"
+                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
+                        echo "::error title=fetch_release::cache directory component must not be a symlink"
+                        return 2
+                      fi
+                    fi
+                    case $rel in
+                      */*) rel=${rel#*/} ;;
+                      *) rel="" ;;
+                    esac
+                  done
+                  if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::output parent directory cannot be resolved"
+                    return 2
+                  fi
+                  case $real_parent in
+                    "$real_temp" | "$real_temp"/*) ;;
+                    *)
+                      echo "::error title=fetch_release::output parent directory escapes RUNNER_TEMP"
+                      return 2
+                      ;;
+                  esac
+                  ;;
+              esac
+            fi
             if [ -f "$out" ] && [ ! -L "$out" ]; then
               if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
                 return 0
@@ -1494,7 +1694,7 @@ jobs:
                 rm -rf -- "$out"
               fi
             fi
-            tmp=$(mktemp -- "${out}.XXXXXX") || return 1
+            tmp=$(mktemp "${out}.XXXXXX") || return 1
             step=$delay
             while [ "$n" -lt "$tries" ]; do
               n=$((n + 1))
@@ -1766,6 +1966,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
+            local parent rtemp real_temp real_parent walk rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -1782,7 +1983,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */..)
+              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -1798,6 +1999,55 @@ jobs:
             if [ "$budget" -gt 170 ]; then budget=170; fi
             case $url in https://github.com/*) ;; *) token="" ;; esac
             case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+            case $out in
+              */*) parent=${out%/*} ;;
+              *) parent="." ;;
+            esac
+            if [ -z "$parent" ]; then parent="/"; fi
+            if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+              echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
+              return 2
+            fi
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              rtemp=${RUNNER_TEMP%/}
+              if [ -z "$rtemp" ]; then rtemp="/"; fi
+              case $parent in
+                "$rtemp" | "$rtemp"/*)
+                  if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+                    return 2
+                  fi
+                  walk=$rtemp
+                  rel=${parent#"$rtemp"}
+                  rel=${rel#/}
+                  while [ -n "$rel" ]; do
+                    seg=${rel%%/*}
+                    if [ -n "$seg" ]; then
+                      walk="$walk/$seg"
+                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
+                        echo "::error title=fetch_release::cache directory component must not be a symlink"
+                        return 2
+                      fi
+                    fi
+                    case $rel in
+                      */*) rel=${rel#*/} ;;
+                      *) rel="" ;;
+                    esac
+                  done
+                  if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::output parent directory cannot be resolved"
+                    return 2
+                  fi
+                  case $real_parent in
+                    "$real_temp" | "$real_temp"/*) ;;
+                    *)
+                      echo "::error title=fetch_release::output parent directory escapes RUNNER_TEMP"
+                      return 2
+                      ;;
+                  esac
+                  ;;
+              esac
+            fi
             if [ -f "$out" ] && [ ! -L "$out" ]; then
               if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
                 return 0
@@ -1812,7 +2062,7 @@ jobs:
                 rm -rf -- "$out"
               fi
             fi
-            tmp=$(mktemp -- "${out}.XXXXXX") || return 1
+            tmp=$(mktemp "${out}.XXXXXX") || return 1
             step=$delay
             while [ "$n" -lt "$tries" ]; do
               n=$((n + 1))
@@ -1998,6 +2248,7 @@ jobs:
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
             local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
+            local parent rtemp real_temp real_parent walk rel seg
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -2014,7 +2265,7 @@ jobs:
               return 2
             fi
             case $out in
-              -* | / | . | .. | */ | */. | */..)
+              -* | / | . | .. | */ | */. | */.. | ../* | */../*)
                 echo "::error title=fetch_release::invalid output file path"
                 return 2
                 ;;
@@ -2030,6 +2281,55 @@ jobs:
             if [ "$budget" -gt 170 ]; then budget=170; fi
             case $url in https://github.com/*) ;; *) token="" ;; esac
             case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+            case $out in
+              */*) parent=${out%/*} ;;
+              *) parent="." ;;
+            esac
+            if [ -z "$parent" ]; then parent="/"; fi
+            if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+              echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
+              return 2
+            fi
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              rtemp=${RUNNER_TEMP%/}
+              if [ -z "$rtemp" ]; then rtemp="/"; fi
+              case $parent in
+                "$rtemp" | "$rtemp"/*)
+                  if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+                    return 2
+                  fi
+                  walk=$rtemp
+                  rel=${parent#"$rtemp"}
+                  rel=${rel#/}
+                  while [ -n "$rel" ]; do
+                    seg=${rel%%/*}
+                    if [ -n "$seg" ]; then
+                      walk="$walk/$seg"
+                      if [ -L "$walk" ] || [ ! -d "$walk" ]; then
+                        echo "::error title=fetch_release::cache directory component must not be a symlink"
+                        return 2
+                      fi
+                    fi
+                    case $rel in
+                      */*) rel=${rel#*/} ;;
+                      *) rel="" ;;
+                    esac
+                  done
+                  if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+                    echo "::error title=fetch_release::output parent directory cannot be resolved"
+                    return 2
+                  fi
+                  case $real_parent in
+                    "$real_temp" | "$real_temp"/*) ;;
+                    *)
+                      echo "::error title=fetch_release::output parent directory escapes RUNNER_TEMP"
+                      return 2
+                      ;;
+                  esac
+                  ;;
+              esac
+            fi
             if [ -f "$out" ] && [ ! -L "$out" ]; then
               if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
                 return 0
@@ -2044,7 +2344,7 @@ jobs:
                 rm -rf -- "$out"
               fi
             fi
-            tmp=$(mktemp -- "${out}.XXXXXX") || return 1
+            tmp=$(mktemp "${out}.XXXXXX") || return 1
             step=$delay
             while [ "$n" -lt "$tries" ]; do
               n=$((n + 1))

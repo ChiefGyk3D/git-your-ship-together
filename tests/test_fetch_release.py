@@ -675,11 +675,70 @@ def test_rejects_unreadable_cached_file_and_redownloads(box):
             out.chmod(0o600)
 
 
-@pytest.mark.parametrize("bad_out", ["", "/", ".", "..", "work/", "work/.", "work/..", "-asset"])
+@pytest.mark.parametrize(
+    "bad_out", ["", "/", ".", "..", "work/", "work/.", "work/..", "../asset", "work/../asset", "-asset"]
+)
 def test_rejects_unsafe_output_paths(box, bad_out):
     r = run(box, [OK], body=f'fetch_release "{URL}" "{bad_out}" "{sha256(GOOD)}"')
     assert r.returncode == 2
     assert calls(box) == 0
+
+
+def test_rejects_symlinked_parent_cache_directory(box):
+    outside = box / "outside"
+    outside.mkdir()
+    outside_asset = outside / "asset"
+    outside_asset.write_bytes(b"precious-outside-data")
+    link_dir = box / "work" / "tool-cache-link"
+    link_dir.symlink_to(outside)
+    out = link_dir / "asset"
+    r = run(box, [OK], body=f'fetch_release "{URL}" "{out}" "{sha256(GOOD)}"')
+    assert r.returncode == 2
+    assert calls(box) == 0
+    assert "non-symlink directory" in r.stdout
+    assert outside_asset.read_bytes() == b"precious-outside-data", (
+        "must never remove or overwrite through symlink parent"
+    )
+
+
+def test_rejects_symlinked_intermediate_directory_under_runner_temp(box):
+    runner_temp = box / "runner-temp"
+    runner_temp.mkdir()
+    outside = box / "outside"
+    (outside / "trivy").mkdir(parents=True)
+    outside_asset = outside / "trivy" / "trivy.tar.gz"
+    outside_asset.write_bytes(GOOD)
+    (runner_temp / "tool-cache").symlink_to(outside)
+    out = runner_temp / "tool-cache" / "trivy" / "trivy.tar.gz"
+    r = run(
+        box,
+        [OK],
+        env={"RUNNER_TEMP": str(runner_temp)},
+        body=f'fetch_release "{URL}" "{out}" "{sha256(GOOD)}"',
+    )
+    assert r.returncode == 2
+    assert calls(box) == 0
+    assert "must not be a symlink" in r.stdout
+    assert outside_asset.read_bytes() == GOOD
+
+
+def test_mktemp_invocation_is_bsd_macos_portable(box):
+    # BSD/macOS mktemp does not accept GNU `--`; reject any option starting with `-`.
+    assert "mktemp --" not in source_block()
+    real_mktemp = shutil.which("mktemp")
+    assert real_mktemp is not None
+    fake_mktemp = box / "bin" / "mktemp"
+    fake_mktemp.write_text(
+        "#!/usr/bin/env bash\n"
+        'for a in "$@"; do\n'
+        '  case "$a" in -*) echo "mktemp: illegal option $a" >&2; exit 1 ;; esac\n'
+        "done\n"
+        f'exec "{real_mktemp}" "$@"\n'
+    )
+    fake_mktemp.chmod(0o755)
+    r = run(box, [OK])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (box / "work" / "asset").read_bytes() == GOOD
 
 
 # Publishing builds never read the Actions cache (test_hygiene.py, test_workflows.py).

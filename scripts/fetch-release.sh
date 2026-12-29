@@ -14,9 +14,10 @@
 #   hash differs, fails at once, is never retried, and leaves no OUTFILE. The bytes are written to a
 #   temporary file beside OUTFILE and moved into place only after the hash matches.
 # - If OUTFILE already exists (for example, restored from actions/cache), it is reused only when it is a
-#   regular, non-symlink file whose SHA-256 matches the pinned SHA256. Any other existing path (a tampered
-#   file, symlink, directory, or FIFO) is removed before downloading fresh so a poisoned cache entry can
-#   never be executed or block a fresh install.
+#   regular, non-symlink file whose SHA-256 matches the pinned SHA256. Symlinked parent directories (and
+#   any symlinked cache component or escape outside RUNNER_TEMP) are refused before any file operation.
+#   Any other existing path at OUTFILE (a tampered file, symlink, directory, or FIFO) is removed before
+#   downloading fresh so a poisoned cache entry can never be executed or block a fresh install.
 # - The job token, when the step passes it as FETCH_RELEASE_TOKEN, is sent on https://github.com/ URLs only (authenticated traffic is
 #   not in the anonymous-traffic pool that timed out). curl drops it on the redirect to
 #   release-assets.githubusercontent.com. It goes in through a curl config on stdin, so it is in no
@@ -39,6 +40,7 @@ _fetch_release() {
   local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
   local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
   local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
+  local parent rtemp real_temp real_parent walk rel seg
   case $url in https://?*) ;; *)
     echo "::error title=fetch_release::the URL must start with https://"
     return 2
@@ -55,7 +57,7 @@ _fetch_release() {
     return 2
   fi
   case $out in
-    -* | / | . | .. | */ | */. | */..)
+    -* | / | . | .. | */ | */. | */.. | ../* | */../*)
       echo "::error title=fetch_release::invalid output file path"
       return 2
       ;;
@@ -71,6 +73,55 @@ _fetch_release() {
   if [ "$budget" -gt 170 ]; then budget=170; fi
   case $url in https://github.com/*) ;; *) token="" ;; esac
   case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+  case $out in
+    */*) parent=${out%/*} ;;
+    *) parent="." ;;
+  esac
+  if [ -z "$parent" ]; then parent="/"; fi
+  if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+    echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
+    return 2
+  fi
+  if [ -n "${RUNNER_TEMP:-}" ]; then
+    rtemp=${RUNNER_TEMP%/}
+    if [ -z "$rtemp" ]; then rtemp="/"; fi
+    case $parent in
+      "$rtemp" | "$rtemp"/*)
+        if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+          echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+          return 2
+        fi
+        walk=$rtemp
+        rel=${parent#"$rtemp"}
+        rel=${rel#/}
+        while [ -n "$rel" ]; do
+          seg=${rel%%/*}
+          if [ -n "$seg" ]; then
+            walk="$walk/$seg"
+            if [ -L "$walk" ] || [ ! -d "$walk" ]; then
+              echo "::error title=fetch_release::cache directory component must not be a symlink"
+              return 2
+            fi
+          fi
+          case $rel in
+            */*) rel=${rel#*/} ;;
+            *) rel="" ;;
+          esac
+        done
+        if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+          echo "::error title=fetch_release::output parent directory cannot be resolved"
+          return 2
+        fi
+        case $real_parent in
+          "$real_temp" | "$real_temp"/*) ;;
+          *)
+            echo "::error title=fetch_release::output parent directory escapes RUNNER_TEMP"
+            return 2
+            ;;
+        esac
+        ;;
+    esac
+  fi
   if [ -f "$out" ] && [ ! -L "$out" ]; then
     if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
       return 0
@@ -85,7 +136,7 @@ _fetch_release() {
       rm -rf -- "$out"
     fi
   fi
-  tmp=$(mktemp -- "${out}.XXXXXX") || return 1
+  tmp=$(mktemp "${out}.XXXXXX") || return 1
   step=$delay
   while [ "$n" -lt "$tries" ]; do
     n=$((n + 1))
