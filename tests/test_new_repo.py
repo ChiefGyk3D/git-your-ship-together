@@ -271,7 +271,9 @@ def _assert_matches_live_contracts(out: Path) -> None:
     def local_contract(_repo: str, wf_path: str, _ref: str) -> tuple[dict[str, object], str]:
         return audit._protected_defaults((REPO / wf_path).read_text()), ""
 
-    for wf_path in sorted((out / ".github" / "workflows").glob("*.yml")):
+    written = collect_workflows(out / ".github" / "workflows", confine_to=out)
+    assert written, "new-repo.sh wrote no workflows"
+    for wf_path in written:
         text = wf_path.read_text()
         assert audit.workflow_findings(wf_path.name, text) == [], wf_path.name
         assert f"@{SHA} # {PIN}" in text, wf_path.name
