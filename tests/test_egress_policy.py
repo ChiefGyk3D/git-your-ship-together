@@ -20,19 +20,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_actions, collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
-
-
-def collect_workflows(root: Path) -> list[Path]:
-    """GitHub reads both `.yml` and `.yaml` from the workflows directory; so does every guard here."""
-    return sorted([*root.glob("*.yml"), *root.glob("*.yaml")])
-
-
-def collect_actions(root: Path) -> list[Path]:
-    """Both spellings of a composite action's file (`action.yml` and `action.yaml`), at any depth: a nested action
-    (`actions/network/probe/action.yml`) is called by `uses: ./.github/actions/network/probe` all the same."""
-    return sorted([*root.rglob("action.yml"), *root.rglob("action.yaml")])
 
 
 SCRIPT_SUFFIXES = (".sh", ".bash", ".py", ".ps1")
@@ -406,6 +396,8 @@ KEPT_BLOCK = {
     ("pin-comments.yml", "pin-comments"),  # the job token goes to the GitHub API lookups
     ("project-sync.yml", "sync"),  # id-token, Doppler, a GitHub App token
     ("repin.yml", "repin"),  # a GitHub App token that can push workflow files and open pull requests
+    ("pages-deploy.yml", "build"),  # runs caller code; its artifact is deployed by `deploy`
+    ("pages-deploy.yml", "deploy"),  # id-token, Doppler, the Cloudflare token
     ("python-ci.yml", "coverage"),  # id-token, Doppler, the Codecov upload
     ("python-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
     ("tofu-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
@@ -447,6 +439,7 @@ MUST_STAY_BLOCK = {
     ("wiki-publish.yml", "publish"),  # contents: write
     ("project-sync.yml", "sync"),  # GitHub App token, Doppler
     ("repin.yml", "repin"),  # GitHub App token with contents, pull-requests and workflows write
+    ("pages-deploy.yml", "deploy"),  # id-token, Doppler, the Cloudflare token
     ("upstream-sync.yml", "plan"),  # the job token reads the API
     ("upstream-sync.yml", "publish"),  # contents and pull-requests: write
     ("verify-published.yml", "verify"),  # the job token goes to gh attestation verify
@@ -1000,7 +993,7 @@ def canary_leftovers(workflows: list[Path], actions: Path, script_roots: list[Pa
     collection (every yml and yaml, every action manifest at any depth, every script file, the raw text); the
     assertion is strict."""
     found = []
-    manifests = [*workflows, *collect_actions(actions)]
+    manifests = [*workflows, *collect_actions(actions, missing_ok=True)]
     for path in sorted(manifests):
         text = path.read_text()
         if "canary_probe" in text:
@@ -1071,6 +1064,7 @@ EGRESS_POLICY_BASELINE = {
     "parallel-ci.yml": "block",
     "pin-comments.yml": "block",
     "node-typecheck.yml": "block",
+    "pages-deploy.yml": "audit",
     "pr-title-lint.yml": "block",
     "project-sync.yml": "block",
     "python-ci.yml": "audit",
@@ -1093,8 +1087,8 @@ EGRESS_POLICY_BASELINE = {
 # Callers pass the input, so dropping a declaration fails their validation, and a new one needs a reviewed decision.
 SECRETLESS_BASELINE = {
     "agent-scan.yml", "arduino-ci.yml", "base-image-digest.yml", "bash-ci.yml", "ci-gate.yml",
-    "container-release.yml", "dast.yml", "node-typecheck.yml", "parallel-ci.yml", "pin-comments.yml",
-    "pr-title-lint.yml",
+    "container-release.yml", "dast.yml", "node-typecheck.yml", "pages-deploy.yml", "parallel-ci.yml",
+    "pin-comments.yml", "pr-title-lint.yml",
     "python-ci.yml", "python-docker-release.yml", "python-fuzz.yml", "python-package-release.yml",
     "security.yml", "threat-model.yml", "tofu-ci.yml", "token-drift.yml", "vendored-drift.yml",
     "verify-published.yml",
