@@ -272,7 +272,11 @@ def read_protection(client: Client, full: str, branch: str) -> dict:
     for rule in rules:
         if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
             parameters = rule.get("parameters") or {}
-            names += [c.get("context") for c in parameters.get("required_status_checks") or [] if isinstance(c, dict)]
+            names += [
+                ctx
+                for c in parameters.get("required_status_checks") or []
+                if isinstance(c, dict) and isinstance(ctx := c.get("context"), str)
+            ]
     return {"status": "ruleset", "required_checks": check_names(names, None)}
 
 

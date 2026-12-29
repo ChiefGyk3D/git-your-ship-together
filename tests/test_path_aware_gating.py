@@ -29,7 +29,7 @@ TRIGGERS = CI.get(True) or CI["on"]  # PyYAML reads the bare key `on` as True
 
 # The jobs that always run: the lints and the test suite (the suite reads tests/, so a tests-only change must
 # still run it), the classifier itself, and the gate.
-ALWAYS = {"actionlint", "zizmor", "test", "changes", "ci-green"}
+ALWAYS = {"actionlint", "zizmor", "test", "coverage", "changes", "ci-green"}
 # The two live jobs read these files besides the workflows, which are never docs only (`.github/**`).
 LIVE = {"rescan-live", "dast-live"}
 SKIP_RULE = "needs.changes.outputs.docs-only != 'true'"

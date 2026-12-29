@@ -133,6 +133,8 @@ def fetch_files(repo: str, pr: str, head_sha: str, changed: str) -> list[dict]:
     if read_meta().get("head", {}).get("sha") != head_sha:
         raise RuntimeError("the pull request head is no longer the commit this run was started for")
     pages = gh_json(["--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/files?per_page=100"])
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        raise RuntimeError("the pull request file listing could not be read")
     files = [f for page in pages for f in page]
     final = read_meta()
     if final.get("head", {}).get("sha") != head_sha:

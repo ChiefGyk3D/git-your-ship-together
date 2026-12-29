@@ -17,12 +17,14 @@
 # than `ci`.
 set -euo pipefail
 
+use_file=0
 from_file=""
 if [ "${1:-}" = "--from-file" ]; then
   if [ $# -lt 3 ]; then
     echo "usage: $0 [--from-file PATH] NAME [PROJECT...]" >&2
     exit 2
   fi
+  use_file=1
   from_file=$2
   shift 2
 fi
@@ -36,28 +38,53 @@ if [ $# -eq 0 ]; then
   set -- ci
 fi
 case $name in
-  [A-Z_][A-Z0-9_]*) ;;
-  *)
+  "" | [0-9]* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*)
     echo "not a secret name: $name" >&2
     exit 2
     ;;
 esac
 config=${DOPPLER_CI_CONFIG:-ci}
+case $config in
+  "" | -* | *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*)
+    echo "not a config name: $config" >&2
+    exit 2
+    ;;
+esac
+for project in "$@"; do
+  case $project in
+    "" | -* | *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*)
+      echo "not a project name: $project" >&2
+      exit 2
+      ;;
+  esac
+done
 
-if [ -n "$from_file" ]; then
-  if [ ! -f "$from_file" ] || [ ! -s "$from_file" ]; then
+if [ "$use_file" -eq 1 ]; then
+  if [ -L "$from_file" ] || [ ! -f "$from_file" ] || [ ! -r "$from_file" ] || [ ! -s "$from_file" ]; then
     echo "not a readable, non-empty file: $from_file" >&2
     exit 1
   fi
-  value=$(cat "$from_file")
+  value=$(cat -- "$from_file")
+  if [ -z "$value" ]; then
+    echo "empty value, nothing set" >&2
+    exit 1
+  fi
 else
-  read -rs -p "$name (input hidden): " value
+  if ! read -rs -p "$name (input hidden): " value; then
+    echo >&2
+    echo "empty value, nothing set" >&2
+    exit 1
+  fi
   echo >&2
   if [ -z "$value" ]; then
     echo "empty value, nothing set" >&2
     exit 1
   fi
-  read -rs -p "$name again to confirm: " again
+  if ! read -rs -p "$name again to confirm: " again; then
+    echo >&2
+    echo "values differ, nothing set" >&2
+    exit 1
+  fi
   echo >&2
   if [ "$value" != "$again" ]; then
     echo "values differ, nothing set" >&2

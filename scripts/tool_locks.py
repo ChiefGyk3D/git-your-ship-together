@@ -108,7 +108,10 @@ def relock(tool: str) -> str:
         blocks = re.split(r"\n(?=\S)", full.read_text().strip())
     out = [HEADER.format(tool=tool, oldest=oldest, newest=NEWEST_MINOR).rstrip("\n")]
     for block in blocks:
-        name, version, marker = re.match(r"([A-Za-z0-9_.\-]+)==(\S+)( ;[^\\\n]*?)? *\\", block).groups()
+        match = re.match(r"([A-Za-z0-9_.\-]+)==(\S+)( ;[^\\\n]*?)? *\\", block)
+        if match is None:
+            raise SystemExit(f"could not parse compiled lock entry: {block.splitlines()[0]!r}")
+        name, version, marker = match.groups()
         if name.lower() in PROVIDED.get(tool, ()):
             continue
         if marker and re.search(r"sys_platform == '(win32|darwin|cygwin)'", marker):

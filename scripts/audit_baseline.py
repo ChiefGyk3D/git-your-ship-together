@@ -50,7 +50,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 API = "https://api.github.com"
 GATE = "CI green"  # the last job of every shared `*-ci.yml`; a caller's job `ci:` reports it as `ci / CI green`
@@ -163,7 +163,7 @@ def _alarm(seconds: float):
         raise RuntimeError("request deadline unavailable off the main thread")
     started = time.monotonic()
     mine = started + max(0.001, seconds)
-    holder: dict[str, object] = {}
+    holder: dict[str, Any] = {}
 
     def expired(signum: int, frame: object) -> None:
         previous = holder["handler"]
@@ -203,7 +203,7 @@ def _limit(request_seconds: float | None = None) -> float:
     return min([_clock() + seconds, *(v for v in _limits.values() if v is not None)])
 
 
-def _read_capped(stream: object, cap: int, limit: float | None = None) -> bytes:
+def _read_capped(stream: Any, cap: int, limit: float | None = None) -> bytes:
     """At most `cap` bytes of a response body, read in chunks against a wall-clock limit.
 
     One byte more than the cap is an error, not a truncation, and so is a body that is still arriving at the limit.
@@ -256,7 +256,7 @@ def _retry_after(value: object) -> float | None:
         return None
 
 
-def _retry_wait(attempt: int, headers: object) -> float:
+def _retry_wait(attempt: int, headers: Any) -> float:
     wait = RETRY_WAITS[min(attempt, len(RETRY_WAITS) - 1)]
     try:
         asked = _retry_after(headers.get("Retry-After")) if headers is not None else None
@@ -1239,7 +1239,9 @@ def cooldown_problems(config: object) -> list[str]:
     `semver-*-days` override may not undercut it either: an override replaces
     the default for that kind of bump, so a short one is a short cooldown.
     """
-    updates = config.get("updates") if isinstance(config, dict) else None
+    if not isinstance(config, dict):
+        return ["dependabot.yml has no update entries"]
+    updates = config.get("updates")
     if not isinstance(updates, list) or not updates:
         return ["dependabot.yml has no update entries"]
     problems = []
@@ -1632,7 +1634,8 @@ def _audit_repo(
     is_org = isinstance(owner_info, dict) and owner_info.get("type") == "Organization"
     if is_org and orgs is not None:
         orgs.setdefault(owner, {})
-    default_branch = body.get("default_branch") if type(body.get("default_branch")) is str else "main"
+    raw_branch = body.get("default_branch")
+    default_branch = raw_branch if isinstance(raw_branch, str) else "main"
     # The workflows first: which gates branch protection must require is read from them.
     try:
         workflow_results, reads_doppler, exceptions, gates = check_workflows(repo, fetch)
@@ -1789,10 +1792,11 @@ def main(argv: list[str] | None = None) -> int:
     orgs: dict[str, dict] = {}
     by_org: dict[str, list[Result]] = {}
     try:
-        _limits["audit"] = _clock() + args.deadline_minutes * 60
+        audit_deadline = _clock() + args.deadline_minutes * 60
+        _limits["audit"] = audit_deadline
         for repo in repos:
             owner = repo.split("/", 1)[0]
-            if _clock() >= _limits["audit"]:
+            if _clock() >= audit_deadline:
                 results.append(Result(repo, "repository", UNKNOWN, "the audit deadline passed before this repository"))
                 continue
             fetch = default or fetcher_for(owner, tokens or {})
