@@ -302,21 +302,63 @@ JOB_SCHEDULING = {
     },
     ("python-ci.yml", "typecheck"): {"if": "inputs.typecheck-command != ''"},
     ("python-ci.yml", "workflow-lint"): {"if": "inputs.workflow-lint"},
+    ("security.yml", "classify"): {"if": "github.event_name == 'pull_request' && inputs.skip-docs-only"},
     ("security.yml", "advanced-security-check"): {},
-    ("security.yml", "codeql"): {"if": "inputs.codeql && inputs.advanced-security != 'false'"},
-    ("security.yml", "dependency-audit"): {"if": "inputs.pip-audit-requirements != '' || inputs.audit-command != ''"},
+    ("security.yml", "codeql"): {
+        "if": (
+            "${{ !cancelled() && inputs.codeql && inputs.advanced-security != 'false' "
+            "&& !(inputs.skip-docs-only && github.event_name == 'pull_request' "
+            "&& needs.classify.result == 'success' && needs.classify.outputs.docs-only == 'true') }}"
+        ),
+        "needs": "classify",
+    },
+    ("security.yml", "dependency-audit"): {
+        "if": (
+            "${{ !cancelled() && (inputs.pip-audit-requirements != '' || inputs.audit-command != '') "
+            "&& !(inputs.skip-docs-only && github.event_name == 'pull_request' "
+            "&& needs.classify.result == 'success' && needs.classify.outputs.docs-only == 'true') }}"
+        ),
+        "needs": "classify",
+    },
     ("security.yml", "dependency-review"): {
-        "if": "inputs.dependency-review && github.event_name == 'pull_request' && inputs.advanced-security != 'false'"
+        "if": (
+            "${{ !cancelled() && inputs.dependency-review && github.event_name == 'pull_request' "
+            "&& inputs.advanced-security != 'false' "
+            "&& !(inputs.skip-docs-only && github.event_name == 'pull_request' "
+            "&& needs.classify.result == 'success' && needs.classify.outputs.docs-only == 'true') }}"
+        ),
+        "needs": "classify",
     },
     ("security.yml", "gitleaks"): {"if": "inputs.gitleaks"},
     ("security.yml", "scorecard"): {
         "if": "inputs.scorecard && github.event_name != 'pull_request' && "
         "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
     },
-    ("security.yml", "semgrep"): {"if": "inputs.semgrep"},
+    ("security.yml", "semgrep"): {
+        "if": (
+            "${{ !cancelled() && inputs.semgrep "
+            "&& !(inputs.skip-docs-only && github.event_name == 'pull_request' "
+            "&& needs.classify.result == 'success' && needs.classify.outputs.docs-only == 'true') }}"
+        ),
+        "needs": "classify",
+    },
     ("security.yml", "snyk"): {
         "if": "inputs.snyk && github.event_name != 'pull_request' && "
         "(inputs.snyk-on == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+    },
+    ("security.yml", "security-gate"): {
+        "if": "always()",
+        "needs": [
+            "classify",
+            "advanced-security-check",
+            "codeql",
+            "gitleaks",
+            "dependency-audit",
+            "dependency-review",
+            "semgrep",
+            "snyk",
+            "scorecard",
+        ],
     },
     ("tofu-ci.yml", "classify"): {"if": "github.event_name == 'pull_request' && inputs.skip-docs-only"},
     ("tofu-ci.yml", "fmt"): {},

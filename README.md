@@ -2601,12 +2601,13 @@ jobs:
 
 #### A security-only repository still needs a `CI green` gate
 
-`security.yml` has no gate job of its own, so a repository whose only GYST caller is the one above produces no single
-check that branch protection can require, and a merge there is not gated. Keep the `gate` job in the example: it calls
-[`ci-gate.yml`](#ci-gate) over `security`, and the check run is named `gate / CI green`. `if: always()` is what makes it
-run, and fail, when `security` failed; without it a red scan leaves the gate skipped, which branch protection reads as
-passed. A repository that also calls `python-ci.yml` or `bash-ci.yml` already has `ci / CI green`; list `security` in the
-`needs` of one gate job (`ci-gate.yml`) instead of adding a second gate, or require both checks.
+`security.yml` includes its own internal `security-gate` (`Security green`) job that never skips and fails closed,
+including on the `skip-docs-only` fast path. A repository whose only GYST caller is the one above still keeps the outer
+`gate` job in the example: it calls [`ci-gate.yml`](#ci-gate) over `security` and produces the uniform `gate / CI green`
+check that the weekly baseline audit expects in branch protection. `if: always()` is what makes it run, and fail, when
+`security` failed; without it a red scan leaves the gate skipped, which branch protection reads as passed. A repository
+that also calls `python-ci.yml` or `bash-ci.yml` already has `ci / CI green`; list `security` in the `needs` of one gate
+job (`ci-gate.yml`) instead of adding a second gate, or require both checks.
 
 Then require it. Default-branch protection with the required check `gate / CI green` is a repository settings write, so it
 is a separate, approved step for each repository, not part of adding the caller. `scripts/audit_baseline.py` (the weekly
@@ -2647,6 +2648,9 @@ Inputs of `security.yml`:
 | `semgrep-allowed-endpoints` | the measured list | The Semgrep job's own allow-list: PyPI for the pip install, `semgrep.dev` for the rule registry, and GitHub for the SARIF upload. `extra-allowed-endpoints` is appended to it, for a private rule registry or a config fetched from another host |
 | `runs-on` | `'"ubuntu-latest"'` | Runner for every job, as a JSON string (`runs-on` takes a string, an array or an object), e.g. `'["self-hosted","linux"]'`; see the workflow header for harden-runner on self-hosted runners |
 | `allow-self-hosted` | `false` | On a runner that is not GitHub-hosted the jobs fail unless this is `true`, the caller's attestation that the runner is ephemeral, one job per VM, and isolated from secrets and the network. A self-hosted runner takes only push, schedule, workflow_dispatch, release and same-repository pull_request events, whatever this says |
+| `skip-docs-only` | `false` | Opt in to skipping heavy scans (`codeql`, `dependency-audit`, `dependency-review`, `semgrep`) on a pull request that changes only documentation. Off by default (`false`), so existing callers are unchanged. A least-privilege `classify` job (`contents: read`, `pull-requests: read`, already covered by `pull-requests: write`) reads changed paths from the GitHub API and fails closed on any doubt. `gitleaks` (secret scan) and `advanced-security-check` never skip, non-pull-request events (`push`, `schedule`, `workflow_dispatch`) never skip, and `security-gate` (`Security green`, `if: always()`) always runs and records the `docs-only` reason when heavy scans were skipped |
+| `docs-only-patterns` | `*.md`, `docs/**/*.md` | Newline-separated root-anchored globs for paths that allow heavy scans to skip when `skip-docs-only` is true. Catch-all patterns are refused |
+| `never-skip-patterns` | empty | Newline-separated globs that always run every scan, on top of `.github/**`. Used with `skip-docs-only` |
 | `snyk` | `false` | Snyk Code and Snyk Open Source; needs `SNYK_TOKEN` in the Doppler config. Runs only on a trusted ref, never on a pull request |
 | `snyk-on` | `schedule` | When Snyk runs: `schedule` is the weekly cron and `workflow_dispatch` only; `push` adds every push to the default branch and every tag. Snyk's free plan meters tests per month across the whole account, one Code and one Open Source test per run, and ten repositories on `push` spent a month's Code tests in a day. Never on a pull request |
 | `snyk-install-command` | empty | For a repository with no lock (`pip-audit-requirements: ""`) that declares its dependencies in `pyproject.toml`: the install Snyk Open Source scans a freeze of, such as `pip install .`. Empty with no lock leaves Snyk's discovery, which reads no PEP 621 `pyproject.toml` and ends in a "nothing to scan" warning |
