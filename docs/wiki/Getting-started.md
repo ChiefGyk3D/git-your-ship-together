@@ -69,14 +69,15 @@ You do not have to write callers by hand. From a checkout of this repository:
 scripts/new-repo.sh OWNER/NAME
 ```
 
-It reads the repository (a `pyproject.toml`, requirements files, a
+It reads the repository: a `pyproject.toml`, requirements files, a
 `Dockerfile`, shell scripts and their indent, `*.tf` modules, `*.ino`
-sketches, a root `hugo.toml`, an `ansible/` directory, the workflows already
-there; pass `--language` or `--lang` to override detection), then writes
-callers for what it found, commits them on a branch `ci/git-your-ship-together`,
-pushes, opens the pull request, applies the repository settings in
-[BASELINE.md](../../BASELINE.md) through the API, and appends the repository
-to `baseline/repos.txt`. Look first without changing anything:
+sketches, a root `hugo.toml`, an `ansible/` directory, and the workflows
+already there. Pass `--language` or `--lang` to override detection. Then it
+writes callers for what it found, commits them on a branch
+`ci/git-your-ship-together`, pushes, opens the pull request, applies the
+repository settings in [BASELINE.md](../../BASELINE.md) through the API, and
+appends the repository to `baseline/repos.txt`. Look first without changing
+anything:
 
 ```sh
 scripts/new-repo.sh OWNER/NAME --dry-run --path ./a-checkout --out /tmp/preview

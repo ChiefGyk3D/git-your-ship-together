@@ -675,12 +675,57 @@ def test_unicode_line_separator_in_shell_test_name_cannot_inject_yaml(tmp_path):
     assert set(workflow(out, "ci.yml")["jobs"]) == {"ci"}
 
 
+def test_arduino_validates_sketch_main_filename(tmp_path):
+    # Multi-file sketch with matching main file and root sketch matching repo name succeed.
+    multi = write(
+        tmp_path / "multi",
+        {
+            "nodes/esp32/sensor/sensor.ino": "void setup() {}\n",
+            "nodes/esp32/sensor/helpers.ino": "void helper() {}\n",
+        },
+    )
+    out_multi = tmp_path / "out_multi"
+    adopt(multi, out_multi)
+    assert workflow(out_multi, "ci.yml")["jobs"]["firmware"]["with"]["sketches"] == "nodes/esp32/sensor"
+
+    root_ok = write(tmp_path / "root_ok", {"example.ino": "void setup() {}\n"})
+    out_root = tmp_path / "out_root"
+    adopt(root_ok, out_root)
+    assert workflow(out_root, "ci.yml")["jobs"]["firmware"]["with"]["sketches"] == "."
+
+    # Mismatched subdirectory and root sketches fail cleanly with remediation.
+    for rel, expected_main in (("src/main.ino", "src.ino"), ("wrong.ino", "example.ino")):
+        bad_tree = write(tmp_path / f"bad_{expected_main}", {rel: "void setup() {}\n"})
+        bad_out = tmp_path / f"bad_out_{expected_main}"
+        bad_out.mkdir()
+        res = subprocess.run(
+            [
+                str(SCRIPT),
+                "ChiefGyk3D/example",
+                "--dry-run",
+                "--path",
+                str(bad_tree),
+                "--out",
+                str(bad_out),
+                "--pin",
+                PIN,
+                "--sha",
+                SHA,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0
+        assert f"missing its main file '{expected_main}'" in res.stderr
+
+
 def test_yaml_scalar_like_directory_names_remain_strings(tmp_path):
     tree = write(
         tmp_path / "tree",
         {
             "true/main.tf": "terraform {}\n",
-            "123/app.ino": "void setup() {}\n",
+            "123/123.ino": "void setup() {}\n",
             "hugo.toml": 'baseURL = "https://example.org/"\npublishDir = "true"\n',
         },
     )
@@ -693,6 +738,8 @@ def test_yaml_scalar_like_directory_names_remain_strings(tmp_path):
     assert type(ci["jobs"]["firmware"]["with"]["sketches"]) is str
     assert ci["jobs"]["site"]["with"]["output-dir"] == "true"
     assert type(ci["jobs"]["site"]["with"]["output-dir"]) is str
+    assert "branches: ['main']" in caller_text(out, "ci.yml")
+    assert "branches: ['main']" in caller_text(out, "security.yml")
     _assert_matches_live_contracts(out)
 
 

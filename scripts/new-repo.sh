@@ -196,6 +196,7 @@ config_install=""
 config_cmd=""
 declare -a old_workflows=()
 declare -a kept_workflows=()
+declare -a tracked_files=()
 default_branch="main"
 
 is_safe_file() {
@@ -308,32 +309,39 @@ detect() {
   if is_safe_file pyproject.toml || is_safe_file requirements.txt || is_safe_file setup.py; then
     has_python=true
   fi
-  # Scan tracked regular files once (NUL-delimited, no symlink following).
+  # Scan tracked regular files once (NUL-delimited, no symlink following) and
+  # reuse the cached inventory across every language detector.
+  tracked_files=()
   local f
   while IFS= read -r -d '' f; do
-    case "$f" in
-      *.sh | *.bash)
-        has_bash=true
-        ;;
-      *.tf)
-        case "/$f" in
-          */.terraform/* | */.tofu/*) ;;
-          *) has_tofu=true ;;
-        esac
-        ;;
-      *.ino)
-        has_arduino=true
-        ;;
-      hugo.toml)
-        has_pages=true
-        ;;
-    esac
-    if ! $has_bash; then
-      if head -c 200 -- "$path/$f" 2>/dev/null | head -n 1 | grep -Eq '^#!.*\b(ba)?sh\b'; then
-        has_bash=true
-      fi
-    fi
+    tracked_files+=("$f")
   done < <(tracked_nul)
+  if [ ${#tracked_files[@]} -gt 0 ]; then
+    for f in "${tracked_files[@]}"; do
+      case "$f" in
+        *.sh | *.bash)
+          has_bash=true
+          ;;
+        *.tf)
+          case "/$f" in
+            */.terraform/* | */.tofu/*) ;;
+            *) has_tofu=true ;;
+          esac
+          ;;
+        *.ino)
+          has_arduino=true
+          ;;
+        hugo.toml)
+          has_pages=true
+          ;;
+      esac
+      if ! $has_bash; then
+        if head -c 200 -- "$path/$f" 2>/dev/null | head -n 1 | grep -Eq '^#!.*\b(ba)?sh\b'; then
+          has_bash=true
+        fi
+      fi
+    done
+  fi
   if [ ${#languages[@]} -gt 0 ]; then
     has_python=false
     has_bash=false
@@ -452,23 +460,25 @@ detect_bash() {
   local LC_ALL=C
   local two=0 four=0 c f
   local -a runners=()
-  while IFS= read -r -d '' f; do
-    case "$f" in
-      *.sh | *.bash)
-        c=$(grep -cE '^  [^ ]' -- "$path/$f" || true)
-        two=$((two + c))
-        c=$(grep -cE '^    [^ ]' -- "$path/$f" || true)
-        four=$((four + c))
-        ;;
-    esac
-    case "$f" in
-      test/*.sh | test/*.bash | test/*.bats | tests/*.sh | tests/*.bash | tests/*.bats)
-        if [ ${#runners[@]} -lt 5 ] && [[ $f =~ ^[A-Za-z0-9._/-]+$ ]]; then
-          runners+=("$f")
-        fi
-        ;;
-    esac
-  done < <(tracked_nul)
+  if [ ${#tracked_files[@]} -gt 0 ]; then
+    for f in "${tracked_files[@]}"; do
+      case "$f" in
+        *.sh | *.bash)
+          c=$(grep -cE '^  [^ ]' -- "$path/$f" || true)
+          two=$((two + c))
+          c=$(grep -cE '^    [^ ]' -- "$path/$f" || true)
+          four=$((four + c))
+          ;;
+      esac
+      case "$f" in
+        test/*.sh | test/*.bash | test/*.bats | tests/*.sh | tests/*.bash | tests/*.bats)
+          if [ ${#runners[@]} -lt 5 ] && [[ $f =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            runners+=("$f")
+          fi
+          ;;
+      esac
+    done
+  fi
   if [ "$two" -gt "$four" ]; then shfmt_indent=2; fi
   # A test runner is named, not guessed; say what was seen.
   if [ ${#runners[@]} -gt 0 ]; then
@@ -482,31 +492,33 @@ detect_tofu() {
   local seen_dirs="|"
   local seen_policies="|"
   local f dir
-  while IFS= read -r -d '' f; do
-    case "/$f" in
-      */.terraform/* | */.tofu/*) continue ;;
-    esac
-    case "$f" in
-      *.tf)
-        dir=$(dirname -- "$f")
-        is_safe_rel_dir "$dir" || die "unsafe directory path for tofu: $dir"
-        if [[ $seen_dirs != *"|$dir|"* ]]; then
-          seen_dirs+="$dir|"
-          dirs+=("$dir")
-        fi
-        ;;
-      *.tftest.hcl)
-        tofu_test_hint=true
-        ;;
-      *.rego)
-        dir=$(dirname -- "$f")
-        if is_safe_rel_dir "$dir" && [[ $seen_policies != *"|$dir|"* ]]; then
-          seen_policies+="$dir|"
-          policy_dirs+=("$dir")
-        fi
-        ;;
-    esac
-  done < <(tracked_nul)
+  if [ ${#tracked_files[@]} -gt 0 ]; then
+    for f in "${tracked_files[@]}"; do
+      case "/$f" in
+        */.terraform/* | */.tofu/*) continue ;;
+      esac
+      case "$f" in
+        *.tf)
+          dir=$(dirname -- "$f")
+          is_safe_rel_dir "$dir" || die "unsafe directory path for tofu: $dir"
+          if [[ $seen_dirs != *"|$dir|"* ]]; then
+            seen_dirs+="$dir|"
+            dirs+=("$dir")
+          fi
+          ;;
+        *.tftest.hcl)
+          tofu_test_hint=true
+          ;;
+        *.rego)
+          dir=$(dirname -- "$f")
+          if is_safe_rel_dir "$dir" && [[ $seen_policies != *"|$dir|"* ]]; then
+            seen_policies+="$dir|"
+            policy_dirs+=("$dir")
+          fi
+          ;;
+      esac
+    done
+  fi
   if [ ${#dirs[@]} -gt 0 ]; then
     tofu_dirs="${dirs[*]}"
   else
@@ -520,20 +532,36 @@ detect_tofu() {
 detect_arduino() {
   local -a sketches=()
   local seen="|"
-  local f dir
-  while IFS= read -r -d '' f; do
-    case "$f" in
-      *.ino)
-        dir=$(dirname -- "$f")
-        is_safe_rel_dir "$dir" || die "unsafe directory path for arduino: $dir"
-        if [[ $seen != *"|$dir|"* ]]; then
-          seen+="$dir|"
-          sketches+=("$dir")
-        fi
-        ;;
-    esac
-  done < <(tracked_nul)
+  local ino_files="|"
+  local f dir expected expected_path
+  if [ ${#tracked_files[@]} -gt 0 ]; then
+    for f in "${tracked_files[@]}"; do
+      case "$f" in
+        *.ino)
+          dir=$(dirname -- "$f")
+          is_safe_rel_dir "$dir" || die "unsafe directory path for arduino: $dir"
+          ino_files+="$f|"
+          if [[ $seen != *"|$dir|"* ]]; then
+            seen+="$dir|"
+            sketches+=("$dir")
+          fi
+          ;;
+      esac
+    done
+  fi
   if [ ${#sketches[@]} -gt 0 ]; then
+    for dir in "${sketches[@]}"; do
+      if [ "$dir" = "." ]; then
+        expected="$name.ino"
+        expected_path="$expected"
+      else
+        expected="$(basename -- "$dir").ino"
+        expected_path="$dir/$expected"
+      fi
+      if [[ $ino_files != *"|$expected_path|"* ]]; then
+        die "Arduino sketch directory '$dir' is missing its main file '$expected' (arduino-cli requires <dir>/<dir>.ino); rename the sketch directory or .ino file"
+      fi
+    done
     arduino_sketches="${sketches[*]}"
   else
     arduino_sketches="."
@@ -649,7 +677,7 @@ write_ci() {
     echo
     echo "on:"
     echo "  push:"
-    echo "    branches: [$default_branch]"
+    echo "    branches: ['$default_branch']"
     echo "  pull_request:"
     echo "  workflow_dispatch:"
     echo
@@ -829,7 +857,7 @@ write_security() {
     echo
     echo "on:"
     echo "  push:"
-    echo "    branches: [$default_branch]"
+    echo "    branches: ['$default_branch']"
     echo "  pull_request:"
     echo "  schedule:"
     echo "    - cron: '0 6 * * 1'   # weekly, so new advisories surface between commits"
