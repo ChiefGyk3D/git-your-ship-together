@@ -97,6 +97,13 @@ row, and a test checks that the example grants every permission the workflow dec
   descriptors), ensures `/etc/passwd` and `/etc/group` entries exist, and drops privileges irreversibly before creating the
   virtual environment and running `install-command` and `test-command`. Empty (the default) preserves root execution for
   backwards compatibility; `0` or any malformed value fails closed before `docker run`.
+- **Parallel tests by default (`xdist`) and single-leg coverage.** `xdist` defaults to `true` (with `xdist-workers: auto`) so
+  every caller's `test` job runs pytest in parallel using the hash-locked `pytest-xdist` and `execnet` wheels. A suite that
+  cannot run in parallel (for example, fixed ports or shared global state) opts out with `xdist: false` and a comment stating
+  the reason. Coverage runs only on the matrix leg that checks `coverage-threshold` and uploads `coverage.xml`
+  (`coverage-python-version` on the first runner in `runners`): either split `test-command` and `coverage-test-command`, or
+  keep `--cov=...` in `test-command` and let non-coverage legs automatically append `--no-cov` via `PYTEST_ADDOPTS` when
+  `pytest-cov` is installed.
 - **Non-group-writable Python path (`non-group-writable-python`).** Hosted runner toolcache directories can sit under a
   group-writable parent, which causes strict child-process path checks to refuse the interpreter. Set
   `non-group-writable-python: true` (off by default) to prepare a verified interpreter and virtual environment under a `0700`

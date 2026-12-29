@@ -128,13 +128,20 @@ on:
         type: string
         default: pytest
       coverage-test-command:
-        description: Shell that runs the test suite on the coverage leg only (`coverage-python-version`, first runner) instead of `test-command`, for example `pytest --cov=src --cov-report=xml`, so the other legs skip coverage overhead. Empty, the default, runs `test-command` on every leg.
+        description: Shell that runs the test suite on the coverage leg only (`coverage-python-version`, first runner) instead of `test-command`, for example `pytest --cov=src --cov-report=xml`, so the other legs skip coverage overhead. Empty, the default, runs `test-command` on every leg while automatically disabling `pytest-cov` via `--no-cov` on non-coverage legs when `pytest-cov` is installed. Set this input when using a non-`pytest-cov` tool (such as `coverage run`) or passing `-W error` alongside `--cov` on the command line.
         type: string
         default: ""
       xdist:
-        description: Run the test job's pytest in parallel with pytest-xdist. Installs `pytest-xdist` (the one version locked with hashes in this workflow, with `execnet`; no input changes it) after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step, so it reaches every `pytest` in the command and nothing else, whatever else the command chains (scripts, checks) and however pytest is spelled (`pytest`, `python -m pytest`, `python -I -m pytest`). Only the test job; the distro job runs the command as written. Off by default, so a caller that sets nothing is unchanged. Tests must not share state (a fixed port, one file path) to run under it.
+        description: >-
+          Run the test job's pytest in parallel with pytest-xdist. On by default (`true`) so test suites parallelize automatically;
+          set `xdist: false` with a comment naming the reason for a suite that cannot run in parallel (such as shared fixed ports
+          or global state). Installs `pytest-xdist` (the one version locked with hashes in this workflow, with `execnet`; no input
+          changes it) after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step, so it
+          reaches every `pytest` in the command and nothing else, whatever else the command chains (scripts, checks) and however
+          pytest is spelled (`pytest`, `python -m pytest`, `python -I -m pytest`). Only the test job; the distro job runs the
+          command as written. Tests must not share state (a fixed port, one file path) to run under it.
         type: boolean
-        default: false
+        default: true
       xdist-workers:
         description: Worker count with `xdist` - `auto` (one per CPU), `logical` (one per logical CPU) or a whole number. Anything else fails the job.
         type: string
@@ -1495,6 +1502,13 @@ jobs:
         run: |
           if [ "$IS_COVERAGE_LEG" = true ] && [ -n "$COVERAGE_TEST_COMMAND" ]; then
             COMMAND=$COVERAGE_TEST_COMMAND
+          elif [ "$IS_COVERAGE_LEG" = false ] && [ -z "$COVERAGE_TEST_COMMAND" ]; then
+            # Only the coverage leg checks coverage-threshold and uploads coverage.xml.
+            # Disable pytest-cov on other legs when installed so callers with --cov in
+            # test-command skip coverage overhead without editing their caller workflow.
+            if python -I -c "import pytest_cov; assert issubclass(pytest_cov.CovDisabledWarning, Warning)" 2>/dev/null; then
+              export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }--no-cov -W ignore::pytest_cov.CovDisabledWarning"
+            fi
           fi
           bash -eo pipefail -c "$COMMAND"
 

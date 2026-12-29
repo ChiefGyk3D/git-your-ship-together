@@ -507,16 +507,16 @@ def test_tofu_gate_other_failures_still_fail():
     )
 
 
-# --- python-ci: xdist is opt-in and touches only pytest --------------------------------------------------------
+# --- python-ci: xdist is on by default and touches only pytest -------------------------------------------------
 
 
 def python_ci():
     return load(WORKFLOWS / "python-ci.yml")
 
 
-def test_xdist_is_off_by_default_with_a_pinned_version():
+def test_xdist_is_on_by_default_with_a_pinned_version():
     inputs = python_ci()[True]["workflow_call"]["inputs"]
-    assert inputs["xdist"]["default"] is False and inputs["xdist"]["type"] == "boolean"
+    assert inputs["xdist"]["default"] is True and inputs["xdist"]["type"] == "boolean"
     assert inputs["xdist-workers"]["default"] == "auto"
     assert "xdist-version" not in inputs, "a free-form version cannot coexist with the hash lock"
 
@@ -524,16 +524,12 @@ def test_xdist_is_off_by_default_with_a_pinned_version():
 def test_xdist_reaches_pytest_through_the_environment_not_the_callers_command():
     job = python_ci()["jobs"]["test"]
     run = step_named(job, "Run tests")
-    expected_run = (
-        'if [ "$IS_COVERAGE_LEG" = true ] && [ -n "$COVERAGE_TEST_COMMAND" ]; then\n'
-        "  COMMAND=$COVERAGE_TEST_COMMAND\n"
-        "fi\n"
-        'bash -eo pipefail -c "$COMMAND"'
+    assert run["run"].strip().endswith('bash -eo pipefail -c "$COMMAND"'), (
+        "the caller's command must run verbatim through bash -eo pipefail -c"
     )
-    assert run["run"].strip() == expected_run, "the caller's command must run exactly as written"
     assert run["env"]["COMMAND"] == "${{ inputs.test-command }}"
     assert run["env"]["COVERAGE_TEST_COMMAND"] == "${{ inputs.coverage-test-command }}"
-    assert "PYTEST_ADDOPTS" not in run["run"] and "xdist" not in run["run"]
+    assert "xdist" not in run["run"] and "inputs." not in run["run"]
     expr = run["env"]["PYTEST_ADDOPTS"]
     assert "inputs.xdist" in expr and "format('-n {0}', inputs.xdist-workers)" in expr and expr.endswith("|| '' }}")
     install = step_named(job, "Install pytest-xdist")
@@ -581,8 +577,8 @@ def test_xdist_is_installed_with_require_hashes_from_the_lock_and_no_input_reach
         assert re.search(r"--hash=sha256:[0-9a-f]{64}", entry), f"no hash: {entry.splitlines()[0]}"
 
 
-def test_a_default_caller_sees_an_empty_addopts():
-    """With xdist off the expression is `false && ... || ''`: the empty string, so PYTEST_ADDOPTS adds nothing."""
+def test_opting_out_of_xdist_leaves_addopts_empty():
+    """With xdist set to false the expression is `false && ... || ''`, so PYTEST_ADDOPTS adds nothing."""
     expr = step_named(python_ci()["jobs"]["test"], "Run tests")["env"]["PYTEST_ADDOPTS"]
     assert expr.startswith("${{ inputs.xdist && ") and expr.endswith(" || '' }}")
 

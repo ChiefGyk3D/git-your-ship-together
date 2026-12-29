@@ -201,8 +201,9 @@ jobs:
         pip install --no-deps ./fixture
       # pytest-cov is in the hash-locked fixture requirements; the XML it
       # writes feeds the threshold, measured at 76% and set a few points below.
+      # xdist defaults to true in python-ci.yml and non-coverage legs disable
+      # pytest-cov automatically, so this call exercises both defaults live.
       test-command: pytest fixture/tests --cov=fixture_app --cov-report=xml
-      xdist: true  # PYTEST_ADDOPTS=-n auto reaches this pytest; the distro job runs the command as written
       coverage-threshold: "70"
       typecheck-install-command: pip install mypy==2.4.1
       typecheck-command: mypy fixture/src
