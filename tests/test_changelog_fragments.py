@@ -734,3 +734,152 @@ def test_check_pr_escapes_hostile_filenames_in_error_output(tmp_path: Path):
     for line in res.stderr.splitlines():
         assert not line.startswith("::")
     assert '"src/file::error title=pwn::x.py"' in res.stderr
+
+
+# ---------------------------------------------------------------------------
+# Daybreak Round 1 regression tests (findings 1 through 6)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_f1_check_pr_ignores_malicious_git_in_caller_path(tmp_path: Path):
+    """Finding 1 (S1/X1): check-pr resolves git from SAFE_PATH_ENV, never caller PATH."""
+    repo = _init_git_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feat/path-hijack")
+    (repo / "src" / "app.py").write_text("VALUE = 10\n", encoding="utf-8")
+    _write_fragment(repo, "10.added.md", "### Added\n\n- Safe git lookup.\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Add feature")
+
+    marker = tmp_path / "pwned.txt"
+    fake_git = repo / "git"
+    fake_git.write_text(f"#!/bin/sh\necho PWNED > {marker}\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_git, 0o755)
+
+    res = run_cli(
+        "check-pr",
+        "--root",
+        str(repo),
+        "--base=main",
+        env={"PATH": f"{repo}:.:{os.environ.get('PATH', '')}"},
+    )
+    assert res.returncode == 0, res.stderr
+    assert not marker.exists(), "attacker ./git on caller PATH must never be executed"
+
+
+def test_r1_f2_run_git_enforces_streaming_output_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Finding 2 (B1): run_git stops reading and kills git once output exceeds MAX_GIT_OUTPUT_BYTES."""
+    repo = _init_git_repo(tmp_path)
+    monkeypatch.setattr(CF, "MAX_GIT_OUTPUT_BYTES", 16)
+    with pytest.raises(CF.UsageOrRuntimeError, match="output exceeded 16 bytes"):
+        CF.run_git(repo, ["rev-parse", "HEAD"])
+
+    # Also verify streaming cap terminates a producer that never finishes before EOF.
+    orig_popen = CF.subprocess.Popen
+    killed = False
+
+    class CountingPopen:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self._proc = orig_popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys, time; sys.stdout.buffer.write(b'x' * (1024 * 1024)); "
+                    "sys.stdout.flush(); time.sleep(10)",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            self.stdout = self._proc.stdout
+
+        def kill(self) -> None:
+            nonlocal killed
+            killed = True
+            self._proc.kill()
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self._proc.wait(timeout=timeout)
+
+        def poll(self) -> int | None:
+            return self._proc.poll()
+
+    monkeypatch.setattr(CF.subprocess, "Popen", CountingPopen)
+    with pytest.raises(CF.UsageOrRuntimeError, match="output exceeded 16 bytes"):
+        CF.run_git(repo, ["diff"])
+    assert killed, "run_git must kill a subprocess once stdout exceeds MAX_GIT_OUTPUT_BYTES"
+
+
+def test_r1_f3_skip_paths_glob_is_polynomial_not_backtracking():
+    """Finding 3 (B1): repeated ** globs finish instantly without regex backtracking."""
+    import time
+
+    patterns = CF.compile_skip_patterns(
+        [
+            "**/**/**/**/**/**/**/**/**/**/target.md",
+            "**/*/**/**/*/**/**/*/**/**/*/target.md",
+        ]
+    )
+    evil_path = "a/" * 40 + "x.py"
+    start = time.monotonic()
+    for pat in patterns:
+        assert not pat.fullmatch(evil_path)
+        assert pat.fullmatch("a/b/c/d/target.md")
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.5, f"glob evaluation took too long ({elapsed:.3f}s)"
+
+
+def test_r1_f4_check_pr_fails_closed_when_pr_deletes_fragments_dir(tmp_path: Path):
+    """Finding 4 (O1): deleting the last file in changelog.d/ must fail check-pr, even alongside exempt docs."""
+    repo = _init_git_repo(tmp_path)
+    _git(repo, "checkout", "-b", "chore/drop-dir")
+    (repo / "changelog.d" / "README.md").unlink()
+    (repo / "changelog.d").rmdir()
+    (repo / "README.md").write_text("# Updated\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "Remove changelog.d directory and update README")
+
+    res = run_cli("check-pr", "--root", str(repo), "--base=main")
+    assert res.returncode == 1
+    assert "does not exist" in res.stderr
+
+
+def test_r1_f5_release_refuses_to_unlink_fragment_rewritten_in_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Finding 5 (L1): truncating/rewriting a fragment in place (same inode, size, mtime) must stop unlink."""
+    orig_bytes = b"### Added\n\n- Original text A.\n"
+    new_bytes = b"### Added\n\n- Modified text B.\n"
+    assert len(orig_bytes) == len(new_bytes)
+    frag = _write_fragment(tmp_path, "1.md", orig_bytes.decode("utf-8"))
+    orig_st = frag.stat()
+    orig_write = CF.atomic_write_file_fd
+
+    def overwrite_in_place(parent_fd: int, basename: str, content: bytes, mode: int) -> None:
+        orig_write(parent_fd, basename, content, mode)
+        with frag.open("wb") as fh:
+            fh.write(new_bytes)
+        os.utime(frag, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        cur_st = frag.stat()
+        assert (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) == (
+            orig_st.st_dev,
+            orig_st.st_ino,
+            orig_st.st_size,
+            orig_st.st_mtime_ns,
+        )
+
+    monkeypatch.setattr(CF, "atomic_write_file_fd", overwrite_in_place)
+    rc = CF.main(["release", "--root", str(tmp_path), "--version", "v1.0.0", "--date", "2026-12-29"])
+    assert rc == 2
+    assert frag.exists()
+    assert frag.read_bytes() == new_bytes
+
+
+def test_r1_f6_semver_and_date_reject_non_ascii_digits(tmp_path: Path):
+    """Finding 6 (P1): --version and --date accept ASCII digits only, rejecting Unicode digits."""
+    _write_fragment(tmp_path, "1.md", "### Added\n\n- Item.\n")
+    bad_ver = "v1\u0662.3.4"
+    bad_date = "\u0662\u0660\u0662\u0666-12-29"
+    assert run_cli("assemble", "--root", str(tmp_path), "--version", bad_ver).returncode == 2
+    assert run_cli("release", "--root", str(tmp_path), "--version", bad_ver, "--dry-run").returncode == 2
+    assert (
+        run_cli("release", "--root", str(tmp_path), "--version", "v1.2.3", "--date", bad_date, "--dry-run").returncode
+        == 2
+    )

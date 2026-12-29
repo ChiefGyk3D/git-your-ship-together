@@ -29,14 +29,18 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
+import hashlib
 import json
 import os
 import re
 import secrets
+import selectors
 import shutil
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -84,18 +88,19 @@ GIT_SAFE_OPTIONS: tuple[str, ...] = (
     "diff.renames=false",
 )
 
-FRAGMENT_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$")
-HEADING_RE = re.compile(r"^### ([A-Za-z]+)$")
-GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+FRAGMENT_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$", re.ASCII)
+HEADING_RE = re.compile(r"^### ([A-Za-z]+)$", re.ASCII)
+GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$", re.ASCII)
+SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.ASCII)
+ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", re.ASCII)
 SEMVER_RE = re.compile(
-    r"^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
-    r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+    r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+    re.ASCII,
 )
-UNRELEASED_HEADING_RE = re.compile(r"^##\s+\[?Unreleased\]?\s*$", re.IGNORECASE)
-LEVEL2_HEADING_RE = re.compile(r"^##\s+")
+UNRELEASED_HEADING_RE = re.compile(r"^##[ \t]+\[?Unreleased\]?[ \t]*$", re.IGNORECASE | re.ASCII)
+LEVEL2_HEADING_RE = re.compile(r"^##[ \t]+", re.ASCII)
 
 # Unicode bidirectional override and isolate controls that can disguise text in reviews.
 BIDI_CONTROL_CHARS: frozenset[str] = frozenset(
@@ -125,12 +130,67 @@ class CheckFailure(Exception):
 
 @dataclass(frozen=True)
 class Fragment:
-    """One validated changelog fragment and its file identity."""
+    """One validated changelog fragment and its verified file identity."""
 
     filename: str
     sections: dict[str, tuple[str, ...]]
     dev: int
     ino: int
+    size: int
+    mtime_ns: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class PathGlob:
+    """Root-anchored path glob evaluated in guaranteed O(len(tokens) * len(path)) time."""
+
+    pattern: str
+    tokens: tuple[tuple[str, str], ...]
+
+    def fullmatch(self, path: str) -> bool:
+        n = len(path)
+        reach = [False] * (n + 1)
+        reach[0] = True
+        for kind, val in self.tokens:
+            nxt = [False] * (n + 1)
+            if kind == "lit":
+                for j in range(n):
+                    if reach[j] and path[j] == val:
+                        nxt[j + 1] = True
+            elif kind == "?":
+                for j in range(n):
+                    if reach[j] and path[j] != "/":
+                        nxt[j + 1] = True
+            elif kind == "*":
+                active = False
+                for j in range(n + 1):
+                    if reach[j]:
+                        active = True
+                    if active:
+                        nxt[j] = True
+                    if j < n and path[j] == "/":
+                        active = False
+            elif kind == "**":
+                active = False
+                for j in range(n + 1):
+                    if reach[j]:
+                        active = True
+                    if active:
+                        nxt[j] = True
+            elif kind == "**/":
+                active = False
+                for j in range(n + 1):
+                    if reach[j]:
+                        nxt[j] = True
+                        if j == 0 or path[j - 1] == "/":
+                            active = True
+                    elif active and j > 0 and path[j - 1] == "/":
+                        nxt[j] = True
+            reach = nxt
+            if not any(reach):
+                return False
+        return reach[n]
 
 
 def q(value: object) -> str:
@@ -197,35 +257,38 @@ def validate_git_ref(value: str, label: str) -> str:
     return value
 
 
-def glob_to_regex(pattern: str) -> re.Pattern[str]:
-    """Compile a root-anchored linear-time path glob (`*`, `?`, `**`, `**/`)."""
-    out: list[str] = []
+def compile_glob(pattern: str) -> PathGlob:
+    """Tokenize a root-anchored path glob (`*`, `?`, `**`, `**/`) without backtracking regexes."""
+    tokens: list[tuple[str, str]] = []
     i = 0
     while i < len(pattern):
-        ch = pattern[i]
-        if pattern.startswith("**/", i):
-            out.append("(?:[^/]+/)*")
+        if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
+            tok = ("**/", "")
             i += 3
         elif pattern.startswith("**", i):
-            out.append(".*")
+            tok = ("**", "")
             i += 2
-        elif ch == "*":
-            out.append("[^/]*")
+        elif pattern[i] == "*":
+            tok = ("*", "")
             i += 1
-        elif ch == "?":
-            out.append("[^/]")
+        elif pattern[i] == "?":
+            tok = ("?", "")
             i += 1
         else:
-            out.append(re.escape(ch))
+            tok = ("lit", pattern[i])
             i += 1
-    return re.compile("".join(out), re.DOTALL)
+        # Collapse consecutive identical wildcard tokens to keep token count minimal.
+        if tokens and tok[0] in ("*", "**", "**/") and tokens[-1] == tok:
+            continue
+        tokens.append(tok)
+    return PathGlob(pattern=pattern, tokens=tuple(tokens))
 
 
-def compile_skip_patterns(patterns: Sequence[str]) -> list[re.Pattern[str]]:
+def compile_skip_patterns(patterns: Sequence[str]) -> list[PathGlob]:
     """Validate and compile skip-path globs, refusing traversal and catch-all patterns."""
     if len(patterns) > MAX_SKIP_PATTERNS:
         raise UsageOrRuntimeError(f"at most {MAX_SKIP_PATTERNS} --skip-paths patterns are allowed")
-    compiled: list[re.Pattern[str]] = []
+    compiled: list[PathGlob] = []
     for raw in patterns:
         pattern = raw.strip()
         if not pattern:
@@ -238,12 +301,12 @@ def compile_skip_patterns(patterns: Sequence[str]) -> list[re.Pattern[str]]:
             raise UsageOrRuntimeError(
                 f"--skip-paths pattern {q(pattern)} must be a root-relative glob (no leading / ! #, no '..')"
             )
-        regex = glob_to_regex(pattern)
-        if regex.fullmatch("x") or regex.fullmatch("a/b/c.py"):
+        glob = compile_glob(pattern)
+        if glob.fullmatch("x") or glob.fullmatch("a/b/c.py"):
             raise UsageOrRuntimeError(
                 f"--skip-paths pattern {q(pattern)} matches every path; name specific directories or extensions"
             )
-        compiled.append(regex)
+        compiled.append(glob)
     return compiled
 
 
@@ -551,7 +614,17 @@ def load_fragments_fd(dir_fd: int, dir_rel: str) -> tuple[list[Fragment], list[s
             validate_fragment_filename(name)
             raw, st = read_regular_file_fd(dir_fd, name, MAX_FRAGMENT_BYTES, display)
             sections = parse_fragment_bytes(f"{dir_rel}/{name}", raw)
-            fragments.append(Fragment(filename=name, sections=sections, dev=st.st_dev, ino=st.st_ino))
+            fragments.append(
+                Fragment(
+                    filename=name,
+                    sections=sections,
+                    dev=st.st_dev,
+                    ino=st.st_ino,
+                    size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    sha256=hashlib.sha256(raw).hexdigest(),
+                )
+            )
         except CheckFailure as exc:
             errors.append(str(exc))
 
@@ -610,7 +683,7 @@ def insert_release_section(existing_text: str | None, version: str, section: str
         raise CheckFailure("existing changelog contains bare carriage returns")
     normalized = existing_text.replace("\r\n", "\n")
 
-    duplicate_re = re.compile(rf"^##\s+(?:{re.escape(version)}|\[{re.escape(version)}\])(?:\s|\(|$)")
+    duplicate_re = re.compile(rf"^##[ \t]+(?:{re.escape(version)}|\[{re.escape(version)}\])(?:[ \t]|\(|$)", re.ASCII)
 
     lines = normalized.splitlines(keepends=True)
     insert_idx: int | None = None
@@ -674,31 +747,70 @@ def _git_env() -> dict[str, str]:
 
 
 def run_git(root: Path, args: Sequence[str], *, check: bool = True) -> subprocess.CompletedProcess[bytes]:
-    """Invoke resolved `git` with hardened options, no shell, closed stdin, and bounded timeout/output."""
-    git_bin = shutil.which("git")
+    """Invoke `git` from fixed system PATH with hardened options, streaming byte cap, and deadline timeout."""
+    git_bin = shutil.which("git", path=SAFE_PATH_ENV)
     if git_bin is None:
-        raise UsageOrRuntimeError("git executable not found on PATH")
+        raise UsageOrRuntimeError("git executable not found in standard system PATH")
     cmd = [git_bin, *[item for opt in GIT_SAFE_OPTIONS for item in ("-c", opt)], *args]
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=root,
             env=_git_env(),
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise UsageOrRuntimeError(f"git {q(args[0])} timed out after {GIT_TIMEOUT_SECONDS}s") from exc
     except OSError as exc:
         raise UsageOrRuntimeError(f"failed to execute git: {exc.strerror}") from exc
 
-    if len(completed.stdout) > MAX_GIT_OUTPUT_BYTES:
-        raise UsageOrRuntimeError(f"git {q(args[0])} output exceeded {MAX_GIT_OUTPUT_BYTES} bytes")
-    if check and completed.returncode != 0:
-        raise UsageOrRuntimeError(f"git {q(args[0])} failed with exit code {completed.returncode}")
-    return completed
+    assert proc.stdout is not None
+    chunks: list[bytes] = []
+    total = 0
+    deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait()
+                raise UsageOrRuntimeError(f"git {q(args[0])} timed out after {GIT_TIMEOUT_SECONDS}s")
+            events = sel.select(timeout=remaining)
+            if not events:
+                proc.kill()
+                proc.wait()
+                raise UsageOrRuntimeError(f"git {q(args[0])} timed out after {GIT_TIMEOUT_SECONDS}s")
+            chunk = os.read(proc.stdout.fileno(), min(65536, MAX_GIT_OUTPUT_BYTES - total + 1))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_GIT_OUTPUT_BYTES:
+                proc.kill()
+                proc.wait()
+                raise UsageOrRuntimeError(f"git {q(args[0])} output exceeded {MAX_GIT_OUTPUT_BYTES} bytes")
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait()
+            raise UsageOrRuntimeError(f"git {q(args[0])} timed out after {GIT_TIMEOUT_SECONDS}s") from exc
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        sel.close()
+        proc.stdout.close()
+
+    stdout = b"".join(chunks)
+    if check and returncode != 0:
+        raise UsageOrRuntimeError(f"git {q(args[0])} failed with exit code {returncode}")
+    return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=b"")
 
 
 def resolve_commit_sha(root: Path, ref: str) -> str | None:
@@ -838,7 +950,17 @@ def cmd_release(args: argparse.Namespace) -> int:
     root_fd = open_root_dir(args.root)
     try:
         dir_fd = open_rel_dir(root_fd, dir_rel, missing_is_check_failure=True)
+        locked = False
         try:
+            if not args.dry_run:
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                except BlockingIOError as exc:
+                    raise UsageOrRuntimeError(f"another release is currently locking {q(dir_rel)}") from exc
+                except OSError as exc:
+                    raise UsageOrRuntimeError(f"cannot lock {q(dir_rel)}: {exc.strerror}") from exc
+
             fragments, errors = load_fragments_fd(dir_fd, dir_rel)
             if errors:
                 for err in errors:
@@ -895,15 +1017,23 @@ def cmd_release(args: argparse.Namespace) -> int:
                 os.close(parent_fd)
 
             # Remove consumed fragments ONLY after CHANGELOG.md was atomically replaced,
-            # using the same opened directory descriptor and verifying each file's inode.
+            # verifying device, inode, size, mtime, and SHA-256 against the loaded snapshot.
             for frag in fragments:
                 try:
-                    cur_st = os.lstat(frag.filename, dir_fd=dir_fd)
-                except OSError as exc:
+                    cur_raw, cur_st = read_regular_file_fd(
+                        dir_fd, frag.filename, MAX_FRAGMENT_BYTES, q(f"{dir_rel}/{frag.filename}")
+                    )
+                except (FileNotFoundError, CheckFailure, UsageOrRuntimeError, OSError) as exc:
                     raise UsageOrRuntimeError(
-                        f"updated {q(changelog_rel)} but could not inspect fragment {q(frag.filename)}: {exc.strerror}"
+                        f"updated {q(changelog_rel)} but could not verify fragment {q(frag.filename)}: {exc}"
                     ) from exc
-                if not stat.S_ISREG(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino) != (frag.dev, frag.ino):
+                cur_sha = hashlib.sha256(cur_raw).hexdigest()
+                if (
+                    (cur_st.st_dev, cur_st.st_ino) != (frag.dev, frag.ino)
+                    or cur_st.st_size != frag.size
+                    or cur_st.st_mtime_ns != frag.mtime_ns
+                    or cur_sha != frag.sha256
+                ):
                     raise UsageOrRuntimeError(
                         f"updated {q(changelog_rel)} but fragment {q(frag.filename)} changed before removal"
                     )
@@ -914,6 +1044,11 @@ def cmd_release(args: argparse.Namespace) -> int:
                         f"updated {q(changelog_rel)} but failed to remove {q(frag.filename)}: {exc.strerror}"
                     ) from exc
         finally:
+            if locked:
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             os.close(dir_fd)
     finally:
         os.close(root_fd)
@@ -989,21 +1124,14 @@ def cmd_check_pr(args: argparse.Namespace) -> int:
         validated_names: set[str] = set()
         validation_errors: list[str] = list(diff_errors)
 
-        dir_fd: int | None = None
+        # Fail closed if the configured fragments directory is missing on disk.
+        dir_fd = open_rel_dir(root_fd, dir_rel, missing_is_check_failure=True)
         try:
-            dir_fd = open_rel_dir(root_fd, dir_rel, missing_is_check_failure=False)
-        except FileNotFoundError:
-            dir_fd = None
-
-        if dir_fd is not None:
-            try:
-                fragments, load_errors = load_fragments_fd(dir_fd, dir_rel)
-                validation_errors.extend(load_errors)
-                validated_names = {frag.filename for frag in fragments}
-            finally:
-                os.close(dir_fd)
-        elif added_or_modified_fragments:
-            validation_errors.append(f"directory {q(dir_rel)} is missing on disk despite fragments in git diff")
+            fragments, load_errors = load_fragments_fd(dir_fd, dir_rel)
+            validation_errors.extend(load_errors)
+            validated_names = {frag.filename for frag in fragments}
+        finally:
+            os.close(dir_fd)
 
         for expected in sorted(added_or_modified_fragments):
             if expected not in validated_names:
