@@ -159,7 +159,7 @@ GUARD_ENV = {
     "ALLOW_SELF_HOSTED": "${{ inputs.allow-self-hosted }}",
 }
 VALIDATOR = "Validate the egress policy inputs"
-HARDEN = "step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab"  # v2.24.0
+HARDEN = "step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c"  # v2.24.1
 HARDEN_WITH = {"egress-policy", "allowed-endpoints", "disable-telemetry", "disable-sudo"}
 # The POLICY_ variables each workflow's validator declares. A job's validator env must be exactly these.
 VALIDATOR_VARS = {
