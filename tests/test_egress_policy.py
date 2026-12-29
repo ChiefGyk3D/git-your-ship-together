@@ -14,9 +14,11 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1007,9 +1009,6 @@ METHOD_HEAD_RE = re.compile(r"-Method(?:[ \t]+|:)['\"]?Head['\"]?(?=\s|$)", re.I
 WGET_CMD_RE = re.compile(r"\bwget\b")
 WGET_SPIDER_RE = re.compile(r"(?<!\S)--spider\b")
 WGET_TIMEOUT_RE = re.compile(r"(?<!\S)(?:-\w*T(?:\d+(?:\.\d+)?|[ \t]+\S)|--timeout(?:=|[ \t]+)\S)")
-WGET_OUTPUT_OPT_RE = re.compile(
-    r"(?<!\S)(?:-[A-Za-z]*O(?:[ \t]+|(?=\S))|--output-document(?:=|[ \t]+))(?:(['\"])([^'\"]*)\1|([^\s;|&'\"]+))"
-)
 NODE_CMD_RE = re.compile(r"\bnode\b")
 VCS_CMD_RE = re.compile(r"\b(?:git[ \t]+(?:-\S+[ \t]+(?:(?![-])\S+[ \t]+)?)*ls-remote|gh[ \t]+api)\b")
 STDOUT_NULL_RE = re.compile(r"(?<![0-9])(?:1|&)?>[ \t]*['\"]?(?:/dev/null|(?i:nul))['\"]?(?=\s|[;|&)]|$)")
@@ -1062,14 +1061,67 @@ def match_nc_z(segment: str) -> str | None:
     return segment[cmd.start() : flag.end()]
 
 
+def _strip_shell_comment(segment: str) -> str | None:
+    """Return `segment` up to an unquoted POSIX `#` comment (start of word), or `None` on unbalanced quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(segment):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or segment[idx - 1].isspace()):
+            return segment[:idx]
+    if in_single or in_double:
+        return None
+    return segment
+
+
 def _wget_writes_to_file(segment: str) -> bool:
-    """True when the last `-O` / `--output-document` option in `segment` writes to a real file (not `-`/null)."""
-    matches = list(WGET_OUTPUT_OPT_RE.finditer(segment))
-    if not matches:
+    """True when shell-parsed `wget` options (before `#` comments and `--`) set `-O` / `--output-document` to a real
+    file (not empty, `-`, `/dev/null`, or `NUL`). Unbalanced quotes or parse errors fail closed (`False`)."""
+    code = _strip_shell_comment(segment)
+    if code is None:
         return False
-    last = matches[-1]
-    target = (last.group(2) if last.group(2) is not None else last.group(3) or "").strip()
-    return target.lower() not in ("", "-", "/dev/null", "nul")
+    try:
+        tokens = shlex.split(code, comments=False, posix=True)
+    except ValueError:
+        return False
+    try:
+        idx = tokens.index("wget")
+    except ValueError:
+        return False
+    target: str | None = None
+    i = idx + 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "--output-document":
+            target = tokens[i + 1] if i + 1 < len(tokens) else ""
+            i += 2
+            continue
+        if tok.startswith("--output-document="):
+            target = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and "O" in tok[1:]:
+            pos = tok.index("O", 1)
+            if tok[1:pos].isalpha() or pos == 1:
+                if pos == len(tok) - 1:
+                    target = tokens[i + 1] if i + 1 < len(tokens) else ""
+                    i += 2
+                    continue
+                target = tok[pos + 1 :]
+        i += 1
+    return target is not None and target.strip().lower() not in ("", "-", "/dev/null", "nul")
 
 
 # Exact whole stripped lines allowed in their one reviewed file/step (never by substring, never elsewhere).
@@ -1652,6 +1704,11 @@ def test_curl_wget_and_vcs_probe_variants():
         "wget -T3 https://github.com",
         "wget --timeout=3 https://github.com",
         "wget --timeout=3 -O release.tgz -O /dev/null https://github.com",
+        "wget -T3 --tries=1 -O /dev/null https://github.com # -O release.tgz",
+        "wget -T3 https://github.com # -O release.tgz",
+        'wget -T3 --header="X: -O release.tgz" https://github.com',
+        "wget -T3 -- -O release.tgz https://github.com",
+        'wget -T3 -O /dev/null "unterminated # -O release.tgz',
         "git -C repo ls-remote https://github.com/org/repo >/dev/null",
         "gh api /zen &>/dev/null",
     ):
@@ -1672,9 +1729,13 @@ def test_nc_z_with_no_port_is_caught_independently_of_nc_host_port():
 
 
 def test_probe_matches_is_linear_on_long_non_matching_lines():
-    # Regression guard for quadratic regex scanning on long repeated-command lines without flags.
+    # Regression guard for quadratic regex scanning on long repeated-command lines without flags:
+    # linear O(N) finishes in milliseconds; restoring a quadratic `cmd[^\n;|&]*flag` matcher exceeds 1.0s.
     for token in ("nc ", "ssh ", "wget ", "node ", "gh api ", "iwr "):
-        assert probe_matches(token * 5000) == []
+        start = time.perf_counter()
+        assert probe_matches(token * 10000) == []
+        elapsed = time.perf_counter() - start
+        assert elapsed < 1.0, f"probe_matches took {elapsed:.2f}s on 10000x {token!r} (expected linear < 1.0s)"
 
 
 def test_the_canary_guard_does_not_flag_a_download_or_a_port_bind():
@@ -1682,6 +1743,8 @@ def test_the_canary_guard_does_not_flag_a_download_or_a_port_bind():
     assert probe_matches(download) == []
     assert probe_matches("wget --timeout=3 -O release.tgz https://example.com/release.tgz") == []
     assert probe_matches("wget --timeout=3 --output-document=release.tgz https://example.com/release.tgz") == []
+    assert probe_matches("wget --timeout=3 'https://example.com/a # b' -O release.tgz") == []
+    assert probe_matches("wget --timeout=3 https://example.com/file#anchor -O release.tgz") == []
     assert probe_matches('curl -sSfL --max-time 120 -o "$part" "$url" 2>/dev/null') == []
     assert probe_matches('gh api "repos/$repo" --jq .id 2>/dev/null') == []
     assert probe_matches('safe_git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" > /dev/null') == []
