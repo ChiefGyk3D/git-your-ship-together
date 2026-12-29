@@ -45,21 +45,17 @@ def _is_confined_regular_file(
     return True
 
 
-def _check_no_symlink_components(base: Path, confine_root: Path) -> None:
-    """Refuse parent traversal or any symlink component from `confine_root` down to `base` (inclusive)."""
-    if confine_root.is_symlink():
-        raise ValueError(f"refusing symlinked directory: {confine_root}")
-    try:
-        rel = base.relative_to(confine_root)
-    except ValueError as exc:
-        raise ValueError(f"directory {base} is outside confinement root {confine_root}") from exc
-    if ".." in rel.parts:
-        raise ValueError(f"refusing parent traversal in directory path: {base}")
-    current = confine_root
-    for part in rel.parts:
+def _reject_symlink_ancestors(path: Path) -> Path:
+    """Refuse parent traversal (`..`) and any symlink component anywhere from the filesystem root to `path`."""
+    if ".." in path.parts:
+        raise ValueError(f"refusing parent traversal in directory path: {path}")
+    anchored = path if path.is_absolute() else Path.cwd() / path
+    current = Path(anchored.anchor)
+    for part in anchored.parts[1:]:
         current = current / part
         if current.is_symlink():
             raise ValueError(f"refusing symlinked directory: {current}")
+    return anchored
 
 
 def _validate_root(
@@ -70,24 +66,22 @@ def _validate_root(
 ) -> tuple[Path, Path] | None:
     """Validate and resolve a collector root directory, failing closed on symlinks and non-directories."""
     base = Path(directory)
-    boundary = Path(confine_to) if confine_to is not None else (REPO if base.is_relative_to(REPO) else None)
+    anchored = _reject_symlink_ancestors(base)
+    boundary = Path(confine_to) if confine_to is not None else (REPO if anchored.is_relative_to(REPO) else None)
+    anchored_boundary: Path | None = None
     if boundary is not None:
-        _check_no_symlink_components(base, boundary)
-    elif ".github" in base.parts:
-        idx = len(base.parts) - 1 - base.parts[::-1].index(".github")
-        dot_github = Path(*base.parts[: idx + 1])
-        _check_no_symlink_components(base, dot_github)
-    elif base.is_symlink():
-        raise ValueError(f"refusing symlinked directory: {base}")
+        anchored_boundary = _reject_symlink_ancestors(boundary)
+        if not anchored.is_relative_to(anchored_boundary):
+            raise ValueError(f"directory {base} is outside confinement root {boundary}")
 
-    if not base.exists():
+    if not anchored.exists():
         if missing_ok:
             return None
         raise FileNotFoundError(base)
 
-    root_resolved = base.resolve(strict=True)
-    if boundary is not None:
-        boundary_resolved = boundary.resolve(strict=True)
+    root_resolved = anchored.resolve(strict=True)
+    if anchored_boundary is not None:
+        boundary_resolved = anchored_boundary.resolve(strict=True)
         if not root_resolved.is_relative_to(boundary_resolved):
             raise ValueError(f"directory {base} escapes confinement root {boundary}")
     if not root_resolved.is_dir():
@@ -104,8 +98,8 @@ def collect_workflows(
     """Return every regular `.yml` and `.yaml` workflow directly inside `directory`, sorted deterministically.
 
     Symlinks, subdirectories, FIFOs, and other non-regular files are ignored. Fails closed if `directory`
-    (or any component from `confine_to` / `.github`) is a symlink, missing (unless `missing_ok=True`),
-    or not a directory.
+    or any ancestor component is a symlink, contains `..`, escapes `confine_to`, is missing (unless
+    `missing_ok=True`), or is not a directory.
     """
     validated = _validate_root(directory, missing_ok=missing_ok, confine_to=confine_to)
     if validated is None:
@@ -132,8 +126,8 @@ def collect_actions(
     Does not prune directory names by default (a composite action under `.github/actions/node_modules/...`
     is still invocable by local `uses:` path). Pass `skip_dirs=SKIP_DIRS` only for repo-wide scans outside
     `.github/actions/`. Does not follow symlinked directories or symlinked files and rejects non-regular
-    files. Fails closed if `directory` (or any component from `confine_to` / `.github`) is a symlink,
-    missing (unless `missing_ok=True`), or not a directory.
+    files. Fails closed if `directory` or any ancestor component is a symlink, contains `..`, escapes
+    `confine_to`, is missing (unless `missing_ok=True`), or is not a directory.
     """
     validated = _validate_root(directory, missing_ok=missing_ok, confine_to=confine_to)
     if validated is None:
@@ -160,24 +154,14 @@ def collect_repo_workflows_and_actions(
 
     Every composite action under `<repo_root>/.github/actions/` is collected regardless of directory name,
     while repo-wide traversal outside `.github/actions/` skips `skip_dirs` (`.git`, `__pycache__`, `.venv`,
-    `node_modules`).
+    `node_modules`). Fails closed if `<repo_root>`, `.github`, `.github/workflows`, or `.github/actions`
+    is a symlink.
     """
     validated = _validate_root(repo_root, missing_ok=False)
     assert validated is not None
     base, _ = validated
     found: set[Path] = set()
-
-    dot_github = base / ".github"
-    if not dot_github.is_symlink() and dot_github.is_dir():
-        workflows_dir = dot_github / "workflows"
-        if not workflows_dir.is_symlink() and workflows_dir.is_dir():
-            for wf in collect_workflows(workflows_dir, confine_to=base):
-                found.add(wf)
-        actions_dir = dot_github / "actions"
-        if not actions_dir.is_symlink() and actions_dir.is_dir():
-            for act in collect_actions(actions_dir, skip_dirs=frozenset(), confine_to=base):
-                found.add(act)
-
-    for action in collect_actions(base, skip_dirs=skip_dirs, confine_to=base):
-        found.add(action)
+    found.update(collect_workflows(base / ".github" / "workflows", missing_ok=True, confine_to=base))
+    found.update(collect_actions(base / ".github" / "actions", missing_ok=True, skip_dirs=frozenset(), confine_to=base))
+    found.update(collect_actions(base, skip_dirs=skip_dirs, confine_to=base))
     return sorted(found)

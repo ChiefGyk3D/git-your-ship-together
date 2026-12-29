@@ -190,6 +190,21 @@ def test_collectors_refuse_symlinked_dotgithub_or_intermediate_ancestors(tmp_pat
     with pytest.raises(ValueError, match="symlinked directory"):
         collect_actions(repo / ".github" / "actions" / "x")
 
+    # Symlinked ancestor ABOVE .github (Daybreak R2 finding R1-2b) fails closed even without confine_to.
+    ext_repo = tmp_path / "ext_repo"
+    (ext_repo / ".github" / "workflows").mkdir(parents=True)
+    (ext_repo / ".github" / "workflows" / "ext.yaml").write_text("on: push\n")
+    (ext_repo / ".github" / "actions" / "ext").mkdir(parents=True)
+    (ext_repo / ".github" / "actions" / "ext" / "action.yaml").write_text("runs:\n  using: composite\n")
+    repo_link = tmp_path / "repo_link"
+    repo_link.symlink_to(ext_repo, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_actions(repo_link / ".github" / "actions")
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_workflows(repo_link / ".github" / "workflows")
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_repo_workflows_and_actions(repo_link)
+
     # Arbitrary intermediate symlink with explicit confine_to fails closed too.
     repo2 = tmp_path / "repo2"
     repo2.mkdir()
@@ -241,20 +256,30 @@ def test_collect_repo_workflows_and_actions_combines_and_deduplicates(tmp_path):
     ]
 
 
-def test_collect_repo_workflows_and_actions_skips_symlinked_dotgithub_and_workflows(tmp_path):
+def test_collect_repo_workflows_and_actions_refuses_symlinked_dotgithub_workflows_or_actions(tmp_path):
+    """Daybreak R2 finding R1-2a: symlinked .github, .github/workflows, or .github/actions fails closed."""
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "evil.yaml").write_text("on: push\n")
+    (outside / "action.yaml").write_text("runs:\n  using: composite\n")
 
     repo_a = tmp_path / "repo_a"
     repo_a.mkdir()
     (repo_a / ".github").symlink_to(outside, target_is_directory=True)
-    assert collect_repo_workflows_and_actions(repo_a) == []
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_repo_workflows_and_actions(repo_a)
 
     repo_b = tmp_path / "repo_b"
     (repo_b / ".github").mkdir(parents=True)
     (repo_b / ".github" / "workflows").symlink_to(outside, target_is_directory=True)
-    assert collect_repo_workflows_and_actions(repo_b) == []
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_repo_workflows_and_actions(repo_b)
+
+    repo_c = tmp_path / "repo_c"
+    (repo_c / ".github").mkdir(parents=True)
+    (repo_c / ".github" / "actions").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlinked directory"):
+        collect_repo_workflows_and_actions(repo_c)
 
 
 def test_real_repository_collectors_find_workflows_and_actions():
