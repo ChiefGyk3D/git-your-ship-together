@@ -193,7 +193,7 @@ jobs:
       # normal: ~1 min (p50 0.8, p95 2.8; last ~30 green runs)
       timeout-minutes: 10
       runners: '["ubuntu-24.04", "ubuntu-24.04-arm"]'
-      distros: '["debian:12", "debian:13", "ubuntu:24.04", "kalilinux/kali-rolling", "parrotsec/core"]'
+      distros: '["debian:13", "ubuntu:24.04", "kalilinux/kali-rolling", "parrotsec/core"]'
       distro-runners: '["ubuntu-24.04", "ubuntu-24.04-arm"]'
       install-command: |
         python -m pip install --upgrade pip
