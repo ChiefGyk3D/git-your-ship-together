@@ -65,12 +65,14 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
 import re
 import secrets
 import ssl
 import subprocess
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 # The login of --login. Throwaway: they open a fixture that holds nothing, on loopback, for one test run.
@@ -308,9 +310,31 @@ def tls_context() -> ssl.SSLContext:
     return context
 
 
+def write_port_file(path: Path, port: int) -> None:
+    """Atomically write the bound port to `path`, refusing a symlink destination."""
+    if path.is_symlink():
+        raise ValueError(f"--port-file refuses a symlink destination: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=".port-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{port}\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument(
+        "--port-file",
+        default="",
+        help="atomically write the bound port number to this file once listening (useful with --port 0)",
+    )
     parser.add_argument("--insecure", action="store_true", help="send none of the security headers")
     parser.add_argument("--vulnerable", action="store_true", help="echo /search?q= into the page unescaped")
     parser.add_argument("--login", action="store_true", help="add a form login and, behind it, an unescaped echo")
@@ -327,6 +351,8 @@ def main() -> None:
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     if args.tls:
         server.socket = tls_context().wrap_socket(server.socket, server_side=True)
+    if args.port_file:
+        write_port_file(Path(args.port_file), server.server_address[1])
     server.serve_forever()
 
 

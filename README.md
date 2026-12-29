@@ -3013,18 +3013,23 @@ allow-lists every write permission) needs a narrow exemption for this one file
 that also asserts the file has no `actions/checkout` and no `run:` step, so the
 exemption stays falsifiable.
 
-A `pull_request` run from a fork gets a read-only token and no secrets, so a
-fork's pull request could never reach the board. `pull_request_target` runs the
-caller's workflow file from the **base** branch, with secrets. It is dangerous
-only when the job then checks out and runs the pull request's code. This job
-does neither: it has no checkout at all, and its one step is the safo Action
-(`ChiefGyk3D/scrum-around-and-find-out`, pinned by commit), which reads the event payload
-as JSON data and never expands it into a shell. The pull request's title and
-body are never read. The caller must still pass `doppler-trusted-refs-only:
-false`, because the Doppler rule treats `pull_request_target` as untrusted
-along with every other pull request event, and so would skip the fetch. Do not
-copy that line into a caller that checks out the pull request. Pin the called
-workflow by commit, as every caller does: that pin is what runs.
+`pull_request_target` runs the caller's workflow file from the **base** branch
+with access to secrets, without checking out PR code, so same-repository pull
+requests sync to the board immediately. Since `safo v0.2.0`, safo refuses to
+mint a GitHub App token for a fork's pull request under `pull_request_target`
+(unless `allow-fork-pull-request-target` is set, which `project-sync.yml`
+intentionally does not expose) or in a repository that is itself a fork; fork
+pull requests are picked up by the next scheduled reconcile instead.
+`pull_request_target` is dangerous when a job checks out and runs the pull
+request's code. This job does neither: it has no checkout at all, and its one
+step is the safo Action (`ChiefGyk3D/scrum-around-and-find-out`, pinned by
+commit), which reads the event payload as JSON data and never expands it into a
+shell. The pull request's title and body are never read. The caller must still
+pass `doppler-trusted-refs-only: false`, because the Doppler rule treats
+`pull_request_target` as untrusted along with every other pull request event,
+and so would skip the fetch. Do not copy that line into a caller that checks out
+the pull request. Pin the called workflow by commit, as every caller does: that
+pin is what runs.
 
 A caller that cannot give the Doppler identity a pull-request subject (see
 [the Doppler scope](#the-project-sync-doppler-scope)) has two choices. Drop the
@@ -3061,10 +3066,14 @@ where the identity must never match `:pull_request`:
 
 Why `:pull_request` is acceptable here and nowhere else: the job has no
 checkout and runs no code from the pull request, the config holds one key, and
-that key can only write a board. The blast radius if the path is abused: a
-fork's pull request event can mint a token that writes items and field values
-to the board and reads issues and pull requests in the installed repositories.
-It cannot read any other secret or run any code.
+that key can only write a board. Under `safo v0.2.0`, safo also refuses to mint
+an installation token for a fork's `pull_request_target` event (because this
+wrapper does not enable `allow-fork-pull-request-target`), so fork pull requests
+do not receive a board token and wait for the scheduled reconcile. Even if that
+check were bypassed or a caller opted in, the blast radius of the key in
+`projects`/`prd` is bounded to writing items and field values on the board and
+reading issues and pull requests in the installed repositories. It cannot read
+any other secret or run any code.
 
 #### The GitHub App the owner creates
 
