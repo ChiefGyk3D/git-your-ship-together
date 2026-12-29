@@ -1043,6 +1043,36 @@ def test_skipped_repo_with_null_default_branch_marks_totals_incomplete(tmp_path)
     assert doc["totals"]["ci_red"] is None
     assert doc["totals"]["alerts"] is None
     assert "WARNING: 1 repository entries were skipped" in md
+    assert "0 behind on pins" not in md
+    assert "0 with an unprotected default branch" not in md
+    assert "0 with a red default branch" not in md
+    assert "0 critical" not in md
+    assert "pins unavailable (0 readable, 1 skipped)" in md
+    assert "default branch protection unavailable (0 readable, 1 skipped)" in md
+    assert "newest push unavailable (0 readable, 1 skipped)" in md
+    assert "open alerts unavailable (0 readable, 1 skipped)" in md
+
+
+def test_partial_skipped_repos_qualify_all_summary_categories(tmp_path):
+    routes = {
+        f"/users/{OWNER}": Reply(200, {"login": OWNER, "type": "User"}),
+        f"/users/{OWNER}/repos": [[repo_entry("clean"), repo_entry("broken", default_branch=None)]],
+        f"/repos/{GYST}/releases/latest": Reply(200, {"tag_name": LATEST}),
+    }
+    routes |= repo_routes(
+        "clean",
+        workflows={"ci.yml": workflow_text(LATEST)},
+        alerts=Reply(200, []),
+        protection=Reply(200, {"required_status_checks": {"contexts": ["CI green"]}}),
+        runs=Reply(200, {"workflow_runs": [run("success")]}),
+    )
+    code, _, md, doc = go(tmp_path, routes)
+    assert code == 0
+    assert doc["totals"]["skipped_repos"] == 1
+    assert "0 of 1 readable behind on pins (1 skipped)" in md
+    assert "0 of 1 readable with an unprotected default branch (1 skipped)" in md
+    assert "0 of 1 readable with a red default branch (1 skipped)" in md
+    assert "open alerts across 1 readable: 0 critical, 0 high, 0 medium, 0 low (1 skipped)" in md
 
 
 def test_ci_paginates_runs_for_newest_sha_and_fails_closed_if_truncated(tmp_path):
@@ -1234,6 +1264,38 @@ def test_malformed_check_list_elements_return_unknown(tmp_path):
     assert code == 0
     assert by_name(doc)["current"]["protection"] == {"status": "unknown", "required_checks": []}
     assert by_name(doc)["unprotected"]["protection"] == {"status": "unknown", "required_checks": []}
+
+
+@pytest.mark.parametrize(
+    "bad_rule",
+    [
+        {"type": "required_status_checks"},
+        {"type": "required_status_checks", "parameters": None},
+        {"type": "required_status_checks", "parameters": {}},
+        {"type": "required_status_checks", "parameters": {"required_status_checks": None}},
+    ],
+    ids=["missing-parameters", "null-parameters", "missing-checks", "null-checks"],
+)
+def test_malformed_required_status_checks_rule_returns_unknown(tmp_path, bad_rule):
+    routes = fleet()
+    routes[f"/repos/{OWNER}/unprotected/rules/branches/main"] = Reply(200, [bad_rule])
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["unprotected"]["protection"] == {"status": "unknown", "required_checks": []}
+
+
+def test_successful_atomic_replace_preserves_existing_file_mode(tmp_path):
+    target_md = tmp_path / "report.md"
+    target_json = tmp_path / "report.json"
+    target_md.write_text("old md")
+    target_json.write_text("{}\n")
+    target_md.chmod(0o644)
+    target_json.chmod(0o640)
+    fs.write_outputs_atomic([(str(target_md), "new md"), (str(target_json), '{"ok": true}\n')])
+    assert target_md.read_text() == "new md"
+    assert target_json.read_text() == '{"ok": true}\n'
+    assert (target_md.stat().st_mode & 0o777) == 0o644
+    assert (target_json.stat().st_mode & 0o777) == 0o640
 
 
 def test_backup_bounds_existing_file_size_and_rollback_preserves_mode(tmp_path, monkeypatch):

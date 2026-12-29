@@ -389,13 +389,9 @@ def read_protection(client: Client, full: str, branch: str) -> tuple[dict, bool]
     for rule in rules:
         if rule.get("type") == "required_status_checks":
             parameters = rule.get("parameters")
-            if parameters is None:
-                continue
             if not isinstance(parameters, dict):
                 return {"status": "unknown", "required_checks": []}, False
             req_checks = parameters.get("required_status_checks")
-            if req_checks is None:
-                continue
             if not isinstance(req_checks, list) or any(
                 not isinstance(c, dict) or not isinstance(c.get("context"), str) for c in req_checks
             ):
@@ -617,22 +613,37 @@ def render(report: dict) -> str:
     t_prot = t["protection_truncated"]
     skipped = t["skipped_repos"]
 
-    if n > 0 and u_pins == n:
-        pins_summary = f"pins unreadable for all {n}"
-    elif u_pins > 0:
+    if n == 0 and skipped:
+        pins_summary = f"pins unavailable (0 readable, {skipped} skipped)"
+    elif n > 0 and u_pins == n:
+        skip_note = f"; {skipped} skipped" if skipped else ""
+        pins_summary = f"pins unreadable for all {n}{skip_note}"
+    elif u_pins > 0 or skipped:
         known_behind = sum(r["pins"]["status"] == "behind" for r in repos)
-        pins_summary = f"{known_behind} of {n - u_pins} readable behind on pins (pins unreadable for {u_pins} of {n})"
+        pin_notes = []
+        if u_pins:
+            pin_notes.append(f"pins unreadable for {u_pins} of {n}")
+        if skipped:
+            pin_notes.append(f"{skipped} skipped")
+        pins_summary = f"{known_behind} of {n - u_pins} readable behind on pins ({'; '.join(pin_notes)})"
     else:
         known_behind = sum(r["pins"]["status"] == "behind" for r in repos)
         pins_summary = f"{known_behind} behind on pins"
 
-    if n > 0 and u_prot == n:
-        prot_summary = f"default branch protection unreadable for all {n}"
-    elif u_prot > 0:
+    if n == 0 and skipped:
+        prot_summary = f"default branch protection unavailable (0 readable, {skipped} skipped)"
+    elif n > 0 and u_prot == n:
+        skip_note = f"; {skipped} skipped" if skipped else ""
+        prot_summary = f"default branch protection unreadable for all {n}{skip_note}"
+    elif u_prot > 0 or skipped:
         known_unprot = sum(r["protection"]["status"] == "unprotected" for r in repos)
-        prot_notes = [f"protection unreadable for {u_prot} of {n}"]
+        prot_notes = []
+        if u_prot:
+            prot_notes.append(f"protection unreadable for {u_prot} of {n}")
         if t_prot:
             prot_notes.append(f"rulesets truncated for {t_prot} of {n}")
+        if skipped:
+            prot_notes.append(f"{skipped} skipped")
         prot_summary = (
             f"{known_unprot} of {n - u_prot} readable with an unprotected default branch ({'; '.join(prot_notes)})"
         )
@@ -641,19 +652,28 @@ def render(report: dict) -> str:
         prot_note = f" (rulesets truncated for {t_prot} of {n})" if t_prot else ""
         prot_summary = f"{known_unprot} with an unprotected default branch{prot_note}"
 
-    if n > 0 and u_ci == n:
-        ci_summary = f"newest push unreadable for all {n}"
-    elif u_ci > 0:
+    if n == 0 and skipped:
+        ci_summary = f"newest push unavailable (0 readable, {skipped} skipped)"
+    elif n > 0 and u_ci == n:
+        skip_note = f"; {skipped} skipped" if skipped else ""
+        ci_summary = f"newest push unreadable for all {n}{skip_note}"
+    elif u_ci > 0 or skipped:
         known_red = sum(r["ci"] == "failure" for r in repos)
-        ci_summary = (
-            f"{known_red} of {n - u_ci} readable with a red default branch (newest push unreadable for {u_ci} of {n})"
-        )
+        ci_notes = []
+        if u_ci:
+            ci_notes.append(f"newest push unreadable for {u_ci} of {n}")
+        if skipped:
+            ci_notes.append(f"{skipped} skipped")
+        ci_summary = f"{known_red} of {n - u_ci} readable with a red default branch ({'; '.join(ci_notes)})"
     else:
         known_red = sum(r["ci"] == "failure" for r in repos)
         ci_summary = f"{known_red} with a red default branch"
 
-    if n > 0 and u_alerts == n:
-        alerts_summary = f"open alerts unreadable for all {n}"
+    if n == 0 and skipped:
+        alerts_summary = f"open alerts unavailable (0 readable, {skipped} skipped)"
+    elif n > 0 and u_alerts == n:
+        skip_note = f"; {skipped} skipped" if skipped else ""
+        alerts_summary = f"open alerts unreadable for all {n}{skip_note}"
     else:
         alert_counts = t["alerts"] if t["alerts"] is not None else _sum_readable_alerts(repos)
         parts = [f"{alert_counts[s]} {s}" for s in SEVERITIES]
@@ -665,8 +685,10 @@ def render(report: dict) -> str:
             notes.append(f"alerts not readable for {u_alerts} of {n}")
         if t_alerts:
             notes.append(f"truncated for {t_alerts} of {n}")
+        if skipped:
+            notes.append(f"{skipped} skipped")
         note_str = f" ({'; '.join(notes)})" if notes else ""
-        if u_alerts:
+        if u_alerts or skipped:
             alerts_summary = f"open alerts across {n - u_alerts} readable: {counts_str}{note_str}"
         elif t_alerts:
             alerts_summary = f"open alerts at least {counts_str}{note_str}"
@@ -763,7 +785,7 @@ def run(client: Client, owners: list[str], now: dt.datetime) -> dict:
     return report
 
 
-def _stage_atomic(path: str, data: str) -> str:
+def _stage_atomic(path: str, data: str, mode: int | None = None) -> str:
     if os.path.islink(path):
         raise OSError(f"refusing to write to symlink: {path}")
     if os.path.lexists(path):
@@ -777,6 +799,8 @@ def _stage_atomic(path: str, data: str) -> str:
             mode="w", encoding="utf-8", dir=parent, prefix=".fleet_status.", delete=False
         ) as handle:
             tmp_path = handle.name
+            if mode is not None:
+                os.fchmod(handle.fileno(), mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -790,9 +814,9 @@ def _stage_atomic(path: str, data: str) -> str:
         raise
 
 
-def _backup_existing(path: str) -> str | None:
+def _backup_existing(path: str) -> tuple[str | None, int | None]:
     if not os.path.lexists(path):
-        return None
+        return None, None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
@@ -823,7 +847,7 @@ def _backup_existing(path: str) -> str | None:
                     dst.write(chunk)
                 dst.flush()
                 os.fsync(dst.fileno())
-            return backup_path
+            return backup_path, orig_mode
         except Exception:
             if backup_path:
                 try:
@@ -842,14 +866,15 @@ def write_outputs_atomic(outputs: list[tuple[str, str]]) -> None:
     committed: list[tuple[str, str | None]] = []
     try:
         for path, data in outputs:
-            tmp_path = _stage_atomic(path, data)
+            backup_path, orig_mode = _backup_existing(path)
             try:
-                backup_path = _backup_existing(path)
+                tmp_path = _stage_atomic(path, data, mode=orig_mode)
             except Exception:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+                if backup_path:
+                    try:
+                        os.unlink(backup_path)
+                    except OSError:
+                        pass
                 raise
             staged.append((tmp_path, path, backup_path))
         while staged:
