@@ -339,11 +339,13 @@ def test_all_unreadable_totals_report_null_and_never_false_zero(tmp_path):
     assert doc["totals"] == {
         "repos": 2,
         "repos_truncated": False,
+        "skipped_repos": 0,
         "pins_behind": 1,
         "unprotected": None,
         "ci_red": 1,
         "alerts": None,
         "alerts_truncated": 0,
+        "protection_truncated": 0,
         "unreadable": {"pins": 0, "alerts": 2, "protection": 2, "ci": 0},
     }
     assert "0 with an unprotected default branch" not in md
@@ -378,11 +380,13 @@ def test_partial_unreadable_totals_never_print_false_zero_even_when_readable_rep
     assert doc["totals"] == {
         "repos": 2,
         "repos_truncated": False,
+        "skipped_repos": 0,
         "pins_behind": None,
         "unprotected": None,
         "ci_red": None,
         "alerts": None,
         "alerts_truncated": 0,
+        "protection_truncated": 0,
         "unreadable": {"pins": 1, "alerts": 1, "protection": 1, "ci": 1},
     }
     assert "0 of 1 readable with an unprotected default branch (protection unreadable for 1 of 2)" in md
@@ -613,15 +617,24 @@ def test_the_json_has_only_the_documented_shape(tmp_path):
     assert set(doc) == {"generated_at", "latest", "owners", "truncated", "totals", "repos"}
     assert doc["truncated"] is False
     for r in doc["repos"]:
-        assert set(r) - {"alerts_truncated"} == {"repo", "default_branch", "pins", "alerts", "protection", "ci"}
+        assert set(r) - {"alerts_truncated", "protection_truncated"} == {
+            "repo",
+            "default_branch",
+            "pins",
+            "alerts",
+            "protection",
+            "ci",
+        }
     assert doc["totals"] == {
         "repos": 4,
         "repos_truncated": False,
+        "skipped_repos": 0,
         "pins_behind": 1,
         "unprotected": None,
         "ci_red": 2,
         "alerts": None,
         "alerts_truncated": 0,
+        "protection_truncated": 0,
         "unreadable": {"pins": 0, "alerts": 1, "protection": 1, "ci": 0},
     }
 
@@ -639,11 +652,13 @@ def test_fully_readable_fleet_reports_exact_integer_totals(tmp_path):
     assert doc["totals"] == {
         "repos": 4,
         "repos_truncated": False,
+        "skipped_repos": 0,
         "pins_behind": 1,
         "unprotected": 1,
         "ci_red": 2,
         "alerts": {"critical": 1, "high": 2, "medium": 1, "low": 2},
         "alerts_truncated": 0,
+        "protection_truncated": 0,
         "unreadable": {"pins": 0, "alerts": 0, "protection": 0, "ci": 0},
     }
     assert "1 with an unprotected default branch" in md
@@ -924,6 +939,110 @@ def test_write_atomic_refuses_symlink_target(tmp_path, capsys):
     assert code == 1
     assert victim.read_text() == "original"
     assert "cannot write report" in capsys.readouterr().err.lower()
+
+
+def test_atomic_outputs_leave_no_partial_markdown_when_json_fails(tmp_path, capsys):
+    md_out = tmp_path / "fleet.md"
+    victim = tmp_path / "victim.json"
+    victim.write_text("original")
+    bad_json = tmp_path / "fleet.json"
+    bad_json.symlink_to(victim)
+    fake = FakeGitHub(fleet())
+    code = fs.main(
+        ["--markdown", str(md_out), "--json", str(bad_json)],
+        transport=fake,
+        sleep=lambda _s: None,
+        environ={"GITHUB_TOKEN": TOKEN},
+    )
+    assert code == 1
+    assert not md_out.exists(), "markdown must not be committed when json staging fails"
+    assert victim.read_text() == "original"
+    assert "cannot write report" in capsys.readouterr().err.lower()
+
+
+def test_ci_in_progress_newest_push_is_not_masked_by_older_success(tmp_path):
+    routes = fleet()
+    routes[f"/repos/{OWNER}/current/actions/runs"] = Reply(
+        200,
+        {
+            "workflow_runs": [
+                {"status": "in_progress", "conclusion": None, "event": "push", "head_sha": "1" * 40, "name": "CI"},
+                run("success", sha="0" * 40),
+            ]
+        },
+    )
+    code, fake, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["ci"] == "other"
+    ci_urls = [u for u, _, _ in fake.calls if "/actions/runs" in u]
+    assert ci_urls and all("status=completed" not in u for u in ci_urls)
+
+
+@pytest.mark.parametrize(
+    "bad_body",
+    [{}, {"workflow_runs": None}, {"workflow_runs": "bad"}, {"workflow_runs": ["not-a-dict"]}],
+    ids=["empty-dict", "none", "string", "non-dict-entry"],
+)
+def test_malformed_ci_workflow_runs_is_na_never_none(tmp_path, bad_body):
+    routes = fleet()
+    routes[f"/repos/{OWNER}/current/actions/runs"] = Reply(200, bad_body)
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["ci"] == "n/a"
+    assert doc["totals"]["ci_red"] is None
+    assert doc["totals"]["unreadable"]["ci"] == 1
+
+
+def test_non_empty_truncated_rulesets_are_marked_truncated(tmp_path):
+    routes = fleet()
+    routes[f"/repos/{OWNER}/unprotected/rules/branches/main"] = lambda params: Reply(
+        200,
+        [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "lint"}]}}],
+        {
+            "link": (
+                f"<https://api.github.com/repos/{OWNER}/unprotected/rules/branches/main"
+                f'?page={int(params["page"]) + 1}>; rel="next"'
+            )
+        },
+    )
+    code, _, md, doc = go(tmp_path, routes)
+    assert code == 0
+    r = by_name(doc)["unprotected"]
+    assert r["protection"] == {"status": "ruleset", "required_checks": ["lint"]}
+    assert r["protection_truncated"] is True
+    assert doc["totals"]["protection_truncated"] == 1
+    assert doc["truncated"] is True
+    assert "ruleset (truncated)" in md and "rulesets truncated for 1 of 4" in md
+
+
+def test_corrupt_base64_workflow_content_fails_closed_to_na(tmp_path):
+    routes = fleet()
+    routes[f"/repos/{OWNER}/current/contents/.github/workflows/ci.yml"] = Reply(
+        200, {"type": "file", "size": 4, "encoding": "base64", "content": "!!!!"}
+    )
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["pins"] == {"status": "n/a", "versions": [], "count": 0}
+    assert doc["totals"]["pins_behind"] is None
+    assert doc["totals"]["unreadable"]["pins"] == 1
+
+
+def test_skipped_repo_with_null_default_branch_marks_totals_incomplete(tmp_path):
+    routes = {
+        f"/users/{OWNER}": Reply(200, {"login": OWNER, "type": "User"}),
+        f"/users/{OWNER}/repos": [[repo_entry("broken", default_branch=None)]],
+        f"/repos/{GYST}/releases/latest": Reply(200, {"tag_name": LATEST}),
+    }
+    code, _, md, doc = go(tmp_path, routes)
+    assert code == 0
+    assert doc["repos"] == []
+    assert doc["truncated"] is True
+    assert doc["totals"]["skipped_repos"] == 1
+    assert doc["totals"]["pins_behind"] is None
+    assert doc["totals"]["unprotected"] is None
+    assert doc["totals"]["ci_red"] is None
+    assert doc["totals"]["alerts"] is None
+    assert "WARNING: 1 repository entries were skipped" in md
 
 
 def test_a_bad_owner_or_no_token_is_handled(tmp_path, capsys):

@@ -301,7 +301,8 @@ def read_pins(client: Client, full: str, latest: str) -> dict:
         if not isinstance(raw_content, str) or len(raw_content) > MAX_FILE_BYTES * 2:
             return {"status": "n/a", "versions": [], "count": 0}
         try:
-            text = base64.b64decode(raw_content).decode("utf-8", "replace")
+            cleaned_b64 = re.sub(r"[\r\n]", "", raw_content)
+            text = base64.b64decode(cleaned_b64, validate=True).decode("utf-8", "replace")
         except ValueError:
             return {"status": "n/a", "versions": [], "count": 0}
         pins += workflow_pins(text)
@@ -342,7 +343,7 @@ def check_names(contexts, checks) -> list[str]:
     return sorted(names)
 
 
-def read_protection(client: Client, full: str, branch: str) -> dict:
+def read_protection(client: Client, full: str, branch: str) -> tuple[dict, bool]:
     repo = quote_repo(full)
     encoded_branch = quote_segment(branch)
     status, body = client.get(f"/repos/{repo}/branches/{encoded_branch}/protection")
@@ -350,9 +351,12 @@ def read_protection(client: Client, full: str, branch: str) -> dict:
         required = body.get("required_status_checks")
         if not isinstance(required, dict):
             required = {}
-        return {"status": "protected", "required_checks": check_names(required.get("contexts"), required.get("checks"))}
+        return (
+            {"status": "protected", "required_checks": check_names(required.get("contexts"), required.get("checks"))},
+            False,
+        )
     if not (status == 404 and isinstance(body, dict) and body.get("message") == "Branch not protected"):
-        return {"status": "unknown", "required_checks": []}
+        return {"status": "unknown", "required_checks": []}, False
     # No classic protection; a ruleset that applies to the branch is protection too.
     rules: list[dict] = []
     truncated = False
@@ -361,13 +365,13 @@ def read_protection(client: Client, full: str, branch: str) -> dict:
             f"/repos/{repo}/rules/branches/{encoded_branch}?per_page=100&page={page}"
         )
         if status != 200 or not isinstance(page_rules, list) or any(not isinstance(r, dict) for r in page_rules):
-            return {"status": "unknown", "required_checks": []}
+            return {"status": "unknown", "required_checks": []}, False
         rules.extend(page_rules)
         fetch_next, truncated = _pagination_step(headers, len(page_rules), page)
         if not fetch_next:
             break
     if not rules:
-        return {"status": "unknown" if truncated else "unprotected", "required_checks": []}
+        return {"status": "unknown" if truncated else "unprotected", "required_checks": []}, truncated
     names: list[str] = []
     for rule in rules:
         if rule.get("type") == "required_status_checks":
@@ -376,41 +380,48 @@ def read_protection(client: Client, full: str, branch: str) -> dict:
                 names += [
                     c.get("context") for c in parameters.get("required_status_checks") or [] if isinstance(c, dict)
                 ]
-    return {"status": "ruleset", "required_checks": check_names(names, None)}
+    return {"status": "ruleset", "required_checks": check_names(names, None)}, truncated
 
 
 def read_ci(client: Client, full: str, branch: str) -> str:
-    """The newest default-branch push: `failure` if any of its completed workflows failed, else `success`."""
+    """The newest default-branch push: `failure` if any workflow failed, `success` if all completed green."""
     repo = quote_repo(full)
-    query = urllib.parse.urlencode({"branch": branch, "event": "push", "status": "completed", "per_page": 30})
+    query = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 30})
     status, body = client.get(f"/repos/{repo}/actions/runs?{query}")
     if status != 200 or not isinstance(body, dict):
         return "n/a"
-    runs = [r for r in body.get("workflow_runs") or [] if isinstance(r, dict)]
-    if not runs:
+    raw_runs = body.get("workflow_runs")
+    if not isinstance(raw_runs, list) or any(not isinstance(r, dict) for r in raw_runs):
+        return "n/a"
+    if not raw_runs:
         return "none"
-    head_sha = runs[0].get("head_sha")
+    head_sha = raw_runs[0].get("head_sha")
     if not isinstance(head_sha, str) or not head_sha:
         return "n/a"
-    newest = [r for r in runs if r.get("head_sha") == head_sha]
+    newest = [r for r in raw_runs if r.get("head_sha") == head_sha]
     conclusions = {r.get("conclusion") for r in newest}
     if conclusions & {"failure", "timed_out", "startup_failure", "cancelled", "action_required"}:
         return "failure"
+    if any(r.get("status") != "completed" for r in newest):
+        return "other"
     return "success" if conclusions <= {"success", "skipped", "neutral"} else "other"
 
 
 def read_repo(client: Client, full: str, branch: str, latest: str) -> dict:
-    alerts, truncated = read_alerts(client, full)
+    alerts, alerts_truncated = read_alerts(client, full)
+    protection, protection_truncated = read_protection(client, full, branch)
     entry = {
         "repo": full,
         "default_branch": branch,
         "pins": read_pins(client, full, latest),
         "alerts": alerts,
-        "protection": read_protection(client, full, branch),
+        "protection": protection,
         "ci": read_ci(client, full, branch),
     }
-    if truncated:
+    if alerts_truncated:
         entry["alerts_truncated"] = True
+    if protection_truncated:
+        entry["protection_truncated"] = True
     return entry
 
 
@@ -449,7 +460,7 @@ def owner_type(client: Client, owner: str) -> str:
     raise Stop(f"unsupported owner type {clean(kind)!r} for {clean(owner)}; no report was written", 1)
 
 
-def list_repos(client: Client, owner: str) -> tuple[list[tuple[str, str]], bool]:
+def list_repos(client: Client, owner: str) -> tuple[list[tuple[str, str]], bool, int]:
     kind = owner_type(client, owner)
     encoded_owner = quote_segment(owner)
     if kind == "Organization":
@@ -458,29 +469,35 @@ def list_repos(client: Client, owner: str) -> tuple[list[tuple[str, str]], bool]
         base_path = f"/users/{encoded_owner}/repos?type=owner&per_page=100"
     found: list[tuple[str, str]] = []
     truncated = False
+    skipped = 0
     for page in range(1, MAX_PAGES + 1):
         status, headers, body = client.get_with_headers(f"{base_path}&page={page}")
         if status != 200 or not isinstance(body, list):
             raise Stop(f"cannot list the repositories of {clean(owner)} (HTTP {status}); no report was written", 1)
         for item in body:
-            if not isinstance(item, dict) or item.get("archived") or item.get("fork"):
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            if item.get("archived") or item.get("fork"):
                 continue
             name = item.get("name")
             branch = item.get("default_branch")
-            if not isinstance(name, str) or not isinstance(branch, str):
-                continue
             if (
-                NAME.match(name)
+                isinstance(name, str)
+                and isinstance(branch, str)
+                and NAME.match(name)
                 and BRANCH.match(branch)
                 and ".." not in branch
                 and "//" not in branch
                 and not branch.endswith("/")
             ):
                 found.append((f"{owner}/{name}", branch))
+            else:
+                skipped += 1
         fetch_next, truncated = _pagination_step(headers, len(body), page)
         if not fetch_next:
             break
-    return sorted(found), truncated
+    return sorted(found), truncated, skipped
 
 
 def _sum_readable_alerts(repos: list[dict]) -> dict[str, int]:
@@ -496,23 +513,27 @@ def _sum_readable_alerts(repos: list[dict]) -> dict[str, int]:
     return counts
 
 
-def totals(repos: list[dict], *, repos_truncated: bool = False) -> dict:
+def totals(repos: list[dict], *, repos_truncated: bool = False, skipped_repos: int = 0) -> dict:
     pins_unreadable = sum(r["pins"]["status"] == "n/a" for r in repos)
     alerts_unreadable = sum(not isinstance(r["alerts"], dict) for r in repos)
     protection_unreadable = sum(r["protection"]["status"] in ("unknown", "n/a") for r in repos)
     ci_unreadable = sum(r["ci"] == "n/a" for r in repos)
     alerts_truncated = sum(bool(r.get("alerts_truncated")) for r in repos)
+    protection_truncated = sum(bool(r.get("protection_truncated")) for r in repos)
+    incomplete = skipped_repos > 0
 
     return {
         "repos": len(repos),
         "repos_truncated": repos_truncated,
-        "pins_behind": None if pins_unreadable else sum(r["pins"]["status"] == "behind" for r in repos),
+        "skipped_repos": skipped_repos,
+        "pins_behind": None if (pins_unreadable or incomplete) else sum(r["pins"]["status"] == "behind" for r in repos),
         "unprotected": None
-        if protection_unreadable
+        if (protection_unreadable or incomplete)
         else sum(r["protection"]["status"] == "unprotected" for r in repos),
-        "ci_red": None if ci_unreadable else sum(r["ci"] == "failure" for r in repos),
-        "alerts": None if alerts_unreadable else _sum_readable_alerts(repos),
+        "ci_red": None if (ci_unreadable or incomplete) else sum(r["ci"] == "failure" for r in repos),
+        "alerts": None if (alerts_unreadable or incomplete) else _sum_readable_alerts(repos),
         "alerts_truncated": alerts_truncated,
+        "protection_truncated": protection_truncated,
         "unreadable": {
             "pins": pins_unreadable,
             "alerts": alerts_unreadable,
@@ -536,6 +557,8 @@ def render(report: dict) -> str:
     u_ci = unreadable["ci"]
     u_alerts = unreadable["alerts"]
     t_alerts = t["alerts_truncated"]
+    t_prot = t["protection_truncated"]
+    skipped = t["skipped_repos"]
 
     if n > 0 and u_pins == n:
         pins_summary = f"pins unreadable for all {n}"
@@ -543,18 +566,23 @@ def render(report: dict) -> str:
         known_behind = sum(r["pins"]["status"] == "behind" for r in repos)
         pins_summary = f"{known_behind} of {n - u_pins} readable behind on pins (pins unreadable for {u_pins} of {n})"
     else:
-        pins_summary = f"{t['pins_behind']} behind on pins"
+        known_behind = sum(r["pins"]["status"] == "behind" for r in repos)
+        pins_summary = f"{known_behind} behind on pins"
 
     if n > 0 and u_prot == n:
         prot_summary = f"default branch protection unreadable for all {n}"
     elif u_prot > 0:
         known_unprot = sum(r["protection"]["status"] == "unprotected" for r in repos)
+        prot_notes = [f"protection unreadable for {u_prot} of {n}"]
+        if t_prot:
+            prot_notes.append(f"rulesets truncated for {t_prot} of {n}")
         prot_summary = (
-            f"{known_unprot} of {n - u_prot} readable with an unprotected default branch "
-            f"(protection unreadable for {u_prot} of {n})"
+            f"{known_unprot} of {n - u_prot} readable with an unprotected default branch ({'; '.join(prot_notes)})"
         )
     else:
-        prot_summary = f"{t['unprotected']} with an unprotected default branch"
+        known_unprot = sum(r["protection"]["status"] == "unprotected" for r in repos)
+        prot_note = f" (rulesets truncated for {t_prot} of {n})" if t_prot else ""
+        prot_summary = f"{known_unprot} with an unprotected default branch{prot_note}"
 
     if n > 0 and u_ci == n:
         ci_summary = f"newest push unreadable for all {n}"
@@ -564,7 +592,8 @@ def render(report: dict) -> str:
             f"{known_red} of {n - u_ci} readable with a red default branch (newest push unreadable for {u_ci} of {n})"
         )
     else:
-        ci_summary = f"{t['ci_red']} with a red default branch"
+        known_red = sum(r["ci"] == "failure" for r in repos)
+        ci_summary = f"{known_red} with a red default branch"
 
     if n > 0 and u_alerts == n:
         alerts_summary = f"open alerts unreadable for all {n}"
@@ -602,7 +631,18 @@ def render(report: dict) -> str:
             f"WARNING: Repository listing was truncated{who}; totals cover only the {n} listed repositories.",
             "",
         ]
-    listing_note = " (truncated listing)" if t["repos_truncated"] else ""
+    if skipped:
+        lines += [
+            f"WARNING: {skipped} repository entries were skipped due to invalid or missing metadata; "
+            f"totals cover only the {n} listed repositories.",
+            "",
+        ]
+    listing_notes = []
+    if t["repos_truncated"]:
+        listing_notes.append("truncated listing")
+    if skipped:
+        listing_notes.append(f"{skipped} skipped")
+    listing_note = f" ({'; '.join(listing_notes)})" if listing_notes else ""
     lines += [
         f"{n} repositories{listing_note}: {pins_summary}, {prot_summary}, {ci_summary}; {alerts_summary}.",
         "",
@@ -619,9 +659,10 @@ def render(report: dict) -> str:
             other_note = f" (+{alerts['other']} other)" if alerts.get("other") else ""
             trunc_note = " (truncated)" if r.get("alerts_truncated") else ""
             alert_cell = "/".join(str(alerts[s]) for s in SEVERITIES) + other_note + trunc_note
+        prot_status = r["protection"]["status"] + (" (truncated)" if r.get("protection_truncated") else "")
         checks = r["protection"]["required_checks"]
         lines.append(
-            f"| {cell(r['repo'])} | {cell(pin_cell)} | {alert_cell} | {cell(r['protection']['status'])} | "
+            f"| {cell(r['repo'])} | {cell(pin_cell)} | {alert_cell} | {cell(prot_status)} | "
             f"{cell(', '.join(checks)) if checks else '-'} | {cell(r['ci'])} |"
         )
     return "\n".join(lines) + "\n"
@@ -638,18 +679,25 @@ def run(client: Client, owners: list[str], now: dt.datetime) -> dict:
     latest = latest_tag(client)
     repos: list[dict] = []
     truncated_owners: list[str] = []
+    skipped_repos = 0
     for owner in deduped:
-        owner_repos, owner_truncated = list_repos(client, owner)
+        owner_repos, owner_truncated, owner_skipped = list_repos(client, owner)
         if owner_truncated:
             truncated_owners.append(owner)
+        skipped_repos += owner_skipped
         repos.extend(read_repo(client, full, branch, latest) for full, branch in owner_repos)
     repos_truncated = bool(truncated_owners)
-    summary_totals = totals(repos, repos_truncated=repos_truncated)
+    summary_totals = totals(repos, repos_truncated=repos_truncated, skipped_repos=skipped_repos)
     report: dict = {
         "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "latest": latest,
         "owners": deduped,
-        "truncated": bool(repos_truncated or summary_totals["alerts_truncated"]),
+        "truncated": bool(
+            repos_truncated
+            or summary_totals["alerts_truncated"]
+            or summary_totals["protection_truncated"]
+            or skipped_repos
+        ),
         "totals": summary_totals,
         "repos": repos,
     }
@@ -658,7 +706,7 @@ def run(client: Client, owners: list[str], now: dt.datetime) -> dict:
     return report
 
 
-def write_atomic(path: str, data: str) -> None:
+def _stage_atomic(path: str, data: str) -> str:
     if os.path.islink(path):
         raise OSError(f"refusing to write to symlink: {path}")
     if os.path.lexists(path):
@@ -675,10 +723,31 @@ def write_atomic(path: str, data: str) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = ""
-    finally:
+        return tmp_path
+    except Exception:
         if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def write_outputs_atomic(outputs: list[tuple[str, str]]) -> None:
+    """Stage and fsync all target files first, then commit via os.replace; clean up all temp files on any failure."""
+    staged: list[tuple[str, str]] = []
+    try:
+        for path, data in outputs:
+            staged.append((_stage_atomic(path, data), path))
+        while staged:
+            tmp_path, path = staged.pop(0)
+            try:
+                os.replace(tmp_path, path)
+            except Exception:
+                staged.insert(0, (tmp_path, path))
+                raise
+    finally:
+        for tmp_path, _ in staged:
             try:
                 os.unlink(tmp_path)
             except OSError:
@@ -718,16 +787,19 @@ def main(
         print(f"fleet_status: {stop}", file=sys.stderr)
         return stop.code
     table = render(report)
+    file_outputs: list[tuple[str, str]] = []
+    if args.markdown:
+        file_outputs.append((args.markdown, table))
+    if args.json_path:
+        file_outputs.append((args.json_path, json.dumps(report, indent=2, sort_keys=True) + "\n"))
     try:
-        if args.markdown:
-            write_atomic(args.markdown, table)
-        else:
-            sys.stdout.write(table)
-        if args.json_path:
-            write_atomic(args.json_path, json.dumps(report, indent=2, sort_keys=True) + "\n")
+        if file_outputs:
+            write_outputs_atomic(file_outputs)
     except OSError as err:
         print(f"fleet_status: cannot write report: {err}", file=sys.stderr)
         return 1
+    if not args.markdown:
+        sys.stdout.write(table)
     return 0
 
 
