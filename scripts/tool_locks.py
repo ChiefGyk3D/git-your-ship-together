@@ -19,8 +19,9 @@ differs from the file, or the file from the `.in`.
 directly to `uv pip compile` with `--no-config`, stripping ambient
 `UV_EXCLUDE_NEWER*` and `UV_CONFIG_FILE` variables so the explicit cutoff is
 authoritative. Override the cutoff with `--cooldown-days N` (integer 0..3650,
-default 7) or `--exclude-newer <YYYY-MM-DD|YYYY-MM-DDTHH:MM:SSZ>` (mutually
-exclusive; both require `--relock`).
+default 7) or `--exclude-newer <YYYY-MM-DD|YYYY-MM-DDTHH:MM:SSZ>` (date-only
+values are normalized to `T00:00:00Z` so `uv` never applies the local time zone;
+mutually exclusive; both require `--relock`).
 
 --relock is run after editing a `.in`, or when Dependabot proposes a bump there
 (Dependabot rewrites the .txt with every platform's hashes; --relock puts the
@@ -111,14 +112,14 @@ def parse_cooldown_days(raw: str) -> int:
 
 
 def parse_exclude_newer(raw: str) -> str:
-    """Validate a strict UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) or date (`YYYY-MM-DD`)."""
+    """Validate a strict UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) or date (`YYYY-MM-DD`, normalized to `T00:00:00Z`)."""
     if not isinstance(raw, str):
         raise ValueError("exclude-newer must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ (UTC)")
     if EXCLUDE_NEWER_DATE_RE.fullmatch(raw) is not None:
         parsed_date = date.fromisoformat(raw)
         if parsed_date.year < MIN_EXCLUDE_NEWER_YEAR:
             raise ValueError(f"exclude-newer year must be >= {MIN_EXCLUDE_NEWER_YEAR}")
-        return raw
+        return f"{parsed_date.isoformat()}T00:00:00Z"
     if EXCLUDE_NEWER_TS_RE.fullmatch(raw) is not None:
         parsed_dt = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ")
         if parsed_dt.year < MIN_EXCLUDE_NEWER_YEAR:
@@ -333,8 +334,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         metavar="TIMESTAMP",
         help=(
-            "with --relock, explicit UTC cutoff (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ); "
-            "mutually exclusive with --cooldown-days"
+            "with --relock, explicit UTC cutoff (YYYY-MM-DD normalized to T00:00:00Z, "
+            "or YYYY-MM-DDTHH:MM:SSZ); mutually exclusive with --cooldown-days"
         ),
     )
     args = parser.parse_args(argv)

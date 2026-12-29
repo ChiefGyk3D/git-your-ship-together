@@ -366,7 +366,7 @@ def test_relock_direct_call_defaults_to_seven_day_cooldown_and_converts_non_utc_
         (["--relock", "--cooldown-days", "14"], "2026-12-15T15:30:45Z"),
         (["--relock", "--cooldown-days", "0"], "2026-12-29T15:30:45Z"),
         (["--relock", "--exclude-newer", "2026-12-22T00:00:00Z"], "2026-12-22T00:00:00Z"),
-        (["--relock", "--exclude-newer", "2026-12-22"], "2026-12-22"),
+        (["--relock", "--exclude-newer", "2026-12-22"], "2026-12-22T00:00:00Z"),
     ],
 )
 def test_relock_honors_explicit_cooldown_days_and_exclude_newer(monkeypatch, tmp_path, cli_args, expected_cutoff):
@@ -381,6 +381,23 @@ def test_relock_honors_explicit_cooldown_days_and_exclude_newer(monkeypatch, tmp
         cmd = call["cmd"]
         assert isinstance(cmd, list)
         assert _exclude_newer_value(cmd) == expected_cutoff
+
+
+def test_exclude_newer_date_only_is_normalized_to_utc_midnight_regardless_of_local_tz(monkeypatch, tmp_path):
+    """Daybreak R1 finding #1: uv interprets bare YYYY-MM-DD in local time, so normalize to T00:00:00Z."""
+    calls = _install_fake_relock_boundaries(monkeypatch, tmp_path)
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+
+    assert tool_locks.parse_exclude_newer("2026-12-22") == "2026-12-22T00:00:00Z"
+    assert tool_locks.resolve_exclude_newer(exclude_newer="2026-12-22") == "2026-12-22T00:00:00Z"
+    direct_cmd = tool_locks.build_compile_command("pip-audit", tmp_path / "out.txt", exclude_newer="2026-12-22")
+    assert _exclude_newer_value(direct_cmd) == "2026-12-22T00:00:00Z"
+
+    tool_locks.relock("pip-audit", exclude_newer="2026-12-22")
+    assert len(calls) == 1
+    cmd = calls[0]["cmd"]
+    assert isinstance(cmd, list)
+    assert _exclude_newer_value(cmd) == "2026-12-22T00:00:00Z"
 
 
 @pytest.mark.parametrize(
