@@ -141,10 +141,12 @@ jobs:
 
           Exit codes (following docs/wiki/Exit-codes.md):
           - 0: scan and lookups succeeded, and either no action is behind or `--fail-on-stale` is off.
-          - 1: at least one SHA-pinned action is behind its latest release and `--fail-on-stale` is set.
+          - 1: scan and all lookups succeeded, at least one SHA-pinned action is behind its latest release,
+               and `--fail-on-stale` is set.
           - 2: CLI usage error, scan error (no files, symlink/escape, unreadable/oversize file),
                summary write error, or any unverified API lookup (network/timeout/401/403/429/5xx/
-               redirect/malformed response/budget or deadline exhausted).
+               redirect/malformed response/budget or deadline exhausted). Takes precedence over 1 so an
+               incomplete or errored run is never reported as a complete stale-only check.
           """
 
           from __future__ import annotations
@@ -172,6 +174,9 @@ jobs:
               r"@(?P<sha>[0-9a-f]{40})(?P=quote)(?=\s|#|$)(?P<rest>.*)$"
           )
           VERSION_COMMENT = re.compile(r"^\s*#\s*(v?\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?)(?:\s|$)")
+          BLOCK_SCALAR_START = re.compile(
+              r"^(?P<indent> *)(?:(?:-\s+)?[A-Za-z0-9_.-]+\s*:|-)\s+[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?\s*$"
+          )
           SEMVER_TAG = re.compile(r"^[vV]?(\d+(?:\.\d+){0,3})(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$")
 
           DEFAULT_API = "https://api.github.com"
@@ -487,10 +492,25 @@ jobs:
 
 
           def scan_text(text: str) -> list[tuple[str, str]]:
-              """Return `(owner/repo, version_comment)` for every SHA-pinned third-party `uses:` line with a version comment."""
+              """Return `(owner/repo, version_comment)` for every SHA-pinned third-party `uses:` line with a version comment.
+
+              Skips comment lines and YAML block scalar bodies (such as `run: |` scripts) so example or script text
+              cannot be misread as an action invocation.
+              """
               found: list[tuple[str, str]] = []
+              in_block_indent: int | None = None
               for line in text.splitlines():
+                  if in_block_indent is not None:
+                      if not line.strip():
+                          continue
+                      if line.startswith("\t") or (len(line) - len(line.lstrip(" "))) > in_block_indent:
+                          continue
+                      in_block_indent = None
                   if line.lstrip().startswith("#"):
+                      continue
+                  block_match = BLOCK_SCALAR_START.match(line)
+                  if block_match:
+                      in_block_indent = len(block_match.group("indent"))
                       continue
                   match = USES.match(line)
                   if not match:
@@ -504,6 +524,49 @@ jobs:
                       continue
                   found.append((f"{owner}/{repo}", version_match.group(1)))
               return found
+
+
+          def _set_response_timeout(response: object, seconds: float) -> None:
+              """Tighten the underlying socket timeout on an urllib HTTPResponse before each chunk read."""
+              fp = getattr(response, "fp", None)
+              raw = getattr(fp, "raw", None)
+              sock = getattr(raw, "_sock", None)
+              if sock is not None and hasattr(sock, "settimeout"):
+                  sock.settimeout(seconds)
+
+
+          def _read_bounded_body(
+              response: object,
+              *,
+              limit: int,
+              timeout: float,
+              deadline_at: float,
+              monotonic: Callable[[], float],
+          ) -> bytes:
+              """Read at most `limit` bytes from `response` while strictly enforcing `deadline_at` across trickle reads."""
+              read_fn = getattr(response, "read1", None) or response.read
+              chunks: list[bytes] = []
+              total = 0
+              while total <= limit:
+                  left = deadline_at - monotonic()
+                  if left <= 0:
+                      raise LookupError_("deadline reached")
+                  _set_response_timeout(response, min(timeout, left))
+                  try:
+                      chunk = read_fn(min(16384, limit + 1 - total))
+                  except TimeoutError:
+                      if monotonic() >= deadline_at:
+                          raise LookupError_("deadline reached") from None
+                      raise
+                  if not chunk:
+                      break
+                  chunks.append(chunk)
+                  total += len(chunk)
+                  if total > limit:
+                      raise LookupError_(f"response larger than {limit} bytes")
+                  if monotonic() >= deadline_at:
+                      raise LookupError_("deadline reached")
+              return b"".join(chunks)
 
 
           class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -557,7 +620,15 @@ jobs:
                       request = urllib.request.Request(url, headers=headers, method="GET")
                       try:
                           with opener.open(request, timeout=req_timeout) as response:
-                              body = response.read(MAX_BODY_BYTES + 1)
+                              body = _read_bounded_body(
+                                  response,
+                                  limit=MAX_BODY_BYTES,
+                                  timeout=timeout,
+                                  deadline_at=deadline_at,
+                                  monotonic=monotonic,
+                              )
+                      except LookupError_:
+                          raise
                       except urllib.error.HTTPError as exc:
                           code = exc.code
                           try:
@@ -587,8 +658,6 @@ jobs:
                                   continue
                           raise LookupError_(f"network error ({last_err})") from None
 
-                      if len(body) > MAX_BODY_BYTES:
-                          raise LookupError_(f"response larger than {MAX_BODY_BYTES} bytes")
                       try:
                           payload = json.loads(body.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
                       except (UnicodeDecodeError, ValueError, RecursionError):
@@ -771,11 +840,11 @@ jobs:
 
 
           def exit_code(report: Report, *, fail_on_stale: bool) -> int:
-              """Compute exit code: 1 confirmed stale (--fail-on-stale), 2 errors/unverified, 0 otherwise."""
-              if fail_on_stale and report.stale:
-                  return 1
+              """Compute exit code: 2 errors/unverified, 1 confirmed stale (--fail-on-stale), 0 otherwise."""
               if report.errors or report.unverified:
                   return 2
+              if fail_on_stale and report.stale:
+                  return 1
               return 0
 
 
@@ -813,7 +882,7 @@ jobs:
                       summary_error = True
 
               code = exit_code(report, fail_on_stale=args.fail_on_stale)
-              if summary_error and code == 0:
+              if summary_error:
                   return 2
               return code
 

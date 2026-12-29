@@ -23,10 +23,10 @@ skipped rather than behind.
 Exit codes follow [Exit codes](Exit-codes.md):
 
 - `0`: scan and lookups completed cleanly, and either nothing is behind or `fail-on-stale` is `false`.
-- `1`: at least one SHA-pinned action is behind its latest release and `fail-on-stale` is `true`.
+- `1`: scan and all lookups completed cleanly, at least one SHA-pinned action is behind its latest release, and `fail-on-stale` is `true`.
 - `2`: scan error (no workflow files, symlink, FIFO, oversize or unreadable file), summary write error, or any
   unverified API lookup (network error, timeout, 401/403/429/5xx, refused redirect, malformed response, or budget
-  exhausted).
+  exhausted). Takes precedence over `1` so an incomplete run is never masked as stale-only.
 
 ## A minimal caller
 

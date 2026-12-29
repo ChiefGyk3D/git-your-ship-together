@@ -266,7 +266,7 @@ def test_lookup_budget_and_deadline_fail_closed(tmp_path: Path) -> None:
     assert mod.exit_code(report2, fail_on_stale=False) == 2
 
 
-def test_fail_on_stale_takes_precedence_over_unverified(tmp_path: Path) -> None:
+def test_errors_and_unverified_take_precedence_over_fail_on_stale(tmp_path: Path) -> None:
     body = (
         "jobs:\n  a:\n    steps:\n"
         f"      - uses: org/stale@{SHA_A} # v1.0.0\n"
@@ -276,7 +276,29 @@ def test_fail_on_stale_takes_precedence_over_unverified(tmp_path: Path) -> None:
     fetcher = FakeFetcher({"org/stale": "v2.0.0", "org/broken": mod.LookupError_("HTTP 500")})
     report = mod.run(tmp_path, fetcher)
     assert mod.exit_code(report, fail_on_stale=False) == 2
-    assert mod.exit_code(report, fail_on_stale=True) == 1
+    assert mod.exit_code(report, fail_on_stale=True) == 2
+
+
+def test_scan_ignores_uses_lines_inside_yaml_block_scalars() -> None:
+    text = (
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - name: Print example\n"
+        "        run: |\n"
+        "          cat <<'EOF'\n"
+        f"          - uses: fake/inside-pipe@{SHA_A} # v0.1.0\n"
+        "\n"
+        f"          uses: fake/after-blank@{SHA_A} # v0.1.0\n"
+        "          EOF\n"
+        "      - run: |-\n"
+        f"          uses: fake/dash-run@{SHA_A} # v0.1.0\n"
+        "      - name: Description folded\n"
+        "        description: >2-\n"
+        f"          uses: fake/folded@{SHA_A} # v0.1.0\n"
+        f"      - uses: actions/checkout@{SHA_B} # v4.1.0\n"
+    )
+    assert mod.scan_text(text) == [("actions/checkout", "v4.1.0")]
 
 
 # --- token host pinning & summary safety (K1, X1, F1, E1) -------------------
@@ -470,6 +492,43 @@ def test_loopback_server_never_receives_token_and_retries_transient_503() -> Non
             fetcher("org/ratelimit", 30.0)
         assert attempts["count"] == before_429 + 1, "429 must not be retried"
     finally:
+        _stop_server(server, thread)
+
+
+def test_trickle_response_aborts_at_total_deadline() -> None:
+    import time as time_mod
+
+    stop_trickle = threading.Event()
+
+    class TrickleHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            try:
+                for _ in range(200):
+                    if stop_trickle.is_set():
+                        break
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    stop_trickle.wait(0.05)
+            except OSError:
+                pass
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server, thread, url = _start_server(TrickleHandler)
+    try:
+        fetcher = mod.make_fetcher(url, None, timeout=5.0, max_retries=0)
+        t0 = time_mod.monotonic()
+        with pytest.raises(mod.LookupError_, match="deadline reached"):
+            fetcher("org/trickle", 0.25)
+        elapsed = time_mod.monotonic() - t0
+        assert elapsed < 1.5, f"trickle read did not abort promptly ({elapsed:.2f}s)"
+    finally:
+        stop_trickle.set()
         _stop_server(server, thread)
 
 
