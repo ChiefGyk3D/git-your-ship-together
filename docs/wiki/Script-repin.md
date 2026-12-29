@@ -54,7 +54,7 @@ access to this public repository is enough) and GNU `date` and `sed`.
 
 [`examples/dependabot-gyst.yml`](../../examples/dependabot-gyst.yml) is a `dependabot.yml` template for a caller: a `gyst` group
 for every reference to this repository (all of a caller's workflows move in one pull request), a separate group for every other
-action, and a 2-day cooldown. Dependabot moves the SHA and the version comment together, as it does for any pinned action.
+action, and a 7-day cooldown. Dependabot moves the SHA and the version comment together, as it does for any pinned action.
 Use it, this script, or both: the script covers a repository Dependabot does not.
 
 ## How it is tested

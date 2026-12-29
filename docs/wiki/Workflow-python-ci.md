@@ -42,16 +42,16 @@ jobs:
       egress-policy: block
 ```
 
-**Which Pythons the default tests.** The default `python-versions` is every CPython still in security support: 3.11 to 3.15
-as of 2026-10-30, each with its end date in `.github/python-support.json` (3.11 to 2027-10-31, 3.12 to 2028-10-31, 3.13 to
+**Which Pythons the default tests.** The default `python-versions` is every supported CPython (floor 3.12+ in security support): 3.12 to 3.15,
+each with its end date in `.github/python-support.json` (3.12 to 2028-10-31, 3.13 to
 2029-10-31, 3.14 to 2030-10-31, 3.15 to 2031-10-31, from the [devguide](https://devguide.python.org/versions/)). Each
-version is one `Test` job per runner, so the default is five jobs on one runner and ten on two. A caller that must keep
+version is one `Test` job per runner, so the default is four jobs on one runner and eight on two. A caller that must keep
 supporting an older Python lists it in `python-versions`; nothing here stops it. `tests/test_python_support.py` fails when a
 listed version is past its end date, so the default shrinks on schedule, and it holds every workflow default and the README
 equal to the file. The tool locks behind `security.yml` and `agent-scan.yml` stop at 3.14: some locked packages publish
 no 3.15 wheel yet.
 
-**A smaller matrix on pull requests.** Set `pr-python-versions: '["3.11", "3.15"]'` (the oldest and newest) and a pull request
+**A smaller matrix on pull requests.** Set `pr-python-versions: '["3.12", "3.15"]'` (the oldest and newest) and a pull request
 runs only those `Test` legs, while push, schedule and dispatch keep running the full `python-versions`. Add `on: schedule` to the
 caller for a weekly full run. The default is empty, which changes nothing. Each entry must be in `python-versions`, and with
 `coverage-threshold` set `coverage-python-version` must be an entry too; the job fails with an error otherwise. `CI green` still
@@ -104,6 +104,18 @@ row, and a test checks that the example grants every permission the workflow dec
   path, the step copies its base prefix cleanly with group/world write bits removed, creates a fresh virtual environment,
   verifies every traversed directory and symlink target plus the live interpreter, and exports it via `GITHUB_PATH` and
   `GITHUB_ENV`. Windows runners or any group-/world-writable ancestor fail closed.
+- **Registry mirror, availability scope, and bounded pull retry (`#428`, `#474`).** The `distro` job pulls Docker Hub images
+  through `mirror.gcr.io` first (`mirror.gcr.io:443` serves layer blobs directly with no external redirect), preserving digest
+  pins and leaving explicit non-Docker-Hub registries untouched, with up to 4 attempts and exponential backoff (5, 10, 20 s)
+  on transient transport errors (`i/o timeout`, `failed to copy`, HTTP 429/5xx). On a mirror miss (`manifest unknown` /
+  `not found`), it falls back to Docker Hub (`registry-1.docker.io`, `auth.docker.io`, `production.cloudfront.docker.com`).
+  The `docker` job configures BuildKit with `[registry."docker.io"] mirrors = ["mirror.gcr.io"]`. Default `egress-policy: block`
+  intentionally excludes the retargetable shared S3 virtual host (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`,
+  `#474`) and guarantees Docker Hub pulls only for images served via `mirror.gcr.io` or `production.cloudfront.docker.com`.
+  Callers pulling uncached Docker Hub images whose blobs redirect to legacy S3 must mirror the image to `ghcr.io` and add
+  `ghcr.io:443 pkg-containers.githubusercontent.com:443` to `extra-allowed-endpoints` (preferred, since `distro-allowed-endpoints`
+  does not include GHCR by default), or explicitly opt in to legacy S3 via `extra-allowed-endpoints`. Verified by
+  `tests/test_docker_pull_retry.py`.
 
 <!-- inputs -->
 

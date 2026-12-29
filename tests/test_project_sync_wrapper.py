@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 import yaml
+from workflow_files import collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO / ".github" / "workflows" / "project-sync.yml"
@@ -182,16 +183,27 @@ def checkout_missing_before_safo(workflow: dict) -> list[str]:
     return bad
 
 
-def test_checkout_precedes_safo_wherever_a_file_input_is_passed():
+def safo_checkout_violations(
+    workflows_dir: Path = REPO / ".github" / "workflows",
+) -> tuple[int, list[tuple[str, list[str]]]]:
     seen = 0
-    for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+    bad: list[tuple[str, list[str]]] = []
+    for path in collect_workflows(workflows_dir):
         data = yaml.safe_load(path.read_text())
         seen += sum(
             str(s.get("uses", "")).startswith(SAFO_ACTION_PREFIX)
             for job in (data.get("jobs") or {}).values()
             for s in job.get("steps") or []
         )
-        assert checkout_missing_before_safo(data) == [], path.name
+        missing = checkout_missing_before_safo(data)
+        if missing:
+            bad.append((path.name, missing))
+    return seen, bad
+
+
+def test_checkout_precedes_safo_wherever_a_file_input_is_passed():
+    seen, bad = safo_checkout_violations()
+    assert bad == [], bad
     assert seen >= 1, "no safo step collected; the guard looked at nothing"
 
 

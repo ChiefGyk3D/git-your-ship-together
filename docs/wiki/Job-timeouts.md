@@ -29,8 +29,6 @@ Minutes. "Cap before" is the number the job ran under before this change (a fixt
 | fixture / Changelog fragment | 17 | 0.3 | 0.9 | 0.9 | 15 | 10 |
 | fixture / Commit claims | 17 | 0.3 | 0.5 | 0.5 | 15 | 10 |
 | fixture / Container build | 29 | 0.6 | 1.2 | 2.9 | 15 | 10 |
-| fixture / Distro (debian:12, ubuntu-24.04) | 29 | 0.7 | 0.9 | 1.8 | 15 | 10 |
-| fixture / Distro (debian:12, ubuntu-24.04-arm) | 29 | 0.7 | 0.8 | 1.2 | 15 | 10 |
 | fixture / Distro (debian:13, ubuntu-24.04) | 29 | 0.7 | 0.8 | 0.8 | 15 | 10 |
 | fixture / Distro (debian:13, ubuntu-24.04-arm) | 29 | 0.7 | 0.9 | 1.7 | 15 | 10 |
 | fixture / Distro (kalilinux/kali-rolling, ubuntu-24.04) | 29 | 0.7 | 1.0 | 1.1 | 15 | 10 |
@@ -41,8 +39,6 @@ Minutes. "Cap before" is the number the job ran under before this change (a fixt
 | fixture / Distro (ubuntu:24.04, ubuntu-24.04-arm) | 29 | 0.7 | 0.8 | 0.9 | 15 | 10 |
 | fixture / Lint | 29 | 0.4 | 0.5 | 1.1 | 15 | 10 |
 | fixture / Smoke test | 29 | 0.4 | 0.9 | 1.1 | 15 | 10 |
-| fixture / Test (Python 3.11, ubuntu-24.04) | 29 | 0.5 | 0.7 | 0.7 | 15 | 10 |
-| fixture / Test (Python 3.11, ubuntu-24.04-arm) | 29 | 0.5 | 0.7 | 0.7 | 15 | 10 |
 | fixture / Test (Python 3.12, ubuntu-24.04) | 29 | 0.5 | 0.6 | 0.6 | 15 | 10 |
 | fixture / Test (Python 3.12, ubuntu-24.04-arm) | 29 | 0.5 | 0.6 | 0.6 | 15 | 10 |
 | fixture / Test (Python 3.13, ubuntu-24.04) | 29 | 0.5 | 0.8 | 1.5 | 15 | 10 |

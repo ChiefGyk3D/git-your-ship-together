@@ -14,9 +14,7 @@ fix - a check that cannot fail is decoration.
 from __future__ import annotations
 
 import json
-import os
 import re
-import stat
 import subprocess
 import sys
 import textwrap
@@ -25,21 +23,24 @@ from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
+from workflow_files import (
+    collect_actions,
+    collect_repo_workflows_and_actions,
+    collect_workflows,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOWS = REPO / ".github" / "workflows"
 ACTIONS = REPO / ".github" / "actions"
 README = REPO / "README.md"
 
-WORKFLOW_EXTENSIONS = frozenset({".yml", ".yaml"})
-
 
 def workflow_files(directory: Path = WORKFLOWS) -> list[Path]:
-    return sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in WORKFLOW_EXTENSIONS)
+    return collect_workflows(directory)
 
 
 WORKFLOW_FILES = workflow_files()
-ACTION_FILES = sorted(ACTIONS.glob("*/action.yml"))
+ACTION_FILES = collect_actions(ACTIONS)
 # Every workflow a caller may `uses:`. Most rules below apply to all of them.
 REUSABLE = [
     p
@@ -75,6 +76,7 @@ REUSABLE = [
         "repin.yml",
         "node-typecheck.yml",
         "upstream-sync.yml",
+        "pages-deploy.yml",
     )
 ]
 # The subset that fetches CI secrets. The Doppler rules are about those steps,
@@ -172,8 +174,8 @@ def all_steps(path: Path):
 
 
 def test_there_is_something_to_check():
-    assert len(REUSABLE) == 29, "expected the twenty-nine callable workflows"
-    assert len(DOPPLER) == 5, "expected five of them to fetch CI secrets"
+    assert len(REUSABLE) == 30, "expected the thirty callable workflows"
+    assert len(DOPPLER) == 6, "expected six of them to fetch CI secrets"
     assert [p.name for p in LANGUAGE_CI] == [
         "arduino-ci.yml",
         "bash-ci.yml",
@@ -201,6 +203,23 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 VERSION_COMMENT = re.compile(r"^\s*#\s*v\d+\.\d+(\.\d+)?\s*$")
 
 
+def pin_violations(path: Path, root: Path = REPO) -> list[str]:
+    problems: list[str] = []
+    for number, line in enumerate(path.read_text().splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue  # the usage example in the header shows `@<sha>`
+        match = USES.search(line)
+        if not match:
+            continue
+        where = f"{path.relative_to(root)}:{number}"
+        action, ref = match["action"], match["ref"]
+        if not SHA.match(ref):
+            problems.append(f"{where}: {action} is pinned to {ref!r}, not a commit SHA")
+        elif not VERSION_COMMENT.match(match["rest"]):
+            problems.append(f"{where}: {action} has no `# vX.Y.Z` comment after the SHA")
+    return problems
+
+
 @pytest.mark.parametrize("path", WORKFLOW_FILES + ACTION_FILES, ids=lambda p: str(p.relative_to(REPO)))
 def test_every_action_is_pinned_to_a_sha_with_a_version_comment(path):
     """A tag re-resolves on every run; a 40-hex SHA cannot.
@@ -210,16 +229,8 @@ def test_every_action_is_pinned_to_a_sha_with_a_version_comment(path):
     self-reference would make a caller's pin only as strong as this repo's
     default branch. The Doppler steps are inlined instead (see below).
     """
-    for number, line in enumerate(path.read_text().splitlines(), start=1):
-        if line.lstrip().startswith("#"):
-            continue  # the usage example in the header shows `@<sha>`
-        match = USES.search(line)
-        if not match:
-            continue
-        where = f"{path.relative_to(REPO)}:{number}"
-        action, ref = match["action"], match["ref"]
-        assert SHA.match(ref), f"{where}: {action} is pinned to {ref!r}, not a commit SHA"
-        assert VERSION_COMMENT.match(match["rest"]), f"{where}: {action} has no `# vX.Y.Z` comment after the SHA"
+    problems = pin_violations(path)
+    assert not problems, "\n".join(problems)
 
 
 @pytest.mark.parametrize("path", REUSABLE, ids=lambda p: p.name)
@@ -306,6 +317,9 @@ ALLOWED_WRITES = {
     ("security.yml", "scorecard", "id-token"),
     ("project-sync.yml", "sync", "id-token"),  # the project token comes from Doppler over OIDC
     ("repin.yml", "repin", "id-token"),  # the re-pin App key comes from Doppler over OIDC
+    # The Cloudflare Pages deploy: the deploy job alone holds the grant (the Cloudflare credentials come from Doppler
+    # over OIDC); it runs no caller command and never on a pull request, and the build job holds contents: read only.
+    ("pages-deploy.yml", "deploy", "id-token"),
     # Publishing the image, its signature, SBOM attestation and provenance.
     ("container-release.yml", "build", "packages"),  # the per-platform temporary tag
     ("container-release.yml", "merge", "packages"),
@@ -410,6 +424,7 @@ ALLOWED_WRITES = {
     ("ci.yml", "fixture-pages", "id-token"),
     ("ci.yml", "fixture-project-sync", "id-token"),
     ("ci.yml", "fixture-repin", "id-token"),  # what a caller grants for the Doppler fetch
+    ("ci.yml", "fixture-pages-deploy", "id-token"),  # likewise; deploy: false skips the job that uses it
     ("ci.yml", "fixture-wiki", "contents"),
     # upstream-sync.yml: the `publish` job alone holds the two writes (the `upstream-seen` record and the pull
     # request branch, then the pull request) and runs none of the caller's commands; those run in `build`, which
@@ -553,6 +568,18 @@ def test_every_actionlint_job_allows_the_pypi_hosts_its_pipx_install_needs(path)
 ANY_EXPRESSION = re.compile(r"\$\{\{")
 
 
+def run_interpolation_violations(path: Path, root: Path = REPO) -> list[str]:
+    problems: list[str] = []
+    for job_name, step in all_steps(path):
+        body = step.get("run")
+        if not isinstance(body, str):
+            continue
+        found = ANY_EXPRESSION.search(body)
+        if found:
+            problems.append(f"{path.relative_to(root)}: job {job_name!r} interpolates {found.group(0)!r} into run:")
+    return problems
+
+
 @pytest.mark.parametrize("path", WORKFLOW_FILES + ACTION_FILES, ids=lambda p: str(p.relative_to(REPO)))
 def test_no_run_block_interpolates_untrusted_context(path):
     """No template expression belongs in a `run:` script.
@@ -561,12 +588,8 @@ def test_no_run_block_interpolates_untrusted_context(path):
     go through env: and are read by the shell as data. `bash -c "$COMMAND"` is
     the one sanctioned way to run a caller's command string.
     """
-    for job_name, step in all_steps(path):
-        body = step.get("run")
-        if not isinstance(body, str):
-            continue
-        found = ANY_EXPRESSION.search(body)
-        assert not found, f"{path.relative_to(REPO)}: job {job_name!r} interpolates {found.group(0)!r} into run:"
+    problems = run_interpolation_violations(path)
+    assert not problems, "\n".join(problems)
 
 
 # --- the Doppler steps are one thing, written in several places ------------
@@ -631,6 +654,7 @@ def test_the_inlined_doppler_script_matches_the_composite_action():
         "security.yml",
         "project-sync.yml",
         "repin.yml",
+        "pages-deploy.yml",
     }, "an inlined Doppler script was not found; the copy check must not shrink"
     expected = {name: [expected_doppler_script(name, composite[0])] for name in copies}
     assert copies == expected, "an inlined Doppler script differs from .github/actions/doppler-secrets/action.yml"
@@ -981,6 +1005,10 @@ DOWNLOAD = re.compile(r"\bcurl\b")
 # The one curl that calls an API instead of downloading a tool. The exemption is a name AND a shape: the step must
 # still look like a bounded API call, and a step of that name that stops looking like one loses it.
 API_CALL_STEPS = {("lory-audit.yml", "Call the Lory pipeline scan API")}
+# The one curl that reads a live web page to look for a string in it. Its output is a temporary file that grep reads and
+# nothing runs; the exemption is a name AND a shape (live_check_problems), and a step of that name that stops looking
+# like one loses it.
+LIVE_CHECK_STEPS = {("pages-deploy.yml", "Check that the live URL serves the deployed content")}
 EXECUTES = re.compile(
     r"\b(?:bash|sh|zsh|dash)\b\s+\S|\beval\b|\bsource\b|\bchmod\b|\btar\b|\bunzip\b|\binstall\b|\bxargs\b|\bexec\b"
 )
@@ -1027,6 +1055,91 @@ def api_call_problems(body: str) -> list[str]:
     return problems
 
 
+def live_check_problems(body: str) -> list[str]:
+    """What an exempt live-page check must still be: ONE curl, https only, bounded in time and size, the URL taken from
+    the environment and checked first, its output a temporary file that only grep reads, nothing run or sourced."""
+    problems = []
+    count, call = curl_invocations(body)
+    if count != 1:
+        problems.append(f"exactly one curl invocation is allowed, found {count}")
+    else:
+        for needle in (
+            "--fail",
+            "--proto '=https'",
+            "--proto-redir '=https'",
+            "--max-time",
+            "--max-filesize",
+            '--output "$body"',
+        ):
+            if needle not in call:
+                problems.append(f"the curl call does not carry {needle}")
+        if '-- "$URL"' not in call or call.count("$URL") != 1:
+            problems.append('the only URL must be "$URL", once, after --')
+    if "mktemp" not in body or 'grep -qF -- "$NEEDLE" "$body"' not in body:
+        problems.append("the body must be a mktemp file that grep -qF reads")
+    if [line for line in code_lines(body).splitlines() if re.search(r"https?://", line) and "=~" not in line]:
+        problems.append("no URL literal belongs in the script outside its validation pattern")
+    if EXECUTES.search(code_lines(body)):
+        problems.append("the step executes or sources something")
+    if re.search(r"\|\s*(?:ba|z|da)?sh\b", code_lines(body)):
+        problems.append("the step pipes into a shell")
+    problems.extend(live_check_allowlist_problems(body))
+    return problems
+
+
+# The only command words the live-check step may use, and the only places the fetched file may be named. Everything
+# else (an interpreter, a helper, a redirection that starts a command, any substitution) is outside the pinned shape.
+LIVE_ALLOWED_WORDS = {"curl", "grep", "echo", "exit", "sleep", "[", "TEST", "true", "false", ":", "set", "trap"}
+LIVE_KEYWORDS = {"if", "then", "else", "elif", "fi", "while", "do", "done", "!"}
+LIVE_BODY_USES = ('--output "$body"', 'grep -qF -- "$NEEDLE" "$body"', 'rm -f -- "$body"')
+LIVE_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+
+
+def live_check_allowlist_problems(body: str) -> list[str]:
+    """The live-check step as an allowlist: a mktemp file, curl and `grep -qF` on it, plain control flow, and the
+    echo/exit/sleep/test builtins. Any other command word, any substitution or here-document, and any use of the
+    fetched file outside `--output`, `grep -qF` and the cleanup trap is a problem."""
+    problems = []
+    code = re.sub(r"\\\n\s*", " ", code_lines(body))
+    stripped = code
+    for use in LIVE_BODY_USES:
+        stripped = stripped.replace(use, "")
+    if re.search(r"\$\{?body\b|\$\{!?body", stripped):
+        problems.append("the fetched file is used outside --output, grep -qF and the cleanup trap")
+    code = re.sub(r"(?m)^(\s*)body=\$\(mktemp\)\s*$", r"\1body=MKTEMP", code)
+    init_m = re.search(r"(?m)^n=[0-9]+\s*$", code)
+    inc_m = re.search(r"(?m)^\s*n=\$\(\(n \+ 1\)\)\s*$", code)
+    if inc_m and (not init_m or init_m.start() > inc_m.start()):
+        problems.append("loop counter n must be initialized to a literal integer before incrementing")
+    code = re.sub(r"(?m)^(\s*)n=\$\(\(n \+ 1\)\)\s*$", r"\1n=0", code)
+    if re.search(r"`|\$\(|<\(|>\(|<<", code):
+        problems.append("a command substitution, process substitution or here-document is not part of the pinned shape")
+    for match in re.finditer(r"\[\[\s([^\n]*?)\s\]\]", code):
+        if not re.fullmatch(r'(?:!\s+)?"\$[A-Z_]+" (?:=~|==) \S+', match.group(1)):
+            problems.append("[[ ... ]] is only for single-variable =~ or == checks")
+    code = re.sub(r"\[\[\s[^\n]*?\s\]\]", " TEST ", code)
+    trap = re.search(r"^\s*trap\s+('rm -f -- \"\$body\"')\s+EXIT\s*$", code, re.M)
+    if not trap or len(re.findall(r"\btrap\b", code)) != 1:
+        problems.append("the cleanup is not exactly: trap 'rm -f -- \"$body\"' EXIT")
+    masked = LIVE_QUOTED.sub("Q", code)
+    for segment in re.split(r"&&|\|\||[;|&\n(){}]", masked):
+        words = segment.split()
+        while words and words[0] in LIVE_KEYWORDS:
+            words.pop(0)
+        if not words:
+            continue
+        first = words[0]
+        if re.fullmatch(r"(?:body=MKTEMP|n=[0-9]+)", first):
+            continue
+        if first not in LIVE_ALLOWED_WORDS:
+            problems.append(f"command word {first!r} is not allowed in the live check")
+        elif first == "set" and not re.fullmatch(r"set -[euo]+(?: pipefail)?", " ".join(words)):
+            problems.append("set is only for -e/-u/-o pipefail")
+        elif first == "grep" and " ".join(words) != "grep -qF -- Q Q":
+            problems.append("grep is only for the pinned grep -qF")
+    return problems
+
+
 def download_problem(workflow: str, step: dict) -> str | None:
     """Why this curl step breaks the pinned-hash rule, or None when it is allowed."""
     body = step.get("run")
@@ -1034,6 +1147,9 @@ def download_problem(workflow: str, step: dict) -> str | None:
         return None
     if (workflow, step.get("name")) in API_CALL_STEPS:
         problems = api_call_problems(body)
+        return "; ".join(problems) if problems else None
+    if (workflow, step.get("name")) in LIVE_CHECK_STEPS:
+        problems = live_check_problems(body)
         return "; ".join(problems) if problems else None
     if "sha256sum -c" not in body:
         return "downloads with curl and never checks a hash"
@@ -1164,7 +1280,7 @@ sys.exit(os.environ["FAIL_PIN"] in pins)
         return result, calls
 
 
-@pytest.mark.parametrize("fail_pin", ["", "numpy==2.4.6"])
+@pytest.mark.parametrize("fail_pin", ["", "numpy==2.5.5"])
 def test_security_self_audits_fixture_and_every_tool_lock(fail_pin):
     command = jobs(load(WORKFLOWS / "security-self.yml"))["security"]["with"]["audit-command"]
     result, calls = run_lock_audit(["/bin/bash", "-eo", "pipefail", "-c", command], fail_pin)
@@ -1548,16 +1664,15 @@ def test_python_ci_installs_a_pinned_ruff_by_default():
     assert re.search(r"ruff==\d+\.\d+\.\d+", default), default
 
 
-# `docker pull` fetches layer blobs from Docker's registry (registry-1.docker.io), then from the CDN or S3 host
-# the registry redirects to. hammunition-bunker PR 54 (issue #282) failed the distro pull under block with
-# `domain not allowed: docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`. Docker's Desktop allowlist page
-# (docs.docker.com/desktop/setup/allow-list/, modified 2026-09-29) names the first three but not the S3 host, so
-# that one rests on the measured log.
+# `distro` pulls Docker Hub images through `mirror.gcr.io` first, with Docker Hub registry/auth/CDN as fallback
+# for un-mirrored non-official images (#428, #474). The shared S3 virtual host
+# (`docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`) is intentionally excluded because a virtual-hosted
+# S3 endpoint allows any bucket to be addressed via the HTTP `Host` header.
 DOCKER_PULL_HOSTS = {
+    "mirror.gcr.io:443",
     "auth.docker.io:443",
     "registry-1.docker.io:443",
     "production.cloudfront.docker.com:443",
-    "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443",
 }
 
 
@@ -1567,6 +1682,9 @@ def test_the_distro_default_allows_every_host_a_docker_pull_reaches(name):
         "default"
     ].split()
     assert DOCKER_PULL_HOSTS <= set(endpoints), f"{name}: the distro image pull is blocked under block"
+    assert "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443" not in set(endpoints), (
+        f"{name}: shared S3 virtual host must not be in default distro-allowed-endpoints"
+    )
     assert not any("*" in e for e in endpoints), f"{name}: allow-list has a wildcard"
 
 
@@ -1601,27 +1719,6 @@ BUILDKIT_DIGEST = "sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9
 BUILDKIT_IMAGE = f"image=mirror.gcr.io/moby/buildkit@{BUILDKIT_DIGEST}"
 
 
-_BUILDX_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", "node_modules"})
-_ACTION_FILENAMES = frozenset({"action.yml", "action.yaml"})
-
-
-def _is_confined_regular_file(path: Path, root_resolved: Path) -> bool:
-    """True when path resolves to an existing regular file under root_resolved outside skipped dirs."""
-    try:
-        resolved = path.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return False
-    if not resolved.is_relative_to(root_resolved):
-        return False
-    if any(part in _BUILDX_SKIP_DIRS for part in resolved.relative_to(root_resolved).parts[:-1]):
-        return False
-    try:
-        st = resolved.stat()
-    except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode)
-
-
 def _is_setup_buildx_uses(uses: str) -> bool:
     lower = uses.lower()
     return lower == "docker/setup-buildx-action" or lower.startswith(
@@ -1631,34 +1728,11 @@ def _is_setup_buildx_uses(uses: str) -> bool:
 
 def _buildx_steps(root=REPO):
     """Every docker/setup-buildx-action step in .github/workflows (.yml and .yaml) and in composite actions."""
-    root_resolved = Path(root).resolve()
-    files: set[Path] = set()
-
-    workflows_dir = root_resolved / ".github" / "workflows"
-    try:
-        workflows_resolved = workflows_dir.resolve(strict=True)
-    except (OSError, RuntimeError):
-        workflows_resolved = None
-    if (
-        workflows_resolved is not None
-        and workflows_resolved.is_relative_to(root_resolved)
-        and workflows_resolved.is_dir()
-    ):
-        for entry in workflows_dir.iterdir():
-            if entry.suffix.lower() in WORKFLOW_EXTENSIONS and _is_confined_regular_file(entry, root_resolved):
-                files.add(entry)
-
-    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
-        dir_p = Path(dirpath)
-        dirnames[:] = sorted(d for d in dirnames if d not in _BUILDX_SKIP_DIRS and not (dir_p / d).is_symlink())
-        for fname in filenames:
-            if fname in _ACTION_FILENAMES:
-                candidate = dir_p / fname
-                if _is_confined_regular_file(candidate, root_resolved):
-                    files.add(candidate)
+    root_path = Path(root)
+    files = collect_repo_workflows_and_actions(root_path)
 
     found: dict[str, list[dict]] = {}
-    for path in sorted(files):
+    for path in files:
         doc = load(path)
         if not isinstance(doc, dict):
             continue
@@ -1677,7 +1751,7 @@ def _buildx_steps(root=REPO):
                 if not isinstance(step, dict):
                     continue
                 if _is_setup_buildx_uses(str(step.get("uses", "")).strip()):
-                    found.setdefault(path.relative_to(root_resolved).as_posix(), []).append(step)
+                    found.setdefault(path.relative_to(root_path).as_posix(), []).append(step)
     return found
 
 
@@ -1910,13 +1984,9 @@ def test_the_dependabot_pin_file_carries_the_approved_digest():
     assert entry[0]["schedule"]["interval"] == "weekly"
 
 
-# Lists that already carried the S3 host before issue 472 (issue 282's distro pull, base-image-digest). They share the
-# Host-header risk and are tracked apart; any other list must not grow one.
-AWS_EXCEPTIONS = {
-    ("base-image-digest.yml", "allowed-endpoints"),
-    ("bash-ci.yml", "distro-allowed-endpoints"),
-    ("python-ci.yml", "distro-allowed-endpoints"),
-}
+# All shared S3 virtual-host entries were removed (#474) once Docker Hub pulls routed through mirror.gcr.io (#428).
+# No default allow-list in any workflow may carry an amazonaws virtual host.
+AWS_EXCEPTIONS: set[tuple[str, str]] = set()
 
 
 def test_no_other_default_allow_list_names_an_amazonaws_host():
@@ -1931,4 +2001,4 @@ def test_no_other_default_allow_list_names_an_amazonaws_host():
                 if "amazonaws" in spec["default"]:
                     with_aws.add((path.name, key))
     assert seen, "no endpoint default collected"
-    assert with_aws == AWS_EXCEPTIONS, f"unexpected or stale amazonaws entries: {with_aws ^ AWS_EXCEPTIONS}"
+    assert with_aws == AWS_EXCEPTIONS, f"unexpected amazonaws entries: {with_aws ^ AWS_EXCEPTIONS}"
