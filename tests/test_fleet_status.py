@@ -1188,6 +1188,40 @@ def test_ci_interleaved_sha_on_page1_still_finds_failure_on_page2_via_head_sha(t
     assert by_name(doc)["current"]["ci"] == "failure"
 
 
+def test_ci_empty_head_sha_followup_retains_page1_failure_and_fails_closed_on_success(tmp_path):
+    sha_a = "a" * 40
+    routes = fleet()
+
+    # Case 1: first page has failure for SHA A + next link; head_sha followup returns empty -> still failure.
+    routes[f"/repos/{OWNER}/current/actions/runs"] = lambda params: (
+        Reply(
+            200,
+            {"workflow_runs": [run("failure", sha=sha_a)]},
+            {"link": f'<https://api.github.com/repos/{OWNER}/current/actions/runs?page=2>; rel="next"'},
+        )
+        if "head_sha" not in params
+        else Reply(200, {"workflow_runs": []})
+    )
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["ci"] == "failure"
+
+    # Case 2: first page has success for SHA A + next link; head_sha followup returns empty -> n/a (never success).
+    routes[f"/repos/{OWNER}/current/actions/runs"] = lambda params: (
+        Reply(
+            200,
+            {"workflow_runs": [run("success", sha=sha_a)]},
+            {"link": f'<https://api.github.com/repos/{OWNER}/current/actions/runs?page=2>; rel="next"'},
+        )
+        if "head_sha" not in params
+        else Reply(200, {"workflow_runs": []})
+    )
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["ci"] == "n/a"
+    assert doc["totals"]["ci_red"] is None
+
+
 def test_malformed_check_list_elements_return_unknown(tmp_path):
     routes = fleet()
     routes[f"/repos/{OWNER}/current/branches/main/protection"] = Reply(

@@ -420,10 +420,9 @@ def read_ci(client: Client, full: str, branch: str) -> str:
     if not isinstance(head_sha, str) or not head_sha:
         return "n/a"
     fetch_next, truncated = _pagination_step(headers, len(raw_runs), 1)
-    if not fetch_next and not truncated:
-        newest = [r for r in raw_runs if r.get("head_sha") == head_sha]
-    else:
-        newest = []
+    newest = [r for r in raw_runs if r.get("head_sha") == head_sha]
+    if fetch_next or truncated:
+        filtered_runs: list[dict] = []
         for page in range(1, MAX_PAGES + 1):
             query = urllib.parse.urlencode(
                 {"branch": branch, "event": "push", "head_sha": head_sha, "per_page": 100, "page": page}
@@ -434,10 +433,13 @@ def read_ci(client: Client, full: str, branch: str) -> str:
             page_runs = body.get("workflow_runs")
             if not isinstance(page_runs, list) or any(not isinstance(r, dict) for r in page_runs):
                 return "n/a"
-            newest.extend(r for r in page_runs if r.get("head_sha") == head_sha)
+            filtered_runs.extend(r for r in page_runs if r.get("head_sha") == head_sha)
             fetch_next, truncated = _pagination_step(headers, len(page_runs), page)
             if not fetch_next:
                 break
+        newest.extend(filtered_runs)
+        if not filtered_runs:
+            truncated = True
     conclusions: set[str | None] = set()
     incomplete = False
     for r in newest:
@@ -450,7 +452,7 @@ def read_ci(client: Client, full: str, branch: str) -> str:
             incomplete = True
     if conclusions & {"failure", "timed_out", "startup_failure", "cancelled", "action_required"}:
         return "failure"
-    if truncated:
+    if truncated or not conclusions:
         return "n/a"
     if incomplete:
         return "other"
