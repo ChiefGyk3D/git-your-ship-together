@@ -688,21 +688,29 @@ def insert_release_section(existing_text: str | None, version: str, section: str
     lines = normalized.splitlines(keepends=True)
     insert_idx: int | None = None
     in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
     for idx, line in enumerate(lines):
         stripped = line.rstrip("\n")
-        fence_match = re.match(r"^\s{0,3}(`{3,}|~{3,})", stripped)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker[0]
-            elif marker[0] == fence_marker:
-                in_fence = False
-                fence_marker = ""
-            continue
         if in_fence:
+            close_match = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", stripped)
+            if close_match:
+                close_marker = close_match.group(1)
+                if close_marker[0] == fence_char and len(close_marker) >= fence_len:
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
             continue
+        open_match = re.match(r"^ {0,3}(`{3,}|~{3,})", stripped)
+        if open_match:
+            marker = open_match.group(1)
+            if marker[0] == "`" and "`" in stripped[open_match.end() :]:
+                pass
+            else:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
         if duplicate_re.match(stripped):
             raise CheckFailure(f"changelog already contains a section for {q(version)}")
         if insert_idx is None and LEVEL2_HEADING_RE.match(stripped) and not UNRELEASED_HEADING_RE.match(stripped):
@@ -1088,8 +1096,13 @@ def cmd_release(args: argparse.Namespace) -> int:
                         return EXIT_OK
 
                     # Move fragments into a private 0700 staging directory BEFORE reading their final
-                    # bytes for CHANGELOG.md so an external process replacing a filename in `dir_rel`
-                    # can never have its replacement unlinked or diverge from the written release notes.
+                    # bytes for CHANGELOG.md, and verify each staged file's full identity against
+                    # `pre_fragments` so any swap between initial validation and staging fails closed
+                    # and rolls back without modifying CHANGELOG.md.
+                    pre_identities = {
+                        frag.filename: (frag.dev, frag.ino, frag.size, frag.mtime_ns, frag.sha256)
+                        for frag in pre_fragments
+                    }
                     stage_name, stage_fd = _create_stage_dir(dir_fd)
                     staged_names: list[str] = []
                     changelog_written = False
@@ -1113,6 +1126,20 @@ def cmd_release(args: argparse.Namespace) -> int:
                             print(f"FAIL no changelog fragments found in {q(dir_rel)}", file=sys.stderr)
                             _rollback_staged_files(dir_fd, stage_fd, stage_name, staged_names)
                             return EXIT_FAIL
+
+                        staged_identities = {
+                            frag.filename: (frag.dev, frag.ino, frag.size, frag.mtime_ns, frag.sha256)
+                            for frag in fragments
+                        }
+                        if staged_identities != pre_identities:
+                            changed = sorted(
+                                name
+                                for name in set(pre_identities) | set(staged_identities)
+                                if pre_identities.get(name) != staged_identities.get(name)
+                            )
+                            raise UsageOrRuntimeError(
+                                f"fragment {q(changed[0])} changed between validation and staging"
+                            )
 
                         section = render_fragments(fragments, version=version, release_date=release_date)
 

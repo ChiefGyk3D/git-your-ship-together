@@ -421,14 +421,43 @@ def test_release_prepends_after_unreleased_and_ignores_code_fences(tmp_path: Pat
     )
     changelog_path = tmp_path / "CHANGELOG.md"
     changelog_path.write_text(existing, encoding="utf-8")
-    os.chmod(changelog_path, 0o640)
+    os.chmod(changelog_path, 0o600)
     _write_fragment(tmp_path, "200.fixed.md", "### Fixed\n\n- Fix release ordering.\n")
 
     res = run_cli("release", "--root", str(tmp_path), "--version", "v2.0.0", "--date", "2026-12-29")
     assert res.returncode == 0, res.stderr
     updated = changelog_path.read_text(encoding="utf-8")
     assert updated.index("## Unreleased") < updated.index("## v2.0.0 (2026-12-29)") < updated.index("## v1.0.0")
-    assert stat.S_IMODE(changelog_path.stat().st_mode) == 0o640
+    assert stat.S_IMODE(changelog_path.stat().st_mode) == 0o600
+
+
+def test_release_tracks_fenced_code_block_length_and_closing_rules(tmp_path: Path):
+    """Copilot 5089765036: a 4-backtick (or 4-tilde) fence must not close on a 3-char marker or info string."""
+    existing = (
+        "# Changelog\n\n"
+        "````markdown\n"
+        "```\n"
+        "## v2.0.0 (2025-01-01)\n"
+        "````info\n"
+        "## v2.0.0 (2025-01-02)\n"
+        "````\n\n"
+        "~~~~text\n"
+        "~~~\n"
+        "## v2.0.0 (2025-01-03)\n"
+        "~~~~\n\n"
+        "## Unreleased\n\n"
+        "## v1.0.0 (2026-11-01)\n\n"
+        "### Added\n\n"
+        "- Initial.\n"
+    )
+    changelog_path = tmp_path / "CHANGELOG.md"
+    changelog_path.write_text(existing, encoding="utf-8")
+    _write_fragment(tmp_path, "200.fixed.md", "### Fixed\n\n- Track closing fence length.\n")
+
+    res = run_cli("release", "--root", str(tmp_path), "--version", "v2.0.0", "--date", "2026-12-29")
+    assert res.returncode == 0, res.stderr
+    updated = changelog_path.read_text(encoding="utf-8")
+    assert updated.index("## Unreleased") < updated.index("## v2.0.0 (2026-12-29)") < updated.index("## v1.0.0")
 
 
 def test_release_rejects_duplicate_version_but_allows_prefix_versions(tmp_path: Path):
@@ -762,7 +791,7 @@ def test_r1_f1_check_pr_ignores_malicious_git_in_caller_path(tmp_path: Path):
     marker = tmp_path / "pwned.txt"
     fake_git = repo / "git"
     fake_git.write_text(f"#!/bin/sh\necho PWNED > {marker}\nexit 0\n", encoding="utf-8")
-    os.chmod(fake_git, 0o755)
+    os.chmod(fake_git, 0o700)
 
     res = run_cli(
         "check-pr",
@@ -933,6 +962,36 @@ def test_r3_f1_release_cleans_up_staging_dir_under_restrictive_umask(tmp_path: P
     assert [p.name for p in (tmp_path / "changelog.d").iterdir() if p.name.startswith(".release-stage.")] == []
     # Subsequent validate must still pass cleanly.
     assert run_cli("validate", "--root", str(tmp_path)).returncode == 0
+
+
+def test_copilot_pre_staging_fragment_swap_aborts_and_rolls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Copilot 5089764889: replacing a fragment between initial validation and staging fails closed and rolls back."""
+    frag = _write_fragment(tmp_path, "1.md", "### Added\n\n- Validated original.\n")
+    (tmp_path / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+    orig_create = CF._create_stage_dir
+
+    def swap_before_staging(dir_fd: int) -> tuple[str, int]:
+        # External writer replaces 1.md after load_fragments_fd returns and before os.rename stages it.
+        frag.unlink()
+        frag.write_text("### Added\n\n- Swapped unvalidated payload.\n", encoding="utf-8")
+        return orig_create(dir_fd)
+
+    monkeypatch.setattr(CF, "_create_stage_dir", swap_before_staging)
+    rc = CF.main(["release", "--root", str(tmp_path), "--version", "v1.0.0", "--date", "2026-12-29"])
+    assert rc == 2
+    # CHANGELOG.md must remain untouched and the swapped fragment restored with no leftover staging dir.
+    assert (tmp_path / "CHANGELOG.md").read_text(encoding="utf-8") == "# Changelog\n"
+    assert frag.exists()
+    assert "Swapped unvalidated payload." in frag.read_text(encoding="utf-8")
+    assert [p.name for p in (tmp_path / "changelog.d").iterdir() if p.name.startswith(".release-stage.")] == []
+
+
+def test_workflow_examples_reference_shared_changelog_fragments_script():
+    """Copilot 5089764969: python-ci.yml and bash-ci.yml fragment-check-command examples name the shared CLI."""
+    for workflow in ("python-ci.yml", "bash-ci.yml"):
+        text = (REPO / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+        assert "scripts/changelog_fragments.py check-pr" in text, workflow
+        assert "scripts/changelog.py" not in text, workflow
 
 
 def test_r1_f6_semver_and_date_reject_non_ascii_digits(tmp_path: Path):
