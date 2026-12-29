@@ -395,6 +395,7 @@ def test_the_helper_hardening_bites_against_a_loopback_server(tmp_path, fetch_tl
         env = {
             **os.environ,
             "HOME": str(home),
+            "RUNNER_TEMP": str(tmp_path),
             "CURL_HOME": str(home),
             "XDG_CONFIG_HOME": str(home),
             "CURL_CA_BUNDLE": str(fetch_tls_cert / "cert.pem"),
@@ -647,13 +648,31 @@ def test_rejects_dangling_symlink_cached_file(box):
 
 
 def test_rejects_directory_at_cached_path(box):
+    # Reproduces Copilot 5092152633: never recursively delete a directory passed as OUTFILE.
+    assert "rm -rf" not in source_block()
     out = box / "work" / "asset"
     out.mkdir()
     (out / "decoy").write_bytes(b"decoy")
     r = run(box, [OK])
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert calls(box) == 1
-    assert out.is_file() and not out.is_dir() and out.read_bytes() == GOOD
+    assert r.returncode == 2
+    assert calls(box) == 0
+    assert out.is_dir() and (out / "decoy").read_bytes() == b"decoy"
+    assert "output path is a directory" in r.stdout
+
+    # Passing RUNNER_TEMP itself as OUTFILE must fail closed without touching its contents.
+    runner_temp = box / "runner-temp"
+    runner_temp.mkdir()
+    keep = runner_temp / "keep"
+    keep.write_bytes(b"important")
+    r2 = run(
+        box,
+        [OK],
+        env={"RUNNER_TEMP": str(runner_temp)},
+        body=f'fetch_release "{URL}" "{runner_temp}" "{sha256(GOOD)}"',
+    )
+    assert r2.returncode == 2
+    assert calls(box) == 0
+    assert keep.read_bytes() == b"important"
 
 
 def test_rejects_fifo_at_cached_path(box):
@@ -772,6 +791,26 @@ def test_rejects_symlinked_intermediate_directory_outside_runner_temp(box):
     assert r.returncode == 2
     assert calls(box) == 0
     assert "must not be a symlink" in r.stdout
+    assert outside_asset.read_bytes() == b"precious-outside-data"
+
+
+def test_rejects_output_path_outside_runner_temp(box):
+    # Reproduces Copilot 5092152607: when RUNNER_TEMP is set, any path outside it must be refused.
+    runner_temp = box / "runner-temp"
+    runner_temp.mkdir()
+    outside = box / "outside"
+    outside.mkdir()
+    outside_asset = outside / "asset"
+    outside_asset.write_bytes(b"precious-outside-data")
+    r = run(
+        box,
+        [OK],
+        env={"RUNNER_TEMP": str(runner_temp)},
+        body=f'fetch_release "{URL}" "{outside_asset}" "{sha256(GOOD)}"',
+    )
+    assert r.returncode == 2
+    assert calls(box) == 0
+    assert "must be inside RUNNER_TEMP" in r.stdout
     assert outside_asset.read_bytes() == b"precious-outside-data"
 
 

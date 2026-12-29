@@ -14,10 +14,10 @@
 #   hash differs, fails at once, is never retried, and leaves no OUTFILE. The bytes are written to a
 #   temporary file beside OUTFILE and moved into place only after the hash matches.
 # - If OUTFILE already exists (for example, restored from actions/cache), it is reused only when it is a
-#   regular, non-symlink file whose SHA-256 matches the pinned SHA256. Symlinked parent directories (and
-#   any symlinked cache component or escape outside RUNNER_TEMP) are refused before any file operation.
-#   Any other existing path at OUTFILE (a tampered file, symlink, directory, or FIFO) is removed before
-#   downloading fresh so a poisoned cache entry can never be executed or block a fresh install.
+#   regular, non-symlink file whose SHA-256 matches the pinned SHA256. Symlinked parent directories,
+#   paths outside RUNNER_TEMP (when set), and directories at OUTFILE are refused before any file operation.
+#   Any other existing non-directory path at OUTFILE (a tampered file, symlink, or FIFO) is removed with
+#   `rm -f` before downloading fresh so a poisoned cache entry can never be executed or block an install.
 # - The job token, when the step passes it as FETCH_RELEASE_TOKEN, is sent on https://github.com/ URLs only (authenticated traffic is
 #   not in the anonymous-traffic pool that timed out). curl drops it on the redirect to
 #   release-assets.githubusercontent.com. It goes in through a curl config on stdin, so it is in no
@@ -123,23 +123,19 @@ _fetch_release() {
   if [ -n "${RUNNER_TEMP:-}" ]; then
     rtemp=${RUNNER_TEMP%/}
     if [ -z "$rtemp" ]; then rtemp="/"; fi
-    case $parent in
-      "$rtemp" | "$rtemp"/*)
-        if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
-          echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
-          return 2
-        fi
-        if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
-          echo "::error title=fetch_release::output parent directory cannot be resolved"
-          return 2
-        fi
-        case $real_parent in
-          "$real_temp" | "$real_temp"/*) ;;
-          *)
-            echo "::error title=fetch_release::output parent directory escapes RUNNER_TEMP"
-            return 2
-            ;;
-        esac
+    if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+      echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+      return 2
+    fi
+    if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+      echo "::error title=fetch_release::output parent directory cannot be resolved"
+      return 2
+    fi
+    case $real_parent in
+      "$real_temp" | "$real_temp"/*) ;;
+      *)
+        echo "::error title=fetch_release::output parent directory must be inside RUNNER_TEMP"
+        return 2
         ;;
     esac
   fi
@@ -149,13 +145,15 @@ _fetch_release() {
     fi
     echo "fetch_release: cached file did not match expected SHA-256; removing and re-downloading" >&2
     rm -f -- "$out"
-  elif [ -L "$out" ] || [ -e "$out" ]; then
+  elif [ -L "$out" ]; then
+    echo "fetch_release: cached path is a symlink; removing and re-downloading" >&2
+    rm -f -- "$out"
+  elif [ -d "$out" ]; then
+    echo "::error title=fetch_release::output path is a directory"
+    return 2
+  elif [ -e "$out" ]; then
     echo "fetch_release: cached path is not a regular file; removing and re-downloading" >&2
-    if [ -L "$out" ] || [ ! -d "$out" ]; then
-      rm -f -- "$out"
-    else
-      rm -rf -- "$out"
-    fi
+    rm -f -- "$out"
   fi
   tmp=$(mktemp "${out}.XXXXXX") || return 1
   step=$delay
