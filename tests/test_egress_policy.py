@@ -660,7 +660,13 @@ def cache_sites(job: dict):
         with_ = step.get("with") or {}
         label = step.get("name") or uses
         if uses.startswith("actions/cache"):
-            if str(with_.get("key", "")).startswith("tool-") and "sha256sum -c" in run_text:
+            key = str(with_.get("key", ""))
+            if (
+                key.startswith("tool-")
+                and "restore-keys" not in with_
+                and "sha256" in key.lower()
+                and "sha256sum -c" in run_text
+            ):
                 yield label, "hash-verified tool cache", None
             else:
                 yield label, "actions/cache", step.get("if")
@@ -718,14 +724,20 @@ def test_the_cache_guard_bites():
             {"name": "py", "uses": "actions/setup-python@x", "with": {"cache": "pip"}},
             {"name": "buildx", "uses": "docker/build-push-action@x", "with": {"cache-to": "type=gha"}},
             {"name": "dl", "uses": "actions/cache@x", "with": {"key": "arduino-packages-1"}},
-            {"name": "tool", "uses": "actions/cache@x", "with": {"key": "tool-x-1"}},
+            {"name": "tool-no-sha", "uses": "actions/cache@x", "with": {"key": "tool-x-1"}},
+            {
+                "name": "tool-fallback",
+                "uses": "actions/cache@x",
+                "with": {"key": "tool-x-1-sha256", "restore-keys": "tool-x-"},
+            },
+            {"name": "tool", "uses": "actions/cache@x", "with": {"key": "tool-x-1-sha256"}},
             {"name": "verify", "run": "echo x | sha256sum -c -"},
         ]
     }
     policy = "${{ inputs.a == 'audit' && 'audit' || 'block' }}"
-    assert len(uncached_problems("w.yml", job, policy)) == 3
+    assert len(uncached_problems("w.yml", job, policy)) == 5
     job["steps"][0]["with"]["cache"] = "${{ (inputs.a == 'audit' && 'audit' || 'block') == 'block' && 'pip' || '' }}"
-    assert len(uncached_problems("w.yml", job, policy)) == 2
+    assert len(uncached_problems("w.yml", job, policy)) == 4
 
 
 def test_every_cache_site_in_the_workflows_was_seen():

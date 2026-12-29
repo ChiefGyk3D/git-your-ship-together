@@ -148,7 +148,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/tool-cache/arduino-cli
-          key: tool-arduino-cli-${{ inputs.arduino-cli-version }}-${{ runner.os }}-${{ runner.arch }}
+          key: tool-arduino-cli-${{ inputs.arduino-cli-version }}-${{ inputs.arduino-cli-sha256 }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install arduino-cli at the pinned version
         env:
@@ -169,7 +169,7 @@ jobs:
           _fetch_release() {
             local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
             local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
-            local start=$SECONDS n=0 left cap pause step tmp code rc have
+            local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
             case $url in https://?*) ;; *)
               echo "::error title=fetch_release::the URL must start with https://"
               return 2
@@ -179,17 +179,38 @@ jobs:
               echo "::error title=fetch_release::no output file given"
               return 2
             fi
+            case $out in
+              -* | / | . | .. | */ | */. | */..)
+                echo "::error title=fetch_release::invalid output file path"
+                return 2
+                ;;
+            esac
             case $want in *[!0-9a-fA-F]*) want="" ;; esac
             if [ "${#want}" -ne 64 ]; then
               echo "::error title=fetch_release::a SHA-256 of exactly 64 hex digits is required for $url"
               return 2
             fi
+            want_lc=$(printf '%s' "$want" | tr 'A-F' 'a-f')
             case $budget in '' | *[!0-9]*) budget=170 ;; esac
             case $delay in '' | *[!0-9]*) delay=2 ;; esac
             if [ "$budget" -gt 170 ]; then budget=170; fi
             case $url in https://github.com/*) ;; *) token="" ;; esac
             case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
-            tmp=$(mktemp "${out}.XXXXXX") || return 1
+            if [ -f "$out" ] && [ ! -L "$out" ]; then
+              if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
+                return 0
+              fi
+              echo "fetch_release: cached file did not match expected SHA-256; removing and re-downloading" >&2
+              rm -f -- "$out"
+            elif [ -L "$out" ] || [ -e "$out" ]; then
+              echo "fetch_release: cached path is not a regular file; removing and re-downloading" >&2
+              if [ -L "$out" ] || [ ! -d "$out" ]; then
+                rm -f -- "$out"
+              else
+                rm -rf -- "$out"
+              fi
+            fi
+            tmp=$(mktemp -- "${out}.XXXXXX") || return 1
             step=$delay
             while [ "$n" -lt "$tries" ]; do
               n=$((n + 1))
@@ -204,13 +225,13 @@ jobs:
                 rc=$?
               fi
               if [ "$rc" -eq 0 ]; then
-                have=$(sha256sum "$tmp" | cut -d' ' -f1)
-                if [ "$have" != "$(printf '%s' "$want" | tr 'A-F' 'a-f')" ]; then
-                  rm -f "$tmp"
+                have=$(sha256sum <"$tmp" | cut -d' ' -f1)
+                if [ "$have" != "$want_lc" ]; then
+                  rm -f -- "$tmp"
                   echo "::error title=fetch_release::SHA-256 mismatch for $url: expected $want, got $have"
                   return 1
                 fi
-                mv -f "$tmp" "$out"
+                mv -f -- "$tmp" "$out"
                 return 0
               fi
               echo "fetch_release: attempt $n of $tries failed for $url (curl exit $rc, HTTP ${code:-none})" >&2
@@ -223,22 +244,17 @@ jobs:
               sleep "$pause"
               step=$((step * 2))
             done
-            rm -f "$tmp"
+            rm -f -- "$tmp"
             echo "::error title=fetch_release::could not download $url after $n tries (last curl exit ${rc:-none}); nothing was written to the output file"
             return 1
           }
           # END fetch_release
           mkdir -p "$CACHE_DIR"
-          # The cache holds only the downloaded archive, and the archive is
-          # checked against the pinned hash whether it came from the cache or
-          # the network; a cached file that fails is discarded and fetched again.
-          if [ -f "$CACHE_DIR/arduino-cli.tar.gz" ] && ! echo "${SHA256}  $CACHE_DIR/arduino-cli.tar.gz" | sha256sum --status -c -; then
-            echo "cached arduino-cli archive does not match the pinned hash; fetching it again"
-            rm -f "$CACHE_DIR/arduino-cli.tar.gz"
-          fi
-          if [ ! -f "$CACHE_DIR/arduino-cli.tar.gz" ]; then
-            fetch_release "https://github.com/arduino/arduino-cli/releases/download/v${VERSION}/arduino-cli_${VERSION}_Linux_64bit.tar.gz" "$CACHE_DIR/arduino-cli.tar.gz" "${SHA256}"
-          fi
+          # The cache holds only the downloaded archive; fetch_release checks any
+          # cached file against the pinned hash (and removes tampered or non-regular
+          # entries before re-downloading), and the fatal hash check below verifies
+          # what is on disk before extraction.
+          fetch_release "https://github.com/arduino/arduino-cli/releases/download/v${VERSION}/arduino-cli_${VERSION}_Linux_64bit.tar.gz" "$CACHE_DIR/arduino-cli.tar.gz" "${SHA256}"
           echo "${SHA256}  $CACHE_DIR/arduino-cli.tar.gz" | sha256sum -c -
           tar -xzf "$CACHE_DIR/arduino-cli.tar.gz" -C /tmp arduino-cli
           install -m 0755 /tmp/arduino-cli /usr/local/bin/arduino-cli

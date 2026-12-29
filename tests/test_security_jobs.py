@@ -557,9 +557,16 @@ def test_gitleaks_is_a_pinned_binary_not_a_licensed_action():
     text = str(GITLEAKS)
     assert "doppler" not in text.lower() and "secrets." not in text and "id-token" not in text
     install = next(s for s in steps_of(GITLEAKS) if s.get("name", "").startswith("Install gitleaks"))
+    cache = next(s for s in steps_of(GITLEAKS) if s.get("name") == "Restore the cached gitleaks archive")
+    assert str(cache["uses"]).startswith("actions/cache@")
+    assert "restore-keys" not in cache["with"]
+    assert cache["with"]["path"] == "${{ runner.temp }}/tool-cache/gitleaks"
+    for part in ("tool-gitleaks", "inputs.gitleaks-version", "inputs.gitleaks-sha256", "runner.os", "runner.arch"):
+        assert part in cache["with"]["key"]
     assert install["env"] == {
         "GITLEAKS_VERSION": "${{ inputs.gitleaks-version }}",
         "GITLEAKS_SHA256": "${{ inputs.gitleaks-sha256 }}",
+        "CACHE_DIR": "${{ runner.temp }}/tool-cache/gitleaks",
     }
     assert re.fullmatch(r"\d+\.\d+\.\d+", INPUTS["gitleaks-version"]["default"])
     assert re.fullmatch(r"[0-9a-f]{64}", INPUTS["gitleaks-sha256"]["default"])
@@ -736,6 +743,20 @@ def test_snyk_cli_is_pinned_hash_checked_and_uses_no_sudo():
     for key in ("snyk-sha256-amd64", "snyk-sha256-arm64"):
         assert re.fullmatch(r"[0-9a-f]{64}", INPUTS[key]["default"]), key
     install = next(s for s in steps_of(snyk) if s.get("name") == "Install Snyk CLI at the pinned version")
+    cache = next(s for s in steps_of(snyk) if s.get("name") == "Restore the cached Snyk CLI binary")
+    assert cache["if"] == "steps.token.outputs.present == 'true'"
+    assert str(cache["uses"]).startswith("actions/cache@")
+    assert "restore-keys" not in cache["with"]
+    assert cache["with"]["path"] == install["env"]["CACHE_DIR"]
+    for part in (
+        "tool-snyk",
+        "inputs.snyk-version",
+        "inputs.snyk-sha256-amd64",
+        "inputs.snyk-sha256-arm64",
+        "runner.os",
+        "runner.arch",
+    ):
+        assert part in cache["with"]["key"]
     assert install["if"] == "steps.token.outputs.present == 'true'"
     assert "sudo" not in install["run"]
     assert "fetch_release" in install["run"]
@@ -752,7 +773,7 @@ def _run_snyk_cli_install(tmp_path, *, version, arch, payload=b"#!/bin/sh\necho 
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     runner_temp = tmp_path / "runner-temp"
-    runner_temp.mkdir()
+    runner_temp.mkdir(exist_ok=True)
     gh_path = tmp_path / "github-path"
     gh_path.write_text("")
     url_log = tmp_path / "url.log"
@@ -820,3 +841,28 @@ def test_snyk_cli_install_rejects_hash_mismatch(tmp_path):
     res, runner_temp, _, _ = _run_snyk_cli_install(tmp_path, version="1.1309.1", arch="x86_64", override_hash="f" * 64)
     assert res.returncode != 0
     assert not (runner_temp / "snyk-bin" / "snyk").exists()
+
+
+def test_snyk_cli_install_reuses_verified_cache_and_rejects_tampered_cache(tmp_path):
+    # Pre-seed a valid cached binary: zero network calls.
+    hit_dir = tmp_path / "hit"
+    hit_dir.mkdir()
+    payload = b"#!/bin/sh\necho snyk\n"
+    cached = hit_dir / "runner-temp" / "tool-cache" / "snyk" / "snyk-linux"
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(payload)
+    res, runner_temp, _, url_log = _run_snyk_cli_install(hit_dir, version="1.1309.1", arch="x86_64", payload=payload)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not url_log.exists(), "verified cached Snyk binary must not trigger curl"
+    assert (runner_temp / "snyk-bin" / "snyk").read_bytes() == payload
+
+    # Pre-seed a tampered cached binary: must discard and re-download.
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    cached_bad = bad_dir / "runner-temp" / "tool-cache" / "snyk" / "snyk-linux"
+    cached_bad.parent.mkdir(parents=True)
+    cached_bad.write_bytes(b"tampered")
+    res, runner_temp, _, url_log = _run_snyk_cli_install(bad_dir, version="1.1309.1", arch="x86_64", payload=payload)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert url_log.read_text().strip() == "https://github.com/snyk/cli/releases/download/v1.1309.1/snyk-linux"
+    assert (runner_temp / "snyk-bin" / "snyk").read_bytes() == payload

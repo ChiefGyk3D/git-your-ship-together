@@ -544,3 +544,315 @@ def test_the_helper_adds_no_egress_host():
     # github.com redirects to release-assets.githubusercontent.com; both were already allowed.
     hosts = set(re.findall(r"https://([a-z0-9.-]+)/", source_block()))
     assert hosts <= {"github.com"}, hosts
+
+
+# ---------------------------------------------------------------- verified cache reuse
+
+
+def test_reuses_verified_cached_file_without_downloading(box):
+    out = box / "work" / "asset"
+    out.write_bytes(GOOD)
+    r = run(box, ["504"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls(box) == 0, "a verified cached file must survive a GitHub 504 with zero downloads"
+    assert out.read_bytes() == GOOD
+
+
+def test_reuses_verified_cached_file_with_uppercase_hash(box):
+    out = box / "work" / "asset"
+    out.write_bytes(GOOD)
+    r = run(box, ["504"], body=f'fetch_release "{URL}" "{out}" "{sha256(GOOD).upper()}"')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls(box) == 0
+
+
+def test_rejects_tampered_cached_file_and_redownloads(box):
+    out = box / "work" / "asset"
+    out.write_bytes(b"tampered-cache-bytes")
+    r = run(box, [OK])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls(box) == 1, "a tampered cached file must be discarded and re-downloaded"
+    assert out.read_bytes() == GOOD
+    assert "did not match expected SHA-256" in r.stderr
+
+
+def test_tampered_cached_file_fails_closed_when_network_fails(box):
+    out = box / "work" / "asset"
+    out.write_bytes(b"tampered-cache-bytes")
+    r = run(box, ["504"])
+    assert r.returncode != 0
+    assert calls(box) == 5
+    assert not out.exists(), "a tampered cached file must never survive a failed download"
+
+
+def test_tampered_cached_file_fails_closed_when_redownload_also_mismatches(box):
+    out = box / "work" / "asset"
+    out.write_bytes(b"tampered-cache-bytes")
+    r = run(box, ["200:also-tampered"])
+    assert r.returncode != 0
+    assert calls(box) == 1
+    assert not out.exists()
+
+
+def test_rejects_symlink_cached_file_even_with_matching_hash(box):
+    target = box / "external-target"
+    target.write_bytes(GOOD)
+    out = box / "work" / "asset"
+    out.symlink_to(target)
+    r = run(box, [OK])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls(box) == 1, "a symlink in the cache must never be trusted"
+    assert not out.is_symlink() and out.is_file()
+    assert out.read_bytes() == GOOD
+    assert target.read_bytes() == GOOD, "removing the symlink must not touch its target"
+
+
+def test_rejects_dangling_symlink_cached_file(box):
+    target = box / "missing-target"
+    out = box / "work" / "asset"
+    out.symlink_to(target)
+    r = run(box, [OK])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls(box) == 1
+    assert not out.is_symlink() and out.read_bytes() == GOOD
+    assert not target.exists()
+
+
+def test_rejects_directory_at_cached_path(box):
+    out = box / "work" / "asset"
+    out.mkdir()
+    (out / "decoy").write_bytes(b"decoy")
+    r = run(box, [OK])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls(box) == 1
+    assert out.is_file() and not out.is_dir() and out.read_bytes() == GOOD
+
+
+def test_rejects_fifo_at_cached_path(box):
+    out = box / "work" / "asset"
+    os.mkfifo(out)
+    r = run(box, [OK])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls(box) == 1
+    assert out.is_file() and out.read_bytes() == GOOD
+
+
+def test_rejects_unreadable_cached_file_and_redownloads(box):
+    out = box / "work" / "asset"
+    out.write_bytes(GOOD)
+    out.chmod(0o000)
+    try:
+        r = run(box, [OK])
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert calls(box) == 1
+        assert out.read_bytes() == GOOD
+    finally:
+        if out.exists():
+            out.chmod(0o600)
+
+
+@pytest.mark.parametrize("bad_out", ["", "/", ".", "..", "work/", "work/.", "work/..", "-asset"])
+def test_rejects_unsafe_output_paths(box, bad_out):
+    r = run(box, [OK], body=f'fetch_release "{URL}" "{bad_out}" "{sha256(GOOD)}"')
+    assert r.returncode == 2
+    assert calls(box) == 0
+
+
+# Publishing builds never read the Actions cache (test_hygiene.py, test_workflows.py).
+PUBLISHING_NO_CACHE = {
+    ("python-package-release.yml", "build"),
+}
+
+
+def tool_cache_problems(cache_step: dict | None, download_step: dict) -> list[str]:
+    """Validate a tool-download cache step and its paired download step."""
+    problems = []
+    if cache_step is None:
+        return ["missing actions/cache step before download"]
+    uses = str(cache_step.get("uses", ""))
+    if not re.fullmatch(r"actions/cache@[0-9a-f]{40}", uses):
+        problems.append(f"cache action not pinned by 40-char SHA: {uses!r}")
+    with_ = cache_step.get("with") or {}
+    if "restore-keys" in with_:
+        problems.append("restore-keys fallback is forbidden on hash-verified tool caches")
+    key = str(with_.get("key", ""))
+    if not key.startswith("tool-"):
+        problems.append(f"cache key must start with 'tool-': {key!r}")
+    for required, pattern in (
+        ("version input", r"inputs\.[a-z0-9-]+-version"),
+        ("sha256 input", r"inputs\.[a-z0-9-]+-sha256(?:-(?:amd64|arm64))?"),
+        ("runner.os", r"runner\.os"),
+        ("runner.arch", r"runner\.arch"),
+    ):
+        if not re.search(pattern, key):
+            problems.append(f"cache key lacks {required}: {key!r}")
+    env = download_step.get("env") or {}
+    if with_.get("path") != env.get("CACHE_DIR"):
+        problems.append(f"cache path {with_.get('path')!r} != CACHE_DIR {env.get('CACHE_DIR')!r}")
+    body = without_helper(download_step.get("run", ""))
+    lines = body.splitlines()
+    fetch_lines = [ln for ln in lines if ln.lstrip().startswith("fetch_release ")]
+    check_lines = [ln for ln in lines if re.search(r"sha256sum -c -$", ln)]
+    if not fetch_lines or not check_lines:
+        problems.append("missing fetch_release or final sha256sum -c -")
+    else:
+        last = check_lines[-1]
+        if "--status" in last:
+            problems.append("final sha256sum must not use --status")
+        if body.index(last) <= body.index(fetch_lines[0]):
+            problems.append("final sha256sum must follow fetch_release")
+        if (len(last) - len(last.lstrip())) > (len(fetch_lines[0]) - len(fetch_lines[0].lstrip())):
+            problems.append("final sha256sum is nested deeper than fetch_release")
+    return problems
+
+
+def test_every_non_publishing_release_download_has_a_sha256_keyed_cache_without_restore_keys():
+    workflow_docs = {path.name: yaml.safe_load(path.read_text()) for path in WORKFLOW_FILES}
+    checked = 0
+    for f, name, step, job in release_steps():
+        steps = workflow_docs[f]["jobs"][job]["steps"]
+        index = steps.index(step)
+        caches = [s for s in steps[:index] if str(s.get("uses", "")).startswith("actions/cache@")]
+        if (f, job) in PUBLISHING_NO_CACHE:
+            assert not caches, f"{f}:{job} publishes and must never restore a cache"
+            continue
+        checked += 1
+        cache_step = caches[-1] if caches else None
+        problems = tool_cache_problems(cache_step, step)
+        assert not problems, f"{f}:{job} ({name}): {problems}"
+        # Multi-arch tools must bind both architecture hashes to runner.arch in the cache key.
+        env = step.get("env") or {}
+        if "AMD64_SHA256" in env and "ARM64_SHA256" in env:
+            key = cache_step["with"]["key"]
+            assert "amd64" in key and "arm64" in key, f"{f}:{job}: multi-arch key must bind both hashes: {key!r}"
+        # Conditional install steps must gate their cache restore on the exact same condition.
+        if "if" in step and f != "tofu-ci.yml":
+            assert cache_step.get("if") == step.get("if"), f"{f}:{job}: cache condition differs from install"
+    assert checked >= 14, f"expected at least 14 cached release download steps, saw {checked}"
+
+
+def test_the_cache_key_guard_bites():
+    good_key = "tool-trivy-${{ inputs.trivy-version }}-${{ inputs.trivy-sha256 }}-${{ runner.os }}-${{ runner.arch }}"
+    good_cache = {
+        "uses": "actions/cache@" + "a" * 40,
+        "with": {
+            "path": "${{ runner.temp }}/tool-cache/trivy",
+            "key": good_key,
+        },
+    }
+    good_step = {
+        "env": {"CACHE_DIR": "${{ runner.temp }}/tool-cache/trivy"},
+        "run": 'fetch_release "https://github.com/a/b/releases/download/v1/t" "$CACHE_DIR/t" "${SHA256}"\n'
+        'echo "${SHA256}  $CACHE_DIR/t" | sha256sum -c -\n',
+    }
+    assert tool_cache_problems(good_cache, good_step) == []
+    # Missing sha256 in key
+    no_sha_key = "tool-trivy-${{ inputs.trivy-version }}-${{ runner.os }}-${{ runner.arch }}"
+    no_sha = {**good_cache, "with": {**good_cache["with"], "key": no_sha_key}}
+    assert any("sha256" in p for p in tool_cache_problems(no_sha, good_step))
+    # Prefix restore-keys fallback
+    with_fallback = {**good_cache, "with": {**good_cache["with"], "restore-keys": "tool-trivy-"}}
+    assert any("restore-keys" in p for p in tool_cache_problems(with_fallback, good_step))
+    # Missing arch
+    no_arch_key = "tool-trivy-${{ inputs.trivy-version }}-${{ inputs.trivy-sha256 }}-${{ runner.os }}"
+    no_arch = {**good_cache, "with": {**good_cache["with"], "key": no_arch_key}}
+    assert any("runner.arch" in p for p in tool_cache_problems(no_arch, good_step))
+    # Path mismatch
+    wrong_path = {**good_cache, "with": {**good_cache["with"], "path": "${{ runner.temp }}/other"}}
+    assert any("CACHE_DIR" in p for p in tool_cache_problems(wrong_path, good_step))
+
+
+def _make_tool_tar_gz(tmp_path: Path, binary_name: str) -> bytes:
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    script = f"#!/bin/sh\necho '{binary_name} 1.2.3'\n".encode()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name=binary_name)
+        info.size = len(script)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(script))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "job_name", "step_name", "binary_name", "archive_name", "ver_var", "sha_var"),
+    [
+        ("base-image-digest.yml", "check", "Install Trivy", "trivy", "trivy.tar.gz", "TRIVY_VERSION", "TRIVY_SHA256"),
+        ("verify-published.yml", "rescan", "Install Trivy", "trivy", "trivy.tar.gz", "TRIVY_VERSION", "TRIVY_SHA256"),
+        (
+            "security.yml",
+            "gitleaks",
+            "Install gitleaks at the pinned version",
+            "gitleaks",
+            "gitleaks.tar.gz",
+            "GITLEAKS_VERSION",
+            "GITLEAKS_SHA256",
+        ),
+    ],
+)
+def test_workflow_cached_archive_install_verifies_and_rejects_tampered_cache(
+    tmp_path, workflow_name, job_name, step_name, binary_name, archive_name, ver_var, sha_var
+):
+    doc = yaml.safe_load((REPO / ".github" / "workflows" / workflow_name).read_text())
+    step = next(s for s in doc["jobs"][job_name]["steps"] if s.get("name") == step_name)
+    archive_bytes = _make_tool_tar_gz(tmp_path, binary_name)
+    digest = sha256(archive_bytes)
+
+    def exec_install(case_dir: Path, *, cached_bytes: bytes | None, curl_succeeds: bool):
+        runner_temp = case_dir / "runner-temp"
+        cache_dir = runner_temp / "tool-cache" / binary_name
+        cache_dir.mkdir(parents=True)
+        if cached_bytes is not None:
+            (cache_dir / archive_name).write_bytes(cached_bytes)
+        fake_bin = case_dir / "fake-bin"
+        fake_bin.mkdir()
+        calls_file = case_dir / "curl-calls"
+        payload_file = case_dir / "payload.tar.gz"
+        payload_file.write_bytes(archive_bytes)
+        (fake_bin / "curl").write_text(
+            "#!/usr/bin/env bash\n"
+            'n=$(( $(cat "$CALLS_FILE" 2>/dev/null || echo 0) + 1 ))\n'
+            'echo "$n" > "$CALLS_FILE"\n'
+            'out=""\n'
+            "while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift ;; esac; shift; done\n"
+            + ('cp "$PAYLOAD_FILE" "$out"; printf "200"; exit 0\n' if curl_succeeds else 'printf "504"; exit 22\n')
+        )
+        (fake_bin / "curl").chmod(0o755)
+        (fake_bin / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (fake_bin / "sleep").chmod(0o755)
+        gh_path = case_dir / "github-path"
+        gh_path.write_text("")
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(runner_temp),
+            "CACHE_DIR": str(cache_dir),
+            "GITHUB_PATH": str(gh_path),
+            "CALLS_FILE": str(calls_file),
+            "PAYLOAD_FILE": str(payload_file),
+            ver_var: "1.2.3",
+            sha_var: digest,
+        }
+        res = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=30)
+        curl_calls = int(calls_file.read_text()) if calls_file.exists() else 0
+        return res, curl_calls, cache_dir / archive_name
+
+    # 1. Valid cache hit: zero network calls, survives 504!
+    res, n_calls, _ = exec_install(tmp_path / "hit", cached_bytes=archive_bytes, curl_succeeds=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert n_calls == 0
+    assert f"{binary_name} 1.2.3" in res.stdout
+
+    # 2. Tampered cache + good download: rejects cache, re-downloads, verifies, and installs.
+    res, n_calls, cached_path = exec_install(tmp_path / "tampered-ok", cached_bytes=b"poison", curl_succeeds=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert n_calls == 1
+    assert cached_path.read_bytes() == archive_bytes
+
+    # 3. Tampered cache + network 504: rejects cache, deletes poisoned file, fails closed!
+    res, n_calls, cached_path = exec_install(tmp_path / "tampered-504", cached_bytes=b"poison", curl_succeeds=False)
+    assert res.returncode != 0
+    assert n_calls == 5
+    assert not cached_path.exists()

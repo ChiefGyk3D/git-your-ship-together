@@ -24,8 +24,16 @@ def test_hadolint_is_a_cached_download_checked_against_a_pinned_hash_on_disk():
     cache = next(s for s in steps if s.get("name") == "Restore the cached hadolint binary")
     fetch = next(s for s in steps if s.get("name") == "Fetch hadolint at the pinned version")
     assert names.index(cache["name"]) < names.index(fetch["name"]) < names.index("Lint the Dockerfile (hadolint)")
+    assert "restore-keys" not in cache["with"]
     key = cache["with"]["key"]
-    for part in ("tool-hadolint", "inputs.hadolint-version", "runner.os", "runner.arch"):
+    for part in (
+        "tool-hadolint",
+        "inputs.hadolint-version",
+        "inputs.hadolint-sha256-amd64",
+        "inputs.hadolint-sha256-arm64",
+        "runner.os",
+        "runner.arch",
+    ):
         assert part in key
     assert cache["with"]["path"] == fetch["env"]["CACHE_DIR"]
     assert str(cache["uses"]).startswith("actions/cache@")
