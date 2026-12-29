@@ -19,7 +19,8 @@ the list is not covered.
 The design rule that matters most: **UNKNOWN is never PASS.** A check the token could
 not make (a 403, a 404 on an endpoint) is reported UNKNOWN and turns the run red.
 "We could not check" and "it is fine" are different answers, and the exit code tells
-them apart: 0 all passed, 1 at least one FAIL, 2 no FAIL but at least one UNKNOWN.
+them apart: 0 all passed, 1 at least one FAIL, 2 no FAIL but at least one UNKNOWN
+(see [Exit codes](Exit-codes.md) for the shared convention and its exceptions).
 
 ## What it requires, and why each line
 
