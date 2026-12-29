@@ -41,6 +41,7 @@ def exec_run_step(
     pytest_addopts: str = "-n auto",
     path_env: str | None = None,
     cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     step = step_named(TEST_JOB, "Run tests")
     env = {
@@ -50,6 +51,8 @@ def exec_run_step(
         "IS_COVERAGE_LEG": is_coverage_leg,
         "PYTEST_ADDOPTS": pytest_addopts,
     }
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         ["bash", "-c", step["run"]],
         env=env,
@@ -191,9 +194,13 @@ def test_malformed_is_coverage_leg_fails_closed_without_disabling_coverage(tmp_p
     assert done.stdout.strip() == "-n auto"
 
 
-def test_non_coverage_leg_preserves_pipefail_and_isolated_probe_ignores_cwd_spoof(tmp_path):
-    # A hostile pytest_cov.py in CWD must never be imported or trigger --no-cov under python -I.
+def test_non_coverage_leg_preserves_pipefail_and_probe_ignores_cwd_spoof(tmp_path):
+    # Hostile sitecustomize.py or pytest_cov.py in CWD must never execute or trigger --no-cov.
     marker = tmp_path / "pwned"
+    (tmp_path / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('site')\n",
+        encoding="utf-8",
+    )
     (tmp_path / "pytest_cov.py").write_text(
         f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\nclass CovDisabledWarning(Warning): pass\n",
         encoding="utf-8",
@@ -212,7 +219,7 @@ def test_non_coverage_leg_preserves_pipefail_and_isolated_probe_ignores_cwd_spoo
         cwd=tmp_path,
     )
     assert done.returncode == 0, done.stderr
-    assert not marker.exists(), "python -I probe must never execute CWD pytest_cov.py"
+    assert not marker.exists(), "probe must never execute CWD sitecustomize.py or pytest_cov.py"
 
     failed = exec_run_step(
         command="false | true",
@@ -222,6 +229,37 @@ def test_non_coverage_leg_preserves_pipefail_and_isolated_probe_ignores_cwd_spoo
         path_env=_make_python_stub(tmp_path, exit_code=0),
     )
     assert failed.returncode != 0, "pipefail must remain active on non-coverage legs"
+
+
+def test_non_coverage_leg_detects_user_site_pytest_cov(tmp_path):
+    """A pip install --user pytest-cov installation is still seen by the probe (not hidden by -I)."""
+    # Use the base system Python (outside any virtualenv where ENABLE_USER_SITE is False).
+    base_python = Path(sys.base_prefix) / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    if not base_python.is_file():
+        pytest.skip(f"base interpreter not found at {base_python}")
+    fake_home = tmp_path / "home"
+    user_site = subprocess.check_output(
+        [str(base_python), "-c", "import site; print(site.getusersitepackages())"],
+        env={"PATH": os.environ["PATH"], "HOME": str(fake_home)},
+        text=True,
+    ).strip()
+    Path(user_site).mkdir(parents=True, exist_ok=True)
+    (Path(user_site) / "pytest_cov.py").write_text("class CovDisabledWarning(Warning):\n    pass\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "userbin"
+    bin_dir.mkdir()
+    (bin_dir / "python").symlink_to(base_python)
+    done = exec_run_step(
+        command='printf "%s\\n" "$PYTEST_ADDOPTS"',
+        coverage_command="",
+        is_coverage_leg="false",
+        pytest_addopts="-n auto",
+        path_env=f"{bin_dir}:{os.environ['PATH']}",
+        cwd=tmp_path,
+        extra_env={"HOME": str(fake_home)},
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == f"-n auto {NO_COV_FLAGS}"
 
 
 def test_coverage_threshold_and_upload_remain_gated_to_coverage_leg():

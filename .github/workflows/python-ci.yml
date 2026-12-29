@@ -1506,7 +1506,9 @@ jobs:
             # Only the coverage leg checks coverage-threshold and uploads coverage.xml.
             # Disable pytest-cov on other legs when installed so callers with --cov in
             # test-command skip coverage overhead without editing their caller workflow.
-            if python -I -c "import pytest_cov; assert issubclass(pytest_cov.CovDisabledWarning, Warning)" 2>/dev/null; then
+            # Start with -E -S and strip CWD before site.main() so user site-packages
+            # (pip install --user) are visible while CWD sitecustomize.py/pytest_cov.py are ignored.
+            if python -E -S -c "import os, site, sys; cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p not in ('', '.') and os.path.realpath(p) != cwd]; site.main(); sys.path[:] = [p for p in sys.path if p not in ('', '.') and os.path.realpath(p) != cwd]; import pytest_cov; assert issubclass(pytest_cov.CovDisabledWarning, Warning)" 2>/dev/null; then
               export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }--no-cov -W ignore::pytest_cov.CovDisabledWarning"
             fi
           fi
