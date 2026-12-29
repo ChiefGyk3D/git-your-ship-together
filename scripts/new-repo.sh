@@ -254,7 +254,7 @@ detect() {
 
 detect_python() {
   local pp="$path/pyproject.toml"
-  # Versions: the classifiers when present, else from requires-python to 3.13.
+  # Versions: the classifiers when present, else from requires-python (clamped to 3.12) to 3.15.
   if [ -f "$pp" ]; then
     py_versions=$(
       python3 - "$pp" <<'PY'
@@ -264,13 +264,13 @@ project = data.get("project", {})
 versions = sorted({m.group(1) for c in project.get("classifiers", []) for m in [re.search(r"Python :: (3\.\d+)$", c)] if m}, key=lambda v: int(v.split(".")[1]))
 if not versions:
     m = re.search(r">=\s*3\.(\d+)", project.get("requires-python", ""))
-    low = int(m.group(1)) if m else 11
-    versions = [f"3.{n}" for n in range(max(low, 9), 16)]
+    low = int(m.group(1)) if m else 12
+    versions = [f"3.{n}" for n in range(max(low, 12), 16)]
 print(", ".join(f'"{v}"' for v in versions))
 PY
     )
   fi
-  [ -n "$py_versions" ] || py_versions='"3.11", "3.12", "3.13", "3.14", "3.15"'
+  [ -n "$py_versions" ] || py_versions='"3.12", "3.13", "3.14", "3.15"'
 
   # Install: a hash-pinned dev lock, a dev extra, or the project itself.
   if [ -f "$path/requirements-dev.txt" ]; then

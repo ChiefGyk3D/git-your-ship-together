@@ -128,9 +128,11 @@ And what keeps the callers honest:
 | `baseline/SECURITY.template.md` | The private vulnerability reporting policy copied and filled in as `SECURITY.md` in each calling repository |
 | `baseline/selected-actions.json` | The allowed-actions policy every repository sets: GitHub-owned plus the named third parties these workflows use, subdirectory forms included |
 | `baseline/risk-register.yaml` | Every advisory a pipeline is told to ignore, with the reason, the mitigation, an owner and an expiry. See [Risk register](#risk-register) |
+| `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity (`critical`, `high`, `medium`, `low`), shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
 | `scripts/audit_baseline.py` | Reads each repository's settings and workflows from the API and reports PASS, FAIL or UNKNOWN per baseline item. Exit 0 only when every check passed |
 | `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that, commits on a branch and opens the pull request, applies every BASELINE setting, appends to `baseline/repos.txt`. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
 | `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
+| `examples/config-notes-dotfiles-caller.yml` | Minimal starter caller for config, notes, and dotfile repositories with no language build: calls `security.yml` (`codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`) plus `ci-gate.yml` to produce `gate / CI green`, with top-level `permissions: {}` and no Doppler setup required |
 | `scripts/wait-ci.sh` | The CI watcher behind `.github/actions/wait-ci`: pins the head SHA, waits for the required check and every other check on that commit, optionally squash-merges it. A second line only: the atomic guarantee is GitHub-enforced required checks or a merge queue (`--require-protection` fails when the base branch has none). Tested against a fake `gh` in `tests/test_wait_ci.py` |
 | `scripts/doppler-ci-set.sh` | Sets one secret in the shared Doppler `ci` config. The value is typed twice with echo off and never reaches a command line, shell history or the terminal |
 | `docs/wiki/` | The source of the [GitHub wiki](https://github.com/ChiefGyk3D/git-your-ship-together/wiki), a generated mirror: edit here, never on github.com. A change that alters what a person would read changes the page in the same pull request |
@@ -255,7 +257,7 @@ jobs:
     secrets:
       DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional fallback, unset means OIDC only
     with:
-      python-versions: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
+      python-versions: '["3.12", "3.13", "3.14", "3.15"]'
       install-command: |
         python -m pip install --upgrade pip
         pip install --require-hashes -r requirements-dev.txt
@@ -290,16 +292,16 @@ Inputs of `python-ci.yml`:
 
 | Input | Default | Meaning |
 |---|---|---|
-| `python-versions` | `'["3.11", "3.12", "3.13", "3.14", "3.15"]'` | JSON array for the test matrix. The default is every CPython still in security support, held in `.github/python-support.json` with each version's end date; `tests/test_python_support.py` fails when a listed version is past its end date, so the default shrinks on schedule |
+| `python-versions` | `'["3.12", "3.13", "3.14", "3.15"]'` | JSON array for the test matrix. The default is every CPython still in security support (floor 3.12+), held in `.github/python-support.json` with each version's end date; `tests/test_python_support.py` fails when a listed version is past its end date, so the default shrinks on schedule |
 | `runners` | `'["ubuntu-24.04"]'` | JSON array of runner labels for the `test` matrix; the first entry also uploads coverage; `ubuntu-24.04-arm` is native arm64, `macos-15` and `windows-2025` also work (commands run under bash) |
 | `distros` | `'[]'` (skips the job) | JSON array of container images to run the tests in as well, e.g. `'["debian:13", "kalilinux/kali-rolling"]'`; see [Operating systems](#operating-systems) |
 | `distro-runners` | `'["ubuntu-24.04"]'` | Runner labels the `distros` run on; add `ubuntu-24.04-arm` for native arm64 |
 | `distro-setup-command` | install python3, venv, pip, git and ca-certificates with `apt-get`, else `dnf` | Shell run as root in each image before the install command |
 | `distro-egress-policy` | `block` | harden-runner policy for the `distro` job only; `audit` for a distribution whose mirrors are not on the list |
-| `distro-allowed-endpoints` | the measured list | The `distro` job's own allow-list, kept apart from `allowed-endpoints`: Docker Hub's image pull (registry, auth, CDN and the S3 blob host), the Debian, Ubuntu, Kali and Parrot mirrors, and PyPI. `extra-allowed-endpoints` is appended to it |
+| `distro-allowed-endpoints` | the measured list | The `distro` job's own allow-list, kept apart from `allowed-endpoints`: `mirror.gcr.io` (tried first for Docker Hub images with bounded pull retry), Docker Hub registry/auth/CloudFront CDN fallback, the Debian, Ubuntu, Kali and Parrot mirrors, and PyPI. Default `block` egress intentionally excludes the shared S3 virtual host (`#474`) and guarantees Docker Hub pulls only via `mirror.gcr.io` or `production.cloudfront.docker.com`; uncached legacy-S3 images require mirroring to `ghcr.io` (plus `ghcr.io:443 pkg-containers.githubusercontent.com:443` in `extra-allowed-endpoints`) or caller opt-in via `extra-allowed-endpoints` |
 | `distro-continue-on-error` | `false` | Let a failing distro run leave the gate green, for a suite that assumes a non-root user or a newer Python than the distribution ships. |
 | `distro-user` | `""` (root) | Non-root user for the `distro` job's install and test commands (setup still runs as root for `apt-get`/`dnf`). Empty preserves root execution; set `runner` to use the host runner's non-zero UID:GID or a numeric `uid:gid` in `1..2147483647`. Creates an atomic `0700` temp directory with private `HOME`, `TMPDIR` and `venv` subdirectories inside the container and drops privileges before install and test; `0` or any invalid value fails closed before `docker run` |
-| `pr-python-versions` | `""` (off) | JSON array of versions the `test` matrix runs on a pull request, e.g. `'["3.11", "3.15"]'` (oldest and newest). Empty runs `python-versions` on every event, so a caller that sets nothing sees no change. Push, schedule and dispatch always run the full `python-versions`; add a `schedule` trigger for a weekly full run. Entries must be in `python-versions`, and with `coverage-threshold` set `coverage-python-version` must be one of them (a bad value fails the job). `CI green` is unchanged |
+| `pr-python-versions` | `""` (off) | JSON array of versions the `test` matrix runs on a pull request, e.g. `'["3.12", "3.15"]'` (oldest and newest). Empty runs `python-versions` on every event, so a caller that sets nothing sees no change. Push, schedule and dispatch always run the full `python-versions`; add a `schedule` trigger for a weekly full run. Entries must be in `python-versions`, and with `coverage-threshold` set `coverage-python-version` must be one of them (a bad value fails the job). `CI green` is unchanged |
 | `skip-docs-only` | `false` | Leave `test` and `distro` out of a pull request that changes only markdown, with no wiring in your `ci.yml`. A built-in `classify` job (the same classifier as the `classify-changes` action) reads the changed files from the API. Off by default because a workflow cannot read whether a repository is private. Every caller grants `pull-requests: read` in its `permissions:`, whether or not it sets this input; the classifier reads the changed files with it, and without it the classifier fails closed and every job runs. Lint and the security scans never skip, and `CI green` still fails on any failed job |
 | `docs-only-patterns` | `*.md` and `docs/**/*.md` | Globs for the paths that make the tests unnecessary, used with `skip-docs-only`. Anchored at the root, `*` stops at `/`, `**` crosses it |
 | `never-skip-patterns` | `""` | Globs that always run every job, on top of `.github/**`; list a markdown file your tests read |
@@ -441,7 +443,7 @@ Inputs of `bash-ci.yml`:
 | `distro-runners` | `'["ubuntu-24.04"]'` | Runner labels the `distros` run on; add `ubuntu-24.04-arm` for native arm64 |
 | `distro-setup-command` | install bash, git and ca-certificates with `apt-get`, else `dnf` | Shell run as root in each image before the install command |
 | `distro-egress-policy` | `block` | harden-runner policy for the `distro` job only; `audit` for a distribution whose mirrors are not on the list |
-| `distro-allowed-endpoints` | the measured list | The `distro` job's own allow-list, kept apart from `allowed-endpoints`: Docker Hub's image pull (registry, auth, CDN and the S3 blob host), the Debian, Ubuntu, Kali and Parrot mirrors. `extra-allowed-endpoints` is appended to it |
+| `distro-allowed-endpoints` | the measured list | The `distro` job's own allow-list, kept apart from `allowed-endpoints`: `mirror.gcr.io` (tried first for Docker Hub images with bounded pull retry), Docker Hub registry/auth/CloudFront CDN fallback, and the Debian, Ubuntu, Kali and Parrot mirrors. Default `block` egress intentionally excludes the shared S3 virtual host (`#474`) and guarantees Docker Hub pulls only via `mirror.gcr.io` or `production.cloudfront.docker.com`; uncached legacy-S3 images require mirroring to `ghcr.io` (plus `ghcr.io:443 pkg-containers.githubusercontent.com:443` in `extra-allowed-endpoints`) or caller opt-in via `extra-allowed-endpoints` |
 | `distro-continue-on-error` | `false` | Let a failing distro run leave the gate green, for a suite that assumes a non-root user or a newer Python than the distribution ships. |
 | `test-command` | empty (skips the job) | The shell test suite: `bats tests/`, `./tests/run.sh`, whatever the repository has |
 | `config-lint-install-command` | `pip install yamllint` | Installs the configuration linters, with Python available |
@@ -2235,7 +2237,7 @@ jobs:
 
 | Input | Default | Meaning |
 |---|---|---|
-| `python-version` | `3.11` | Python the install and build run on |
+| `python-version` | `3.13` | Python the install and build run on |
 | `install-command` | `pip install -e ".[docs]"` | Run before the build |
 | `build-command` | `mkdocs build --strict` | Builds the site; a non-zero exit fails the job |
 | `site-dir` | `site` | The directory the build writes, uploaded as the Pages artifact; an empty or missing one fails with a message |
@@ -2385,7 +2387,7 @@ jobs:
 |---|---|---|
 | `generate-command` | required | Writes the wiki tree into `$OUT_DIR`; `$SOURCE_SHA` is the commit published |
 | `out-dir` | `wiki-out` | Where the generator writes, relative to the repository root and inside it |
-| `python-version` | `3.11` | Python the install and generate commands run on |
+| `python-version` | `3.13` | Python the install and generate commands run on |
 | `install-command` | empty (installs nothing) | Run before the generator |
 | `publish` | `true` | Push to the wiki. `false` generates and keeps the tree only |
 | `expected-sha` | empty | Optional 40-char lowercase hex commit SHA compared against the default branch's live head before modifying the clone and immediately before pushing (best-effort freshness guard; GitHub has no atomic cross-repo CAS between the main repo and `.wiki.git`); fails closed on malformed value, lookup error, or mismatch |
@@ -2691,6 +2693,14 @@ audit) derives the `<job> / CI green` checks a caller produces, calls to `ci-gat
 that does not require them. A repository where protection makes no sense (an archive, a fork kept only to track upstream) gets
 its reason written down in the roll-out issue instead of being left unprotected without a word.
 
+For config, notes, and dotfile repositories with no Python, Node, OpenTofu, Arduino, or shell build pipeline, start from
+[`examples/config-notes-dotfiles-caller.yml`](examples/config-notes-dotfiles-caller.yml). Copy it to `.github/workflows/ci.yml`
+and pair it with [`examples/dependabot-gyst.yml`](examples/dependabot-gyst.yml) as `.github/dependabot.yml`. It calls
+`security.yml` with `codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`, and
+`timeout-minutes: 15` (so gitleaks, Semgrep, CodeQL over workflow files, and dependency review run with zero Doppler or
+repository secret setup), ends in `ci-gate.yml` to produce `gate / CI green`, and declares `permissions: {}` at the top
+level. On a private repository without GitHub Advanced Security, uncomment `advanced-security: "false"`.
+
 Inputs of `security.yml`:
 
 | Input | Default | Meaning |
@@ -2732,7 +2742,7 @@ Inputs of `security.yml`:
 | `snyk-install-command` | empty | For a repository with no lock (`pip-audit-requirements: ""`) that declares its dependencies in `pyproject.toml`: the install Snyk Open Source scans a freeze of, such as `pip install .`. Empty with no lock leaves Snyk's discovery, which reads no PEP 621 `pyproject.toml` and ends in a "nothing to scan" warning |
 | `snyk-version`, `snyk-sha256-amd64`, `snyk-sha256-arm64` | `1.1309.1` and its amd64/arm64 binary hashes | Pinned Snyk CLI release downloaded from `snyk/cli` via `fetch_release` into `$RUNNER_TEMP/snyk-bin` with SHA-256 verification and no `sudo` |
 | `scorecard` | `false` | OpenSSF Scorecard, published; runs only on the default branch (push or schedule) |
-| `python-version` | `3.13` | Python for pip-audit, Semgrep and Snyk. The tool locks cover CPython 3.11 through 3.14 |
+| `python-version` | `3.13` | Python for pip-audit, Semgrep and Snyk. The tool locks cover CPython 3.12 through 3.14 |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner enforces the allow-list by default |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token (`dependency-review` also holds its comment-scoped pull-requests write grant, a stated EX-0001 deviation), and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
 | `doppler-project`, `doppler-config`, `doppler-identity-id` | empty | See [Doppler setup](#doppler-setup) |
@@ -2811,10 +2821,12 @@ check out its own commit, so there is no file to read at run time. Scorecard's
 hash, and a workflow every caller pins by commit should not run unchecked
 code in all of them. The source of each is `.github/requirements/<tool>.in`
 (one exact version) and `<tool>.txt` (its lock: universal, so it covers every
-marker, pruned to the x86_64 and aarch64 Linux and CPython 3.11 to 3.14 wheels the jobs
+marker, pruned to the x86_64 and aarch64 Linux and CPython 3.12 to 3.14 wheels the jobs
 use). `python scripts/tool_locks.py` copies the files into `security.yml`,
-`--check` fails on a difference and `--relock` resolves again with `uv` (the
-script's docstring has the throwaway-venv commands). Dependabot watches the
+`--check` fails on a difference and `--relock` resolves again with `uv` under a
+built-in 7-day `--exclude-newer` UTC cooldown by default (override with
+`--cooldown-days N` or `--exclude-newer <YYYY-MM-DD|YYYY-MM-DDTHH:MM:SSZ>`). The
+script's docstring has the throwaway-venv commands. Dependabot watches the
 `.in` files; its bump fails `tests/test_tool_locks.py` until `--relock` puts
 the pruned lock back. `semgrep-version` is deprecated for the same reason: an input
 cannot change a version the hashes fix, so it may only restate it.
@@ -3015,18 +3027,23 @@ allow-lists every write permission) needs a narrow exemption for this one file
 that also asserts the file has no `actions/checkout` and no `run:` step, so the
 exemption stays falsifiable.
 
-A `pull_request` run from a fork gets a read-only token and no secrets, so a
-fork's pull request could never reach the board. `pull_request_target` runs the
-caller's workflow file from the **base** branch, with secrets. It is dangerous
-only when the job then checks out and runs the pull request's code. This job
-does neither: it has no checkout at all, and its one step is the safo Action
-(`ChiefGyk3D/scrum-around-and-find-out`, pinned by commit), which reads the event payload
-as JSON data and never expands it into a shell. The pull request's title and
-body are never read. The caller must still pass `doppler-trusted-refs-only:
-false`, because the Doppler rule treats `pull_request_target` as untrusted
-along with every other pull request event, and so would skip the fetch. Do not
-copy that line into a caller that checks out the pull request. Pin the called
-workflow by commit, as every caller does: that pin is what runs.
+`pull_request_target` runs the caller's workflow file from the **base** branch
+with access to secrets, without checking out PR code, so same-repository pull
+requests sync to the board immediately. Since `safo v0.2.0`, safo refuses to
+mint a GitHub App token for a fork's pull request under `pull_request_target`
+(unless `allow-fork-pull-request-target` is set, which `project-sync.yml`
+intentionally does not expose) or in a repository that is itself a fork; fork
+pull requests are picked up by the next scheduled reconcile instead.
+`pull_request_target` is dangerous when a job checks out and runs the pull
+request's code. This job does neither: it has no checkout at all, and its one
+step is the safo Action (`ChiefGyk3D/scrum-around-and-find-out`, pinned by
+commit), which reads the event payload as JSON data and never expands it into a
+shell. The pull request's title and body are never read. The caller must still
+pass `doppler-trusted-refs-only: false`, because the Doppler rule treats
+`pull_request_target` as untrusted along with every other pull request event,
+and so would skip the fetch. Do not copy that line into a caller that checks out
+the pull request. Pin the called workflow by commit, as every caller does: that
+pin is what runs.
 
 A caller that cannot give the Doppler identity a pull-request subject (see
 [the Doppler scope](#the-project-sync-doppler-scope)) has two choices. Drop the
@@ -3063,10 +3080,14 @@ where the identity must never match `:pull_request`:
 
 Why `:pull_request` is acceptable here and nowhere else: the job has no
 checkout and runs no code from the pull request, the config holds one key, and
-that key can only write a board. The blast radius if the path is abused: a
-fork's pull request event can mint a token that writes items and field values
-to the board and reads issues and pull requests in the installed repositories.
-It cannot read any other secret or run any code.
+that key can only write a board. Under `safo v0.2.0`, safo also refuses to mint
+an installation token for a fork's `pull_request_target` event (because this
+wrapper does not enable `allow-fork-pull-request-target`), so fork pull requests
+do not receive a board token and wait for the scheduled reconcile. Even if that
+check were bypassed or a caller opted in, the blast radius of the key in
+`projects`/`prd` is bounded to writing items and field values on the board and
+reading issues and pull requests in the installed repositories. It cannot read
+any other secret or run any code.
 
 #### The GitHub App the owner creates
 
@@ -3719,7 +3740,7 @@ The tests are the contract, one file per thing they hold still:
 | `tests/test_risk_register.py` | The register's shape, its dates, no duplicate advisory, every repository named is in the baseline list, and no entry has expired |
 | `tests/test_dast.py` | `dast.yml`'s contract, its steps run under bash (refusals, a service that blocks, detaches, dies or never answers; the `fail-on` threshold and the SARIF against canned ZAP reports; the scan step against a fake `docker`, so each `scan-type` is shown to run its ZAP script with its flags), and, in the `dast-live` CI job, the real ZAP image against `fixture/dast/server.py`: the baseline with and without its headers, the full scan against a page that reflects its query and one that escapes it, the api scan against its OpenAPI definition, the anonymous and the signed-in full scan against the login fixture |
 | `tests/test_fuzz.py` | `python-fuzz.yml`'s inputs and pin, and its run step executed under bash against tiny targets: a missing directory, no match, a passing target, a crashing one and a hanging one (which must fail the step and leave its `timeout-*` input) |
-| `tests/test_python_support.py` | `.github/python-support.json` is the one list of supported CPython versions with their security-support end dates; `python-ci.yml`'s default matrix, `scripts/new-repo.sh`'s fallback and the README row equal it; every `python-version` input default is a listed version; no listed version is past its end date (the clock is a parameter, so the tests name the date); the tool-lock newest minor and oldest floors come from it, with a dated grace entry for 3.10 |
+| `tests/test_python_support.py` | `.github/python-support.json` is the one list of supported CPython versions with their security-support end dates; `python-ci.yml`'s default matrix, `scripts/new-repo.sh`'s fallback and the README row equal it; every `python-version` input default is a listed version; no listed version is past its end date (the clock is a parameter, so the tests name the date); the tool-lock newest minor and oldest floors come from it, and no expired grace entry is allowed |
 | `tests/test_tool_locks.py` | No `run:` step of any workflow or composite action runs a `pip install` without `--require-hashes`; `security.yml` carries `.github/requirements/*.txt` verbatim; every lock line has a hash; the Snyk install step, run under bash with a recording `pip`, installs a hashed lock under `--require-hashes` and refuses an unhashed one without calling pip |
 | `tests/test_advanced_security.py` | `advanced-security`: the validation job runs under bash against 26 invalid values (case variants, empty, whitespace, unicode lookalikes, substitution strings), each failing with a clear error and nothing executed; it always runs and has no checkout; no job has `needs`, so the scans always run; the job conditions skip only on `false` (every other value, invalid ones included, runs the scans and fails the check); the SARIF uploads are gated, the scans are not; the summary note runs for real; job count is pinned |
 | `tests/test_security_caller_gate.py` | The security caller example ends in a `gate` job over `ci-gate.yml` (`if: always()`, no token); a failed, cancelled or skipped scan is a red gate; the audit derives `gate / CI green` from a `ci-gate.yml` call and nothing from `security.yml` alone |
@@ -3809,6 +3830,12 @@ run".
    - Repository **Secrets: read** lets `repository-secrets` check the count
      returned by `GET /repos/{owner}/{repo}/actions/secrets`. The report
      omits secret names and values.
+   - Repository **Dependabot alerts: read** lets `open-alerts` check the age of
+     open Dependabot alerts (`GET /repos/{owner}/{repo}/dependabot/alerts?state=open`)
+     against `baseline/severity-policy.yaml`. The report prints counts only.
+   - Repository **Code scanning alerts: read** lets `open-alerts` check the age
+     of open code-scanning alerts (`GET /repos/{owner}/{repo}/code-scanning/alerts?state=open`)
+     against `baseline/severity-policy.yaml`. The report prints counts only.
    - Repository **Variables: read**: `DOPPLER_IDENTITY_ID` on each repository
    - Repository **Metadata: read** (always granted): the repository,
      collaborators, rulesets and private vulnerability reporting
@@ -3818,8 +3845,7 @@ run".
    - Organization **Members: read**: the organization's owners
      (`/orgs/{org}/members?role=admin`)
 
-   The App needs no write permissions, Actions permission or code scanning
-   alerts permission. Generate a private key (a `.pem`) and note the App's **Client ID**.
+   The App needs no write permissions or Actions permission. Generate a private key (a `.pem`) and note the App's **Client ID**.
 2. **GitHub:** install the App on the user account `ChiefGyk3D` (only the
    repository permissions apply there) and on the organization
    `Renegade-Penguin` (approve the organization permissions), choosing

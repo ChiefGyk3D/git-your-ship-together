@@ -7,8 +7,9 @@
 # The credential. There is none to add. The job holds the default job token (`contents: read`) and nothing else: no
 # secret, no Doppler, no GitHub App. With that token the report covers what the token can read, which is this
 # repository and the public repositories of the owner (workflow files and releases). What it cannot read (Dependabot
-# alerts, branch protection, another private repository) is reported as `n/a` in the table, never guessed and never
-# read as clean. To fill those in, run the script by hand with a token that can read them:
+# alerts, branch protection, another private repository) is reported as `n/a` (or `unknown` for branch protection) in
+# the table and counted separately in totals, never guessed and never read as clean. To fill those in, run the script
+# by hand with a token that can read them:
 #   python3 scripts/fleet_status.py --owner ChiefGyk3D --markdown fleet.md --json fleet.json
 #
 # The table goes to the job summary; the JSON is kept as an artifact for 30 days. A rate limit stops the job with a
