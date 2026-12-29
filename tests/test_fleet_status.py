@@ -1045,6 +1045,117 @@ def test_skipped_repo_with_null_default_branch_marks_totals_incomplete(tmp_path)
     assert "WARNING: 1 repository entries were skipped" in md
 
 
+def test_ci_paginates_runs_for_newest_sha_and_fails_closed_if_truncated(tmp_path):
+    sha = "d" * 40
+    routes = fleet()
+
+    def paged_ci(params):
+        page = int(params.get("page", "1"))
+        if page == 1:
+            return Reply(
+                200,
+                {"workflow_runs": [run("success", sha=sha) for _ in range(30)]},
+                {"link": f'<https://api.github.com/repos/{OWNER}/current/actions/runs?page=2>; rel="next"'},
+            )
+        return Reply(
+            200,
+            {"workflow_runs": [run("failure", sha=sha)]},
+            {"link": f'<https://api.github.com/repos/{OWNER}/current/actions/runs?page=1>; rel="prev"'},
+        )
+
+    routes[f"/repos/{OWNER}/current/actions/runs"] = paged_ci
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["ci"] == "failure"
+
+    # When runs for the same SHA remain past MAX_PAGES without a failure, fail closed to n/a.
+    routes[f"/repos/{OWNER}/current/actions/runs"] = lambda params: Reply(
+        200,
+        {"workflow_runs": [run("success", sha=sha)]},
+        {
+            "link": (
+                f"<https://api.github.com/repos/{OWNER}/current/actions/runs"
+                f'?page={int(params["page"]) + 1}>; rel="next"'
+            )
+        },
+    )
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["ci"] == "n/a"
+    assert doc["totals"]["ci_red"] is None
+    assert doc["totals"]["unreadable"]["ci"] == 1
+
+
+def test_write_outputs_atomic_rolls_back_first_target_if_second_replace_fails(tmp_path, monkeypatch):
+    real_replace = fs.os.replace
+
+    # Existing files: restore original content when second replace fails.
+    first = tmp_path / "fleet.md"
+    second = tmp_path / "fleet.json"
+    first.write_text("old-md")
+    second.write_text("old-json")
+    calls = {"n": 0}
+
+    def fail_second(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated replace failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(fs.os, "replace", fail_second)
+    with pytest.raises(OSError):
+        fs.write_outputs_atomic([(str(first), "new-md"), (str(second), "new-json")])
+    assert first.read_text() == "old-md"
+    assert second.read_text() == "old-json"
+
+    # New files: unlink first target when second replace fails.
+    new_first = tmp_path / "fresh.md"
+    new_second = tmp_path / "fresh.json"
+    calls["n"] = 0
+    with pytest.raises(OSError):
+        fs.write_outputs_atomic([(str(new_first), "new-md"), (str(new_second), "new-json")])
+    assert not new_first.exists()
+    assert not new_second.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_flags",
+    [{"archived": "false"}, {"fork": "false"}, {"archived": None}, {"fork": 0}],
+    ids=["archived-str", "fork-str", "archived-none", "fork-int"],
+)
+def test_non_boolean_archived_or_fork_counts_as_skipped_not_omitted(tmp_path, bad_flags):
+    routes = {
+        f"/users/{OWNER}": Reply(200, {"login": OWNER, "type": "User"}),
+        f"/users/{OWNER}/repos": [[repo_entry("weird", **bad_flags)]],
+        f"/repos/{GYST}/releases/latest": Reply(200, {"tag_name": LATEST}),
+    }
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert doc["repos"] == []
+    assert doc["truncated"] is True
+    assert doc["totals"]["skipped_repos"] == 1
+    assert doc["totals"]["unprotected"] is None
+
+
+def test_unhashable_ci_conclusion_and_malformed_protection_checks_fail_closed(tmp_path):
+    routes = fleet()
+    routes[f"/repos/{OWNER}/current/actions/runs"] = Reply(
+        200,
+        {"workflow_runs": [{"status": "completed", "conclusion": [], "head_sha": "a" * 40}]},
+    )
+    routes[f"/repos/{OWNER}/current/branches/main/protection"] = Reply(200, {"required_status_checks": {"contexts": 1}})
+    routes[f"/repos/{OWNER}/unprotected/rules/branches/main"] = Reply(
+        200, [{"type": "required_status_checks", "parameters": {"required_status_checks": 1}}]
+    )
+    code, _, _, doc = go(tmp_path, routes)
+    assert code == 0
+    assert by_name(doc)["current"]["ci"] == "n/a"
+    assert by_name(doc)["current"]["protection"] == {"status": "unknown", "required_checks": []}
+    assert by_name(doc)["unprotected"]["protection"] == {"status": "unknown", "required_checks": []}
+    assert doc["totals"]["ci_red"] is None
+    assert doc["totals"]["unprotected"] is None
+
+
 def test_a_bad_owner_or_no_token_is_handled(tmp_path, capsys):
     code, fake, _, _ = go(tmp_path, extra=["--owner", "bad owner/../x"])
     assert code == 1 and not fake.calls

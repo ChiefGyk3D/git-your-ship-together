@@ -337,7 +337,9 @@ def read_alerts(client: Client, full: str):
 
 def check_names(contexts, checks) -> list[str]:
     names = set()
-    for value in list(contexts or []) + [c.get("context") for c in checks or [] if isinstance(c, dict)]:
+    ctx_list = contexts if isinstance(contexts, list) else []
+    chk_list = checks if isinstance(checks, list) else []
+    for value in ctx_list + [c.get("context") for c in chk_list if isinstance(c, dict)]:
         if isinstance(value, str) and value:
             names.add(clean(value))
     return sorted(names)
@@ -349,12 +351,17 @@ def read_protection(client: Client, full: str, branch: str) -> tuple[dict, bool]
     status, body = client.get(f"/repos/{repo}/branches/{encoded_branch}/protection")
     if status == 200 and isinstance(body, dict):
         required = body.get("required_status_checks")
-        if not isinstance(required, dict):
+        if required is None:
             required = {}
-        return (
-            {"status": "protected", "required_checks": check_names(required.get("contexts"), required.get("checks"))},
-            False,
-        )
+        elif not isinstance(required, dict):
+            return {"status": "unknown", "required_checks": []}, False
+        contexts = required.get("contexts")
+        checks = required.get("checks")
+        if (contexts is not None and not isinstance(contexts, list)) or (
+            checks is not None and not isinstance(checks, list)
+        ):
+            return {"status": "unknown", "required_checks": []}, False
+        return {"status": "protected", "required_checks": check_names(contexts, checks)}, False
     if not (status == 404 and isinstance(body, dict) and body.get("message") == "Branch not protected"):
         return {"status": "unknown", "required_checks": []}, False
     # No classic protection; a ruleset that applies to the branch is protection too.
@@ -376,33 +383,63 @@ def read_protection(client: Client, full: str, branch: str) -> tuple[dict, bool]
     for rule in rules:
         if rule.get("type") == "required_status_checks":
             parameters = rule.get("parameters")
-            if isinstance(parameters, dict):
-                names += [
-                    c.get("context") for c in parameters.get("required_status_checks") or [] if isinstance(c, dict)
-                ]
+            if parameters is None:
+                continue
+            if not isinstance(parameters, dict):
+                return {"status": "unknown", "required_checks": []}, False
+            req_checks = parameters.get("required_status_checks")
+            if req_checks is None:
+                continue
+            if not isinstance(req_checks, list):
+                return {"status": "unknown", "required_checks": []}, False
+            names += [c.get("context") for c in req_checks if isinstance(c, dict)]
     return {"status": "ruleset", "required_checks": check_names(names, None)}, truncated
 
 
 def read_ci(client: Client, full: str, branch: str) -> str:
     """The newest default-branch push: `failure` if any workflow failed, `success` if all completed green."""
     repo = quote_repo(full)
-    query = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 30})
-    status, body = client.get(f"/repos/{repo}/actions/runs?{query}")
-    if status != 200 or not isinstance(body, dict):
-        return "n/a"
-    raw_runs = body.get("workflow_runs")
-    if not isinstance(raw_runs, list) or any(not isinstance(r, dict) for r in raw_runs):
-        return "n/a"
-    if not raw_runs:
-        return "none"
-    head_sha = raw_runs[0].get("head_sha")
-    if not isinstance(head_sha, str) or not head_sha:
-        return "n/a"
-    newest = [r for r in raw_runs if r.get("head_sha") == head_sha]
-    conclusions = {r.get("conclusion") for r in newest}
+    head_sha = ""
+    newest: list[dict] = []
+    truncated = False
+    for page in range(1, MAX_PAGES + 1):
+        query = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100, "page": page})
+        status, headers, body = client.get_with_headers(f"/repos/{repo}/actions/runs?{query}")
+        if status != 200 or not isinstance(body, dict):
+            return "n/a"
+        raw_runs = body.get("workflow_runs")
+        if not isinstance(raw_runs, list) or any(not isinstance(r, dict) for r in raw_runs):
+            return "n/a"
+        if page == 1:
+            if not raw_runs:
+                return "none"
+            first_sha = raw_runs[0].get("head_sha")
+            if not isinstance(first_sha, str) or not first_sha:
+                return "n/a"
+            head_sha = first_sha
+        matching = [r for r in raw_runs if r.get("head_sha") == head_sha]
+        newest.extend(matching)
+        fetch_next, truncated = _pagination_step(headers, len(raw_runs), page)
+        if raw_runs and raw_runs[-1].get("head_sha") != head_sha:
+            truncated = False
+            break
+        if not fetch_next:
+            break
+    conclusions: set[str | None] = set()
+    incomplete = False
+    for r in newest:
+        run_status = r.get("status")
+        conclusion = r.get("conclusion")
+        if not isinstance(run_status, str) or (conclusion is not None and not isinstance(conclusion, str)):
+            return "n/a"
+        conclusions.add(conclusion)
+        if run_status != "completed":
+            incomplete = True
     if conclusions & {"failure", "timed_out", "startup_failure", "cancelled", "action_required"}:
         return "failure"
-    if any(r.get("status") != "completed" for r in newest):
+    if truncated:
+        return "n/a"
+    if incomplete:
         return "other"
     return "success" if conclusions <= {"success", "skipped", "neutral"} else "other"
 
@@ -478,7 +515,12 @@ def list_repos(client: Client, owner: str) -> tuple[list[tuple[str, str]], bool,
             if not isinstance(item, dict):
                 skipped += 1
                 continue
-            if item.get("archived") or item.get("fork"):
+            archived = item.get("archived")
+            fork = item.get("fork")
+            if not isinstance(archived, bool) or not isinstance(fork, bool):
+                skipped += 1
+                continue
+            if archived or fork:
                 continue
             name = item.get("name")
             branch = item.get("default_branch")
@@ -733,25 +775,91 @@ def _stage_atomic(path: str, data: str) -> str:
         raise
 
 
+def _backup_existing(path: str) -> str | None:
+    if not os.path.lexists(path):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"refusing to back up non-regular file: {path}")
+        parent = os.path.dirname(os.path.abspath(path))
+        backup_path = ""
+        try:
+            with (
+                os.fdopen(fd, "rb") as src,
+                tempfile.NamedTemporaryFile(dir=parent, prefix=".fleet_status.bak.", delete=False) as dst,
+            ):
+                fd = -1
+                backup_path = dst.name
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+            return backup_path
+        except Exception:
+            if backup_path:
+                try:
+                    os.unlink(backup_path)
+                except OSError:
+                    pass
+            raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def write_outputs_atomic(outputs: list[tuple[str, str]]) -> None:
-    """Stage and fsync all target files first, then commit via os.replace; clean up all temp files on any failure."""
-    staged: list[tuple[str, str]] = []
+    """Stage and fsync all target files, back up existing targets, then commit via os.replace with rollback."""
+    staged: list[tuple[str, str, str | None]] = []
+    committed: list[tuple[str, str | None]] = []
     try:
         for path, data in outputs:
-            staged.append((_stage_atomic(path, data), path))
+            tmp_path = _stage_atomic(path, data)
+            try:
+                backup_path = _backup_existing(path)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            staged.append((tmp_path, path, backup_path))
         while staged:
-            tmp_path, path = staged.pop(0)
+            tmp_path, path, backup_path = staged.pop(0)
             try:
                 os.replace(tmp_path, path)
             except Exception:
-                staged.insert(0, (tmp_path, path))
+                staged.insert(0, (tmp_path, path, backup_path))
+                for committed_path, committed_backup in reversed(committed):
+                    try:
+                        if committed_backup is not None:
+                            os.replace(committed_backup, committed_path)
+                        else:
+                            os.unlink(committed_path)
+                    except OSError:
+                        pass
+                committed.clear()
                 raise
+            committed.append((path, backup_path))
     finally:
-        for tmp_path, _ in staged:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        for tmp_path, _, backup_path in staged:
+            for p in (tmp_path, backup_path):
+                if p:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+        for _, backup_path in committed:
+            if backup_path:
+                try:
+                    os.unlink(backup_path)
+                except OSError:
+                    pass
 
 
 def main(
