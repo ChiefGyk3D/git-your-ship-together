@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from workflow_files import collect_workflows
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOWS = REPO / ".github" / "workflows"
@@ -783,7 +784,7 @@ def _s3_egress_problems(workflow_paths: list[Path]) -> list[str]:
 
 
 def test_no_workflow_default_allow_list_contains_s3_host_and_mirror_is_allowed():
-    wf_files = sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
+    wf_files = collect_workflows(WORKFLOWS)
     assert len(wf_files) >= 20, "collector saw too few workflows"
     assert _s3_egress_problems(wf_files) == []
 
