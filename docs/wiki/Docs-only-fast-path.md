@@ -40,8 +40,9 @@ comment stating the reason) for a suite that cannot run in parallel. `PYTEST_ADD
 - the caller's `test-command` runs exactly as written: a command that chains scripts and gates before `pytest` keeps its
   semantics, and the `-n` reaches every `pytest` in it (`pytest`, `python -m pytest`, `python -I -m pytest`) and no other program;
 - on non-coverage legs (every leg other than `coverage-python-version` on the first runner), when `coverage-test-command` is
-  empty and `pytest-cov` is installed, the step also appends `--no-cov -W ignore::pytest_cov.CovDisabledWarning` to
-  `PYTEST_ADDOPTS` so coverage instrumentation runs only on the leg that checks `coverage-threshold` and uploads coverage;
+  empty, `PYTEST_DISABLE_PLUGIN_AUTOLOAD` is unset, and `test-command` passes `--cov*` flags, the step also appends
+  `--no-cov -W ignore::pytest_cov.CovDisabledWarning` to `PYTEST_ADDOPTS` so coverage instrumentation runs only on the leg
+  that checks `coverage-threshold` and uploads coverage;
 - the `distro` job runs the command as written, without it;
 - the install is `pip install --require-hashes --no-deps --only-binary=:all:` from a lock that travels inside `python-ci.yml`
   (source: `.github/requirements/pytest-xdist.{in,txt}`, copied in by `scripts/tool_locks.py`), holding `pytest-xdist` and its
