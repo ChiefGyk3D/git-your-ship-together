@@ -1809,7 +1809,7 @@ def main(argv: list[str] | None = None) -> int:
                 found = [Result(repo, "repository", UNKNOWN, f"the audit raised {type(err).__name__}")]
             results.extend(found)
             by_org.setdefault(owner, []).extend(found)
-        for org, cache in orgs.items():
+        for org, org_cache in orgs.items():
             fetch = default or fetcher_for(org, tokens or {})
             if fetch is None:
                 results.append(
@@ -1817,7 +1817,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 continue
             try:
-                results.extend(audit_org(org, fetch, cache, by_org.get(org, [])))
+                results.extend(audit_org(org, fetch, org_cache, by_org.get(org, [])))
             except Exception as err:  # noqa: BLE001
                 results.append(
                     Result(f"{org} (organization)", "org-checks", UNKNOWN, f"the audit raised {type(err).__name__}")
