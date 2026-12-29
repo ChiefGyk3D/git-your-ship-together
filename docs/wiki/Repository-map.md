@@ -61,6 +61,7 @@ publish).
 | `bash-ci.yml` | [CI](Which-workflow-do-I-need.md) | shellcheck, shfmt, tests, config lint, `CI green` |
 | `tofu-ci.yml` | [CI](Which-workflow-do-I-need.md) | fmt, validate, tflint, Trivy config scan, opt-in `tofu test` and `opa test`, plan on default branch |
 | `arduino-ci.yml` | [CI](Which-workflow-do-I-need.md) | Compile every sketch with pinned cores, host tests |
+| `node-ci.yml` | [CI](Which-workflow-do-I-need.md) | `node --test` matrix across Node.js LTS versions, optional lint and type-check, workflow lint, `CI green` |
 | `python-fuzz.yml` | [CI](Which-workflow-do-I-need.md) | Atheris fuzzing for a fixed time per target |
 | `container-release.yml` | [Release](Which-workflow-do-I-need.md) | Build, test, scan, push multi-arch, sign, SBOM, provenance |
 | `python-docker-release.yml` | [Release](Which-workflow-do-I-need.md) | Old name of the above; forwards everything |

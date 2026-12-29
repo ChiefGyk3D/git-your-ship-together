@@ -1,0 +1,858 @@
+# Reusable CI for a Node.js project: `node --test` across a Node.js LTS version
+# matrix, optional lint and type-check jobs, workflow lint over the caller's own
+# workflows, and the same `CI green` gate as the other language CI workflows.
+#
+# Call it from a repository with:
+#
+#   jobs:
+#     ci:
+#       uses: ChiefGyk3D/git-your-ship-together/.github/workflows/node-ci.yml@<sha> # vX.Y.Z
+#       permissions:
+#         contents: read
+#       with:
+#         node-versions: '["22", "24"]'
+#         install-command: npm ci --ignore-scripts --no-audit --no-fund
+#         test-command: node --test
+#
+# Every input has a default suited to a standard Node.js project; a caller
+# overrides only what differs. Commands a caller supplies reach the shell
+# through environment variables, never by template expansion into a `run:`
+# script. No job holds a secret or any permission beyond `contents: read`, and
+# the `ci-green` gate holds `permissions: {}`. Name `ci / CI green` in branch
+# protection: it fails when any job fails, is cancelled, or is skipped without
+# being switched off by its input (including an empty version or runner matrix).
+#
+# Trust domain: every job fails in its step right after harden-runner on any
+# runner that is not GitHub-hosted unless `allow-self-hosted` is true, the
+# caller's attestation that the runner is ephemeral, one job per VM, and
+# isolated from secrets and the network. Even then a self-hosted runner takes
+# only push, schedule, workflow_dispatch, release and same-repository
+# pull_request events (forks, unnamed head repositories and other events fail).
+# step-security/harden-runner on a self-hosted runner (verified 2026-11-25)
+# requires StepSecurity Enterprise; without it the action is a no-op, so a
+# self-hosted runner must not rely on its `block` value for isolation.
+
+name: Node CI (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      node-versions:
+        description: JSON array of Node.js LTS major or exact versions for the test matrix, e.g. `["22", "24"]`. Digits and dots only.
+        type: string
+        default: '["22", "24"]'
+      runners:
+        description: JSON array of runner labels for the `test` matrix, e.g. `["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "windows-2025"]`. Commands run under bash on each.
+        type: string
+        default: '["ubuntu-24.04"]'
+      working-directory:
+        description: Repository-relative directory holding package.json and tests. Letters, digits, `.`, `_`, `-` and `/` only; no leading `/` or `-` and no `..` segment. `.` is the repository root.
+        type: string
+        default: "."
+      install-command:
+        description: Shell run before tests on every matrix leg, e.g. `npm ci --ignore-scripts --no-audit --no-fund`; empty installs nothing.
+        type: string
+        default: ""
+      test-command:
+        description: Shell that runs the test suite on every matrix leg; must not be empty.
+        type: string
+        default: node --test
+      lint-node-version:
+        description: Node.js major or exact version used for the optional `lint` and `typecheck` jobs. Digits and dots only.
+        type: string
+        default: "22"
+      lint-install-command:
+        description: Shell that installs linters before `lint-command`; empty installs nothing.
+        type: string
+        default: ""
+      lint-command:
+        description: Shell that lints, e.g. `npx --no-install eslint .`; empty skips the `Lint` job.
+        type: string
+        default: ""
+      typecheck-install-command:
+        description: Shell that installs the type checker before `typecheck-command`, e.g. `npm ci --ignore-scripts --no-audit --no-fund`; empty installs nothing. Runs on `lint-node-version`.
+        type: string
+        default: ""
+      typecheck-command:
+        description: Shell that type-checks, e.g. `npx --no-install tsc -p .`; empty skips the `Type check` job.
+        type: string
+        default: ""
+      workflow-lint:
+        description: Run actionlint and zizmor over the caller's own .github/workflows. Turn off on one caller job when another already runs it.
+        type: boolean
+        default: true
+      zizmor-persona:
+        description: zizmor strictness - `regular`, `pedantic` or `auditor`.
+        type: string
+        default: regular
+      egress-policy:
+        description: Accepted so a caller can pass the same egress inputs to every workflow here, and validated (exactly `audit` or `block`). It changes nothing in this workflow, whose jobs hold no secret and so follow `egress-policy-secretless`.
+        type: string
+        default: block
+      egress-policy-secretless:
+        description: harden-runner egress policy for these jobs, which hold no stored secret, no OIDC token and no write-scoped token (read-only contents at most) - `audit` logs outbound connections, `block` allows only `allowed-endpoints` and `extra-allowed-endpoints`. Exactly `audit` or `block`; any other value fails the job. Defaults to `block` (EX-0001 is closed); `audit` takes effect on GitHub-hosted runners only.
+        type: string
+        default: block
+      allowed-endpoints:
+        description: harden-runner allow-list for `block`, space-separated host:port entries. The default is the hosts checkout, Node.js, npm and workflow-lint reach; the runner's own infrastructure needs no entry. Wildcards are not supported and a newline-separated list matches nothing.
+        type: string
+        default: "api.github.com:443 files.pythonhosted.org:443 ghcr.io:443 github.com:443 nodejs.org:443 objects.githubusercontent.com:443 pkg-containers.githubusercontent.com:443 pypi.org:443 raw.githubusercontent.com:443 registry.npmjs.org:443 release-assets.githubusercontent.com:443"
+      extra-allowed-endpoints:
+        description: Appended to `allowed-endpoints`, for hosts only this repository reaches. Same format.
+        type: string
+        default: ""
+      timeout-minutes:
+        description: Per-job timeout.
+        type: number
+        default: 10
+      allow-self-hosted:
+        description: 'Let these jobs run on an attested self-hosted runner (default false: on any runner that is not GitHub-hosted the job fails). Setting it true is the caller''s attestation that the runner is ephemeral, one job per VM, and isolated from secrets and the network. Even then a self-hosted runner takes only push, schedule, workflow_dispatch, release and same-repository pull_request events.'
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node-version }}, ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read  # check out the caller's repository; nothing else is read or written
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.runners) }}
+        node-version: ${{ fromJSON(inputs.node-versions) }}
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), matrix.runner)) && 'audit' || 'block' }}
+          allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), matrix.runner)) && 'audit' || 'block') == 'block' }}
+
+      - name: Refuse an untrusted self-hosted runner
+        timeout-minutes: 1
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          ALLOW_SELF_HOSTED: ${{ inputs.allow-self-hosted }}
+        run: |
+          set -u
+          # Bash 3.2 compatible (macOS runners): lowercase through tr, keeping a trailing newline with a sentinel.
+          lower() {
+            LOWER=$(printf '%sx' "$1" | tr '[:upper:]' '[:lower:]')
+            LOWER=${LOWER%x}
+          }
+          lower "$RUNNER_ENV"
+          [ "$LOWER" = github-hosted ] && exit 0
+          # Allowlist: only events whose code the repository's own writers control.
+          lower "$EVENT_NAME"
+          case "$LOWER" in
+            push | schedule | workflow_dispatch | release) ;;
+            pull_request)
+              lower "$HEAD_REPO"
+              head_repo=$LOWER
+              lower "$THIS_REPO"
+              if [ -z "$HEAD_REPO" ] || [ -z "$THIS_REPO" ] || [ "$head_repo" != "$LOWER" ]; then
+                echo "::error title=self-hosted runner::a self-hosted runner never runs a pull request from a fork or from a repository it cannot name"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error title=self-hosted runner::a self-hosted runner runs only push, schedule, workflow_dispatch, release and same-repository pull_request events"
+              exit 1
+              ;;
+          esac
+          lower "$ALLOW_SELF_HOSTED"
+          if [ "$LOWER" != true ]; then
+            echo "::error title=self-hosted runner::a self-hosted runner needs allow-self-hosted: true, which attests that it is ephemeral, one job per VM, and isolated from secrets and the network"
+            exit 1
+          fi
+
+      - name: Validate the directory and Node version inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+          IN_NODE: ${{ matrix.node-version }}
+        run: |
+          set -u
+          bad=0
+          if [[ "$IN_DIR" == *$'\n'* || "$IN_DIR" == *$'\r'* ]] || ! [[ "$IN_DIR" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$IN_DIR" == /* ]] || [[ "/$IN_DIR/" == *"/../"* ]] || [[ "$IN_DIR" == -* ]]; then
+            echo "::error title=working-directory::must be a repository-relative path of letters, digits, '.', '_', '-' and '/' with no '..' segment"
+            bad=1
+          fi
+          if [[ "$IN_NODE" == *$'\n'* || "$IN_NODE" == *$'\r'* ]] || ! [[ "$IN_NODE" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "::error title=node-version::must be digits and dots only, like 22 or 22.23.5"
+            bad=1
+          fi
+          exit "$bad"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          package-manager-cache: false
+
+      - name: Verify working-directory stays inside the workspace
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          NODE_OPTIONS="" node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const workspace = fs.realpathSync(process.cwd());
+          const rel = process.env.IN_DIR || "";
+          if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
+            console.log("::error title=working-directory::working-directory must be a clean repository-relative path");
+            process.exit(1);
+          }
+          const parts = rel.split("/").filter((p) => p !== "" && p !== ".");
+          if (parts.some((p) => p === "..")) {
+            console.log("::error title=working-directory::working-directory must not contain '..'");
+            process.exit(1);
+          }
+          let cur = workspace;
+          for (const part of parts) {
+            cur = path.join(cur, part);
+            let st;
+            try {
+              st = fs.lstatSync(cur);
+            } catch {
+              console.log("::error title=working-directory::working-directory does not exist inside the repository workspace");
+              process.exit(1);
+            }
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              console.log("::error title=working-directory::working-directory must be a real directory with no symbolic link components");
+              process.exit(1);
+            }
+          }
+          const resolved = fs.realpathSync(cur);
+          const relResolved = path.relative(workspace, resolved);
+          if (relResolved === ".." || relResolved.startsWith(".." + path.sep) || path.isAbsolute(relResolved)) {
+            console.log("::error title=working-directory::working-directory resolves outside the repository workspace");
+            process.exit(1);
+          }
+          JS
+
+      - name: Install dependencies
+        if: inputs.install-command != ''
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          COMMAND: ${{ inputs.install-command }}
+        run: bash -eo pipefail -c "$COMMAND"
+
+      - name: Run tests
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          COMMAND: ${{ inputs.test-command }}
+        run: |
+          set -euo pipefail
+          if [ -z "${COMMAND//[[:space:]]/}" ]; then
+            echo "::error title=test-command::test-command must not be empty"
+            exit 1
+          fi
+          bash -eo pipefail -c "$COMMAND"
+
+  lint:
+    name: Lint
+    if: inputs.lint-command != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block' }}
+          allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block') == 'block' }}
+
+      - name: Refuse an untrusted self-hosted runner
+        timeout-minutes: 1
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          ALLOW_SELF_HOSTED: ${{ inputs.allow-self-hosted }}
+        run: |
+          set -u
+          # Bash 3.2 compatible (macOS runners): lowercase through tr, keeping a trailing newline with a sentinel.
+          lower() {
+            LOWER=$(printf '%sx' "$1" | tr '[:upper:]' '[:lower:]')
+            LOWER=${LOWER%x}
+          }
+          lower "$RUNNER_ENV"
+          [ "$LOWER" = github-hosted ] && exit 0
+          # Allowlist: only events whose code the repository's own writers control.
+          lower "$EVENT_NAME"
+          case "$LOWER" in
+            push | schedule | workflow_dispatch | release) ;;
+            pull_request)
+              lower "$HEAD_REPO"
+              head_repo=$LOWER
+              lower "$THIS_REPO"
+              if [ -z "$HEAD_REPO" ] || [ -z "$THIS_REPO" ] || [ "$head_repo" != "$LOWER" ]; then
+                echo "::error title=self-hosted runner::a self-hosted runner never runs a pull request from a fork or from a repository it cannot name"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error title=self-hosted runner::a self-hosted runner runs only push, schedule, workflow_dispatch, release and same-repository pull_request events"
+              exit 1
+              ;;
+          esac
+          lower "$ALLOW_SELF_HOSTED"
+          if [ "$LOWER" != true ]; then
+            echo "::error title=self-hosted runner::a self-hosted runner needs allow-self-hosted: true, which attests that it is ephemeral, one job per VM, and isolated from secrets and the network"
+            exit 1
+          fi
+
+      - name: Validate the directory and Node version inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+          IN_NODE: ${{ inputs.lint-node-version }}
+        run: |
+          set -u
+          bad=0
+          if [[ "$IN_DIR" == *$'\n'* || "$IN_DIR" == *$'\r'* ]] || ! [[ "$IN_DIR" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$IN_DIR" == /* ]] || [[ "/$IN_DIR/" == *"/../"* ]] || [[ "$IN_DIR" == -* ]]; then
+            echo "::error title=working-directory::must be a repository-relative path of letters, digits, '.', '_', '-' and '/' with no '..' segment"
+            bad=1
+          fi
+          if [[ "$IN_NODE" == *$'\n'* || "$IN_NODE" == *$'\r'* ]] || ! [[ "$IN_NODE" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "::error title=node-version::must be digits and dots only, like 22 or 22.23.5"
+            bad=1
+          fi
+          exit "$bad"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.lint-node-version }}
+          package-manager-cache: false
+
+      - name: Verify working-directory stays inside the workspace
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          NODE_OPTIONS="" node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const workspace = fs.realpathSync(process.cwd());
+          const rel = process.env.IN_DIR || "";
+          if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
+            console.log("::error title=working-directory::working-directory must be a clean repository-relative path");
+            process.exit(1);
+          }
+          const parts = rel.split("/").filter((p) => p !== "" && p !== ".");
+          if (parts.some((p) => p === "..")) {
+            console.log("::error title=working-directory::working-directory must not contain '..'");
+            process.exit(1);
+          }
+          let cur = workspace;
+          for (const part of parts) {
+            cur = path.join(cur, part);
+            let st;
+            try {
+              st = fs.lstatSync(cur);
+            } catch {
+              console.log("::error title=working-directory::working-directory does not exist inside the repository workspace");
+              process.exit(1);
+            }
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              console.log("::error title=working-directory::working-directory must be a real directory with no symbolic link components");
+              process.exit(1);
+            }
+          }
+          const resolved = fs.realpathSync(cur);
+          const relResolved = path.relative(workspace, resolved);
+          if (relResolved === ".." || relResolved.startsWith(".." + path.sep) || path.isAbsolute(relResolved)) {
+            console.log("::error title=working-directory::working-directory resolves outside the repository workspace");
+            process.exit(1);
+          }
+          JS
+
+      - name: Install linters
+        if: inputs.lint-install-command != ''
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          COMMAND: ${{ inputs.lint-install-command }}
+        run: bash -eo pipefail -c "$COMMAND"
+
+      - name: Lint
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          COMMAND: ${{ inputs.lint-command }}
+        run: bash -eo pipefail -c "$COMMAND"
+
+  typecheck:
+    name: Type check
+    if: inputs.typecheck-command != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block' }}
+          allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block') == 'block' }}
+
+      - name: Refuse an untrusted self-hosted runner
+        timeout-minutes: 1
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          ALLOW_SELF_HOSTED: ${{ inputs.allow-self-hosted }}
+        run: |
+          set -u
+          # Bash 3.2 compatible (macOS runners): lowercase through tr, keeping a trailing newline with a sentinel.
+          lower() {
+            LOWER=$(printf '%sx' "$1" | tr '[:upper:]' '[:lower:]')
+            LOWER=${LOWER%x}
+          }
+          lower "$RUNNER_ENV"
+          [ "$LOWER" = github-hosted ] && exit 0
+          # Allowlist: only events whose code the repository's own writers control.
+          lower "$EVENT_NAME"
+          case "$LOWER" in
+            push | schedule | workflow_dispatch | release) ;;
+            pull_request)
+              lower "$HEAD_REPO"
+              head_repo=$LOWER
+              lower "$THIS_REPO"
+              if [ -z "$HEAD_REPO" ] || [ -z "$THIS_REPO" ] || [ "$head_repo" != "$LOWER" ]; then
+                echo "::error title=self-hosted runner::a self-hosted runner never runs a pull request from a fork or from a repository it cannot name"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error title=self-hosted runner::a self-hosted runner runs only push, schedule, workflow_dispatch, release and same-repository pull_request events"
+              exit 1
+              ;;
+          esac
+          lower "$ALLOW_SELF_HOSTED"
+          if [ "$LOWER" != true ]; then
+            echo "::error title=self-hosted runner::a self-hosted runner needs allow-self-hosted: true, which attests that it is ephemeral, one job per VM, and isolated from secrets and the network"
+            exit 1
+          fi
+
+      - name: Validate the directory and Node version inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+          IN_NODE: ${{ inputs.lint-node-version }}
+        run: |
+          set -u
+          bad=0
+          if [[ "$IN_DIR" == *$'\n'* || "$IN_DIR" == *$'\r'* ]] || ! [[ "$IN_DIR" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$IN_DIR" == /* ]] || [[ "/$IN_DIR/" == *"/../"* ]] || [[ "$IN_DIR" == -* ]]; then
+            echo "::error title=working-directory::must be a repository-relative path of letters, digits, '.', '_', '-' and '/' with no '..' segment"
+            bad=1
+          fi
+          if [[ "$IN_NODE" == *$'\n'* || "$IN_NODE" == *$'\r'* ]] || ! [[ "$IN_NODE" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "::error title=node-version::must be digits and dots only, like 22 or 22.23.5"
+            bad=1
+          fi
+          exit "$bad"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.lint-node-version }}
+          package-manager-cache: false
+
+      - name: Verify working-directory stays inside the workspace
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          IN_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          NODE_OPTIONS="" node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const workspace = fs.realpathSync(process.cwd());
+          const rel = process.env.IN_DIR || "";
+          if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
+            console.log("::error title=working-directory::working-directory must be a clean repository-relative path");
+            process.exit(1);
+          }
+          const parts = rel.split("/").filter((p) => p !== "" && p !== ".");
+          if (parts.some((p) => p === "..")) {
+            console.log("::error title=working-directory::working-directory must not contain '..'");
+            process.exit(1);
+          }
+          let cur = workspace;
+          for (const part of parts) {
+            cur = path.join(cur, part);
+            let st;
+            try {
+              st = fs.lstatSync(cur);
+            } catch {
+              console.log("::error title=working-directory::working-directory does not exist inside the repository workspace");
+              process.exit(1);
+            }
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              console.log("::error title=working-directory::working-directory must be a real directory with no symbolic link components");
+              process.exit(1);
+            }
+          }
+          const resolved = fs.realpathSync(cur);
+          const relResolved = path.relative(workspace, resolved);
+          if (relResolved === ".." || relResolved.startsWith(".." + path.sep) || path.isAbsolute(relResolved)) {
+            console.log("::error title=working-directory::working-directory resolves outside the repository workspace");
+            process.exit(1);
+          }
+          JS
+
+      - name: Install type-check dependencies
+        if: inputs.typecheck-install-command != ''
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          COMMAND: ${{ inputs.typecheck-install-command }}
+        run: bash -eo pipefail -c "$COMMAND"
+
+      - name: Type check
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          COMMAND: ${{ inputs.typecheck-command }}
+        run: bash -eo pipefail -c "$COMMAND"
+
+  workflow-lint:
+    name: Workflow lint (actionlint, zizmor)
+    if: inputs.workflow-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block' }}
+          allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block') == 'block' }}
+
+      - name: Refuse an untrusted self-hosted runner
+        timeout-minutes: 1
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          ALLOW_SELF_HOSTED: ${{ inputs.allow-self-hosted }}
+        run: |
+          set -u
+          # Bash 3.2 compatible (macOS runners): lowercase through tr, keeping a trailing newline with a sentinel.
+          lower() {
+            LOWER=$(printf '%sx' "$1" | tr '[:upper:]' '[:lower:]')
+            LOWER=${LOWER%x}
+          }
+          lower "$RUNNER_ENV"
+          [ "$LOWER" = github-hosted ] && exit 0
+          # Allowlist: only events whose code the repository's own writers control.
+          lower "$EVENT_NAME"
+          case "$LOWER" in
+            push | schedule | workflow_dispatch | release) ;;
+            pull_request)
+              lower "$HEAD_REPO"
+              head_repo=$LOWER
+              lower "$THIS_REPO"
+              if [ -z "$HEAD_REPO" ] || [ -z "$THIS_REPO" ] || [ "$head_repo" != "$LOWER" ]; then
+                echo "::error title=self-hosted runner::a self-hosted runner never runs a pull request from a fork or from a repository it cannot name"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error title=self-hosted runner::a self-hosted runner runs only push, schedule, workflow_dispatch, release and same-repository pull_request events"
+              exit 1
+              ;;
+          esac
+          lower "$ALLOW_SELF_HOSTED"
+          if [ "$LOWER" != true ]; then
+            echo "::error title=self-hosted runner::a self-hosted runner needs allow-self-hosted: true, which attests that it is ephemeral, one job per VM, and isolated from secrets and the network"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        with:
+          version: 1.7.12
+          fail-on-error: true
+
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.30.1
+          persona: ${{ inputs.zizmor-persona }}
+          # Findings go to the log and fail the job; the Security tab would
+          # need security-events: write from every caller for a lint.
+          advanced-security: false
+
+  # The one job branch protection should require. `always()` so it runs when
+  # a needed job was skipped; the script then decides what counts as green.
+  ci-green:
+    name: CI green
+    if: always()
+    needs: [test, lint, typecheck, workflow-lint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Validate the egress policy inputs
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          POLICY_EGRESS_POLICY: ${{ inputs.egress-policy }}
+          POLICY_EGRESS_POLICY_SECRETLESS: ${{ inputs.egress-policy-secretless }}
+        run: |
+          set -u
+          bad=0
+          check() {
+            if [ "$2" = set ] && [ "$3" != audit ] && [ "$3" != block ]; then
+              echo "::error title=egress policy::the $1 input must be exactly 'audit' or 'block' (its value is ${#3} characters long)"
+              bad=1
+            fi
+          }
+          check egress-policy "${POLICY_EGRESS_POLICY+set}" "${POLICY_EGRESS_POLICY-}"
+          check egress-policy-secretless "${POLICY_EGRESS_POLICY_SECRETLESS+set}" "${POLICY_EGRESS_POLICY_SECRETLESS-}"
+          check distro-egress-policy "${POLICY_DISTRO_EGRESS_POLICY+set}" "${POLICY_DISTRO_EGRESS_POLICY-}"
+          check semgrep-egress-policy "${POLICY_SEMGREP_EGRESS_POLICY+set}" "${POLICY_SEMGREP_EGRESS_POLICY-}"
+          exit "$bad"
+
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: ${{ (inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block' }}
+          allowed-endpoints: ${{ inputs.allowed-endpoints }} ${{ inputs.extra-allowed-endpoints }} results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          # The agent may only stop reporting to StepSecurity in block mode.
+          disable-telemetry: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted') && 'audit' || 'block') == 'block' }}
+
+      - name: Refuse an untrusted self-hosted runner
+        timeout-minutes: 1
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          ALLOW_SELF_HOSTED: ${{ inputs.allow-self-hosted }}
+        run: |
+          set -u
+          # Bash 3.2 compatible (macOS runners): lowercase through tr, keeping a trailing newline with a sentinel.
+          lower() {
+            LOWER=$(printf '%sx' "$1" | tr '[:upper:]' '[:lower:]')
+            LOWER=${LOWER%x}
+          }
+          lower "$RUNNER_ENV"
+          [ "$LOWER" = github-hosted ] && exit 0
+          # Allowlist: only events whose code the repository's own writers control.
+          lower "$EVENT_NAME"
+          case "$LOWER" in
+            push | schedule | workflow_dispatch | release) ;;
+            pull_request)
+              lower "$HEAD_REPO"
+              head_repo=$LOWER
+              lower "$THIS_REPO"
+              if [ -z "$HEAD_REPO" ] || [ -z "$THIS_REPO" ] || [ "$head_repo" != "$LOWER" ]; then
+                echo "::error title=self-hosted runner::a self-hosted runner never runs a pull request from a fork or from a repository it cannot name"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error title=self-hosted runner::a self-hosted runner runs only push, schedule, workflow_dispatch, release and same-repository pull_request events"
+              exit 1
+              ;;
+          esac
+          lower "$ALLOW_SELF_HOSTED"
+          if [ "$LOWER" != true ]; then
+            echo "::error title=self-hosted runner::a self-hosted runner needs allow-self-hosted: true, which attests that it is ephemeral, one job per VM, and isolated from secrets and the network"
+            exit 1
+          fi
+
+      - name: Every job passed or was deliberately skipped
+        shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          LINT_REQUESTED: ${{ inputs.lint-command != '' }}
+          TYPECHECK_REQUESTED: ${{ inputs.typecheck-command != '' }}
+          WORKFLOW_LINT_REQUESTED: ${{ inputs.workflow-lint }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS"
+          # `test` is always required: a skipped test job (for example an empty
+          # node-versions or runners matrix) is a missing check, not a pass.
+          # Optional jobs may be skipped only when switched off by their input.
+          bad=$(echo "$RESULTS" | python3 -I -c '
+          import json, os, sys
+          needs = json.load(sys.stdin)
+          if not isinstance(needs, dict):
+              sys.exit("needs payload must be a JSON object")
+          expected = ("test", "lint", "typecheck", "workflow-lint")
+          strict = {"test"}
+          if os.environ.get("LINT_REQUESTED") == "true":
+              strict.add("lint")
+          if os.environ.get("TYPECHECK_REQUESTED") == "true":
+              strict.add("typecheck")
+          if os.environ.get("WORKFLOW_LINT_REQUESTED") == "true":
+              strict.add("workflow-lint")
+          problems = []
+          for job in expected:
+              entry = needs.get(job)
+              if not isinstance(entry, dict):
+                  problems.append(f"{job}(missing)")
+                  continue
+              result = entry.get("result")
+              if result != "success" and (result != "skipped" or job in strict):
+                  problems.append(job)
+          for extra, entry in sorted(needs.items()):
+              if extra in expected:
+                  continue
+              result = entry.get("result") if isinstance(entry, dict) else None
+              if result != "success":
+                  problems.append(extra)
+          print(" ".join(problems))
+          ')
+          if [ -n "$bad" ]; then
+            echo "::error::failed jobs: $bad"
+            exit 1
+          fi
