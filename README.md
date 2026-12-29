@@ -132,6 +132,7 @@ And what keeps the callers honest:
 | `scripts/audit_baseline.py` | Reads each repository's settings and workflows from the API and reports PASS, FAIL or UNKNOWN per baseline item. Exit 0 only when every check passed |
 | `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that, commits on a branch and opens the pull request, applies every BASELINE setting, appends to `baseline/repos.txt`. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
 | `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
+| `examples/config-notes-dotfiles-caller.yml` | Minimal starter caller for config, notes, and dotfile repositories with no language build: calls `security.yml` (`codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`) plus `ci-gate.yml` to produce `gate / CI green`, with top-level `permissions: {}` and no Doppler setup required |
 | `scripts/wait-ci.sh` | The CI watcher behind `.github/actions/wait-ci`: pins the head SHA, waits for the required check and every other check on that commit, optionally squash-merges it. A second line only: the atomic guarantee is GitHub-enforced required checks or a merge queue (`--require-protection` fails when the base branch has none). Tested against a fake `gh` in `tests/test_wait_ci.py` |
 | `scripts/doppler-ci-set.sh` | Sets one secret in the shared Doppler `ci` config. The value is typed twice with echo off and never reaches a command line, shell history or the terminal |
 | `docs/wiki/` | The source of the [GitHub wiki](https://github.com/ChiefGyk3D/git-your-ship-together/wiki), a generated mirror: edit here, never on github.com. A change that alters what a person would read changes the page in the same pull request |
@@ -2689,6 +2690,14 @@ is a separate, approved step for each repository, not part of adding the caller.
 audit) derives the `<job> / CI green` checks a caller produces, calls to `ci-gate.yml` included, and reports a protection
 that does not require them. A repository where protection makes no sense (an archive, a fork kept only to track upstream) gets
 its reason written down in the roll-out issue instead of being left unprotected without a word.
+
+For config, notes, and dotfile repositories with no Python, Node, OpenTofu, Arduino, or shell build pipeline, start from
+[`examples/config-notes-dotfiles-caller.yml`](examples/config-notes-dotfiles-caller.yml). Copy it to `.github/workflows/ci.yml`
+and pair it with [`examples/dependabot-gyst.yml`](examples/dependabot-gyst.yml) as `.github/dependabot.yml`. It calls
+`security.yml` with `codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`, and
+`timeout-minutes: 15` (so gitleaks, Semgrep, CodeQL over workflow files, and dependency review run with zero Doppler or
+repository secret setup), ends in `ci-gate.yml` to produce `gate / CI green`, and declares `permissions: {}` at the top
+level. On a private repository without GitHub Advanced Security, uncomment `advanced-security: "false"`.
 
 Inputs of `security.yml`:
 

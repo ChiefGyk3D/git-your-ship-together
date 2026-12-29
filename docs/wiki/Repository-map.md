@@ -110,6 +110,7 @@ publish).
 | `.github/actions/classify-changes/` | Composite action: `docs-only=true` only when every path a pull request changes is on the caller's docs-only list, read from the API ([Docs-only fast path](Docs-only-fast-path.md)). Wraps `scripts/classify_changes.py` |
 | `.github/actions/ci-gate/` | Composite action: the body of a caller's `CI green`; a skip counts only for a named job when the classifier said docs only ([Docs-only fast path](Docs-only-fast-path.md)). Wraps `scripts/ci_gate.py` |
 | `.github/actions/egress-policy-check/` | Composite action: fail unless every egress policy input is exactly `audit` or `block`. The source of the inlined copies that open every job |
+| `examples/config-notes-dotfiles-caller.yml` | Minimal starter caller for config, notes, and dotfile repositories: calls `security.yml` (`codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`) and `ci-gate.yml` (`gate / CI green`) with top-level `permissions: {}` and no Doppler required |
 | `examples/lory-audit-caller.yml` | Caller template for `lory-audit.yml`: a monthly cron plus `workflow_dispatch`, advisory, not a per-PR gate |
 | `docs/security/exceptions/` | Dated, time-boxed security exceptions; EX-0001 is the westus2 harden-runner one |
 | `.github/dependabot.yml` | Weekly action, pip (the repository root and `.github/requirements/`) and docker bumps with a seven-day cooldown |
