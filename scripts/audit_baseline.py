@@ -1841,7 +1841,7 @@ def _read_alert_source(
     for page_num in range(1, MAX_ALERT_PAGES + 1):
         code, body, headers = _fetch_with_optional_headers(fetch, path)
         if code != 200 or not isinstance(body, list):
-            unread.append(f"{source}: {needs(code, body, permission)}")
+            unread.append(f"{source}: HTTP {code}; needs {permission}")
             break
         if len(body) > ALERT_PAGE_SIZE:
             unread.append(f"{source}: unexpected page size")
@@ -1853,6 +1853,7 @@ def _read_alert_source(
             elif parsed is not None:
                 items.append(parsed)
 
+        next_path: str | None = None
         if headers is not None:
             next_path, link_err = _next_alert_page(
                 headers.get("link", ""),
@@ -1865,22 +1866,24 @@ def _read_alert_source(
             if link_err:
                 unread.append(f"{source}: {link_err}")
                 break
-            if next_path is None:
-                break
+
+        if next_path is not None:
             if page_num == MAX_ALERT_PAGES:
                 unread.append(f"{source}: alert list truncated after {MAX_ALERT_PAGES} pages")
                 break
             path = next_path
+        elif len(body) < ALERT_PAGE_SIZE:
+            break
+        elif allow_page and not seen_cursors and page_num < MAX_ALERT_PAGES:
+            next_page = page_num + 1
+            if next_page in seen_pages:
+                unread.append(f"{source}: non-advancing pagination")
+                break
+            seen_pages.add(next_page)
+            path = f"{base_path}?state=open&per_page={ALERT_PAGE_SIZE}&page={next_page}"
         else:
-            if len(body) < ALERT_PAGE_SIZE:
-                break
-            if allow_page and page_num < MAX_ALERT_PAGES:
-                next_page = page_num + 1
-                seen_pages.add(next_page)
-                path = f"{base_path}?state=open&per_page={ALERT_PAGE_SIZE}&page={next_page}"
-            else:
-                unread.append(f"{source}: alert list truncated")
-                break
+            unread.append(f"{source}: alert list truncated")
+            break
 
     if malformed:
         unread.append(f"{source}: malformed alert payload")

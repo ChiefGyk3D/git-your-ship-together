@@ -3389,3 +3389,55 @@ def test_main_fails_closed_on_invalid_severity_policy(tmp_path, monkeypatch, cap
     code = audit.main([REPO_NAME])
     err = capsys.readouterr().err
     assert code == 1 and "severity policy error" in err
+
+
+def test_open_alerts_error_responses_never_echo_body_message_details():
+    """Daybreak finding 1: error response message text must not leak into counts-only audit output."""
+    policy = audit.load_severity_policy()
+    hostile_msg = "GHSA-9999-8888-7777 in secret-pkg-name\n::error::injected"
+    answers = {
+        DEPENDABOT_ALERTS_URL: (403, {"message": hostile_msg}),
+        CODE_SCANNING_ALERTS_URL: (500, {"message": "CVE-2026-99999 in src/private/handler.py"}),
+    }
+    result = audit.check_open_alerts(REPO_NAME, fetcher(answers), policy=policy, now=ALERT_NOW)
+    assert result.status == audit.UNKNOWN
+    assert "HTTP 403; needs Dependabot alerts: read" in result.detail
+    assert "HTTP 500; needs Code scanning alerts: read" in result.detail
+    for forbidden in (
+        "GHSA-9999-8888-7777",
+        "secret-pkg-name",
+        "::error::",
+        "CVE-2026-99999",
+        "src/private/handler.py",
+    ):
+        assert forbidden not in result.detail
+
+
+def test_open_alerts_header_fetcher_full_page_without_link_fails_closed_or_probes_next_page(monkeypatch):
+    """Daybreak finding 2: 100-item page with empty headers must never silently report PASS."""
+    # Dependabot: 100 items with {} headers (stripped/missing Link) fails closed as truncated.
+    dep_full = json.dumps([_dep_alert("low", _ts_ago(days=1))] * 100).encode()
+
+    def opened_dep(req, timeout):
+        if "dependabot/alerts" in req.full_url:
+            return _RespWithHeaders(dep_full, {})
+        return _RespWithHeaders(b"[]", {})
+
+    monkeypatch.setattr(audit._OPENER, "open", opened_dep)
+    res_dep = audit.check_open_alerts(REPO_NAME, audit.github_fetcher("tok"), now=ALERT_NOW)
+    assert res_dep.status == audit.UNKNOWN and "truncated" in res_dep.detail
+
+    # Code scanning: 100 items with {} headers probes page=2 and catches an overdue High alert.
+    cs_page1 = json.dumps([_cs_alert("low", _ts_ago(days=1))] * 100).encode()
+    cs_page2 = json.dumps([_cs_alert("high", _ts_ago(days=45))]).encode()
+
+    def opened_cs(req, timeout):
+        if "dependabot/alerts" in req.full_url:
+            return _RespWithHeaders(b"[]", {})
+        if "page=2" in req.full_url:
+            return _RespWithHeaders(cs_page2, {})
+        return _RespWithHeaders(cs_page1, {})
+
+    monkeypatch.setattr(audit._OPENER, "open", opened_cs)
+    res_cs = audit.check_open_alerts(REPO_NAME, audit.github_fetcher("tok"), now=ALERT_NOW)
+    assert res_cs.status == audit.FAIL and "high=1 (>30d)" in res_cs.detail
