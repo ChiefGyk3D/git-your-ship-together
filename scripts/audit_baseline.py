@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Check every repository in baseline/repos.txt against BASELINE.md.
+"""Check every repository of the configured owners against BASELINE.md.
+
+By default, with no explicit repository arguments, the script enumerates every
+non-fork, non-archived, non-empty repository across the configured owners at
+run time (users and organizations) and prints the diff against
+`baseline/repos.txt`. Use `--static-list` to audit only the static file.
 
 Each check is a question with a yes/no answer read from GitHub's API. A
 question the token could not ask - a 403 from a proxy, a 404 on an endpoint
@@ -7,18 +12,21 @@ this account does not have - is reported as UNKNOWN, never as a pass: "we
 could not check" and "it is fine" are different answers, and the exit code
 tells them apart.
 
-    python scripts/audit_baseline.py                 # every repo in baseline/repos.txt
+    python scripts/audit_baseline.py                 # live-enumerate owners from baseline/repos.txt
+    python scripts/audit_baseline.py --owner ChiefGyk3D --owner Renegade-Penguin
+    python scripts/audit_baseline.py --static-list   # audit only baseline/repos.txt (no live enumeration)
     python scripts/audit_baseline.py owner/repo ...  # just these
     python scripts/audit_baseline.py --allow-unknown # exit 0 on unknowns
     python scripts/audit_baseline.py --expiring 14   # register entries due within 14 days; no token needed
     python scripts/audit_baseline.py --owner-token ChiefGyk3D=TOKEN_A --owner-token Org=TOKEN_B
 
-With `--owner-token OWNER=ENVVAR`, each repository is read with the token held
-in ENVVAR for its owner (the weekly audit mints one GitHub App installation
-token per owner); an owner with no token, or an empty one, is UNKNOWN, never
-read with somebody else's. Without it, one token is used for every owner.
-When a repository's owner is an organization, the organization itself is
-audited once as well (`org-*` checks, see BASELINE.md "Organizations").
+With `--owner-token OWNER=ENVVAR`, each owner's enumeration and repositories
+are read with the token held in ENVVAR for that owner (the weekly audit mints
+one GitHub App installation token per owner); an owner with no token, or an
+empty one, is UNKNOWN, never read with somebody else's. Without it, one token
+is used for every owner. When an owner is an organization, the organization
+itself is audited once as well (`org-*` checks, see BASELINE.md
+"Organizations").
 
 Exit 0: every check passed. Exit 1: at least one FAIL. Exit 2: no FAIL but at
 least one UNKNOWN (unless --allow-unknown). The token comes from GITHUB_TOKEN
@@ -1554,12 +1562,18 @@ class SeverityPolicy:
         }
 
 
-def _read_regular_file_capped(path: Path, max_bytes: int, root: Path | None = None) -> bytes:
+def _read_file_bytes_capped(
+    path: Path,
+    max_bytes: int,
+    root: Path | None,
+    error_cls: type[Exception],
+    label: str,
+) -> bytes:
     """Read a regular local file without following symlinks or blocking on FIFOs."""
     if not isinstance(path, Path) or "\x00" in os.fspath(path):
-        raise SeverityPolicyError("invalid policy path")
+        raise error_cls(f"invalid {label} path")
     if ".." in path.parts:
-        raise SeverityPolicyError("policy path may not contain parent traversal")
+        raise error_cls(f"{label} path may not contain parent traversal")
 
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1568,15 +1582,15 @@ def _read_regular_file_capped(path: Path, max_bytes: int, root: Path | None = No
     try:
         if root is not None:
             if not isinstance(root, Path) or "\x00" in os.fspath(root) or ".." in root.parts:
-                raise SeverityPolicyError("invalid policy root")
+                raise error_cls(f"invalid {label} root")
             if path.is_absolute():
                 if path.parts[: len(root.parts)] != root.parts:
-                    raise SeverityPolicyError("policy path escapes expected root")
+                    raise error_cls(f"{label} path escapes expected root")
                 rel_parts = path.parts[len(root.parts) :]
             else:
                 rel_parts = path.parts
             if not rel_parts or any(p in {"", ".", ".."} or "/" in p or "\\" in p for p in rel_parts):
-                raise SeverityPolicyError("invalid relative policy path")
+                raise error_cls(f"invalid relative {label} path")
             dir_fd = os.open(os.fspath(root), dir_flags)
             for part in rel_parts[:-1]:
                 next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
@@ -1586,33 +1600,38 @@ def _read_regular_file_capped(path: Path, max_bytes: int, root: Path | None = No
         else:
             abs_path = path if path.is_absolute() else Path.cwd() / path
             if any(part.is_symlink() for part in (*reversed(abs_path.parents), abs_path)):
-                raise SeverityPolicyError("policy path contains a symlink")
+                raise error_cls(f"{label} path contains a symlink")
             if not abs_path.name or abs_path.name in {".", ".."}:
-                raise SeverityPolicyError("invalid policy file name")
+                raise error_cls(f"invalid {label} file name")
             dir_fd = os.open(os.fspath(abs_path.parent), dir_flags)
             leaf_fd = os.open(abs_path.name, file_flags, dir_fd=dir_fd)
 
         st = os.fstat(leaf_fd)
         if not stat.S_ISREG(st.st_mode):
-            raise SeverityPolicyError("policy path is not a regular file")
+            raise error_cls(f"{label} path is not a regular file")
         if st.st_size > max_bytes:
-            raise SeverityPolicyError("policy file too large")
+            raise error_cls(f"{label} file too large")
         fd_to_wrap = leaf_fd
         leaf_fd = None
         with os.fdopen(fd_to_wrap, "rb") as handle:
             raw = handle.read(max_bytes + 1)
         if len(raw) > max_bytes:
-            raise SeverityPolicyError("policy file too large")
+            raise error_cls(f"{label} file too large")
         return raw
-    except SeverityPolicyError:
+    except error_cls:
         raise
     except OSError:
-        raise SeverityPolicyError("cannot read policy file") from None
+        raise error_cls(f"cannot read {label} file") from None
     finally:
         if leaf_fd is not None:
             os.close(leaf_fd)
         if dir_fd is not None:
             os.close(dir_fd)
+
+
+def _read_regular_file_capped(path: Path, max_bytes: int, root: Path | None = None) -> bytes:
+    """Read a regular local policy file without following symlinks or blocking on FIFOs."""
+    return _read_file_bytes_capped(path, max_bytes, root, SeverityPolicyError, "policy")
 
 
 def _require_positive_bound(severity: str, value: object) -> int:
@@ -2165,19 +2184,498 @@ def _audit_repo(
     return results
 
 
-# --- reporting --------------------------------------------------------------
+# --- live repository enumeration & reporting --------------------------------
+
+OWNER_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+REPO_PAGE_SIZE = 100
+MAX_REPO_PAGES = 10
+MAX_REPO_LIST_BYTES = 1024 * 1024
+NUMERIC_USER_REPOS_PATH = re.compile(r"^/user/[1-9][0-9]{0,19}/repos$")
+NUMERIC_ORG_REPOS_PATH = re.compile(r"^/organizations/[1-9][0-9]{0,19}/repos$")
 
 
-def read_repo_list(path: Path) -> list[str]:
-    repos = []
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            repos.append(line)
+class RepoListError(ValueError):
+    """baseline/repos.txt is missing, unreadable or malformed."""
+
+
+@dataclass(frozen=True)
+class OwnerEnumeration:
+    owner: str
+    kind: str | None
+    repos: tuple[str, ...]
+    skipped_forks: int = 0
+    skipped_archived: int = 0
+    skipped_empty: int = 0
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class RepoListDiff:
+    live_count: int
+    listed_count: int
+    matched_count: int
+    added: tuple[str, ...]
+    removed: tuple[str, ...]
+
+
+def _valid_repo_full_name(value: str) -> bool:
+    owner, sep, name = value.partition("/")
+    return (
+        sep == "/"
+        and "/" not in name
+        and OWNER_SEGMENT.fullmatch(owner) is not None
+        and REPO_SEGMENT.fullmatch(name) is not None
+        and name not in {".", ".."}
+    )
+
+
+def read_repo_list(path: Path, *, root: Path | None = None) -> list[str]:
+    if root is None and path == REPO_ROOT / "baseline" / "repos.txt":
+        root = REPO_ROOT
+    raw = _read_file_bytes_capped(path, MAX_REPO_LIST_BYTES, root, RepoListError, "repository list")
+    if b"\x00" in raw:
+        raise RepoListError("repository list contains NUL bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        raise RepoListError("repository list is not valid UTF-8") from None
+    repos: list[str] = []
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not _valid_repo_full_name(line):
+            raise RepoListError(f"invalid repository entry on line {lineno}")
+        repos.append(line)
     return repos
 
 
+def _is_same_api_repo_url(
+    url: str, base_path: str, alt_path_re: re.Pattern[str] | None
+) -> urllib.parse.SplitResult | None:
+    """Return parsed URL if it points to the expected same-origin GitHub API repository endpoint, else None."""
+    parsed = urllib.parse.urlsplit(url)
+    api = urllib.parse.urlsplit(API)
+    path_ok = parsed.path.lower() == base_path.lower() or (
+        alt_path_re is not None and alt_path_re.fullmatch(parsed.path) is not None
+    )
+    if (
+        parsed.scheme != api.scheme
+        or parsed.netloc.lower() != api.netloc.lower()
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment != ""
+        or not path_ok
+    ):
+        return None
+    return parsed
+
+
+def _has_other_link_rel(link: object, base_path: str, alt_path_re: re.Pattern[str] | None) -> bool:
+    """True when a Link header carries a valid same-origin prev, first or last relation."""
+    if not isinstance(link, str) or not link or len(link) > MAX_LINK_HEADER_CHARS:
+        return False
+    for match in LINK_ENTRY.finditer(link):
+        url, params = match.group(1).strip(), match.group(2)
+        for param in params.split(";"):
+            key, sep, raw_val = param.strip().partition("=")
+            if sep and key.strip().lower() == "rel":
+                rels = set(raw_val.strip().strip('"').lower().split())
+                if rels & {"prev", "first", "last"} and _is_same_api_repo_url(url, base_path, alt_path_re) is not None:
+                    return True
+    return False
+
+
+def _next_repo_page(
+    link: object,
+    base_path: str,
+    fixed_params: dict[str, str],
+    alt_path_re: re.Pattern[str] | None,
+    seen_pages: set[int],
+    current_page: int,
+) -> tuple[str | None, str]:
+    """Extract and validate a same-origin rel='next' repository page path from a Link header."""
+    if not link:
+        return None, ""
+    if type(link) is not str or len(link) > MAX_LINK_HEADER_CHARS:
+        return None, "invalid Link header"
+
+    next_urls: list[str] = []
+    for match in LINK_ENTRY.finditer(link):
+        url, params = match.group(1).strip(), match.group(2)
+        for param in params.split(";"):
+            key, sep, raw_val = param.strip().partition("=")
+            if sep and key.strip().lower() == "rel":
+                rels = raw_val.strip().strip('"').lower().split()
+                if "next" in rels:
+                    next_urls.append(url)
+                    break
+
+    if len(next_urls) > 1:
+        return None, "invalid Link header"
+    if not next_urls:
+        return (None, "invalid Link header") if NEXT_REL_HINT.search(link) else (None, "")
+
+    parsed = _is_same_api_repo_url(next_urls[0], base_path, alt_path_re)
+    if parsed is None:
+        return None, "invalid Link header"
+
+    try:
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None, "invalid Link header"
+    for key, expected in fixed_params.items():
+        if qs.get(key) != [expected]:
+            return None, "invalid Link header"
+    if "page" not in qs or len(qs["page"]) != 1 or not re.fullmatch(r"[1-9][0-9]{0,5}", qs["page"][0]):
+        return None, "invalid Link header"
+    next_page = int(qs["page"][0])
+    if next_page <= current_page or next_page in seen_pages:
+        return None, "non-advancing pagination"
+    seen_pages.add(next_page)
+    query_parts = [
+        *(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in fixed_params.items()),
+        f"per_page={REPO_PAGE_SIZE}",
+        f"page={next_page}",
+    ]
+    return f"{base_path}?{'&'.join(query_parts)}", ""
+
+
+def _read_repo_pages(
+    base_path: str,
+    fixed_params: dict[str, str],
+    alt_path_re: re.Pattern[str] | None,
+    fetch: Fetcher,
+    *,
+    wrapped_key: str | None = None,
+) -> tuple[int, int, list[object], str | None]:
+    """Read bounded repository pages; returns (http_code, pages_succeeded, raw_items, error_or_None)."""
+    query_parts = [
+        *(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in fixed_params.items()),
+        f"per_page={REPO_PAGE_SIZE}",
+    ]
+    base_query = "&".join(query_parts)
+    path = f"{base_path}?{base_query}"
+    items: list[object] = []
+    seen_pages: set[int] = {1}
+    last_code = 0
+    pages_succeeded = 0
+
+    for page_num in range(1, MAX_REPO_PAGES + 1):
+        if _limits["audit"] is not None and _clock() >= _limits["audit"]:
+            return 599, pages_succeeded, items, "the audit deadline passed during repository enumeration"
+        code, body, headers = _fetch_with_optional_headers(fetch, path)
+        last_code = code
+        if code != 200:
+            return code, pages_succeeded, items, unreadable(code, body)
+        if wrapped_key is not None:
+            if (
+                not isinstance(body, dict)
+                or type(body.get("total_count")) is not int
+                or body["total_count"] < 0
+                or not isinstance(body.get(wrapped_key), list)
+            ):
+                return code, pages_succeeded, items, "malformed repository listing"
+            page_items = body[wrapped_key]
+        else:
+            if not isinstance(body, list):
+                return code, pages_succeeded, items, "malformed repository listing"
+            page_items = body
+        if len(page_items) > REPO_PAGE_SIZE:
+            return code, pages_succeeded, items, "unexpected repository page size"
+        pages_succeeded += 1
+        items.extend(page_items)
+
+        next_path: str | None = None
+        link_val = headers.get("link", "") if headers is not None else ""
+        if headers is not None:
+            next_path, link_err = _next_repo_page(link_val, base_path, fixed_params, alt_path_re, seen_pages, page_num)
+            if link_err:
+                return code, pages_succeeded, items, link_err
+
+        if next_path is not None:
+            if page_num == MAX_REPO_PAGES:
+                return code, pages_succeeded, items, f"repository listing truncated after {MAX_REPO_PAGES} pages"
+            path = next_path
+        elif _has_other_link_rel(link_val, base_path, alt_path_re):
+            break
+        elif len(page_items) < REPO_PAGE_SIZE:
+            break
+        elif page_num < MAX_REPO_PAGES:
+            next_page = page_num + 1
+            if next_page in seen_pages:
+                return code, pages_succeeded, items, "non-advancing pagination"
+            seen_pages.add(next_page)
+            path = f"{base_path}?{base_query}&page={next_page}"
+        else:
+            return code, pages_succeeded, items, f"repository listing truncated after {MAX_REPO_PAGES} pages"
+
+    return last_code, pages_succeeded, items, None
+
+
+def enumerate_owner_repos(owner: str, fetch: Fetcher) -> OwnerEnumeration:
+    """Enumerate all non-fork, non-archived, non-empty repositories for a user or organization."""
+    if type(owner) is not str or not OWNER_SEGMENT.fullmatch(owner):
+        return OwnerEnumeration(owner=shown(owner), kind=None, repos=(), error="invalid owner name")
+
+    encoded_owner = urllib.parse.quote(owner, safe="")
+    code, body = fetch(f"/users/{encoded_owner}")
+    if code != 200 or not isinstance(body, dict):
+        return OwnerEnumeration(
+            owner=owner,
+            kind=None,
+            repos=(),
+            error=f"cannot determine owner type ({unreadable(code, body)})",
+        )
+    kind = body.get("type")
+    if kind not in ("User", "Organization"):
+        return OwnerEnumeration(
+            owner=owner,
+            kind=None,
+            repos=(),
+            error=f"unsupported owner type {shown(kind)!r}",
+        )
+    api_login = body.get("login")
+    if api_login is not None:
+        if type(api_login) is not str or not OWNER_SEGMENT.fullmatch(api_login) or api_login.lower() != owner.lower():
+            return OwnerEnumeration(
+                owner=owner,
+                kind=kind,
+                repos=(),
+                error="mismatched owner login in API response",
+            )
+        canonical_owner = api_login
+    else:
+        canonical_owner = owner
+
+    canonical_encoded = urllib.parse.quote(canonical_owner, safe="")
+    errors: list[str] = []
+    feeds: list[tuple[list[object], bool]] = []
+
+    if kind == "Organization":
+        _, _, org_items, org_err = _read_repo_pages(
+            f"/orgs/{canonical_encoded}/repos",
+            {"type": "all"},
+            NUMERIC_ORG_REPOS_PATH,
+            fetch,
+        )
+        if org_err:
+            errors.append(f"org repos: {org_err}")
+        feeds.append((org_items, False))
+    else:
+        _, _, pub_items, pub_err = _read_repo_pages(
+            f"/users/{canonical_encoded}/repos",
+            {"type": "owner"},
+            NUMERIC_USER_REPOS_PATH,
+            fetch,
+        )
+        if pub_err:
+            errors.append(f"public repos: {pub_err}")
+        feeds.append((pub_items, False))
+
+        inst_code, inst_pages, inst_items, inst_err = _read_repo_pages(
+            "/installation/repositories",
+            {},
+            None,
+            fetch,
+            wrapped_key="repositories",
+        )
+        if inst_err is None:
+            feeds.append((inst_items, True))
+        elif inst_code == 403 and inst_pages == 0:
+            _, _, user_items, user_err = _read_repo_pages(
+                "/user/repos",
+                {"affiliation": "owner"},
+                None,
+                fetch,
+            )
+            if user_err is None:
+                feeds.append((user_items, True))
+            else:
+                errors.append(f"private repos: {user_err}; needs Metadata: read")
+        else:
+            errors.append(f"installation repos: {inst_err}")
+
+    repos_by_key: dict[str, str] = {}
+    seen_keys: set[str] = set()
+    skipped_forks = 0
+    skipped_archived = 0
+    skipped_empty = 0
+    malformed = 0
+
+    for raw_items, require_owner_match in feeds:
+        for item in raw_items:
+            if not isinstance(item, dict):
+                malformed += 1
+                continue
+            item_owner = item.get("owner")
+            if item_owner is not None:
+                if not isinstance(item_owner, dict) or type(item_owner.get("login")) is not str:
+                    malformed += 1
+                    continue
+                login = item_owner["login"]
+                if not OWNER_SEGMENT.fullmatch(login):
+                    malformed += 1
+                    continue
+                if login.lower() != canonical_owner.lower():
+                    continue
+            elif require_owner_match:
+                malformed += 1
+                continue
+            else:
+                login = canonical_owner
+
+            name = item.get("name")
+            if type(name) is not str or not REPO_SEGMENT.fullmatch(name) or name in {".", ".."}:
+                malformed += 1
+                continue
+            full = f"{login}/{name}"
+            key = full.lower()
+            if key in seen_keys:
+                continue
+
+            fork = item.get("fork")
+            archived = item.get("archived")
+            if type(fork) is not bool or type(archived) is not bool:
+                malformed += 1
+                continue
+            if fork:
+                seen_keys.add(key)
+                skipped_forks += 1
+                continue
+            if archived:
+                seen_keys.add(key)
+                skipped_archived += 1
+                continue
+
+            size = item.get("size")
+            if type(size) is not int or size < 0:
+                malformed += 1
+                continue
+            default_branch = item.get("default_branch")
+            if default_branch is not None and type(default_branch) is not str:
+                malformed += 1
+                continue
+            if size == 0 or not default_branch:
+                seen_keys.add(key)
+                skipped_empty += 1
+                continue
+
+            seen_keys.add(key)
+            repos_by_key[key] = full
+
+    if malformed:
+        errors.append(f"{malformed} malformed repository entry/entries skipped")
+
+    return OwnerEnumeration(
+        owner=canonical_owner,
+        kind=kind,
+        repos=tuple(sorted(repos_by_key.values(), key=str.lower)),
+        skipped_forks=skipped_forks,
+        skipped_archived=skipped_archived,
+        skipped_empty=skipped_empty,
+        error="; ".join(errors) if errors else None,
+    )
+
+
+def owners_for_enumeration(
+    listed_repos: list[str],
+    explicit_owners: list[str],
+    owner_token_specs: list[str],
+) -> list[str]:
+    """Ordered, case-insensitively deduplicated owners to enumerate."""
+    raw: list[str] = []
+    if explicit_owners:
+        raw.extend(explicit_owners)
+    else:
+        raw.extend(repo.split("/", 1)[0] for repo in listed_repos)
+        for spec in owner_token_specs:
+            owner, sep, _ = spec.partition("=")
+            if sep and owner:
+                raw.append(owner)
+    out: list[str] = []
+    seen: set[str] = set()
+    for owner in raw:
+        if type(owner) is not str or not OWNER_SEGMENT.fullmatch(owner):
+            sys.exit(f"invalid owner name: {owner!r}")
+        key = owner.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(owner)
+    return out
+
+
+def diff_repo_lists(
+    live_repos: list[str],
+    listed_repos: list[str],
+    owners: list[str],
+    incomplete_owners: set[str] | None = None,
+) -> RepoListDiff:
+    """Compare live enumerated repos against baseline/repos.txt scoped to the enumerated owners."""
+    owner_keys = {o.lower() for o in owners}
+    incomplete_keys = {o.lower() for o in (incomplete_owners or set())}
+    scoped_listed: dict[str, str] = {}
+    for repo in listed_repos:
+        if repo.split("/", 1)[0].lower() in owner_keys:
+            scoped_listed.setdefault(repo.lower(), repo)
+    live_map: dict[str, str] = {}
+    for repo in live_repos:
+        live_map.setdefault(repo.lower(), repo)
+
+    added = tuple(sorted((live_map[k] for k in live_map if k not in scoped_listed), key=str.lower))
+    removed = tuple(
+        sorted(
+            (
+                scoped_listed[k]
+                for k in scoped_listed
+                if k not in live_map and scoped_listed[k].split("/", 1)[0].lower() not in incomplete_keys
+            ),
+            key=str.lower,
+        )
+    )
+    matched = sum(1 for k in live_map if k in scoped_listed)
+    return RepoListDiff(
+        live_count=len(live_map),
+        listed_count=len(scoped_listed),
+        matched_count=matched,
+        added=added,
+        removed=removed,
+    )
+
+
+def format_repo_diff(
+    diff: RepoListDiff,
+    list_label: str,
+    incomplete_owners: list[str] | None = None,
+) -> str:
+    """Format a deterministic, single-line-safe diff between live enumeration and baseline/repos.txt."""
+    label = one_line(list_label)
+    lines = [
+        f"Repository enumeration vs {label} "
+        f"({diff.live_count} live, {diff.listed_count} listed, {diff.matched_count} matched):"
+    ]
+    if not diff.added and not diff.removed:
+        lines.append(f"  No differences between live enumeration and {label}.")
+    else:
+        lines.append(f"  In live enumeration but missing from {label} ({len(diff.added)}):")
+        if diff.added:
+            lines.extend(f"    + {one_line(repo)}" for repo in diff.added)
+        else:
+            lines.append("    (none)")
+        lines.append(f"  In {label} but not in live enumeration ({len(diff.removed)}):")
+        if diff.removed:
+            lines.extend(f"    - {one_line(repo)}" for repo in diff.removed)
+        else:
+            lines.append("    (none)")
+    if incomplete_owners:
+        who = ", ".join(one_line(o) for o in incomplete_owners)
+        lines.append(f"  Note: enumeration incomplete for {who} (omitted from missing-from-live diff)")
+    return "\n".join(lines)
+
+
 def render(results: list[Result]) -> str:
+    if not results:
+        return ""
     width = max(len(one_line(r.check)) for r in results)
     lines = []
     current = None
@@ -2234,13 +2732,29 @@ def _deadline_minutes(text: str) -> float:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("repos", nargs="*", help="owner/name; default: every line of baseline/repos.txt")
+    parser.add_argument(
+        "repos",
+        nargs="*",
+        help="owner/name; default: live-enumerate non-fork, non-archived, non-empty repos for configured owners",
+    )
     parser.add_argument("--allow-unknown", action="store_true", help="exit 0 when checks are UNKNOWN but none FAIL")
     parser.add_argument(
         "--expiring",
         type=int,
         metavar="DAYS",
         help="print register entries due within DAYS days or past, tab-separated; no token",
+    )
+    parser.add_argument(
+        "--owner",
+        action="append",
+        default=[],
+        metavar="OWNER",
+        help="enumerate non-fork, non-archived, non-empty repositories for OWNER (repeatable)",
+    )
+    parser.add_argument(
+        "--static-list",
+        action="store_true",
+        help="audit only the repositories in --list / --repos-file without live enumeration",
     )
     parser.add_argument(
         "--owner-token",
@@ -2256,26 +2770,106 @@ def main(argv: list[str] | None = None) -> int:
         help="stop starting new repositories after this many minutes, 1 to 720; the rest report UNKNOWN (default: 45)",
     )
     parser.add_argument("--today", type=dt.date.fromisoformat, help="the date --expiring counts from (default: today)")
-    parser.add_argument("--list", default=str(Path(__file__).resolve().parent.parent / "baseline" / "repos.txt"))
+    parser.add_argument(
+        "--list",
+        "--repos-file",
+        dest="list",
+        default=str(REPO_ROOT / "baseline" / "repos.txt"),
+        help="path to the baseline repository list (default: baseline/repos.txt)",
+    )
     args = parser.parse_args(argv)
     if args.expiring is not None:
         for line in format_expiring(expiring_entries(load_register(), args.expiring, args.today or dt.date.today())):
             print(line)
         return 0
-    repos = args.repos or read_repo_list(Path(args.list))
+    if args.repos and args.owner:
+        parser.error("--owner cannot be combined with explicit repository arguments")
+    if args.repos and args.static_list:
+        parser.error("--static-list cannot be combined with explicit repository arguments")
+    if args.static_list and args.owner:
+        parser.error("--static-list cannot be combined with --owner")
+
     tokens = parse_owner_tokens(args.owner_token)
-    default = None if tokens is not None else github_fetcher(find_token())
+    listed_repos: list[str] = []
+    if not args.repos:
+        try:
+            list_path = Path(args.list)
+            list_root = REPO_ROOT if list_path == REPO_ROOT / "baseline" / "repos.txt" else None
+            listed_repos = read_repo_list(list_path, root=list_root)
+        except RepoListError as err:
+            print(f"repository list error: {err}", file=sys.stderr)
+            return 1
+
     register = load_register()
     try:
         policy = load_severity_policy()
     except SeverityPolicyError as err:
         print(f"severity policy error: {err}", file=sys.stderr)
         return 1
+
+    default = None if tokens is not None else github_fetcher(find_token())
     results: list[Result] = []
     orgs: dict[str, dict] = {}
     by_org: dict[str, list[Result]] = {}
+    diff_block = ""
     try:
         _limits["audit"] = _clock() + args.deadline_minutes * 60
+        if args.repos:
+            repos = list(args.repos)
+        elif args.static_list:
+            repos = list(listed_repos)
+        else:
+            owners = owners_for_enumeration(listed_repos, args.owner, args.owner_token)
+            if not owners:
+                print("no owners configured for live repository enumeration", file=sys.stderr)
+                return 1
+            live_by_key: dict[str, str] = {}
+            incomplete_owners: list[str] = []
+            for owner in owners:
+                owner_label = f"{owner} (owner)"
+                if _clock() >= _limits["audit"]:
+                    results.append(
+                        Result(
+                            owner_label,
+                            "repository-enumeration",
+                            UNKNOWN,
+                            "the audit deadline passed before enumerating this owner",
+                        )
+                    )
+                    incomplete_owners.append(owner)
+                    continue
+                fetch = default or fetcher_for(owner, tokens or {})
+                if fetch is None:
+                    results.append(
+                        Result(owner_label, "repository-enumeration", UNKNOWN, no_token_reason(owner, tokens or {}))
+                    )
+                    incomplete_owners.append(owner)
+                    continue
+                try:
+                    enum = enumerate_owner_repos(owner, fetch)
+                except Exception as err:  # noqa: BLE001 - fail closed per owner without aborting the fleet
+                    results.append(
+                        Result(
+                            owner_label,
+                            "repository-enumeration",
+                            UNKNOWN,
+                            f"enumeration raised {type(err).__name__}",
+                        )
+                    )
+                    incomplete_owners.append(owner)
+                    continue
+                if enum.kind == "Organization":
+                    orgs.setdefault(enum.owner, {})
+                for repo in enum.repos:
+                    live_by_key.setdefault(repo.lower(), repo)
+                if enum.error:
+                    results.append(Result(f"{enum.owner} (owner)", "repository-enumeration", UNKNOWN, enum.error))
+                    incomplete_owners.append(enum.owner)
+            repos = sorted(live_by_key.values(), key=str.lower)
+            diff = diff_repo_lists(repos, listed_repos, owners, set(incomplete_owners))
+            list_label = "baseline/repos.txt" if Path(args.list) == REPO_ROOT / "baseline" / "repos.txt" else args.list
+            diff_block = format_repo_diff(diff, list_label, incomplete_owners)
+
         for repo in repos:
             owner = repo.split("/", 1)[0]
             if _clock() >= _limits["audit"]:
@@ -2290,7 +2884,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as err:  # noqa: BLE001 - belt and braces beside audit_repo's own boundary
                 found = [Result(repo, "repository", UNKNOWN, f"the audit raised {type(err).__name__}")]
             results.extend(found)
-            by_org.setdefault(owner, []).extend(found)
+            by_org.setdefault(owner.lower(), []).extend(found)
         for org, cache in orgs.items():
             fetch = default or fetcher_for(org, tokens or {})
             if fetch is None:
@@ -2299,12 +2893,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 continue
             try:
-                results.extend(audit_org(org, fetch, cache, by_org.get(org, [])))
+                results.extend(audit_org(org, fetch, cache, by_org.get(org.lower(), [])))
             except Exception as err:  # noqa: BLE001
                 results.append(
                     Result(f"{org} (organization)", "org-checks", UNKNOWN, f"the audit raised {type(err).__name__}")
                 )
-        print(render(results))
+        if diff_block:
+            print(diff_block)
+        rendered = render(results)
+        if rendered:
+            print(rendered)
         fails = sum(r.status == FAIL for r in results)
         unknowns = sum(r.status == UNKNOWN for r in results)
         scope = f"{len(repos)} repositories and {len(orgs)} organization(s)"

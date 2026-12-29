@@ -114,7 +114,7 @@ publish).
 | `docs/security/exceptions/` | Dated, time-boxed security exceptions; EX-0001 is the westus2 harden-runner one |
 | `.github/dependabot.yml` | Weekly action, pip (the repository root and `.github/requirements/`) and docker bumps with a seven-day cooldown |
 | `BASELINE.md` | The settings every repository must meet, with the `gh api` command for each |
-| `baseline/repos.txt` | Which repositories the baseline covers |
+| `baseline/repos.txt` | Tracked repository inventory used for `risk-register.yaml`, default owner discovery, `--static-list`, and live-enumeration diffs |
 | `baseline/selected-actions.json` | The Actions allow-list every repository sets |
 | `baseline/risk-register.yaml` | Every advisory a pipeline ignores, with reason and expiry |
 | `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity, shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
