@@ -1308,11 +1308,15 @@ fi
 
 repo_id=$(gh api "repos/$repo" --jq .id 2>/dev/null || echo '<repo-id>')
 owner_id=$(gh api "users/$owner" --jq .id 2>/dev/null || echo '<owner-id>')
+doppler_scope="the ci project's ci environment and nothing else"
+if $has_pages; then
+  doppler_scope="the ci project's ci environment and the $pages_project project's ci config (holding CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID) and nothing else"
+fi
 cat <<EOF
 
 Done. What is left is Doppler, made in the dashboard (README, Doppler setup):
   1. Workplace → Team → Service Accounts → create gha-$name, Viewer on
-     the ci project's ci environment and nothing else.
+     $doppler_scope.
   2. On it, add an OIDC identity: issuer https://token.actions.githubusercontent.com,
      audience https://github.com/$owner, and all four subjects (GitHub sends
      the immutable form from newer repositories, the plain form from older):
