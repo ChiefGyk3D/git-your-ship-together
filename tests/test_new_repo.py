@@ -227,4 +227,536 @@ def test_languages_can_be_forced_and_an_empty_tree_is_refused(tmp_path):
         text=True,
         check=False,
     )
-    assert result.returncode != 0 and "neither Python nor shell" in result.stderr
+    assert result.returncode != 0 and "no supported language" in result.stderr
+
+
+TOFU_MULTI = {
+    "infra/vpc/main.tf": 'terraform {\n  required_version = ">= 1.6"\n}\n',
+    "infra/eks/main.tf": 'resource "null_resource" "x" {}\n',
+    "infra/vpc/tests/vpc.tftest.hcl": 'run "ok" {}\n',
+    "policies/gate.rego": "package gate\nallow := true\n",
+    ".terraform/modules/cached/main.tf": "# cached provider/module must be ignored\n",
+}
+
+ARDUINO_MULTI = {
+    "nodes/esp32/sensor/sensor.ino": "void setup() {}\nvoid loop() {}\n",
+    "nodes/avr/blink/blink.ino": "void setup() {}\nvoid loop() {}\n",
+}
+
+PAGES_SITE = {
+    "hugo.toml": 'baseURL = "https://example.org/"\ntitle = "Example"\n',
+    "content/_index.md": "# Hello\n",
+}
+
+
+def _reusable_contract(wf_name: str) -> tuple[dict, dict, dict[str, str]]:
+    """Return (inputs, secrets, required_permissions_union) from the live reusable workflow."""
+    doc = yaml.safe_load((REPO / ".github" / "workflows" / wf_name).read_text())
+    triggers = doc.get("on") if "on" in doc else doc.get(True)
+    call = triggers["workflow_call"] or {}
+    inputs = call.get("inputs") or {}
+    secrets = call.get("secrets") or {}
+    perms: dict[str, str] = {}
+    rank = {"none": 0, "read": 1, "write": 2}
+    for job in (doc.get("jobs") or {}).values():
+        for scope, level in (job.get("permissions") or {}).items():
+            if rank.get(level, 0) > rank.get(perms.get(scope, "none"), 0):
+                perms[scope] = level
+    return inputs, secrets, perms
+
+
+def _assert_matches_live_contracts(out: Path) -> None:
+    """Every generated caller job agrees with the live reusable workflow and audit checks."""
+
+    def local_contract(_repo: str, wf_path: str, _ref: str) -> tuple[dict[str, object], str]:
+        return audit._protected_defaults((REPO / wf_path).read_text()), ""
+
+    written = collect_workflows(out / ".github" / "workflows", confine_to=out)
+    assert written, "new-repo.sh wrote no workflows"
+    for wf_path in written:
+        text = wf_path.read_text()
+        assert audit.workflow_findings(wf_path.name, text) == [], wf_path.name
+        assert f"@{SHA} # {PIN}" in text, wf_path.name
+        findings: list[str] = []
+        unread: list[str] = []
+        audit.caller_opt_outs(wf_path.name, text, "ChiefGyk3D/example", local_contract, findings, unread)
+        assert findings == [], f"{wf_path.name} opt-outs: {findings}"
+        assert unread == [], f"{wf_path.name} unread: {unread}"
+
+        doc = yaml.safe_load(text)
+        assert doc["permissions"] == {"contents": "read"}, wf_path.name
+        for job_id, job in (doc.get("jobs") or {}).items():
+            uses = job.get("uses", "")
+            if not uses.startswith("ChiefGyk3D/git-your-ship-together/.github/workflows/"):
+                continue
+            wf_name = uses.split("/")[-1].split("@")[0]
+            live_inputs, live_secrets, needed_perms = _reusable_contract(wf_name)
+            passed_with = job.get("with") or {}
+            assert set(passed_with) <= set(live_inputs), (
+                f"{wf_path.name}:{job_id} passed unknown inputs {set(passed_with) - set(live_inputs)} to {wf_name}"
+            )
+            required_inputs = {k for k, v in live_inputs.items() if v.get("required")}
+            assert required_inputs <= set(passed_with), (
+                f"{wf_path.name}:{job_id} missing required inputs {required_inputs - set(passed_with)} for {wf_name}"
+            )
+            passed_secrets = job.get("secrets") or {}
+            if isinstance(passed_secrets, dict):
+                assert set(passed_secrets) <= set(live_secrets), (
+                    f"{wf_path.name}:{job_id} passed unknown secrets {set(passed_secrets) - set(live_secrets)}"
+                )
+            job_perms = job.get("permissions")
+            assert job_perms is not None, f"{wf_path.name}:{job_id} missing permissions block"
+            rank = {"none": 0, "read": 1, "write": 2}
+            for scope, need in needed_perms.items():
+                have = job_perms.get(scope, "none")
+                assert rank.get(have, 0) >= rank[need], (
+                    f"{wf_path.name}:{job_id} grants {scope}: {have} but {wf_name} needs {scope}: {need}"
+                )
+            # No unexpected write grants beyond what the reusable workflow itself uses.
+            extra_writes = {s for s, lvl in job_perms.items() if lvl == "write" and needed_perms.get(s) != "write"}
+            assert not extra_writes, f"{wf_path.name}:{job_id} over-grants write on {extra_writes}"
+
+    dep_raw = (out / ".github" / "dependabot.yml").read_bytes()
+    assert audit.cooldown_problems(audit.load_dependabot(dep_raw)) == []
+
+
+def test_tofu_auto_detection_root_and_multi_dir_with_terraform_dependabot(tmp_path):
+    out = tmp_path / "out"
+    stdout = adopt(write(tmp_path / "tree", TOFU_MULTI), out)
+    ci = workflow(out, "ci.yml")
+    assert set(ci["jobs"]) == {"tofu"}
+    job = ci["jobs"]["tofu"]
+    assert job["uses"].startswith("ChiefGyk3D/git-your-ship-together/.github/workflows/tofu-ci.yml@" + SHA)
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read", "id-token": "write"}
+    assert job["secrets"] == {"DOPPLER_TOKEN": "${{ secrets.DOPPLER_TOKEN }}"}
+    assert job["with"]["directories"] == "infra/eks infra/vpc"
+    assert job["with"]["egress-policy"] == "block"
+    assert "test" not in job["with"], "tofu test stays opt-in until mocked providers are confirmed"
+    assert "workflow-lint" not in job["with"], "solo tofu job keeps workflow-lint on"
+    ci_text = caller_text(out, "ci.yml")
+    assert "# test: true" in ci_text and "# policy-directories: 'policies'" in ci_text
+    assert audit.expected_gates(ci_text) == {"tofu / CI green"}
+    assert '"checks": [{"context": "tofu / CI green"}]' in stdout
+    assert "languages:    tofu" in stdout
+    security = workflow(out, "security.yml")["jobs"]["security"]["with"]
+    assert security["codeql-languages"] == "actions"
+    assert security["pip-audit-requirements"] == ""
+    assert not (out / ".github" / "workflows" / "release.yml").exists()
+    dependabot = yaml.safe_load((out / ".github" / "dependabot.yml").read_text())
+    tf_dirs = [u["directory"] for u in dependabot["updates"] if u["package-ecosystem"] == "terraform"]
+    assert tf_dirs == ["/infra/eks", "/infra/vpc"]
+    _assert_matches_live_contracts(out)
+
+    # Root-level *.tf sets directories: . and dependabot directory: /
+    out_root = tmp_path / "out_root"
+    adopt(write(tmp_path / "tree_root", {"main.tf": "terraform {}\n"}), out_root)
+    assert workflow(out_root, "ci.yml")["jobs"]["tofu"]["with"]["directories"] == "."
+    dep_root = yaml.safe_load((out_root / ".github" / "dependabot.yml").read_text())
+    assert [u["directory"] for u in dep_root["updates"] if u["package-ecosystem"] == "terraform"] == ["/"]
+    _assert_matches_live_contracts(out_root)
+
+
+def test_arduino_auto_detection_emits_pinned_firmware_caller(tmp_path):
+    out = tmp_path / "out"
+    stdout = adopt(write(tmp_path / "tree", ARDUINO_MULTI), out)
+    ci = workflow(out, "ci.yml")
+    assert set(ci["jobs"]) == {"firmware"}
+    job = ci["jobs"]["firmware"]
+    assert job["uses"].startswith("ChiefGyk3D/git-your-ship-together/.github/workflows/arduino-ci.yml@" + SHA)
+    assert job["permissions"] == {"contents": "read"}
+    assert "secrets" not in job
+    assert job["with"]["sketches"] == "nodes/avr/blink nodes/esp32/sensor"
+    assert job["with"]["egress-policy"] == "block"
+    assert "workflow-lint" not in job["with"], "solo arduino job keeps workflow-lint on"
+    assert audit.expected_gates(caller_text(out, "ci.yml")) == {"firmware / CI green"}
+    assert '"checks": [{"context": "firmware / CI green"}]' in stdout
+    assert "languages:    arduino" in stdout
+    assert not (out / ".github" / "workflows" / "release.yml").exists()
+    _assert_matches_live_contracts(out)
+
+
+def test_pages_auto_detection_from_root_hugo_toml_and_gate(tmp_path):
+    out = tmp_path / "out"
+    tree = write(tmp_path / "tree", PAGES_SITE)
+    out.mkdir()
+    result = subprocess.run(
+        [
+            str(SCRIPT),
+            "ChiefGyk3D/My_Site.Example",
+            "--dry-run",
+            "--path",
+            str(tree),
+            "--out",
+            str(out),
+            "--pin",
+            PIN,
+            "--sha",
+            SHA,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    ci = workflow(out, "ci.yml")
+    assert set(ci["jobs"]) == {"site", "workflow-lint", "gate"}
+    site = ci["jobs"]["site"]
+    assert site["uses"].startswith("ChiefGyk3D/git-your-ship-together/.github/workflows/pages-deploy.yml@" + SHA)
+    assert site["permissions"] == {"contents": "read", "id-token": "write"}
+    assert site["secrets"] == {"DOPPLER_TOKEN": "${{ secrets.DOPPLER_TOKEN }}"}
+    assert site["with"] == {
+        "project-name": "my-site-example",
+        "build-command": "hugo --minify",
+        "output-dir": "public",
+        "branch": "main",
+        "egress-policy": "block",
+        "doppler-project": "my-site-example",
+        "doppler-config": "ci",
+        "doppler-identity-id": "${{ vars.DOPPLER_IDENTITY_ID }}",
+    }
+    wf_lint = ci["jobs"]["workflow-lint"]
+    assert wf_lint["uses"].startswith("ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@" + SHA)
+    assert wf_lint["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert wf_lint["with"] == {"shfmt": False, "egress-policy": "block"}
+    gate = ci["jobs"]["gate"]
+    assert gate["if"] == "always()"
+    assert gate["needs"] == ["site"]
+    assert gate["uses"].startswith("ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@" + SHA)
+    assert gate["permissions"] == {}
+    assert gate["with"] == {
+        "needs-json": '{"site": "${{ needs.site.result }}"}',
+        "egress-policy": "block",
+    }
+    assert audit.expected_gates(caller_text(out, "ci.yml")) == {"workflow-lint / CI green", "gate / CI green"}
+    assert '"context": "workflow-lint / CI green"' in result.stdout
+    assert '"context": "gate / CI green"' in result.stdout
+    assert "languages:    pages" in result.stdout
+    _assert_matches_live_contracts(out)
+
+
+def test_pages_reads_hugo_publish_dir_and_rejects_unsafe_values(tmp_path):
+    out = tmp_path / "out"
+    adopt(
+        write(tmp_path / "tree", {"hugo.toml": 'baseURL = "https://example.org/"\npublishDir = "./build/site/"\n'}),
+        out,
+    )
+    assert workflow(out, "ci.yml")["jobs"]["site"]["with"]["output-dir"] == "build/site"
+    _assert_matches_live_contracts(out)
+
+    for bad_toml in (
+        'publishDir = "../outside"\n',
+        'publishDir = "/etc"\n',
+        'publishDir = "."\n',
+        'publishDir = "./"\n',
+        'publishDir = "bad dir"\n',
+        'publishDir = ""\n',
+        "publishDir = 123\n",
+        "not valid toml = [\n",
+    ):
+        bad_tree = tmp_path / f"bad_{abs(hash(bad_toml))}"
+        bad_out = tmp_path / f"bad_out_{abs(hash(bad_toml))}"
+        bad_out.mkdir()
+        write(bad_tree, {"hugo.toml": bad_toml})
+        res = subprocess.run(
+            [
+                str(SCRIPT),
+                "ChiefGyk3D/example",
+                "--dry-run",
+                "--path",
+                str(bad_tree),
+                "--out",
+                str(bad_out),
+                "--pin",
+                PIN,
+                "--sha",
+                SHA,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, bad_toml
+        assert "hugo.toml" in res.stderr, (bad_toml, res.stderr)
+
+
+def test_nested_hugo_toml_does_not_falsely_trigger_pages(tmp_path):
+    tree = write(
+        tmp_path / "tree", {"tests/fixtures/hugo.toml": 'title = "fixture"\n', "bin/run.sh": "#!/bin/sh\necho ok\n"}
+    )
+    out = tmp_path / "out"
+    adopt(tree, out)
+    assert set(workflow(out, "ci.yml")["jobs"]) == {"ci"}
+
+
+def test_all_five_languages_together_dedupe_workflow_lint_and_require_all_gates(tmp_path):
+    combined = {**DAEMON, **TOFU_MULTI, **ARDUINO_MULTI, **PAGES_SITE}
+    out = tmp_path / "out"
+    stdout = adopt(write(tmp_path / "tree", combined), out)
+    ci = workflow(out, "ci.yml")
+    assert set(ci["jobs"]) == {"ci", "shell", "tofu", "firmware", "site", "gate"}
+    assert "workflow-lint" not in ci["jobs"]["ci"]["with"]
+    assert ci["jobs"]["shell"]["with"]["workflow-lint"] is False
+    assert ci["jobs"]["tofu"]["with"]["workflow-lint"] is False
+    assert ci["jobs"]["firmware"]["with"]["workflow-lint"] is False
+    expected = {
+        "ci / CI green",
+        "shell / CI green",
+        "tofu / CI green",
+        "firmware / CI green",
+        "gate / CI green",
+    }
+    assert audit.expected_gates(caller_text(out, "ci.yml")) == expected
+    for gate in expected:
+        assert f'"context": "{gate}"' in stdout
+    _assert_matches_live_contracts(out)
+
+
+def test_tofu_and_arduino_combo_runs_workflow_lint_once(tmp_path):
+    out = tmp_path / "out"
+    adopt(write(tmp_path / "tree", {**TOFU_MULTI, **ARDUINO_MULTI}), out)
+    ci = workflow(out, "ci.yml")
+    assert set(ci["jobs"]) == {"tofu", "firmware"}
+    assert "workflow-lint" not in ci["jobs"]["tofu"]["with"]
+    assert ci["jobs"]["firmware"]["with"]["workflow-lint"] is False
+    _assert_matches_live_contracts(out)
+
+
+@pytest.mark.parametrize(
+    ("flag", "lang", "expected_jobs"),
+    [
+        ("--language", "tofu", {"tofu"}),
+        ("--lang", "terraform", {"tofu"}),
+        ("--language", "arduino", {"firmware"}),
+        ("--lang", "arduino", {"firmware"}),
+        ("--language", "pages", {"site", "workflow-lint", "gate"}),
+        ("--lang", "hugo", {"site", "workflow-lint", "gate"}),
+    ],
+)
+def test_explicit_language_and_lang_flags_work_on_empty_tree(tmp_path, flag, lang, expected_jobs):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    out = tmp_path / "out"
+    adopt(empty, out, flag, lang)
+    assert set(workflow(out, "ci.yml")["jobs"]) == expected_jobs
+    _assert_matches_live_contracts(out)
+
+
+def test_escaping_symlinks_are_ignored_in_plain_and_git_trees(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.tf").write_text("terraform {}\n")
+    (outside / "secret.ino").write_text("void setup() {}\n")
+    (outside / "hugo.toml").write_text('title = "outside"\n')
+    outside_sub = outside / "linked_mod"
+    outside_sub.mkdir()
+    (outside_sub / "main.tf").write_text("terraform {}\n")
+
+    for use_git in (False, True):
+        tree = tmp_path / f"tree_{use_git}"
+        tree.mkdir()
+        (tree / "escape.tf").symlink_to(outside / "secret.tf")
+        (tree / "escape.ino").symlink_to(outside / "secret.ino")
+        (tree / "hugo.toml").symlink_to(outside / "hugo.toml")
+        (tree / "linked_mod").symlink_to(outside_sub)
+        if use_git:
+            subprocess.run(["git", "init", "-q", str(tree)], check=True)
+            subprocess.run(["git", "-C", str(tree), "add", "."], check=True)
+        result = subprocess.run(
+            [
+                str(SCRIPT),
+                "ChiefGyk3D/example",
+                "--dry-run",
+                "--path",
+                str(tree),
+                "--out",
+                str(tmp_path / f"out_{use_git}"),
+                "--pin",
+                PIN,
+                "--sha",
+                SHA,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode != 0 and "no supported language" in result.stderr
+
+
+def test_weird_unrelated_filenames_do_not_break_detection(tmp_path):
+    tree = write(
+        tmp_path / "tree",
+        {
+            "docs/my notes [1] 'quoted'.md": "# Notes\n",
+            "-leading-dash.txt": "plain text\n",
+            "misc/has\nnewline.txt": "plain text\n",
+            "infra/main.tf": "terraform {}\n",
+        },
+    )
+    out = tmp_path / "out"
+    adopt(tree, out)
+    ci = workflow(out, "ci.yml")
+    assert set(ci["jobs"]) == {"tofu"}
+    assert ci["jobs"]["tofu"]["with"]["directories"] == "infra"
+    _assert_matches_live_contracts(out)
+
+
+@pytest.mark.parametrize(
+    ("bad_path", "lang"),
+    [
+        ("bad dir/main.tf", "tofu"),
+        ("-evil/main.tf", "tofu"),
+        ("foo:bar/main.tf", "tofu"),
+        ("bad sketch/app.ino", "arduino"),
+        ("-flag/app.ino", "arduino"),
+        ("inject\nline/app.ino", "arduino"),
+    ],
+)
+def test_unsafe_detected_directory_names_are_rejected_cleanly(tmp_path, bad_path, lang):
+    tree = write(tmp_path / "tree", {bad_path: "// content\n"})
+    out = tmp_path / "out"
+    out.mkdir()
+    result = subprocess.run(
+        [
+            str(SCRIPT),
+            "ChiefGyk3D/example",
+            "--dry-run",
+            "--path",
+            str(tree),
+            "--out",
+            str(out),
+            "--pin",
+            PIN,
+            "--sha",
+            SHA,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert f"unsafe directory path for {lang}" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_err"),
+    [
+        (
+            ["ChiefGyk3D/example", "--dry-run", "--path", "TREE", "--out", "OUT", "--language", "cobol"],
+            "unknown language",
+        ),
+        (["ChiefGyk3D/example", "--dry-run", "--path", "TREE", "--out", "OUT", "--lang"], "requires a value"),
+        (["ChiefGyk3D/bad;name", "--dry-run", "--path", "TREE", "--out", "OUT"], "invalid repository name"),
+        (["ChiefGyk3D/..", "--dry-run", "--path", "TREE", "--out", "OUT"], "invalid repository name"),
+        (["bad owner/example", "--dry-run", "--path", "TREE", "--out", "OUT"], "invalid owner"),
+        (["ChiefGyk3D/example", "--dry-run", "--path", "TREE", "--out", "OUT", "--sha", "notasha"], "not a commit SHA"),
+        (["ChiefGyk3D/example", "--dry-run", "--path", "TREE", "--out", "OUT", "--pin", "main"], "not a vX.Y.Z tag"),
+        (["ChiefGyk3D/example", "--dry-run", "--path", "MISSING", "--out", "OUT"], "does not exist"),
+    ],
+)
+def test_hostile_cli_inputs_are_rejected_cleanly(tmp_path, extra_args, expected_err):
+    tree = write(tmp_path / "tree", {"main.tf": "terraform {}\n"})
+    out = tmp_path / "out"
+    out.mkdir()
+    args = [
+        str(tree) if a == "TREE" else str(out) if a == "OUT" else str(tmp_path / "missing") if a == "MISSING" else a
+        for a in extra_args
+    ]
+    result = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert expected_err in result.stderr
+
+
+def test_unicode_line_separator_in_shell_test_name_cannot_inject_yaml(tmp_path):
+    evil = "tests/ok\u2028  pwn:\u2028    runs-on: ubuntu-latest.sh"
+    tree = write(tmp_path / "tree", {evil: "#!/bin/sh\necho hi\n", "bin/app.sh": "#!/bin/sh\necho ok\n"})
+    out = tmp_path / "out"
+    adopt(tree, out)
+    text = caller_text(out, "ci.yml")
+    assert "\u2028" not in text
+    assert "pwn" not in text
+    assert set(workflow(out, "ci.yml")["jobs"]) == {"ci"}
+
+
+def test_arduino_validates_sketch_main_filename(tmp_path):
+    # Multi-file sketch with matching main file and root sketch matching repo name succeed.
+    multi = write(
+        tmp_path / "multi",
+        {
+            "nodes/esp32/sensor/sensor.ino": "void setup() {}\n",
+            "nodes/esp32/sensor/helpers.ino": "void helper() {}\n",
+        },
+    )
+    out_multi = tmp_path / "out_multi"
+    adopt(multi, out_multi)
+    assert workflow(out_multi, "ci.yml")["jobs"]["firmware"]["with"]["sketches"] == "nodes/esp32/sensor"
+
+    root_ok = write(tmp_path / "root_ok", {"example.ino": "void setup() {}\n"})
+    out_root = tmp_path / "out_root"
+    adopt(root_ok, out_root)
+    assert workflow(out_root, "ci.yml")["jobs"]["firmware"]["with"]["sketches"] == "."
+
+    # Mismatched subdirectory and root sketches fail cleanly with remediation.
+    for rel, expected_main in (("src/main.ino", "src.ino"), ("wrong.ino", "example.ino")):
+        bad_tree = write(tmp_path / f"bad_{expected_main}", {rel: "void setup() {}\n"})
+        bad_out = tmp_path / f"bad_out_{expected_main}"
+        bad_out.mkdir()
+        res = subprocess.run(
+            [
+                str(SCRIPT),
+                "ChiefGyk3D/example",
+                "--dry-run",
+                "--path",
+                str(bad_tree),
+                "--out",
+                str(bad_out),
+                "--pin",
+                PIN,
+                "--sha",
+                SHA,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0
+        assert f"missing its main file '{expected_main}'" in res.stderr
+
+
+def test_yaml_scalar_like_directory_names_remain_strings(tmp_path):
+    tree = write(
+        tmp_path / "tree",
+        {
+            "true/main.tf": "terraform {}\n",
+            "123/123.ino": "void setup() {}\n",
+            "hugo.toml": 'baseURL = "https://example.org/"\npublishDir = "true"\n',
+        },
+    )
+    out = tmp_path / "out"
+    adopt(tree, out)
+    ci = workflow(out, "ci.yml")
+    assert ci["jobs"]["tofu"]["with"]["directories"] == "true"
+    assert type(ci["jobs"]["tofu"]["with"]["directories"]) is str
+    assert ci["jobs"]["firmware"]["with"]["sketches"] == "123"
+    assert type(ci["jobs"]["firmware"]["with"]["sketches"]) is str
+    assert ci["jobs"]["site"]["with"]["output-dir"] == "true"
+    assert type(ci["jobs"]["site"]["with"]["output-dir"]) is str
+    assert "branches: ['main']" in caller_text(out, "ci.yml")
+    assert "branches: ['main']" in caller_text(out, "security.yml")
+    _assert_matches_live_contracts(out)
+
+
+def test_new_repo_script_passes_bash_syntax_and_generated_workflows_pass_zizmor(tmp_path):
+    syntax = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+    zizmor = subprocess.run(["which", "zizmor"], capture_output=True, text=True, check=False)
+    if zizmor.returncode != 0:
+        pytest.skip("zizmor not installed")
+    out = tmp_path / "out"
+    adopt(write(tmp_path / "tree", {**DAEMON, **TOFU_MULTI, **ARDUINO_MULTI, **PAGES_SITE}), out)
+    res = subprocess.run(
+        [zizmor.stdout.strip(), "--offline", "--persona", "pedantic", str(out / ".github" / "workflows")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr

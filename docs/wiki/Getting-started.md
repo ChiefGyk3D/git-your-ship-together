@@ -69,13 +69,15 @@ You do not have to write callers by hand. From a checkout of this repository:
 scripts/new-repo.sh OWNER/NAME
 ```
 
-It reads the repository (a `pyproject.toml`, requirements files, a
-`Dockerfile`, shell scripts and their indent, an `ansible/` directory, the
-workflows already there), then writes callers for what it found, commits them
-on a branch `ci/git-your-ship-together`, pushes, opens the pull request,
-applies the repository settings in [BASELINE.md](../../BASELINE.md) through
-the API, and appends the repository to `baseline/repos.txt`. Look first
-without changing anything:
+It reads the repository: a `pyproject.toml`, requirements files, a
+`Dockerfile`, shell scripts and their indent, `*.tf` modules, `*.ino`
+sketches, a root `hugo.toml`, an `ansible/` directory, and the workflows
+already there. Pass `--language` or `--lang` to override detection. Then it
+writes callers for what it found, commits them on a branch
+`ci/git-your-ship-together`, pushes, opens the pull request, applies the
+repository settings in [BASELINE.md](../../BASELINE.md) through the API, and
+appends the repository to `baseline/repos.txt`. Look first without changing
+anything:
 
 ```sh
 scripts/new-repo.sh OWNER/NAME --dry-run --path ./a-checkout --out /tmp/preview
@@ -92,8 +94,12 @@ For a Python project with a Dockerfile, the files that appear are:
 | `.github/dependabot.yml` | Weekly bumps with a seven-day cooldown |
 
 A repository with shell scripts also gets a `shell:` job calling `bash-ci.yml`;
-one with a playbook or Terraform gets the matching job. One caller job per
-language, each ending in its own `CI green`.
+one with `*.tf` files gets a `tofu:` job calling `tofu-ci.yml`; one with
+`*.ino` sketches gets a `firmware:` job calling `arduino-ci.yml`; and one with
+`hugo.toml` gets a `site:` job calling `pages-deploy.yml` paired with a `gate:`
+job calling `ci-gate.yml` (plus a `workflow-lint:` job calling `bash-ci.yml`
+when no other language job runs workflow linting). One caller job per language,
+each ending in its own `CI green`.
 
 What it cannot do is the Doppler side: the service account and identity are
 made in the Doppler dashboard. It prints those steps and takes the identity's

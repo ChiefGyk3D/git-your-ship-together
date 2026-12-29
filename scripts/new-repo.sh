@@ -5,15 +5,17 @@
 # request, applies every BASELINE.md setting through the API, and appends
 # the repository to baseline/repos.txt for the audit to confirm.
 #
-#   scripts/new-repo.sh OWNER/NAME [--path DIR] [--language python|bash]...
+#   scripts/new-repo.sh OWNER/NAME [--path DIR]
+#                       [--language|--lang python|bash|tofu|arduino|pages]...
 #                       [--container|--no-container] [--package|--no-package]
 #                       [--pypi] [--doppler-identity UUID] [--pin vX.Y.Z]
 #                       [--dry-run --out DIR [--sha SHA]]
 #
 # What it reads: pyproject.toml, requirements*.txt, ruff and mypy config,
-# the Dockerfile, the shell scripts and their indent, a yamllint config, an
-# ansible/ directory, and the workflows already there (a PyPI publish step
-# there turns PyPI on; the rest are replaced and listed in the pull request).
+# the Dockerfile, the shell scripts and their indent, *.tf modules, *.ino
+# sketches, hugo.toml, a yamllint config, an ansible/ directory, and the
+# workflows already there (a PyPI publish step there turns PyPI on; the rest
+# are replaced and listed in the pull request).
 # What it asks a person for: the Doppler service account and identity, which
 # are made in the Doppler dashboard; pass --doppler-identity once you have
 # the UUID and the variable is set, or run again with just that flag.
@@ -32,7 +34,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BRANCH="ci/git-your-ship-together"
 
 usage() {
-  sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -58,14 +60,17 @@ declare -a languages=()
 while [ $# -gt 0 ]; do
   case $1 in
     --path)
+      [ $# -ge 2 ] || die "$1 requires a value"
       path=$2
       shift 2
       ;;
     --out)
+      [ $# -ge 2 ] || die "$1 requires a value"
       out=$2
       shift 2
       ;;
-    --language)
+    --language | --lang)
+      [ $# -ge 2 ] || die "$1 requires a value"
       languages+=("$2")
       shift 2
       ;;
@@ -90,14 +95,17 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --doppler-identity)
+      [ $# -ge 2 ] || die "$1 requires a value"
       identity=$2
       shift 2
       ;;
     --pin)
+      [ $# -ge 2 ] || die "$1 requires a value"
       pin=$2
       shift 2
       ;;
     --sha)
+      [ $# -ge 2 ] || die "$1 requires a value"
       sha=$2
       shift 2
       ;;
@@ -118,6 +126,10 @@ done
 case $repo in */*) ;; *) die "repository must be OWNER/NAME" ;; esac
 owner=${repo%%/*}
 name=${repo#*/}
+[[ $owner =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,38})$ ]] || die "invalid owner '$owner'"
+if [[ ! $name =~ ^[A-Za-z0-9._-]{1,100}$ ]] || [ "$name" = "." ] || [ "$name" = ".." ]; then
+  die "invalid repository name '$name'"
+fi
 if $dry_run; then
   [ -n "$out" ] || die "--dry-run needs --out DIR"
   [ -n "$path" ] || die "--dry-run needs --path DIR, the tree to read"
@@ -161,6 +173,9 @@ clone_if_needed() {
 
 has_python=false
 has_bash=false
+has_tofu=false
+has_arduino=false
+has_pages=false
 dockerfile=""
 package=false
 pypi=false
@@ -171,62 +186,187 @@ lint_cmd=""
 smoke_cmd=""
 shfmt_indent=4
 shell_test_hint=""
+tofu_dirs=""
+tofu_test_hint=false
+tofu_policy_dirs=""
+arduino_sketches=""
+pages_project=""
+pages_output_dir="public"
 config_install=""
 config_cmd=""
 declare -a old_workflows=()
 declare -a kept_workflows=()
+declare -a tracked_files=()
 default_branch="main"
 
-tracked() {
-  # Every tracked file, or every file when the tree is not a git checkout.
-  if git -C "$path" rev-parse --git-dir >/dev/null 2>&1; then
-    git -C "$path" ls-files
-  else
-    (cd "$path" && find . -type f -not -path './.git/*' | sed 's|^\./||')
-  fi
+is_safe_file() {
+  # True when $path/$1 is a regular file and no component along $1 is a symlink.
+  local rel=$1
+  case $rel in
+    "" | /* | */ | *//*) return 1 ;;
+  esac
+  local cur=$path
+  local seg
+  local -a segs=()
+  IFS='/' read -r -a segs <<<"$rel"
+  for seg in "${segs[@]}"; do
+    [ -n "$seg" ] || return 1
+    [ "$seg" != "." ] && [ "$seg" != ".." ] || return 1
+    cur="$cur/$seg"
+    [ ! -L "$cur" ] || return 1
+  done
+  [ -f "$cur" ]
+}
+
+is_safe_rel_dir() {
+  # A relative directory path safe to place in a space-separated workflow input.
+  local LC_ALL=C
+  local d=$1
+  [ "$d" = "." ] && return 0
+  [[ $d =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  case $d in
+    /* | */ | *//* | -*) return 1 ;;
+  esac
+  local seg
+  local -a segs=()
+  IFS='/' read -r -a segs <<<"$d"
+  for seg in "${segs[@]}"; do
+    case $seg in
+      "" | . | .. | -*) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+tracked_nul() {
+  # Every tracked regular file, or every regular file when the tree is not a
+  # git checkout, NUL-delimited and sorted. Symlinks and paths traversing a
+  # symlink are skipped so an escaping link is never read or detected.
+  python3 - "$path" <<'PY'
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve(strict=True)
+git = subprocess.run(
+    ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    text=True,
+    check=False,
+)
+is_git_root = git.returncode == 0 and bool(git.stdout.strip()) and Path(git.stdout.strip()).resolve() == root
+candidates: list[str] = []
+if is_git_root:
+    ls = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    candidates = [p.decode("utf-8", "surrogateescape") for p in ls.stdout.split(b"\0") if p]
+else:
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git" and not (Path(dirpath) / d).is_symlink())
+        rel_dir = Path(dirpath).relative_to(root)
+        for fname in sorted(filenames):
+            rel = fname if rel_dir == Path(".") else str(rel_dir / fname)
+            candidates.append(rel)
+
+safe: set[str] = set()
+for rel in candidates:
+    if not rel or rel.startswith("/"):
+        continue
+    parts = rel.split("/")
+    if any(p in ("", ".", "..", ".git") for p in parts):
+        continue
+    cur = root
+    ok = True
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            ok = False
+            break
+    if not ok or not cur.is_file():
+        continue
+    try:
+        resolved = cur.resolve(strict=True)
+    except OSError:
+        continue
+    if not resolved.is_relative_to(root):
+        continue
+    safe.add(rel)
+
+out = sys.stdout.buffer
+for rel in sorted(safe):
+    out.write(rel.encode("utf-8", "surrogateescape") + b"\0")
+PY
 }
 
 detect() {
-  local files
-  files=$(tracked)
-
-  # Python: a project file or a requirements file.
-  if [ -f "$path/pyproject.toml" ] || [ -f "$path/requirements.txt" ] || [ -f "$path/setup.py" ]; then
+  # Python: a project file or a requirements file at the root.
+  if is_safe_file pyproject.toml || is_safe_file requirements.txt || is_safe_file setup.py; then
     has_python=true
   fi
-  # Shell: a script by name or shebang.
+  # Scan tracked regular files once (NUL-delimited, no symlink following) and
+  # reuse the cached inventory across every language detector.
+  tracked_files=()
   local f
-  while IFS= read -r f; do
-    [ -f "$path/$f" ] || continue
-    case "$f" in
-      *.sh | *.bash)
-        has_bash=true
-        break
-        ;;
-    esac
-    if head -c 200 "$path/$f" | head -n 1 | grep -Eq '^#!.*\b(ba)?sh\b'; then
-      has_bash=true
-      break
-    fi
-  done <<<"$files"
+  while IFS= read -r -d '' f; do
+    tracked_files+=("$f")
+  done < <(tracked_nul)
+  if [ ${#tracked_files[@]} -gt 0 ]; then
+    for f in "${tracked_files[@]}"; do
+      case "$f" in
+        *.sh | *.bash)
+          has_bash=true
+          ;;
+        *.tf)
+          case "/$f" in
+            */.terraform/* | */.tofu/*) ;;
+            *) has_tofu=true ;;
+          esac
+          ;;
+        *.ino)
+          has_arduino=true
+          ;;
+        hugo.toml)
+          has_pages=true
+          ;;
+      esac
+      if ! $has_bash; then
+        if head -c 200 -- "$path/$f" 2>/dev/null | head -n 1 | grep -Eq '^#!.*\b(ba)?sh\b'; then
+          has_bash=true
+        fi
+      fi
+    done
+  fi
   if [ ${#languages[@]} -gt 0 ]; then
     has_python=false
     has_bash=false
+    has_tofu=false
+    has_arduino=false
+    has_pages=false
     local l
     for l in "${languages[@]}"; do
       case $l in
         python) has_python=true ;;
         bash | shell) has_bash=true ;;
-        *) die "unknown language $l (python, bash)" ;;
+        tofu | terraform) has_tofu=true ;;
+        arduino) has_arduino=true ;;
+        pages | hugo) has_pages=true ;;
+        *) die "unknown language $l (python, bash, tofu, arduino, pages)" ;;
       esac
     done
   fi
-  $has_python || $has_bash || die "found neither Python nor shell in $path; pass --language"
+  $has_python || $has_bash || $has_tofu || $has_arduino || $has_pages ||
+    die "found no supported language (python, bash, tofu, arduino, pages) in $path; pass --language"
 
   # Container: the first Dockerfile in the usual places.
   local d
   for d in Dockerfile docker/Dockerfile Docker/Dockerfile; do
-    if [ -f "$path/$d" ]; then
+    if is_safe_file "$d"; then
       dockerfile=$d
       break
     fi
@@ -236,18 +376,22 @@ detect() {
 
   # Package: a build system in pyproject.toml. PyPI only where a workflow
   # already publishes there; a Trusted Publisher has to exist first.
-  if $has_python && [ -f "$path/pyproject.toml" ] && grep -q '^\[build-system\]' "$path/pyproject.toml"; then
+  if $has_python && is_safe_file pyproject.toml && grep -q '^\[build-system\]' "$path/pyproject.toml"; then
     package=true
   fi
   if [ "$want_package" = false ]; then package=false; fi
   if [ "$want_package" = true ]; then package=true; fi
-  if [ -d "$path/.github/workflows" ] && grep -rlq 'gh-action-pypi-publish' "$path/.github/workflows" 2>/dev/null; then
+  if [ ! -L "$path/.github" ] && [ ! -L "$path/.github/workflows" ] && [ -d "$path/.github/workflows" ] &&
+    grep -rlq 'gh-action-pypi-publish' "$path/.github/workflows" 2>/dev/null; then
     pypi=true
   fi
   if [ "$want_pypi" = true ]; then pypi=true; fi
 
   if $has_python; then detect_python; fi
   if $has_bash; then detect_bash; fi
+  if $has_tofu; then detect_tofu; fi
+  if $has_arduino; then detect_arduino; fi
+  if $has_pages; then detect_pages; fi
   detect_config_lint
   detect_old_workflows
 }
@@ -255,7 +399,7 @@ detect() {
 detect_python() {
   local pp="$path/pyproject.toml"
   # Versions: the classifiers when present, else from requires-python (clamped to 3.12) to 3.15.
-  if [ -f "$pp" ]; then
+  if is_safe_file pyproject.toml; then
     py_versions=$(
       python3 - "$pp" <<'PY'
 import re, sys, tomllib
@@ -273,16 +417,16 @@ PY
   [ -n "$py_versions" ] || py_versions='"3.12", "3.13", "3.14", "3.15"'
 
   # Install: a hash-pinned dev lock, a dev extra, or the project itself.
-  if [ -f "$path/requirements-dev.txt" ]; then
+  if is_safe_file requirements-dev.txt; then
     if grep -q -- '--hash=sha256:' "$path/requirements-dev.txt"; then
       install_cmd='pip install --require-hashes -r requirements-dev.txt'
     else
       install_cmd='pip install -r requirements-dev.txt'
     fi
-    if [ -f "$pp" ]; then install_cmd="$install_cmd"$'\n''pip install --no-deps -e .'; fi
-  elif [ -f "$pp" ] && python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); sys.exit(0 if "dev" in d.get("project", {}).get("optional-dependencies", {}) else 1)' "$pp"; then
+    if is_safe_file pyproject.toml; then install_cmd="$install_cmd"$'\n''pip install --no-deps -e .'; fi
+  elif is_safe_file pyproject.toml && python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); sys.exit(0 if "dev" in d.get("project", {}).get("optional-dependencies", {}) else 1)' "$pp"; then
     install_cmd='pip install -e ".[dev]"'
-  elif [ -f "$path/requirements.txt" ]; then
+  elif is_safe_file requirements.txt; then
     install_cmd='pip install -r requirements.txt'$'\n''pip install pytest'
   else
     install_cmd='pip install -e .'$'\n''pip install pytest'
@@ -290,8 +434,8 @@ PY
 
   # Lint: ruff where it is configured, mypy beside it where it is.
   local ruff=false mypy=false
-  if [ -f "$path/ruff.toml" ] || [ -f "$path/.ruff.toml" ] || { [ -f "$pp" ] && grep -q '^\[tool.ruff' "$pp"; }; then ruff=true; fi
-  if [ -f "$path/mypy.ini" ] || { [ -f "$pp" ] && grep -q '^\[tool.mypy\]' "$pp"; }; then mypy=true; fi
+  if is_safe_file ruff.toml || is_safe_file .ruff.toml || { is_safe_file pyproject.toml && grep -q '^\[tool.ruff' "$pp"; }; then ruff=true; fi
+  if is_safe_file mypy.ini || { is_safe_file pyproject.toml && grep -q '^\[tool.mypy\]' "$pp"; }; then mypy=true; fi
   if $ruff && $mypy; then
     lint_install="$install_cmd"
     lint_cmd='ruff check .'$'\n''ruff format --check . || echo "::warning title=ruff format::formatting drift (advisory)"'$'\n''mypy'
@@ -304,7 +448,7 @@ PY
   fi
 
   # Smoke: the first console script, asked for its help.
-  if [ -f "$pp" ]; then
+  if is_safe_file pyproject.toml; then
     local script
     script=$(python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); s = d.get("project", {}).get("scripts", {}); print(next(iter(s), ""))' "$pp")
     if [ -n "$script" ]; then smoke_cmd="$script --help"; fi
@@ -313,23 +457,176 @@ PY
 
 detect_bash() {
   # The indent the scripts already write: two or four spaces, by majority.
-  local two four
-  two=$(tracked | grep -E '\.(sh|bash)$' | while IFS= read -r f; do [ -f "$path/$f" ] && grep -cE '^  [^ ]' "$path/$f" || true; done | awk '{ s += $1 } END { print s + 0 }')
-  four=$(tracked | grep -E '\.(sh|bash)$' | while IFS= read -r f; do [ -f "$path/$f" ] && grep -cE '^    [^ ]' "$path/$f" || true; done | awk '{ s += $1 } END { print s + 0 }')
-  if [ "${two:-0}" -gt "${four:-0}" ]; then shfmt_indent=2; fi
+  local LC_ALL=C
+  local two=0 four=0 c f
+  local -a runners=()
+  if [ ${#tracked_files[@]} -gt 0 ]; then
+    for f in "${tracked_files[@]}"; do
+      case "$f" in
+        *.sh | *.bash)
+          c=$(grep -cE '^  [^ ]' -- "$path/$f" || true)
+          two=$((two + c))
+          c=$(grep -cE '^    [^ ]' -- "$path/$f" || true)
+          four=$((four + c))
+          ;;
+      esac
+      case "$f" in
+        test/*.sh | test/*.bash | test/*.bats | tests/*.sh | tests/*.bash | tests/*.bats)
+          if [ ${#runners[@]} -lt 5 ] && [[ $f =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            runners+=("$f")
+          fi
+          ;;
+      esac
+    done
+  fi
+  if [ "$two" -gt "$four" ]; then shfmt_indent=2; fi
   # A test runner is named, not guessed; say what was seen.
-  local runners
-  runners=$(tracked | grep -E '^tests?/.*\.(sh|bats)$' | head -5 | paste -sd' ' || true)
-  if [ -n "$runners" ]; then shell_test_hint="$runners"; fi
+  if [ ${#runners[@]} -gt 0 ]; then
+    shell_test_hint="${runners[*]}"
+  fi
+}
+
+detect_tofu() {
+  local -a dirs=()
+  local -a policy_dirs=()
+  local seen_dirs="|"
+  local seen_policies="|"
+  local f dir
+  if [ ${#tracked_files[@]} -gt 0 ]; then
+    for f in "${tracked_files[@]}"; do
+      case "/$f" in
+        */.terraform/* | */.tofu/*) continue ;;
+      esac
+      case "$f" in
+        *.tf)
+          dir=$(dirname -- "$f")
+          is_safe_rel_dir "$dir" || die "unsafe directory path for tofu: $dir"
+          if [[ $seen_dirs != *"|$dir|"* ]]; then
+            seen_dirs+="$dir|"
+            dirs+=("$dir")
+          fi
+          ;;
+        *.tftest.hcl)
+          tofu_test_hint=true
+          ;;
+        *.rego)
+          dir=$(dirname -- "$f")
+          if is_safe_rel_dir "$dir" && [[ $seen_policies != *"|$dir|"* ]]; then
+            seen_policies+="$dir|"
+            policy_dirs+=("$dir")
+          fi
+          ;;
+      esac
+    done
+  fi
+  if [ ${#dirs[@]} -gt 0 ]; then
+    tofu_dirs="${dirs[*]}"
+  else
+    tofu_dirs="."
+  fi
+  if [ ${#policy_dirs[@]} -gt 0 ]; then
+    tofu_policy_dirs="${policy_dirs[*]}"
+  fi
+}
+
+detect_arduino() {
+  local -a sketches=()
+  local seen="|"
+  local ino_files="|"
+  local f dir expected expected_path
+  if [ ${#tracked_files[@]} -gt 0 ]; then
+    for f in "${tracked_files[@]}"; do
+      case "$f" in
+        *.ino)
+          dir=$(dirname -- "$f")
+          is_safe_rel_dir "$dir" || die "unsafe directory path for arduino: $dir"
+          ino_files+="$f|"
+          if [[ $seen != *"|$dir|"* ]]; then
+            seen+="$dir|"
+            sketches+=("$dir")
+          fi
+          ;;
+      esac
+    done
+  fi
+  if [ ${#sketches[@]} -gt 0 ]; then
+    for dir in "${sketches[@]}"; do
+      if [ "$dir" = "." ]; then
+        expected="$name.ino"
+        expected_path="$expected"
+      else
+        expected="$(basename -- "$dir").ino"
+        expected_path="$dir/$expected"
+      fi
+      if [[ $ino_files != *"|$expected_path|"* ]]; then
+        die "Arduino sketch directory '$dir' is missing its main file '$expected' (arduino-cli requires <dir>/<dir>.ino); rename the sketch directory or .ino file"
+      fi
+    done
+    arduino_sketches="${sketches[*]}"
+  else
+    arduino_sketches="."
+  fi
+}
+
+detect_pages() {
+  # Cloudflare Pages project names: lowercase letters, digits and hyphens,
+  # 1 to 58 chars, not starting or ending with a hyphen.
+  pages_project=$(
+    printf '%s' "$name" |
+      tr '[:upper:]' '[:lower:]' |
+      sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' |
+      cut -c1-58 |
+      sed -E 's/-+$//'
+  )
+  [ -n "$pages_project" ] || pages_project="site"
+  pages_output_dir="public"
+  if is_safe_file hugo.toml; then
+    local parsed
+    parsed=$(
+      python3 - "$path/hugo.toml" <<'PY'
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as fh:
+        data = tomllib.load(fh)
+except Exception as err:
+    print(f"error: could not parse hugo.toml: {err}", file=sys.stderr)
+    sys.exit(1)
+if "publishDir" not in data:
+    sys.exit(0)
+val = data["publishDir"]
+if not isinstance(val, str) or not val.strip():
+    print("error: invalid publishDir in hugo.toml", file=sys.stderr)
+    sys.exit(1)
+raw = val.strip()
+if raw.startswith("/"):
+    print(f"error: unsafe publishDir in hugo.toml: {raw}", file=sys.stderr)
+    sys.exit(1)
+out = raw
+while out.startswith("./"):
+    out = out[2:]
+out = out.rstrip("/")
+if not out or out == ".":
+    print(f"error: unsafe publishDir in hugo.toml: {raw}", file=sys.stderr)
+    sys.exit(1)
+print(out)
+PY
+    ) || exit 1
+    if [ -n "$parsed" ]; then
+      if [ "$parsed" = "." ] || ! is_safe_rel_dir "$parsed"; then
+        die "unsafe publishDir in hugo.toml: $parsed"
+      fi
+      pages_output_dir=$parsed
+    fi
+  fi
 }
 
 detect_config_lint() {
   local parts=()
-  if [ -f "$path/.yamllint" ] || [ -f "$path/.yamllint.yml" ] || [ -f "$path/.yamllint.yaml" ]; then
+  if is_safe_file .yamllint || is_safe_file .yamllint.yml || is_safe_file .yamllint.yaml; then
     parts+=("yamllint .")
     config_install="pip install yamllint"
   fi
-  if [ -d "$path/ansible" ]; then
+  if [ ! -L "$path/ansible" ] && [ -d "$path/ansible" ]; then
     parts+=("cd ansible && ansible-lint")
     config_install="${config_install:+$config_install }\"ansible-core>=2.16\" ansible-lint"
     config_install="pip install ${config_install#pip install }"
@@ -341,10 +638,10 @@ detect_config_lint() {
 }
 
 detect_old_workflows() {
-  [ -d "$path/.github/workflows" ] || return 0
+  [ ! -L "$path/.github" ] && [ ! -L "$path/.github/workflows" ] && [ -d "$path/.github/workflows" ] || return 0
   local f base
   for f in "$path"/.github/workflows/*.yml "$path"/.github/workflows/*.yaml; do
-    [ -f "$f" ] || continue
+    [ ! -L "$f" ] && [ -f "$f" ] || continue
     base=$(basename "$f")
     case $base in
       ci.yml | security.yml | release.yml | dependabot-auto-merge.yml) old_workflows+=("$base") ;;
@@ -380,7 +677,7 @@ write_ci() {
     echo
     echo "on:"
     echo "  push:"
-    echo "    branches: [$default_branch]"
+    echo "    branches: ['$default_branch']"
     echo "  pull_request:"
     echo "  workflow_dispatch:"
     echo
@@ -392,11 +689,16 @@ write_ci() {
     echo '  cancel-in-progress: ${{ github.event_name == '"'pull_request'"' }}'
     echo
     echo "jobs:"
+    local wrote_job=false
+    local has_workflow_lint=false
     if $has_python; then
+      wrote_job=true
+      has_workflow_lint=true
       echo "  ci:"
       echo "    $(uses_line python-ci.yml)"
       echo "    permissions:"
       echo "      contents: read"
+      echo "      pull-requests: read   # the classify job lists the changed files"
       echo "      id-token: write   # Doppler OIDC (see the shared repository's README)"
       echo "    secrets:"
       echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
@@ -427,8 +729,9 @@ write_ci() {
       echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
     fi
     if $has_bash; then
+      if $wrote_job; then echo; fi
+      wrote_job=true
       if $has_python; then
-        echo
         echo "  shell:"
       else
         echo "  ci:"
@@ -436,6 +739,7 @@ write_ci() {
       echo "    $(uses_line bash-ci.yml)"
       echo "    permissions:"
       echo "      contents: read"
+      echo "      pull-requests: read   # the classify job lists the changed files"
       echo "    with:"
       echo "      shfmt-args: -i $shfmt_indent -ci"
       if [ -n "$shell_test_hint" ]; then
@@ -447,9 +751,98 @@ write_ci() {
         echo "      config-lint-command: |"
         indent 8 <<<"$config_cmd"
       fi
-      if $has_python; then
+      if $has_workflow_lint; then
         echo "      workflow-lint: false   # the ci job above already lints the workflow files"
       fi
+      has_workflow_lint=true
+      echo "      egress-policy: block"
+    fi
+    if $has_tofu; then
+      if $wrote_job; then echo; fi
+      wrote_job=true
+      echo "  tofu:"
+      echo "    $(uses_line tofu-ci.yml)"
+      echo "    permissions:"
+      echo "      contents: read"
+      echo "      pull-requests: read   # the classify job lists the changed files"
+      echo "      id-token: write       # Doppler OIDC (plan job, off pull requests only)"
+      echo "    secrets:"
+      echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
+      echo "    with:"
+      echo "      directories: '$tofu_dirs'"
+      if $tofu_test_hint; then
+        echo "      # OpenTofu tests (*.tftest.hcl) seen; enable when tests use mocked providers:"
+        echo "      # test: true"
+      fi
+      if [ -n "$tofu_policy_dirs" ]; then
+        echo "      # Rego policy directories seen: $tofu_policy_dirs"
+        echo "      # policy-directories: '$tofu_policy_dirs'"
+      fi
+      if $has_workflow_lint; then
+        echo "      workflow-lint: false   # an earlier job above already lints the workflow files"
+      fi
+      has_workflow_lint=true
+      echo "      egress-policy: block"
+      echo "      doppler-project: ci"
+      echo "      doppler-config: ci"
+      echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
+    fi
+    if $has_arduino; then
+      if $wrote_job; then echo; fi
+      wrote_job=true
+      echo "  firmware:"
+      echo "    $(uses_line arduino-ci.yml)"
+      echo "    permissions:"
+      echo "      contents: read"
+      echo "    with:"
+      echo "      sketches: '$arduino_sketches'"
+      echo "      # Set fqbn and cores for your board (defaults: arduino:avr:uno and arduino:avr@1.8.8)."
+      echo "      # For non-Arduino cores, also set additional-urls and extra-allowed-endpoints."
+      if $has_workflow_lint; then
+        echo "      workflow-lint: false   # an earlier job above already lints the workflow files"
+      fi
+      has_workflow_lint=true
+      echo "      egress-policy: block"
+    fi
+    if $has_pages; then
+      if $wrote_job; then echo; fi
+      wrote_job=true
+      echo "  site:"
+      echo "    $(uses_line pages-deploy.yml)"
+      echo "    permissions:"
+      echo "      contents: read"
+      echo "      id-token: write   # the deploy job only: the Doppler OIDC fetch"
+      echo "    secrets:"
+      echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
+      echo "    with:"
+      echo "      project-name: '$pages_project'"
+      echo "      build-command: hugo --minify"
+      echo "      output-dir: '$pages_output_dir'"
+      echo "      branch: '$default_branch'"
+      echo "      egress-policy: block"
+      echo "      doppler-project: '$pages_project'"
+      echo "      doppler-config: ci"
+      echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
+      if ! $has_workflow_lint; then
+        has_workflow_lint=true
+        echo
+        echo "  workflow-lint:"
+        echo "    $(uses_line bash-ci.yml)"
+        echo "    permissions:"
+        echo "      contents: read"
+        echo "      pull-requests: read   # the classify job lists the changed files"
+        echo "    with:"
+        echo "      shfmt: false"
+        echo "      egress-policy: block"
+      fi
+      echo
+      echo "  gate:"
+      echo "    if: always()"
+      echo "    needs: [site]"
+      echo "    $(uses_line ci-gate.yml)"
+      echo "    permissions: {}"
+      echo "    with:"
+      echo '      needs-json: '\''{"site": "${{ needs.site.result }}"}'\'''
       echo "      egress-policy: block"
     fi
   } >"$file"
@@ -464,7 +857,7 @@ write_security() {
     echo
     echo "on:"
     echo "  push:"
-    echo "    branches: [$default_branch]"
+    echo "    branches: ['$default_branch']"
     echo "  pull_request:"
     echo "  schedule:"
     echo "    - cron: '0 6 * * 1'   # weekly, so new advisories surface between commits"
@@ -478,16 +871,16 @@ write_security() {
     echo "    $(uses_line security.yml)"
     echo "    permissions:"
     echo "      contents: read"
-    echo "      security-events: write"
-    echo "      pull-requests: write"
-    echo "      id-token: write"
+    echo "      security-events: write  # SARIF uploads to the Security tab"
+    echo "      pull-requests: write    # dependency-review PR summary comment"
+    echo "      id-token: write         # Doppler OIDC and Scorecard publishing"
     echo "    secrets:"
     echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
     echo "    with:"
     if ! $has_python; then
       echo "      codeql-languages: actions   # no Python here; CodeQL fails on a language with no source"
       echo '      pip-audit-requirements: ""'
-    elif [ ! -f "$path/requirements.txt" ]; then
+    elif ! is_safe_file requirements.txt; then
       echo '      pip-audit-requirements: ""   # no requirements.txt; add a hash-pinned lock and name it here'
     fi
     echo "      scorecard: true"
@@ -528,7 +921,7 @@ write_release() {
       if [ -n "$smoke_cmd" ]; then
         echo "      smoke-command: $smoke_cmd"
       fi
-      if [ -f "$path/CHANGELOG.md" ]; then
+      if is_safe_file CHANGELOG.md; then
         echo '      verify-command: grep -q "^## \[$VERSION\]" CHANGELOG.md'
       fi
       echo "      egress-policy: block"
@@ -568,10 +961,10 @@ write_release() {
       echo "    $(uses_line python-docker-release.yml)"
       echo "    permissions:"
       echo "      contents: read"
-      echo "      packages: write"
-      echo "      id-token: write"
-      echo "      attestations: write"
-      echo "      security-events: write"
+      echo "      packages: write         # push the image to GHCR"
+      echo "      id-token: write         # Doppler OIDC, keyless signing and provenance"
+      echo "      attestations: write     # SLSA provenance record"
+      echo "      security-events: write  # Trivy SARIF upload"
       echo "    secrets:"
       echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
       echo "    with:"
@@ -606,6 +999,8 @@ write_auto_merge() {
     echo "    permissions:"
     echo "      contents: write  # enable auto-merge on the pull request"
     echo "      pull-requests: write  # read its Dependabot metadata"
+    echo "    with:"
+    echo "      egress-policy: block"
   } >"$file"
 }
 
@@ -614,7 +1009,7 @@ write_dependabot() {
   # A lock compiled by `uv pip compile --universal` is updated by the uv
   # ecosystem; pip re-resolves it for one interpreter and drops marker-gated lines.
   local dependabot_python=pip
-  if [ -f "$path/requirements.txt" ] && head -n 5 "$path/requirements.txt" | grep -q 'autogenerated by uv' &&
+  if is_safe_file requirements.txt && head -n 5 "$path/requirements.txt" | grep -q 'autogenerated by uv' &&
     head -n 5 "$path/requirements.txt" | grep -q -- '--universal'; then
     dependabot_python=uv
   fi
@@ -651,6 +1046,24 @@ write_dependabot() {
       echo "    cooldown:"
       echo "      default-days: 7"
     fi
+    if $has_tofu; then
+      local -a td_list=()
+      local td
+      read -r -a td_list <<<"$tofu_dirs"
+      for td in "${td_list[@]}"; do
+        echo
+        echo "  - package-ecosystem: terraform"
+        if [ "$td" = "." ]; then
+          echo "    directory: /"
+        else
+          echo "    directory: /$td"
+        fi
+        echo "    schedule:"
+        echo "      interval: weekly"
+        echo "    cooldown:"
+        echo "      default-days: 7"
+      done
+    fi
   } >"$file"
 }
 
@@ -659,7 +1072,7 @@ write_dependabot() {
 # repository already has under that name is left alone and said so.
 write_hook() {
   mkdir -p "$out/.githooks"
-  if [ -f "$path/.githooks/pre-commit" ] && ! cmp -s "$HERE/.githooks/pre-commit" "$path/.githooks/pre-commit"; then
+  if is_safe_file .githooks/pre-commit && ! cmp -s "$HERE/.githooks/pre-commit" "$path/.githooks/pre-commit"; then
     echo "left alone:   .githooks/pre-commit differs from the shared one; compare by hand" >&2
     return 0
   fi
@@ -670,7 +1083,7 @@ write_hook() {
 # One line in the README's "Developing" section, once, naming the git config
 # that turns the hook on. A README with no such section is left alone.
 write_readme_hook_line() {
-  [ -f "$path/README.md" ] || return 0
+  is_safe_file README.md || return 0
   python3 - "$path/README.md" "$out/README.md" <<'PY'
 import re, sys
 src, dst = sys.argv[1:3]
@@ -707,7 +1120,7 @@ job = None; gates = []
 for line in text.splitlines():
     m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
     if m: job = m.group(1)
-    elif job and re.match(r"^\s+uses:\s*\S+/\.github/workflows/[A-Za-z0-9_-]+-ci\.ya?ml@", line):
+    elif job and re.match(r"^\s+uses:\s*\S+/\.github/workflows/(?:[A-Za-z0-9_-]+-ci|ci-gate)\.ya?ml@", line):
         gates.append(f"{job} / CI green")
 print("\n".join(gates))
 PY
@@ -798,13 +1211,33 @@ EOF
     --title "ci: call the shared workflows from git-your-ship-together" --body "$body"
 }
 
+detected_languages_list() {
+  local -a out_langs=()
+  $has_python && out_langs+=("python")
+  $has_bash && out_langs+=("bash")
+  $has_tofu && out_langs+=("tofu")
+  $has_arduino && out_langs+=("arduino")
+  $has_pages && out_langs+=("pages")
+  printf '%s' "${out_langs[*]}"
+}
+
+detected_languages_display() {
+  local -a out_langs=()
+  $has_python && out_langs+=("Python")
+  $has_bash && out_langs+=("shell")
+  $has_tofu && out_langs+=("tofu")
+  $has_arduino && out_langs+=("arduino")
+  $has_pages && out_langs+=("pages")
+  printf '%s' "${out_langs[*]}"
+}
+
 pr_body() {
   cat <<EOF
 Written by \`scripts/new-repo.sh\` in $SHARED, pinned to $pin.
 
 What it found and wrote:
 
-- Languages: $($has_python && echo -n "Python " || true)$($has_bash && echo -n "shell" || true)
+- Languages: $(detected_languages_display)
 - Container release: ${dockerfile:-none}
 - Package release: $($package && echo "yes (PyPI: $pypi)" || echo no)
 - Required checks: $(required_checks | paste -sd, | sed 's/,/, /g')
@@ -826,15 +1259,24 @@ if ! $dry_run; then
   resolve_pin
   clone_if_needed
   default_branch=$(gh api "repos/$repo" --jq .default_branch)
+  if ! LC_ALL=C bash -c '[[ $1 =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]{0,99}$ ]]' _ "$default_branch"; then
+    die "unexpected default branch '$default_branch'"
+  fi
 else
   [ -n "$pin" ] || pin="v0.0.0"
   [ -n "$sha" ] || sha="0000000000000000000000000000000000000000"
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "pin $pin resolved to '$sha', not a commit SHA"
+  [[ $pin =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "pin '$pin' is not a vX.Y.Z tag"
+  [ -d "$path" ] || die "$path does not exist"
 fi
 
 detect
 echo "repository:   $repo ($default_branch)"
 echo "pin:          $pin @ $sha"
-echo "languages:    $($has_python && echo -n "python " || true)$($has_bash && echo -n "bash" || true)"
+echo "languages:    $(detected_languages_list)"
+if $has_tofu; then echo "tofu dirs:    $tofu_dirs"; fi
+if $has_arduino; then echo "sketches:     $arduino_sketches"; fi
+if $has_pages; then echo "pages:        $pages_project"; fi
 echo "container:    ${dockerfile:-no}"
 echo "package:      $package (pypi: $pypi)"
 echo "config lint:  ${config_cmd:-no}"
@@ -866,11 +1308,15 @@ fi
 
 repo_id=$(gh api "repos/$repo" --jq .id 2>/dev/null || echo '<repo-id>')
 owner_id=$(gh api "users/$owner" --jq .id 2>/dev/null || echo '<owner-id>')
+doppler_scope="the ci project's ci environment and nothing else"
+if $has_pages; then
+  doppler_scope="the ci project's ci environment and the $pages_project project's ci config (holding CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID) and nothing else"
+fi
 cat <<EOF
 
 Done. What is left is Doppler, made in the dashboard (README, Doppler setup):
   1. Workplace → Team → Service Accounts → create gha-$name, Viewer on
-     the ci project's ci environment and nothing else.
+     $doppler_scope.
   2. On it, add an OIDC identity: issuer https://token.actions.githubusercontent.com,
      audience https://github.com/$owner, and all four subjects (GitHub sends
      the immutable form from newer repositories, the plain form from older):
