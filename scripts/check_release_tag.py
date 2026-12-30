@@ -11,9 +11,10 @@ Every check fails closed:
      directly to a commit (`type == "commit"`) that matches `--expected-sha`, with a
      GitHub-verified cryptographic signature (`verification.verified is True` and
      `verification.reason == "valid"`).
-  3. The tagged commit must be reachable from the repository's default branch
-     (`compare` status is `identical` or `behind`, `ahead_by == 0`, and
-     `merge_base_commit.sha == commit_sha`).
+  3. The tagged commit must be reachable from `--branch` (pinned to `main` by
+     `release.yml`; falls back to the repository's default branch when omitted)
+     with `compare` status `identical` or `behind`, `ahead_by == 0`, and
+     `merge_base_commit.sha == commit_sha`.
   4. The required check run (`CI green` by default, from GitHub Actions app id 15368)
      must have completed with `conclusion == "success"` on that exact commit SHA.
   5. No published GitHub release may already exist for the tag.

@@ -8,7 +8,8 @@
 #          (no leading zeros, prerelease suffix, or build metadata);
 #        - the tag is an annotated tag pointing directly to the checked-out commit with
 #          a GitHub-verified cryptographic signature;
-#        - the tagged commit is reachable from the repository's default branch (`main`);
+#        - the tagged commit is reachable from `main` (explicitly pinned via
+#          `--branch main`, regardless of repository default-branch metadata);
 #        - `CI green` (from GitHub Actions) completed with `conclusion == "success"` on
 #          that exact commit SHA;
 #        - no published GitHub release already exists for the tag; and
