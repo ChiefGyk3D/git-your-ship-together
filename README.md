@@ -111,6 +111,7 @@ project before any caller pins them:
 | `.github/workflows/ci.yml` | actionlint, zizmor, the pytest contract, then `python-ci.yml`, `bash-ci.yml`, `tofu-ci.yml`, `arduino-ci.yml`, `python-package-release.yml`, `artifact-release.yml`, `docs-pages.yml`, `wiki-publish.yml`, `threat-model.yml`, `agent-scan.yml` and `python-docker-release.yml` called at the pull request's own ref against `fixture/` (bash-ci over the whole repository; bash-ci and the package build in block mode), and a `CI green` gate that needs all of it |
 | `.github/workflows/security-self.yml` | `security.yml` called the same way, on push, pull request and a Monday schedule |
 | `.github/workflows/fixture-image.yml` | Publishes the fixture image `ghcr.io/chiefgyk3d/gyst-fixture` from `fixture/gyst-fixture/` through this repository's own `container-release.yml` (signed, SBOM and provenance attested), on a manual run or a push to `main` that changes the image source. `fixture verify` and `fixture rescan` check it, pinned by the digest in `fixture/gyst-fixture/DIGEST`. Not reusable |
+| `.github/workflows/fixture-upstream-sync.yml` | Runs `upstream-sync.yml` at this ref as a dry run against `fixture/upstream-sync/upstream.json` on pushes to `main` that change upstream-sync files or on manual runs; validates inputs and prints the plan without writing branches or pull requests. Not reusable |
 | `.github/workflows/dependabot-auto-merge-self.yml` | `dependabot-auto-merge.yml` called the same way, so this repository's own bumps exercise it |
 | `.github/workflows/main-verify.yml` | After a push to `main`, every six hours and by hand: read the head commit's required checks; none reported after 10 minutes, start `ci.yml` by `workflow_dispatch` (`actions: write` on that one job) and wait, bounded; fail when a required check is red or never completes. Logic in `scripts/verify_main.py`. See [Verify main](docs/wiki/Verify-main.md) |
 | `.github/workflows/wiki.yml` | `wiki-publish.yml` called the same way for this repository's own wiki: `docs/wiki/` is the source and `scripts/gen_wiki.py` the generator, which renders every reusable workflow's inputs table from its YAML. Publishes from `main` only. See [`docs/wiki/Maintaining-this-wiki.md`](docs/wiki/Maintaining-this-wiki.md) |
@@ -141,7 +142,7 @@ And what keeps the callers honest:
 | `scripts/wait-ci.sh` | The CI watcher behind `.github/actions/wait-ci`: pins the head SHA, waits for the required check and every other check on that commit, optionally squash-merges it. A second line only: the atomic guarantee is GitHub-enforced required checks or a merge queue (`--require-protection` fails when the base branch has none). Tested against a fake `gh` in `tests/test_wait_ci.py` |
 | `scripts/doppler-ci-set.sh` | Sets one secret in the shared Doppler `ci` config. The value is typed twice with echo off and never reaches a command line, shell history or the terminal |
 | `docs/wiki/` | The source of the [GitHub wiki](https://github.com/ChiefGyk3D/git-your-ship-together/wiki), a generated mirror: edit here, never on github.com. A change that alters what a person would read changes the page in the same pull request |
-| `scripts/gen_wiki.py` | Builds the wiki from `docs/wiki/`: rewrites links for a flat wiki (a link to nothing is an error) and renders each workflow's inputs, secrets and outputs from its YAML. `--check` writes nothing and goes red on a stale tree |
+| `scripts/gen_wiki.py` | Builds the wiki from `docs/wiki/`: rewrites links for a flat wiki (a link to nothing is an error) and renders each workflow's inputs, secrets and outputs from its YAML. `--check` writes nothing and goes red on a stale wiki tree or README workflow/action table, count heading, or caller-example drift |
 | `docs/DESIGN.md` | The reasoning: the threat model, why Doppler, the products, what the tests enforce |
 | `docs/ROADMAP.md` | What is done, what is next, and what the lab could carry |
 
@@ -2252,7 +2253,7 @@ jobs:
       build-install-command: sudo apt-get install -y dpkg-dev
       build-command: ./packaging/debian/build.sh dist
       artifacts: dist/*.deb
-      verify-command: dpkg-deb --info dist/*.deb | grep -q "Version: $VERSION"
+      verify-command: 'dpkg-deb --info dist/*.deb | grep -q "Version: $VERSION"'
       egress-policy: block
       extra-allowed-endpoints: azure.archive.ubuntu.com:80
 ```
