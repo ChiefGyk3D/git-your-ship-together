@@ -502,15 +502,33 @@ def test_tofu_a_bad_directory_list_fails_the_job(tmp_path, bad):
 def run_tofu_gate(results: dict, test_requested: bool):
     step = step_named(tofu()["jobs"]["ci-green"], "Every job passed")
     needs_json = {k: {"result": v, "outputs": {}} for k, v in results.items()}
+    skip_tests = "false" if test_requested else "true"
     env = {
         **os.environ,
-        "RESULTS": json.dumps(needs_json),
-        "TEST_REQUESTED": "true" if test_requested else "false",
+        "NEEDS": json.dumps(needs_json),
+        "EXPECTED": step["env"]["EXPECTED"],
+        "SKIP_CLASSIFY": "true",
+        "SKIP_TEST_DIRS": skip_tests,
+        "SKIP_TEST": skip_tests,
+        "SKIP_TFLINT": "false",
+        "SKIP_TRIVY": "false",
+        "SKIP_POLICY": "true",
+        "SKIP_PLAN": "true",
+        "SKIP_WORKFLOW_LINT": "false",
     }
     return subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=60)
 
 
-BASE = {"fmt": "success", "validate": "success", "tflint": "success", "trivy": "success", "plan": "skipped"}
+BASE = {
+    "classify": "skipped",
+    "fmt": "success",
+    "validate": "success",
+    "tflint": "success",
+    "trivy": "success",
+    "policy": "skipped",
+    "plan": "skipped",
+    "workflow-lint": "success",
+}
 
 
 def test_tofu_gate_green_when_every_leg_passed():

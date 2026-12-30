@@ -114,7 +114,26 @@ def gate_run(name, results: dict, env_extra: dict):
         s for s in steps_of(jobs(doc(name))["ci-green"]) if str(s.get("name", "")).startswith("Every job passed")
     )
     needs_json = {k: {"result": v, "outputs": {}} for k, v in results.items()}
-    env = {**os.environ, "RESULTS": json.dumps(needs_json), **env_extra}
+    docs_ok = results.get("classify") == "success" and env_extra.get("DOCS_ONLY", "") == "true"
+    skip_env = {k: "false" for k in step["env"] if k.startswith("SKIP_")}
+    if env_extra.get("SKIP_CLASSIFY") is not None:
+        skip_env["SKIP_CLASSIFY"] = env_extra["SKIP_CLASSIFY"]
+    elif results.get("classify") == "skipped":
+        skip_env["SKIP_CLASSIFY"] = "true"
+    if name == "python-ci":
+        skip_env["SKIP_TEST"] = "true" if docs_ok else "false"
+        skip_env["SKIP_DISTRO"] = "true" if (env_extra.get("DISTRO_REQUESTED") != "true" or docs_ok) else "false"
+    elif name == "bash-ci":
+        test_off = env_extra.get("TEST_REQUESTED") != "true"
+        distro_off = test_off or env_extra.get("DISTRO_REQUESTED") != "true"
+        skip_env["SKIP_TEST"] = "true" if (test_off or docs_ok) else "false"
+        skip_env["SKIP_DISTRO"] = "true" if (distro_off or docs_ok) else "false"
+    env = {
+        **os.environ,
+        "NEEDS": json.dumps(needs_json),
+        "EXPECTED": step["env"]["EXPECTED"],
+        **skip_env,
+    }
     return subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -338,11 +357,20 @@ def tofu_gate(results: dict, *, test_requested: bool, docs_only: str):
         s for s in steps_of(jobs(doc("tofu-ci"))["ci-green"]) if str(s.get("name", "")).startswith("Every job passed")
     )
     needs_json = {k: {"result": v, "outputs": {}} for k, v in results.items()}
+    docs_ok = results.get("classify") == "success" and docs_only == "true"
+    skip_tests = "true" if (not test_requested or docs_ok) else "false"
     env = {
         **os.environ,
-        "RESULTS": json.dumps(needs_json),
-        "TEST_REQUESTED": "true" if test_requested else "false",
-        "DOCS_ONLY": docs_only,
+        "NEEDS": json.dumps(needs_json),
+        "EXPECTED": step["env"]["EXPECTED"],
+        "SKIP_CLASSIFY": "true" if results.get("classify") == "skipped" else "false",
+        "SKIP_TEST_DIRS": skip_tests,
+        "SKIP_TEST": skip_tests,
+        "SKIP_TFLINT": "false",
+        "SKIP_TRIVY": "false",
+        "SKIP_POLICY": "true",
+        "SKIP_PLAN": "true",
+        "SKIP_WORKFLOW_LINT": "false",
     }
     return subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=60)
 
