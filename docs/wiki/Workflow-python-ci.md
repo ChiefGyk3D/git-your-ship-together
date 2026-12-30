@@ -125,6 +125,19 @@ row, and a test checks that the example grants every permission the workflow dec
   does not include GHCR by default), or explicitly opt in to legacy S3 via `extra-allowed-endpoints`. Verified by
   `tests/test_docker_pull_retry.py`.
 
+- **Shared Ruff and mypy baseline (`ruff-config`, `baseline/ruff.toml`, `baseline/mypy.toml`, `#446`).** This repository
+  publishes one canonical Ruff configuration ([`baseline/ruff.toml`](../../baseline/ruff.toml): `target-version = "py312"`,
+  `line-length = 100`, unified rules `E, F, B, I, UP, S, SIM, RUF`, and `S101` ignores for test files) and one canonical
+  mypy template ([`baseline/mypy.toml`](../../baseline/mypy.toml): `python_version = "3.12"`, `check_untyped_defs`,
+  `warn_redundant_casts`, `warn_unused_ignores`). Callers vendor either or both files (for example under `vendor/gyst/`)
+  with locks verified by [vendored-drift](Workflow-vendored-drift.md). Setting `ruff-config: vendor/gyst/ruff.toml` (empty
+  by default so existing callers are unchanged; supported on POSIX Linux/macOS runners only, failing closed on Windows)
+  validates the path inside `$GITHUB_WORKSPACE` without `continue-on-error` (rejecting whitespace-only values, leading `-`,
+  `=`, `..`, absolute paths, control characters, symlinks, non-regular files and invalid TOML or invalid Ruff config
+  schemas), injects `--config` into `ruff check` and `ruff format` invocations inside `lint-command`, and exports
+  `RUFF_CONFIG` for callers that invoke `python -m ruff` explicitly. For mypy, pass
+  `typecheck-command: mypy --config-file vendor/gyst/mypy.toml src` or copy `[tool.mypy]` into `pyproject.toml`.
+
 <!-- inputs -->
 
 ## Choosing the runner

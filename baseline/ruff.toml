@@ -1,0 +1,32 @@
+# Canonical shared Ruff configuration baseline for ChiefGyk3D Python repositories.
+#
+# Single source of truth for the unified lint ruleset (issue #446):
+#   E, F, B, I, UP  (pycodestyle errors, pyflakes, flake8-bugbear, isort, pyupgrade)
+#   S               (flake8-bandit security checks)
+#   SIM             (flake8-simplify)
+#   RUF             (Ruff-specific rules)
+#
+# Target version tracks `.github/python-support.json` (CPython 3.12+ floor).
+#
+# Adoption patterns:
+#   1. Vendor this file (for example to `vendor/gyst/ruff.toml`) with a lock checked by
+#      `.github/workflows/vendored-drift.yml`, then either pass `ruff-config: vendor/gyst/ruff.toml`
+#      to `.github/workflows/python-ci.yml` or set `extend = "vendor/gyst/ruff.toml"` in
+#      `pyproject.toml`.
+#   2. Inside this repository, `pyproject.toml` extends `baseline/ruff.toml` directly.
+
+target-version = "py312"
+line-length = 100
+
+[lint]
+select = ["E", "F", "B", "I", "UP", "S", "SIM", "RUF"]
+
+[lint.per-file-ignores]
+# Pytest test suites use bare `assert` statements throughout.
+# Path globs (`tests/**`, `**/tests/**`) apply when passed via `--config`; basename globs
+# (`test_*.py`, `*_test.py`, `conftest.py`) also apply when extended from a subdirectory via `extend`.
+"tests/**" = ["S101"]
+"**/tests/**" = ["S101"]
+"test_*.py" = ["S101"]
+"*_test.py" = ["S101"]
+"conftest.py" = ["S101"]
