@@ -378,6 +378,25 @@ def fill_placeholders(text: str, facts: dict[str, str]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _require_optional_mapping(doc: dict[str, Any], field: str, label: str) -> dict[str, Any]:
+    raw = doc.get(field)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise WikiError(f"{label}: '{field}' must be a mapping")
+    return raw
+
+
+def _validate_workflow_call(call: Any, label: str) -> dict[str, Any]:
+    if call is None:
+        return {}
+    if not isinstance(call, dict):
+        raise WikiError(f"{label}: workflow_call must be a mapping")
+    for field in ("inputs", "secrets", "outputs"):
+        _require_optional_mapping(call, field, f"{label} workflow_call")
+    return call
+
+
 def workflow_call(path: Path) -> dict[str, Any]:
     doc = _load_yaml_strict(_read_regular_text(path), path.name)
     if not isinstance(doc, dict):
@@ -386,12 +405,7 @@ def workflow_call(path: Path) -> dict[str, Any]:
     triggers = doc.get("on") if "on" in doc else doc.get(True)
     if not isinstance(triggers, dict) or "workflow_call" not in triggers:
         raise WikiError(f"{path.name} is not a reusable workflow (no workflow_call)")
-    call = triggers["workflow_call"]
-    if call is None:
-        return {}
-    if not isinstance(call, dict):
-        raise WikiError(f"{path.name}: workflow_call must be a mapping")
-    return call
+    return _validate_workflow_call(triggers["workflow_call"], path.name)
 
 
 def classify_workflows(
@@ -406,10 +420,7 @@ def classify_workflows(
             raise WikiError(f"{path.name} is not a YAML mapping")
         triggers = doc.get("on") if "on" in doc else doc.get(True)
         if isinstance(triggers, dict) and "workflow_call" in triggers:
-            call = triggers["workflow_call"]
-            if call is not None and not isinstance(call, dict):
-                raise WikiError(f"{path.name}: workflow_call must be a mapping")
-            reusable[path.name] = call or {}
+            reusable[path.name] = _validate_workflow_call(triggers["workflow_call"], path.name)
         else:
             own.append(path.name)
     return reusable, sorted(own)
@@ -431,6 +442,8 @@ def composite_actions(actions_dir: Path | None = None) -> dict[str, dict[str, An
         using = runs.get("using") if isinstance(runs, dict) else None
         if using != "composite":
             raise WikiError(f"{rel} is not a composite action (runs.using={using!r}, expected 'composite')")
+        _require_optional_mapping(doc, "inputs", str(rel))
+        _require_optional_mapping(doc, "outputs", str(rel))
         out[rel_dir] = doc
     return out
 
@@ -478,35 +491,45 @@ def _default(spec: dict[str, Any]) -> str:
 
 def _render_tables_from_call(stem: str, call: dict[str, Any]) -> str:
     out: list[str] = []
+    label = f"{stem}.yml workflow_call"
 
-    inputs = call.get("inputs") or {}
+    inputs = _require_optional_mapping(call, "inputs", label)
     if inputs:
         out.append(f"**Inputs** ({len(inputs)}), read from `{stem}.yml`:\n")
         out.append("| Input | Type | Default | Meaning |")
         out.append("|---|---|---|---|")
-        for name, spec in inputs.items():
+        for name, raw_spec in inputs.items():
+            if raw_spec is not None and not isinstance(raw_spec, dict):
+                raise WikiError(f"{label}: input '{name}' must be a mapping")
+            spec = raw_spec or {}
             required = " (required)" if spec.get("required") else ""
             meaning = _cell(spec.get("description", "")) + required
             out.append(f"| `{name}` | {spec.get('type', 'string')} | {_default(spec)} | {meaning} |")
         out.append("")
 
-    secrets = call.get("secrets") or {}
+    secrets = _require_optional_mapping(call, "secrets", label)
     if secrets:
         out.append("**Secrets** a caller may pass, by name:\n")
         out.append("| Secret | Required | Meaning |")
         out.append("|---|---|---|")
-        for name, spec in secrets.items():
+        for name, raw_spec in secrets.items():
+            if raw_spec is not None and not isinstance(raw_spec, dict):
+                raise WikiError(f"{label}: secret '{name}' must be a mapping")
+            spec = raw_spec or {}
             out.append(
                 f"| `{name}` | {'yes' if spec.get('required') else 'no'} | {_cell(spec.get('description', ''))} |"
             )
         out.append("")
 
-    outputs = call.get("outputs") or {}
+    outputs = _require_optional_mapping(call, "outputs", label)
     if outputs:
         out.append("**Outputs** a caller job can read:\n")
         out.append("| Output | Meaning |")
         out.append("|---|---|")
-        for name, spec in outputs.items():
+        for name, raw_spec in outputs.items():
+            if raw_spec is not None and not isinstance(raw_spec, dict):
+                raise WikiError(f"{label}: output '{name}' must be a mapping")
+            spec = raw_spec or {}
             out.append(f"| `{name}` | {_cell(spec.get('description', ''))} |")
         out.append("")
 
@@ -852,8 +875,8 @@ def _walk_caller_uses(
                 )
             else:
                 call = reusable[wf_name]
-                valid_inputs = set((call.get("inputs") or {}).keys())
-                valid_secrets = set((call.get("secrets") or {}).keys())
+                valid_inputs = set(_require_optional_mapping(call, "inputs", f"{wf_name} workflow_call").keys())
+                valid_secrets = set(_require_optional_mapping(call, "secrets", f"{wf_name} workflow_call").keys())
                 with_map = obj.get("with")
                 if with_map is not None:
                     if not isinstance(with_map, dict):
@@ -885,7 +908,8 @@ def _walk_caller_uses(
                     f"README.md:{start_line}: caller example references unknown composite action '{act_name}'"
                 )
             else:
-                valid_inputs = set((actions[act_name].get("inputs") or {}).keys())
+                act_inputs = _require_optional_mapping(actions[act_name], "inputs", f"action '{act_name}'")
+                valid_inputs = set(act_inputs.keys())
                 with_map = obj.get("with")
                 if with_map is not None:
                     if not isinstance(with_map, dict):

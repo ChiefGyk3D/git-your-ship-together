@@ -507,3 +507,51 @@ def test_gen_wiki_check_out_refuses_dangling_symlink_symlink_dir_and_file(tmp_pa
     # A nonexistent plain path (not a symlink) remains allowed for --check --out.
     res_missing = _run_gen_wiki("--check", "--out", str(tmp_path / "absent-out"))
     assert res_missing.returncode == 0, res_missing.stdout + res_missing.stderr
+
+
+# --- Copilot review regression tests (#discussion_r5099610217) ---------------
+
+
+@pytest.mark.parametrize("field", ["inputs", "secrets", "outputs"])
+def test_non_mapping_workflow_call_sections_raise_wiki_error(tmp_path, field):
+    """Malformed YAML-valid workflow_call inputs/secrets/outputs raise WikiError instead of AttributeError."""
+    wf_dir, act_dir = _copy_workflows_and_actions(tmp_path)
+    bad_wf = wf_dir / "python-ci.yml"
+    bad_wf.write_text(f"name: Bad\non:\n  workflow_call:\n    {field}:\n      - not-a-mapping\n")
+
+    with pytest.raises(gen.WikiError, match=f"'{field}' must be a mapping"):
+        gen.workflow_call(bad_wf)
+    with pytest.raises(gen.WikiError, match=f"'{field}' must be a mapping"):
+        gen.classify_workflows(wf_dir)
+    with pytest.raises(gen.WikiError, match=f"'{field}' must be a mapping"):
+        gen.readme_drift_errors(README.read_text(), workflows_dir=wf_dir, actions_dir=act_dir)
+
+
+def test_non_mapping_action_inputs_and_direct_walker_raise_wiki_error(tmp_path):
+    """Malformed composite action inputs/outputs and direct _walk_caller_uses calls raise WikiError."""
+    wf_dir, act_dir = _copy_workflows_and_actions(tmp_path)
+    bad_act = act_dir / "ci-gate" / "action.yml"
+    bad_act.write_text("name: Bad\ninputs:\n  - not-a-mapping\nruns:\n  using: composite\n  steps: []\n")
+
+    with pytest.raises(gen.WikiError, match="'inputs' must be a mapping"):
+        gen.composite_actions(act_dir)
+    with pytest.raises(gen.WikiError, match="'inputs' must be a mapping"):
+        gen.readme_drift_errors(README.read_text(), workflows_dir=wf_dir, actions_dir=act_dir)
+
+    errors: list[str] = []
+    with pytest.raises(gen.WikiError, match="'inputs' must be a mapping"):
+        gen._walk_caller_uses(
+            {"uses": "ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha>", "with": {"x": 1}},
+            1,
+            {"python-ci.yml": {"inputs": ["bad"]}},
+            {},
+            errors,
+        )
+    with pytest.raises(gen.WikiError, match="'inputs' must be a mapping"):
+        gen._walk_caller_uses(
+            {"uses": "ChiefGyk3D/git-your-ship-together/.github/actions/ci-gate@<sha>", "with": {"x": 1}},
+            1,
+            {},
+            {"ci-gate": {"inputs": ["bad"]}},
+            errors,
+        )
