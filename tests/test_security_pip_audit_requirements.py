@@ -25,6 +25,10 @@ INPUTS = triggers(DOC)["workflow_call"]["inputs"]
 DEP_AUDIT = jobs(DOC)["dependency-audit"]
 SNYK = jobs(DOC)["snyk"]
 
+PIP_AUDIT_VALIDATE_STEP = next(
+    (s for s in steps_of(DEP_AUDIT) if s.get("name") == "Validate pip-audit-requirements"),
+    None,
+)
 PIP_AUDIT_STEP = next(s for s in steps_of(DEP_AUDIT) if s.get("name") == "Audit pinned dependencies (pip-audit)")
 SNYK_INSTALL_STEP = next(s for s in steps_of(SNYK) if s.get("name") == "Install dependencies for Snyk Open Source")
 SNYK_FREEZE_STEP = next(
@@ -190,10 +194,68 @@ def _run_snyk_sca_step(
 
 def test_input_wiring_uses_env_and_preserves_default():
     assert INPUTS["pip-audit-requirements"]["default"] == "requirements.txt"
+    assert PIP_AUDIT_VALIDATE_STEP is not None
     assert SNYK_FREEZE_STEP is not None
-    for step in (PIP_AUDIT_STEP, SNYK_INSTALL_STEP, SNYK_FREEZE_STEP, SNYK_SCA_STEP):
+    for step in (PIP_AUDIT_VALIDATE_STEP, PIP_AUDIT_STEP, SNYK_INSTALL_STEP, SNYK_FREEZE_STEP, SNYK_SCA_STEP):
         assert step["env"]["REQUIREMENTS"] == "${{ inputs.pip-audit-requirements }}"
         assert "${{" not in step["run"], f"{step['name']} must never interpolate expressions in run:"
+
+
+def test_pip_audit_validation_step_fails_closed_even_when_continue_on_error_is_true(tmp_path):
+    """Regression test for PR #604 review thread 5102614592: pip-audit-requirements validation must run
+    in a dedicated step without continue-on-error so malformed paths fail closed even when
+    pip-audit-continue-on-error is true."""
+    steps = steps_of(DEP_AUDIT)
+    names = [s.get("name", "") for s in steps]
+    assert PIP_AUDIT_VALIDATE_STEP is not None, "Validate pip-audit-requirements step is missing"
+    assert names.index("Validate pip-audit-requirements") < names.index("Install pip-audit")
+    assert names.index("Validate pip-audit-requirements") < names.index("Audit pinned dependencies (pip-audit)")
+    assert PIP_AUDIT_VALIDATE_STEP["if"] == "inputs.pip-audit-requirements != ''"
+    assert "continue-on-error" not in PIP_AUDIT_VALIDATE_STEP, (
+        "Validate pip-audit-requirements must never carry continue-on-error"
+    )
+    assert PIP_AUDIT_STEP["continue-on-error"] == "${{ inputs.pip-audit-continue-on-error }}"
+
+    (tmp_path / "requirements.txt").write_text(HASHED_LOCK, encoding="utf-8")
+    (tmp_path / "requirements-passkey.txt").write_text(HASHED_LOCK_2, encoding="utf-8")
+    ok = subprocess.run(
+        ["bash", "-c", PIP_AUDIT_VALIDATE_STEP["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "REQUIREMENTS": "requirements.txt\nrequirements-passkey.txt\n"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text(HASHED_LOCK, encoding="utf-8")
+    (tmp_path / "link.txt").symlink_to(outside)
+    for bad in ("   ", "--foo", "../requirements.txt", "missing.txt", "requirements.txt requirements.txt", "link.txt"):
+        failed = subprocess.run(
+            ["bash", "-c", PIP_AUDIT_VALIDATE_STEP["run"]],
+            cwd=tmp_path,
+            env={**os.environ, "REQUIREMENTS": bad},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert failed.returncode != 0, f"validation step must fail closed for {bad!r}"
+
+    many = []
+    for n in range(101):
+        name = f"val-req-{n}.txt"
+        (tmp_path / name).write_text(HASHED_LOCK, encoding="utf-8")
+        many.append(name)
+    over_limit = subprocess.run(
+        ["bash", "-c", PIP_AUDIT_VALIDATE_STEP["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "REQUIREMENTS": "\n".join(many)},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert over_limit.returncode != 0 and "at most 100" in over_limit.stdout
 
 
 def test_pip_audit_single_file_backwards_compatible(tmp_path):
@@ -548,8 +610,9 @@ def test_snyk_pip_freeze_runs_without_snyk_token_in_env(tmp_path):
 def test_modified_security_steps_pass_shellcheck():
     if shutil.which("shellcheck") is None:
         pytest.skip("shellcheck is not installed")
+    assert PIP_AUDIT_VALIDATE_STEP is not None
     assert SNYK_FREEZE_STEP is not None
-    for step in (PIP_AUDIT_STEP, SNYK_INSTALL_STEP, SNYK_FREEZE_STEP, SNYK_SCA_STEP):
+    for step in (PIP_AUDIT_VALIDATE_STEP, PIP_AUDIT_STEP, SNYK_INSTALL_STEP, SNYK_FREEZE_STEP, SNYK_SCA_STEP):
         proc = subprocess.run(
             ["shellcheck", "-s", "bash", "-"],
             input=step["run"],

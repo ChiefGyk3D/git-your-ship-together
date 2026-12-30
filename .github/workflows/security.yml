@@ -1949,6 +1949,64 @@ jobs:
         with:
           persist-credentials: false
 
+      # Validate pip-audit-requirements in a dedicated step without
+      # continue-on-error so invalid, missing, duplicate, symlinked, or
+      # over-limit paths always fail closed even when
+      # pip-audit-continue-on-error is true.
+      - name: Validate pip-audit-requirements
+        if: inputs.pip-audit-requirements != ''
+        timeout-minutes: 1
+        shell: bash
+        env:
+          REQUIREMENTS: ${{ inputs.pip-audit-requirements }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -u nocasematch nocaseglob
+          fail() {
+            echo "::error title=pip-audit::$1"
+            exit 1
+          }
+          req_files=()
+          raw=${REQUIREMENTS-}
+          normalized=${raw//$'\r'/$'\n'}
+          normalized=${normalized//$'\t'/$'\n'}
+          normalized=${normalized// /$'\n'}
+          idx=0
+          while IFS= read -r req || [ -n "$req" ]; do
+            [ -n "$req" ] || continue
+            idx=$((idx + 1))
+            [ "$idx" -le 100 ] || fail "pip-audit-requirements: at most 100 files are allowed"
+            [[ "$req" =~ ^[A-Za-z0-9_./-]+$ ]] || fail "pip-audit-requirements: entry #$idx (length ${#req}) contains disallowed characters; expected repository-relative file paths"
+            [[ "$req" != -* ]] || fail "pip-audit-requirements: entry #$idx (length ${#req}) must not start with '-'"
+            [[ "$req" != /* && "$req" != */ && "$req" != *//* ]] || fail "pip-audit-requirements: entry #$idx (length ${#req}) must be a normalized repository-relative file path"
+            IFS=/ read -r -a segments <<< "$req"
+            prefix=""
+            for segment in "${segments[@]}"; do
+              if [ -z "$segment" ] || [ "$segment" = "." ] || [ "$segment" = ".." ]; then
+                fail "pip-audit-requirements: entry #$idx (length ${#req}) must not contain '.' or '..' segments"
+              fi
+              prefix="${prefix:+$prefix/}$segment"
+              if [ -L "$prefix" ]; then
+                fail "pip-audit-requirements: '$req' traverses or names a symlink, which is refused"
+              fi
+            done
+            if [ ! -f "$req" ]; then
+              fail "pip-audit-requirements: '$req' does not exist as a regular file"
+            fi
+            if [ "${#req_files[@]}" -gt 0 ]; then
+              for seen in "${req_files[@]}"; do
+                if [ "$seen" = "$req" ]; then
+                  fail "pip-audit-requirements: duplicate file '$req'"
+                fi
+              done
+            fi
+            req_files+=("$req")
+          done <<< "$normalized"
+          if [ "${#req_files[@]}" -eq 0 ]; then
+            fail "pip-audit-requirements is non-empty but contains no file paths"
+          fi
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ inputs.python-version }}
