@@ -800,6 +800,7 @@ jobs:
           import re
           import shutil
           import stat
+          import subprocess
           import sys
           import tomllib
           import unicodedata
@@ -897,10 +898,38 @@ jobs:
 
 
           ws = Path(os.environ.get("GITHUB_WORKSPACE") or os.getcwd())
-          validate(os.environ.get("RUFF_CONFIG_INPUT", ""), ws)
+          cfg = validate(os.environ.get("RUFF_CONFIG_INPUT", ""), ws)
           real_ruff = shutil.which("ruff")
           if not real_ruff or not os.path.isfile(real_ruff) or not os.access(real_ruff, os.X_OK):
               fail("ruff-config is set but 'ruff' is not available on PATH")
+          real_ruff = os.path.abspath(real_ruff)
+          try:
+              probe = subprocess.run(
+                  [
+                      real_ruff,
+                      "check",
+                      "--no-cache",
+                      "--config",
+                      str(cfg),
+                      "--ignore",
+                      "ALL",
+                      "--stdin-filename",
+                      "_gyst_validate.py",
+                      "-",
+                  ],
+                  cwd=ws,
+                  input="",
+                  capture_output=True,
+                  text=True,
+                  timeout=30,
+                  check=False,
+              )
+          except (OSError, subprocess.SubprocessError):
+              fail("failed to run ruff to validate ruff-config")
+          if probe.returncode != 0:
+              first_err = next((ln.strip() for ln in (probe.stderr or probe.stdout).splitlines() if ln.strip()), "")
+              detail = f": {json.dumps(first_err[:160], ensure_ascii=True)}" if first_err else ""
+              fail(f"ruff rejected the configuration file (exit {probe.returncode}){detail}")
           PY
 
       - name: Lint
@@ -1062,10 +1091,17 @@ jobs:
 
               before_dd = args[:args.index("--")] if "--" in args else args
               sub_idx = None
-              for idx, tok in enumerate(before_dd):
-                  if not tok.startswith("-"):
-                      sub_idx = idx
-                      break
+              idx = 0
+              while idx < len(before_dd):
+                  tok = before_dd[idx]
+                  if tok in ("--config", "--color"):
+                      idx += 2
+                      continue
+                  if tok.startswith("-"):
+                      idx += 1
+                      continue
+                  sub_idx = idx
+                  break
 
               if (
                   sub_idx is not None
@@ -1074,7 +1110,14 @@ jobs:
                   and "--help" not in before_dd
                   and not has_file_config_or_isolated(args)
               ):
-                  args = [*args[:sub_idx + 1], "--config", CONFIG_PATH, *args[sub_idx + 1:]]
+                  has_global_config = any(
+                      tok == "--config" or tok.startswith("--config=")
+                      for tok in before_dd[:sub_idx]
+                  )
+                  if has_global_config:
+                      args = ["--config", CONFIG_PATH, *args]
+                  else:
+                      args = [*args[:sub_idx + 1], "--config", CONFIG_PATH, *args[sub_idx + 1:]]
 
               os.execv(REAL_RUFF, [REAL_RUFF, *args])
               """

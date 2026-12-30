@@ -439,12 +439,20 @@ def test_valid_ruff_config_injects_config_flag_for_check_and_format(tmp_path):
 
     val = _run_step(validate_step, ws, ruff_config="vendor/gyst/ruff.toml", path_prefix=bin_dir)
     assert val.returncode == 0, val.stdout + val.stderr
+    # Validate ruff-config invokes ruff to schema-validate the config before Lint runs.
+    val_records = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(val_records) == 1
+    assert val_records[0]["argv"][:4] == ["check", "--no-cache", "--config", str(cfg.resolve())]
+    assert "--ignore" in val_records[0]["argv"] and "ALL" in val_records[0]["argv"]
+    log_file.unlink()
 
     cmd = "\n".join(
         [
             "ruff check src/ tests/",
             "ruff format --check src/ tests/",
             "ruff --quiet check src/",
+            "ruff --color never check src/",
+            'ruff --config "line-length = 120" check src/',
             "ruff check -- --isolated",
             'ruff check --config "line-length = 120" src/',
             "ruff check --config other.toml src/",
@@ -459,19 +467,21 @@ def test_valid_ruff_config_injects_config_flag_for_check_and_format(tmp_path):
 
     expected_cfg = str(cfg.resolve())
     records = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
-    assert len(records) == 10
+    assert len(records) == 12
     assert all(r["RUFF_CONFIG"] == "vendor/gyst/ruff.toml" for r in records)
 
     assert records[0]["argv"] == ["check", "--config", expected_cfg, "src/", "tests/"]
     assert records[1]["argv"] == ["format", "--config", expected_cfg, "--check", "src/", "tests/"]
     assert records[2]["argv"] == ["--quiet", "check", "--config", expected_cfg, "src/"]
-    assert records[3]["argv"] == ["check", "--config", expected_cfg, "--", "--isolated"]
-    assert records[4]["argv"] == ["check", "--config", expected_cfg, "--config", "line-length = 120", "src/"]
-    assert records[5]["argv"] == ["check", "--config", "other.toml", "src/"]
-    assert records[6]["argv"] == ["check", "--config=other.toml", "src/"]
-    assert records[7]["argv"] == ["check", "--isolated", "src/"]
-    assert records[8]["argv"] == ["--version"]
-    assert records[9]["argv"] == ["check", "--help"]
+    assert records[3]["argv"] == ["--color", "never", "check", "--config", expected_cfg, "src/"]
+    assert records[4]["argv"] == ["--config", expected_cfg, "--config", "line-length = 120", "check", "src/"]
+    assert records[5]["argv"] == ["check", "--config", expected_cfg, "--", "--isolated"]
+    assert records[6]["argv"] == ["check", "--config", expected_cfg, "--config", "line-length = 120", "src/"]
+    assert records[7]["argv"] == ["check", "--config", "other.toml", "src/"]
+    assert records[8]["argv"] == ["check", "--config=other.toml", "src/"]
+    assert records[9]["argv"] == ["check", "--isolated", "src/"]
+    assert records[10]["argv"] == ["--version"]
+    assert records[11]["argv"] == ["check", "--help"]
 
     # Temp shim directory must be removed after the step exits.
     leftovers = list(tmp_path.glob("gyst-ruff-config-*"))
@@ -497,7 +507,7 @@ def test_lint_step_end_to_end_with_real_ruff_binary(tmp_path):
     if ruff is None:
         pytest.skip("ruff not installed in this environment")
 
-    _, lint_step, _ = _python_ci_steps()
+    validate_step, lint_step, _ = _python_ci_steps()
     ws = tmp_path / "ws"
     (ws / "vendor" / "gyst").mkdir(parents=True)
     shutil.copyfile(BASELINE_RUFF, ws / "vendor" / "gyst" / "ruff.toml")
@@ -520,6 +530,45 @@ def test_lint_step_end_to_end_with_real_ruff_binary(tmp_path):
     shutil.copyfile(BASELINE_RUFF, ws / "ruff.toml")
     ok_root = _run_step(lint_step, ws, ruff_config="ruff.toml", command=cmd, path_prefix=ruff_dir)
     assert ok_root.returncode == 0, ok_root.stdout + ok_root.stderr
+
+    # Daybreak finding 1 regression: global inline --config before `check` still loads shared baseline
+    # AND applies the inline override (105-char line passes at line-length=120 while S101 still fires).
+    long_line = 'x = "' + ("a" * 100) + '"\n'
+    (ws / "src" / "app.py").write_text(f"def greet() -> str:\n    {long_line}    return x\n", encoding="utf-8")
+    ok_global_override = _run_step(
+        lint_step,
+        ws,
+        ruff_config="vendor/gyst/ruff.toml",
+        command='ruff --config "line-length = 120" check --no-cache src/ tests/',
+        path_prefix=ruff_dir,
+    )
+    assert ok_global_override.returncode == 0, ok_global_override.stdout + ok_global_override.stderr
+    (ws / "src" / "app.py").write_text(
+        f"def greet() -> str:\n    assert True\n    {long_line}    return x\n",
+        encoding="utf-8",
+    )
+    bad_global_override = _run_step(
+        lint_step,
+        ws,
+        ruff_config="vendor/gyst/ruff.toml",
+        command='ruff --config "line-length = 120" check --no-cache src/ tests/',
+        path_prefix=ruff_dir,
+    )
+    assert bad_global_override.returncode != 0
+    assert "S101" in bad_global_override.stdout
+    assert "E501" not in bad_global_override.stdout
+
+    # Daybreak finding 2 regression: syntactically valid TOML with invalid Ruff schema fails closed
+    # in Validate ruff-config (which has no continue-on-error).
+    (ws / "vendor" / "gyst" / "bad-schema.toml").write_text('target-version = "bogus"\n', encoding="utf-8")
+    bad_schema = _run_step(
+        validate_step,
+        ws,
+        ruff_config="vendor/gyst/bad-schema.toml",
+        path_prefix=ruff_dir,
+    )
+    assert bad_schema.returncode != 0
+    assert "::error title=ruff-config::ruff rejected the configuration file" in bad_schema.stdout
 
     # Verify S101 fires in src/ while allowed in tests/
     (ws / "src" / "app.py").write_text(
