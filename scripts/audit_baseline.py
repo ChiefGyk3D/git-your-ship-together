@@ -69,6 +69,7 @@ SHARED_REPO_CHECK = GATE  # this repository runs the gate directly, so the check
 REUSABLE_PREFIX = "ChiefGyk3D/git-your-ship-together/"
 SAFO_ACTION_REPO = "chiefgyk3d/scrum-around-and-find-out"
 CHECKOUT_ACTION_REPO = "actions/checkout"
+MAX_CALLEE_DEPTH = 4
 # Steps allowed before the SAFO Action in a caller job: only SHA-pinned runner egress hardening.
 SAFO_PREAMBLE_ALLOWLIST = frozenset({"step-security/harden-runner"})
 # A caller job that uses one of the shared CI workflows, or the gate on its own
@@ -851,6 +852,8 @@ def _caller_lint(
     text: str,
     *,
     allow_shared_project_sync: bool = False,
+    repo: str | None = None,
+    callee_checkout: Callable[[str, str, str], tuple[bool, str]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Fail-closed structural checks for caller workflows.
 
@@ -911,6 +914,24 @@ def _caller_lint(
                 unread.append(f"{where}: invalid uses")
             else:
                 check_parsed_uses(where, job_uses, job_id, None)
+                if has_prt and callee_checkout is not None and repo is not None:
+                    try:
+                        target = _callee(job_uses.strip(), repo)
+                    except UnsafeYaml:
+                        unread.append(f"{where}: invalid callee path or ref under pull_request_target")
+                    else:
+                        if target is None:
+                            unread.append(f"{where}: unsupported remote reusable workflow under pull_request_target")
+                        else:
+                            found_co, reason = callee_checkout(*target)
+                            if found_co:
+                                findings.append(
+                                    f"{where}: pairs pull_request_target with actions/checkout via {shown(job_uses)}"
+                                )
+                            elif reason:
+                                unread.append(
+                                    f"{where}: could not verify pull_request_target callee {shown(job_uses)} ({reason})"
+                                )
         if "steps" not in job:
             continue
         steps = job["steps"]
@@ -1290,6 +1311,76 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         except Exception as err:  # Never echo YAML snippets or parser messages.
             return {}, f"invalid workflow or inputs, {type(err).__name__}"
 
+    def _callee_has_checkout(
+        owner_repo: str,
+        path: str,
+        ref: str,
+        seen: frozenset[tuple[str, str, str]],
+    ) -> tuple[bool, str]:
+        target = (owner_repo.lower(), path, ref)
+        if target in seen:
+            return False, "cyclic reusable workflow call"
+        if len(seen) >= MAX_CALLEE_DEPTH:
+            return False, "reusable workflow call depth exceeded"
+        text, reason = read_workflow(owner_repo, path, ref) if ref else local_workflow(path)
+        if text is None:
+            return False, reason
+        try:
+            doc = _workflow_yaml(text)
+        except Exception as err:
+            return False, f"invalid callee YAML ({type(err).__name__})"
+        jobs = doc.get("jobs")
+        if not isinstance(jobs, dict):
+            return False, "invalid callee jobs mapping"
+        next_seen = seen | {target}
+        unread_reason = ""
+        for job in jobs.values():
+            if not isinstance(job, dict):
+                unread_reason = unread_reason or "invalid callee job"
+                continue
+            if "uses" in job:
+                nested_uses = job.get("uses")
+                if type(nested_uses) is not str or not nested_uses.strip():
+                    unread_reason = unread_reason or "invalid nested callee uses"
+                else:
+                    try:
+                        nested_target = _callee(nested_uses.strip(), owner_repo)
+                    except UnsafeYaml:
+                        unread_reason = unread_reason or "invalid nested callee path or ref"
+                        continue
+                    if nested_target is None:
+                        unread_reason = unread_reason or "unsupported remote nested reusable workflow"
+                        continue
+                    nested_repo, nested_path, nested_ref = nested_target
+                    if not nested_ref and ref:
+                        nested_ref = ref
+                    found, nested_reason = _callee_has_checkout(nested_repo, nested_path, nested_ref, next_seen)
+                    if found:
+                        return True, ""
+                    if nested_reason:
+                        unread_reason = unread_reason or nested_reason
+            if "steps" not in job:
+                continue
+            steps = job["steps"]
+            if not isinstance(steps, list):
+                unread_reason = unread_reason or "invalid callee steps list"
+                continue
+            for step in steps:
+                if not isinstance(step, dict):
+                    unread_reason = unread_reason or "invalid callee step"
+                    continue
+                uses = step.get("uses")
+                if "uses" in step and (type(uses) is not str or not uses.strip()):
+                    unread_reason = unread_reason or "invalid callee step uses"
+                    continue
+                if type(uses) is str and uses.strip() and _is_repo_action(uses, CHECKOUT_ACTION_REPO):
+                    return True, ""
+        return False, unread_reason
+
+    @cache
+    def callee_checkout(owner_repo: str, path: str, ref: str) -> tuple[bool, str]:
+        return _callee_has_checkout(owner_repo, path, ref, frozenset())
+
     missing: list[str] = []
     findings: list[str] = []
     workflow_unread: list[str] = []
@@ -1323,7 +1414,13 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         exceptions |= exceptions_by_tool(text)
         findings.extend(_workflow_line_findings(name, text))
         allow_shared_project_sync = repo.lower() == SHARED_REPO.lower() and name == "project-sync.yml"
-        lint_findings, lint_unread = _caller_lint(name, text, allow_shared_project_sync=allow_shared_project_sync)
+        lint_findings, lint_unread = _caller_lint(
+            name,
+            text,
+            allow_shared_project_sync=allow_shared_project_sync,
+            repo=repo,
+            callee_checkout=callee_checkout,
+        )
         findings.extend(lint_findings)
         workflow_unread.extend(lint_unread)
         try:

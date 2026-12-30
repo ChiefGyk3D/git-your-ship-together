@@ -177,8 +177,9 @@ rules: any caller job invoking the SAFO Action
 `workflow_call`-only `project-sync.yml` wrapper is accepted only when its
 `sync` job preamble matches the parsed YAML structure and types of the
 checked-in, contract-tested `.github/workflows/project-sync.yml`), and any workflow triggered by
-`pull_request_target` fails if any job runs `actions/checkout`; unreadable or
-malformed workflow YAML reports `UNKNOWN`.
+`pull_request_target` fails if any job runs `actions/checkout` (directly or
+through a called reusable workflow); unreadable or malformed workflow YAML or
+unverifiable `pull_request_target` callees report `UNKNOWN`.
 
 **Every job runs under harden-runner in `block` mode** for the CI and release
 workflows, with the measured allow-list the shared workflows carry as their

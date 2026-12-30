@@ -245,7 +245,16 @@ def test_pull_request_target_without_checkout_passes():
         f"    uses: {SHARED}project-sync.yml@{PIN} # v1.0.0\n"
     )
     assert audit.workflow_findings("sync.yml", reusable_caller) == []
-    assert _audit_single_workflow(reusable_caller)[0] == audit.PASS
+    answers = {
+        LOCAL_WORKFLOWS: (200, [{"name": "sync.yml"}]),
+        f"{LOCAL_WORKFLOWS}/sync.yml": (200, encoded(reusable_caller)),
+        f"/repos/{audit.SHARED_REPO}/contents/.github/workflows/project-sync.yml?ref={PIN}": (
+            200,
+            encoded((WORKFLOWS_DIR / "project-sync.yml").read_text()),
+        ),
+    }
+    results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(answers))
+    assert by_check(results)["workflows-pinned"][0] == audit.PASS
 
     direct_safo = (
         "name: Sync\n"
@@ -260,6 +269,69 @@ def test_pull_request_target_without_checkout_passes():
     )
     assert audit.workflow_findings("sync.yml", direct_safo) == []
     assert _audit_single_workflow(direct_safo)[0] == audit.PASS
+
+
+def test_pull_request_target_reusable_callee_with_checkout_fails_and_unverifiable_is_unknown():
+    caller = (
+        "name: Sync\n"
+        "on: pull_request_target\n"
+        "permissions:\n  contents: read\n"
+        "jobs:\n"
+        "  helper:\n"
+        "    uses: ./.github/workflows/helper.yml\n"
+    )
+    helper_with_checkout = (
+        "on:\n  workflow_call:\n"
+        "jobs:\n"
+        "  run:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        f"      - uses: actions/checkout@{CHECKOUT_PIN}\n"
+        "        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n"
+    )
+    answers = {
+        LOCAL_WORKFLOWS: (200, [{"name": "sync.yml"}, {"name": "helper.yml"}]),
+        f"{LOCAL_WORKFLOWS}/sync.yml": (200, encoded(caller)),
+        f"{LOCAL_WORKFLOWS}/helper.yml": (200, encoded(helper_with_checkout)),
+    }
+    results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(answers))
+    status, detail = by_check(results)["workflows-pinned"]
+    assert status == audit.FAIL and "pull_request_target" in detail and "actions/checkout" in detail
+
+    # Nested reusable call chain (sync.yml -> mid.yml -> helper.yml) still catches checkout.
+    mid = "on:\n  workflow_call:\njobs:\n  inner:\n    uses: ./.github/workflows/helper.yml\n"
+    nested_caller = caller.replace("helper.yml", "mid.yml")
+    nested_answers = {
+        LOCAL_WORKFLOWS: (200, [{"name": "sync.yml"}, {"name": "mid.yml"}, {"name": "helper.yml"}]),
+        f"{LOCAL_WORKFLOWS}/sync.yml": (200, encoded(nested_caller)),
+        f"{LOCAL_WORKFLOWS}/mid.yml": (200, encoded(mid)),
+        f"{LOCAL_WORKFLOWS}/helper.yml": (200, encoded(helper_with_checkout)),
+    }
+    nested_results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(nested_answers))
+    assert by_check(nested_results)["workflows-pinned"][0] == audit.FAIL
+
+    # Unreadable local callee, cyclic local callee, and third-party remote callee all fail closed as UNKNOWN.
+    missing_answers = {
+        LOCAL_WORKFLOWS: (200, [{"name": "sync.yml"}]),
+        f"{LOCAL_WORKFLOWS}/sync.yml": (200, encoded(caller)),
+        f"{LOCAL_WORKFLOWS}/helper.yml": (404, {}),
+    }
+    assert (
+        by_check(audit.check_workflows(REPO_NAME, fetcher(missing_answers))[0])["workflows-pinned"][0] == audit.UNKNOWN
+    )
+
+    cyclic = "on:\n  workflow_call:\njobs:\n  loop:\n    uses: ./.github/workflows/helper.yml\n"
+    cyclic_answers = {
+        LOCAL_WORKFLOWS: (200, [{"name": "sync.yml"}, {"name": "helper.yml"}]),
+        f"{LOCAL_WORKFLOWS}/sync.yml": (200, encoded(caller)),
+        f"{LOCAL_WORKFLOWS}/helper.yml": (200, encoded(cyclic)),
+    }
+    assert (
+        by_check(audit.check_workflows(REPO_NAME, fetcher(cyclic_answers))[0])["workflows-pinned"][0] == audit.UNKNOWN
+    )
+
+    remote_caller = f"on: pull_request_target\njobs:\n  ext:\n    uses: Other/Repo/.github/workflows/ci.yml@{PIN}\n"
+    assert _audit_single_workflow(remote_caller)[0] == audit.UNKNOWN
 
 
 def test_pull_request_with_checkout_passes():
