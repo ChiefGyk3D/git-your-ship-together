@@ -2360,6 +2360,7 @@ def _read_repo_pages(
     seen_pages: set[int] = {1}
     last_code = 0
     pages_succeeded = 0
+    expected_total: int | None = None
 
     for page_num in range(1, MAX_REPO_PAGES + 1):
         if _limits["audit"] is not None and _clock() >= _limits["audit"]:
@@ -2376,6 +2377,11 @@ def _read_repo_pages(
                 or not isinstance(body.get(wrapped_key), list)
             ):
                 return code, pages_succeeded, items, "malformed repository listing"
+            total_count = body["total_count"]
+            if expected_total is None:
+                expected_total = total_count
+            elif total_count != expected_total:
+                return code, pages_succeeded, items, "repository listing total_count changed during pagination"
             page_items = body[wrapped_key]
         else:
             if not isinstance(body, list):
@@ -2410,7 +2416,27 @@ def _read_repo_pages(
         else:
             return code, pages_succeeded, items, f"repository listing truncated after {MAX_REPO_PAGES} pages"
 
+    if expected_total is not None and len(items) != expected_total:
+        return (
+            last_code,
+            pages_succeeded,
+            items,
+            f"repository listing incomplete ({len(items)} of {expected_total})",
+        )
+
     return last_code, pages_succeeded, items, None
+
+
+def _verify_repo_has_branches(owner: str, name: str, fetch: Fetcher) -> tuple[bool | None, str | None]:
+    """Confirm whether a size=0 repository has at least one branch; fail closed on unreadable responses."""
+    if _limits["audit"] is not None and _clock() >= _limits["audit"]:
+        return None, f"{owner}/{name}: the audit deadline passed while checking if repository is empty"
+    encoded_owner = urllib.parse.quote(owner, safe="")
+    encoded_name = urllib.parse.quote(name, safe="")
+    code, body = fetch(f"/repos/{encoded_owner}/{encoded_name}/branches?per_page=1")
+    if code != 200 or not isinstance(body, list):
+        return None, f"{owner}/{name}: cannot verify whether size=0 repository is empty ({unreadable(code, body)})"
+    return len(body) > 0, None
 
 
 def enumerate_owner_repos(owner: str, fetch: Fetcher) -> OwnerEnumeration:
@@ -2556,10 +2582,23 @@ def enumerate_owner_repos(owner: str, fetch: Fetcher) -> OwnerEnumeration:
             if default_branch is not None and type(default_branch) is not str:
                 malformed += 1
                 continue
-            if size == 0 or not default_branch:
-                seen_keys.add(key)
-                skipped_empty += 1
+            if not default_branch:
+                if size == 0:
+                    seen_keys.add(key)
+                    skipped_empty += 1
+                else:
+                    malformed += 1
                 continue
+            if size == 0:
+                has_branches, branch_err = _verify_repo_has_branches(login, name, fetch)
+                if branch_err is not None:
+                    seen_keys.add(key)
+                    errors.append(branch_err)
+                    continue
+                if not has_branches:
+                    seen_keys.add(key)
+                    skipped_empty += 1
+                    continue
 
             seen_keys.add(key)
             repos_by_key[key] = full

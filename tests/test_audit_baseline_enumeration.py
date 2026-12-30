@@ -81,11 +81,14 @@ def test_enumerate_user_merges_public_and_installation_private_repos_and_filters
                     _repo_item("a-fork", fork=True),
                     _repo_item("an-archived", archived=True),
                     _repo_item("zero-size", size=0),
-                    _repo_item("no-branch", default_branch=None),
-                    _repo_item("empty-branch", default_branch=""),
+                    _repo_item("tiny-non-empty", size=0),
+                    _repo_item("no-branch", size=0, default_branch=None),
+                    _repo_item("empty-branch", size=0, default_branch=""),
                 ],
                 {},
             ),
+            f"/repos/{OWNER}/zero-size/branches?per_page=1": (200, [], {}),
+            f"/repos/{OWNER}/tiny-non-empty/branches?per_page=1": (200, [{"name": "main"}], {}),
             "/installation/repositories?per_page=100": (
                 200,
                 {
@@ -110,6 +113,7 @@ def test_enumerate_user_merges_public_and_installation_private_repos_and_filters
         f"{OWNER}/private-ok",
         f"{OWNER}/public-ok",
         f"{OWNER}/shared-repo",
+        f"{OWNER}/tiny-non-empty",
     )
     assert enum.skipped_forks == 1
     assert enum.skipped_archived == 1
@@ -193,6 +197,7 @@ def test_enumerate_organization_uses_orgs_repos_endpoint_and_skips_filtered():
                 ],
                 {},
             ),
+            f"/repos/{ORG}/empty-tool/branches?per_page=1": (200, [], {}),
         }
     )
     enum = audit.enumerate_owner_repos(ORG, fetch)
@@ -274,6 +279,109 @@ def test_installation_repositories_requires_owner_login_and_valid_total_count():
     )
     enum2 = audit.enumerate_owner_repos(OWNER, missing_owner)
     assert enum2.error is not None and "malformed repository entry" in enum2.error
+
+
+def test_zero_size_repo_with_branch_is_audited_and_unreadable_branch_check_fails_closed():
+    non_empty = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                200,
+                [_repo_item("tiny-live", owner=ORG, size=0, default_branch="main")],
+                {},
+            ),
+            f"/repos/{ORG}/tiny-live/branches?per_page=1": (200, [{"name": "main"}], {}),
+        }
+    )
+    enum_ok = audit.enumerate_owner_repos(ORG, non_empty)
+    assert enum_ok.error is None
+    assert enum_ok.repos == (f"{ORG}/tiny-live",)
+    assert enum_ok.skipped_empty == 0
+
+    for bad_answer in (
+        (403, {"message": "Forbidden"}, {}),
+        (500, {"message": "Server Error"}, {}),
+        (200, {"unexpected": "dict"}, {}),
+    ):
+        unreadable_branch = _HeaderFetcher(
+            {
+                f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+                f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                    200,
+                    [_repo_item("tiny-unknown", owner=ORG, size=0, default_branch="main")],
+                    {},
+                ),
+                f"/repos/{ORG}/tiny-unknown/branches?per_page=1": bad_answer,
+            }
+        )
+        enum_bad = audit.enumerate_owner_repos(ORG, unreadable_branch)
+        assert enum_bad.repos == ()
+        assert enum_bad.skipped_empty == 0
+        assert enum_bad.error is not None and "cannot verify whether size=0 repository is empty" in enum_bad.error
+
+    nonzero_missing_branch = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                200,
+                [_repo_item("corrupt-entry", owner=ORG, size=12, default_branch=None)],
+                {},
+            ),
+        }
+    )
+    enum_corrupt = audit.enumerate_owner_repos(ORG, nonzero_missing_branch)
+    assert enum_corrupt.repos == ()
+    assert enum_corrupt.skipped_empty == 0
+    assert enum_corrupt.error is not None and "malformed repository entry" in enum_corrupt.error
+
+
+def test_installation_repositories_total_count_mismatch_or_drift_fails_closed():
+    short_page = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
+            "/installation/repositories?per_page=100": (
+                200,
+                {"total_count": 150, "repositories": [_repo_item("one"), _repo_item("two")]},
+                {},
+            ),
+        }
+    )
+    enum_short = audit.enumerate_owner_repos(OWNER, short_page)
+    assert enum_short.error is not None and "incomplete (2 of 150)" in enum_short.error
+
+    extra_items = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
+            "/installation/repositories?per_page=100": (
+                200,
+                {"total_count": 1, "repositories": [_repo_item("one"), _repo_item("two")]},
+                {},
+            ),
+        }
+    )
+    enum_extra = audit.enumerate_owner_repos(OWNER, extra_items)
+    assert enum_extra.error is not None and "incomplete (2 of 1)" in enum_extra.error
+
+    drifted_total = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
+            "/installation/repositories?per_page=100": (
+                200,
+                {"total_count": 2, "repositories": [_repo_item("one")]},
+                {"Link": '<https://api.github.com/installation/repositories?per_page=100&page=2>; rel="next"'},
+            ),
+            "/installation/repositories?per_page=100&page=2": (
+                200,
+                {"total_count": 3, "repositories": [_repo_item("two")]},
+                {},
+            ),
+        }
+    )
+    enum_drift = audit.enumerate_owner_repos(OWNER, drifted_total)
+    assert enum_drift.error is not None and "total_count changed during pagination" in enum_drift.error
 
 
 # --- pagination, Link validation & truncation --------------------------------
@@ -624,6 +732,7 @@ def test_main_live_enumeration_isolates_owner_tokens_and_prints_diff(monkeypatch
             ],
             {},
         ),
+        f"/repos/{OWNER}/brand-new-empty/branches?per_page=1": (200, [], {}),
         "/installation/repositories?per_page=100": (200, {"total_count": 0, "repositories": []}, {}),
     }
     org_enum = {
