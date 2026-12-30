@@ -527,3 +527,27 @@ def test_shared_project_sync_fails_closed_when_local_reference_is_missing_or_sym
     monkeypatch.setattr(audit, "SHARED_PROJECT_SYNC", symlink)
     status, detail = _audit_single_workflow(original, repo=shared, filename="project-sync.yml")
     assert status == audit.FAIL and "before SAFO Action" in detail
+
+
+def test_check_workflows_hardens_listing_errors_and_comment_only_shared_prefix():
+    # Malformed listing with no readable workflows fails closed as UNKNOWN.
+    results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher({LOCAL_WORKFLOWS: (200, [{"name": 7}])}))
+    assert by_check(results)["workflows-pinned"][0] == audit.UNKNOWN
+
+    # Transport exception on directory listing returns UNKNOWN instead of raising.
+    def boom(_path: str, _payload=None):
+        raise TimeoutError("timed out")
+
+    results, _, _, _ = audit.check_workflows(REPO_NAME, boom)
+    checks = by_check(results)
+    assert checks["workflows-pinned"][0] == audit.UNKNOWN
+    assert checks["caller-opt-outs"][0] == audit.UNKNOWN
+
+    # A comment mentioning the shared workflow prefix does not satisfy uses-shared-workflows.
+    comment_only = f"name: CI\non: [push]\n# uses: {SHARED}python-ci.yml@{PIN} # v1.0.0\njobs: {{}}\n"
+    answers = {
+        LOCAL_WORKFLOWS: (200, [{"name": "ci.yml"}]),
+        f"{LOCAL_WORKFLOWS}/ci.yml": (200, encoded(comment_only)),
+    }
+    results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(answers))
+    assert by_check(results)["uses-shared-workflows"][0] == audit.FAIL

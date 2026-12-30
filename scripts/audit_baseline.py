@@ -1128,6 +1128,18 @@ def caller_opt_outs(
                 unread.append(f"{where}.with.{shown(key)}: unknown callee default")
 
 
+def _calls_shared_workflow(text: str) -> bool:
+    """True when a non-comment `uses:` line invokes a shared workflow in this repository."""
+    prefix = REUSABLE_PREFIX.lower()
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        match = USES.match(line)
+        if match and match["action"].lower().startswith(prefix):
+            return True
+    return False
+
+
 def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[tuple[str, str]], set[str]]:
     """The workflow checks, whether any workflow reads DOPPLER_IDENTITY_ID, the advisories ignored, and the gates.
 
@@ -1135,7 +1147,15 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
     repository whose workflows never pass `doppler-identity-id` (this shared
     repository, or a caller that fetches nothing) has nothing to set.
     """
-    code, listing = fetch(f"/repos/{repo}/contents/.github/workflows")
+    try:
+        code, listing = fetch(f"/repos/{repo}/contents/.github/workflows")
+    except Exception:
+        detail = "Contents request failed"
+        results = [
+            Result(repo, "workflows-pinned", UNKNOWN, detail),
+            Result(repo, "caller-opt-outs", UNKNOWN, detail),
+        ]
+        return results, False, set(), set()
     if code != 200 or not isinstance(listing, list):
         detail = "no .github/workflows directory" if code == 404 else unreadable(code, listing)
         results = [
@@ -1179,18 +1199,24 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
     opt_outs: list[str] = []
     unread: list[str] = []
     callers = 0
+    workflows_seen = 0
+    malformed_listing = False
     reads_doppler = False
     exceptions: set[tuple[str, str]] = set()
     gates: set[str] = set()
     for entry in listing:
-        name = entry.get("name", "") if isinstance(entry, dict) else ""
-        if type(name) is not str or not name.endswith((".yml", ".yaml")):
+        if not isinstance(entry, dict) or type(entry.get("name")) is not str:
+            malformed_listing = True
             continue
+        name = entry["name"]
+        if not name.endswith((".yml", ".yaml")):
+            continue
+        workflows_seen += 1
         text, detail = local_workflow(f".github/workflows/{name}")
         if text is None:
             missing.append(f"{shown(name)}: {detail}")
             continue
-        if REUSABLE_PREFIX in text:
+        if _calls_shared_workflow(text):
             callers += 1
         gates |= expected_gates(text)
         # The shared variable, as a whole word: audit.yml reads its own
@@ -1207,6 +1233,8 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
             caller_opt_outs(name, text, repo, contract, opt_outs, unread)
         except Exception as err:  # Keep parser messages and workflow contents out of the report.
             unread.append(f"{shown(name)}: could not read caller inputs ({type(err).__name__})")
+    if malformed_listing and workflows_seen == 0:
+        workflow_unread.append("workflow listing had malformed entries and no readable workflows")
     results = []
     unread.extend(missing)
     status = FAIL if opt_outs else UNKNOWN if unread else PASS
