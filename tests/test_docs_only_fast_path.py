@@ -258,9 +258,15 @@ def test_script_an_unreadable_api_runs_everything_and_does_not_fail_the_job(tmp_
         [{"filename": None}],
         [{"filename": 123}],
         [{"filename": ""}],
-        [{"filename": "docs/a.md", "previous_filename": 123}],
-        [{"filename": "docs/a.md", "previous_filename": ""}],
-        [{"filename": "docs/a.md", "previous_filename": []}],
+        [{"filename": "docs/a.md", "status": "modified", "previous_filename": 123}],
+        [{"filename": "docs/a.md", "status": "modified", "previous_filename": ""}],
+        [{"filename": "docs/a.md", "status": "modified", "previous_filename": []}],
+        [{"filename": "docs/new.md"}],
+        [{"filename": "docs/new.md", "status": None}],
+        [{"filename": "docs/new.md", "status": ""}],
+        [{"filename": "docs/new.md", "status": "RENAMED"}],
+        [{"filename": "docs/new.md", "status": "moved"}],
+        [{"filename": "docs/new.md", "status": 123}],
         [{"filename": "docs/new.md", "status": "renamed"}],
         [{"filename": "docs/new.md", "status": "renamed", "previous_filename": None}],
     ],
@@ -273,8 +279,9 @@ def test_script_malformed_file_entries_fail_closed_with_docs_only_false(tmp_path
     assert "::warning title=classify-changes::" in done.stdout
 
 
-def test_script_accepts_null_previous_filename_for_non_rename(tmp_path):
-    done, out = run_classify(tmp_path, [{"filename": "docs/a.md", "previous_filename": None, "status": "modified"}])
+@pytest.mark.parametrize("status", ["added", "removed", "modified", "copied", "changed", "unchanged"])
+def test_script_accepts_valid_non_rename_statuses_and_null_previous_filename(tmp_path, status):
+    done, out = run_classify(tmp_path, [{"filename": "docs/a.md", "previous_filename": None, "status": status}])
     assert done.returncode == 0, done.stderr
     assert out["docs-only"] == "true" and out["changed"] == "1"
 
