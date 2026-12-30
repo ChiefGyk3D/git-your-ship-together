@@ -567,8 +567,23 @@ def test_selected_repos_installation_and_unverified_private_scope_fail_closed():
     )
     enum_wrong_inst = audit.enumerate_owner_repos(OWNER, user_wrong_inst)
     assert enum_wrong_inst.error is not None
-    assert "installation repos do not cover all public repositories" in enum_wrong_inst.error
+    assert "cannot verify installation account from empty installation repository listing" in enum_wrong_inst.error
     assert "malformed repository entry" in enum_wrong_inst.error
+
+    user_partial_inst = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (
+                200,
+                [_repo_item("pub-a"), _repo_item("pub-b")],
+                {},
+            ),
+            "/installation/repositories?per_page=100": (200, _inst_body([_repo_item("pub-a")]), {}),
+        }
+    )
+    enum_partial_inst = audit.enumerate_owner_repos(OWNER, user_partial_inst)
+    assert enum_partial_inst.error is not None
+    assert "installation repos do not cover all public repositories" in enum_partial_inst.error
 
     user_empty_inst = _HeaderFetcher(
         {
@@ -579,7 +594,30 @@ def test_selected_repos_installation_and_unverified_private_scope_fail_closed():
     )
     enum_empty_inst = audit.enumerate_owner_repos(OWNER, user_empty_inst)
     assert enum_empty_inst.error is not None
-    assert "installation repos do not cover all public repositories" in enum_empty_inst.error
+    assert "cannot verify installation account from empty installation repository listing" in enum_empty_inst.error
+
+    # E1-04: Both public and installation listings empty cannot prove installation belongs to target owner.
+    user_both_empty = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
+            "/installation/repositories?per_page=100": (200, _inst_body([]), {}),
+        }
+    )
+    enum_both_empty = audit.enumerate_owner_repos(OWNER, user_both_empty)
+    assert enum_both_empty.error is not None
+    assert "cannot verify installation account from empty installation repository listing" in enum_both_empty.error
+
+    org_both_empty_inst = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [], {}),
+            "/installation/repositories?per_page=1": _org_scope_ok([]),
+        }
+    )
+    enum_org_empty_inst = audit.enumerate_owner_repos(ORG, org_both_empty_inst)
+    assert enum_org_empty_inst.error is not None
+    assert "cannot verify installation account from empty installation repository listing" in enum_org_empty_inst.error
 
 
 def test_duplicate_repo_entries_in_paginated_listing_fail_closed():
@@ -1334,7 +1372,8 @@ def test_main_empty_org_enumeration_does_not_crash_and_audits_org(monkeypatch, c
     org_enum = {
         f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
         f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [], {}),
-        "/installation/repositories?per_page=1": _org_scope_ok([]),
+        "/installation/repositories?per_page=1": (403, {"message": "PAT"}, {}),
+        f"/orgs/{ORG}": (200, {**org_posture()[f"/orgs/{ORG}"][1], "total_private_repos": 0}, {}),
     }
     inner = fetcher(answers)
 

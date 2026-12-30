@@ -2556,8 +2556,8 @@ def _verify_org_private_coverage(org: str, org_items: list[object], fetch: Fetch
             return f"installation repository_selection is {shown(selection)!r}, want 'all'"
         sample_repos = body["repositories"]
         inst_total = body["total_count"]
-        if inst_total == 0 and unique_org_repos:
-            return "installation has 0 accessible repositories for non-empty organization"
+        if inst_total == 0 or not sample_repos:
+            return "cannot verify installation account from empty installation repository listing"
         if inst_total > len(unique_org_repos):
             return (
                 f"organization listing returned {len(unique_org_repos)} unique repo(s), "
@@ -2692,7 +2692,9 @@ def enumerate_owner_repos(owner: str, fetch: Fetcher) -> OwnerEnumeration:
             feeds.append((inst_items, False))
             unique_pub_repos, _ = _unique_owner_repos(canonical_owner, pub_items)
             unique_inst_repos, _ = _unique_owner_repos(canonical_owner, inst_items)
-            if unique_pub_repos and not unique_pub_repos <= unique_inst_repos:
+            if not unique_inst_repos:
+                errors.append("cannot verify installation account from empty installation repository listing")
+            elif unique_pub_repos and not unique_pub_repos <= unique_inst_repos:
                 errors.append("installation repos do not cover all public repositories of target user")
         elif inst_code == 403 and inst_pages == 0:
             _, _, user_items, user_err = _read_repo_pages(
