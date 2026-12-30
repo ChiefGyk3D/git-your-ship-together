@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Run a pinned rumdl binary over repository-relative Markdown globs safely.
+
+Stdlib only (Python 3.12+). The workflow ``markdown-lint.yml`` carries a
+byte-identical copy of this file (``tests/test_markdown_lint.py`` holds the two
+identical) because a reusable workflow cannot read files from its own commit.
+
+Inputs reach the script through environment variables (or CLI flags for local
+runs), never through shell interpolation:
+
+  MD_FILES             newline-separated repository-relative globs or paths
+                       (default: ``**/*.md``)
+  MD_CONFIG            optional repository-relative path to a rumdl config file
+  MD_FAIL_ON_FINDINGS  ``true`` (default) or ``false`` (advisory annotations)
+  RUMDL_BIN            path to the verified executable rumdl binary
+  MD_ROOT              checkout root directory (default: current working dir)
+
+Exit codes follow GYST's standard three-code contract (docs/wiki/Exit-codes.md):
+
+  0  Every matched file passed rumdl, or findings were reported with
+     ``fail-on-findings: false`` and zero tool/config errors occurred.
+  1  Confirmed Markdown lint findings with ``fail-on-findings: true`` and zero
+     tool/config errors.
+  2  Input, configuration, path confinement, symlink/non-regular file, empty
+     match, timeout, oversize output, or rumdl execution error. Always takes
+     precedence over 1 and fails even when ``fail-on-findings: false``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from functools import cache
+from pathlib import Path
+
+DEFAULT_FILES = "**/*.md"
+MAX_PATTERNS = 100
+MAX_PATTERN_LENGTH = 256
+MAX_GLOBSTARS_PER_PATTERN = 4
+MAX_DEPTH = 32
+MAX_DIR_ENTRIES = 5000
+MAX_SCANNED_FILES = 50_000
+MAX_MATCHED_FILES = 5000
+MAX_CONFIG_BYTES = 1 * 1024 * 1024
+MAX_MARKDOWN_BYTES = 16 * 1024 * 1024
+BATCH_SIZE = 200
+BATCH_TIMEOUT_SECONDS = 120.0
+TOTAL_TIMEOUT_SECONDS = 300.0
+MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+SKIP_DIRS = frozenset({".git"})
+
+ALLOWED_ANNOTATION_RE = re.compile(r"^::(?P<cmd>error|warning|notice)(?P<rest>(?:\s+(?:(?!::).)*)?::.*)$")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class LintError(Exception):
+    """Any configuration, confinement, input, or tool error (exit 2)."""
+
+
+def workflow_escape(value: str) -> str:
+    """Keep arbitrary text inside one GitHub Actions workflow-command line."""
+    escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return CONTROL_CHARS_RE.sub("", escaped)
+
+
+def strip_control_chars(value: str) -> str:
+    """Remove C0 and DEL control characters from one output line."""
+    return CONTROL_CHARS_RE.sub("", value)
+
+
+def emit_annotation(level: str, message: str) -> None:
+    print(f"::{level} title=Markdown lint::{workflow_escape(message)}", flush=True)
+
+
+def parse_bool(raw: str, name: str) -> bool:
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    raise LintError(f"{name} must be exactly 'true' or 'false'")
+
+
+def _has_control_or_nul(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def parse_patterns(raw: str) -> list[tuple[str, ...]]:
+    """Parse and validate newline-separated repository-relative glob patterns."""
+    if "\x00" in raw:
+        raise LintError("files contains a NUL byte")
+    patterns: list[tuple[str, ...]] = []
+    for raw_line in raw.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if _has_control_or_nul(line):
+            raise LintError("files contains control characters")
+        pattern = line.strip()
+        if not pattern:
+            continue
+        if len(pattern) > MAX_PATTERN_LENGTH:
+            raise LintError(f"pattern exceeds {MAX_PATTERN_LENGTH} characters")
+        if "\\" in pattern:
+            raise LintError("pattern must use '/' separators, not backslashes")
+        if pattern.startswith(("/", "-", "!")):
+            raise LintError("pattern must be repository-relative and must not start with '/', '-', or '!'")
+        if pattern.endswith("/"):
+            raise LintError("pattern must not end with '/'")
+        segments = pattern.split("/")
+        collapsed: list[str] = []
+        globstars = 0
+        for seg in segments:
+            if seg in ("", ".", ".."):
+                raise LintError("pattern must not contain empty, '.', or '..' path segments")
+            if "**" in seg and seg != "**":
+                raise LintError("'**' must be its own path segment (for example '**/*.md' or 'docs/**/*.md')")
+            if seg == "**":
+                if collapsed and collapsed[-1] == "**":
+                    continue
+                globstars += 1
+            collapsed.append(seg)
+        if globstars > MAX_GLOBSTARS_PER_PATTERN:
+            raise LintError(f"pattern contains more than {MAX_GLOBSTARS_PER_PATTERN} '**' segments")
+        if collapsed[0] == ".git":
+            raise LintError("pattern must not target the .git directory")
+        patterns.append(tuple(collapsed))
+        if len(patterns) > MAX_PATTERNS:
+            raise LintError(f"files exceeds the maximum of {MAX_PATTERNS} patterns")
+    if not patterns:
+        raise LintError("files must contain at least one pattern")
+    return patterns
+
+
+def is_literal_pattern(pat_parts: tuple[str, ...]) -> bool:
+    return not any(seg == "**" or "*" in seg or "?" in seg for seg in pat_parts)
+
+
+def match_segment(pat: str, text: str) -> bool:
+    """Linear/polynomial wildcard matcher for one path segment ('*' and '?')."""
+
+    @cache
+    def dp(pi: int, ti: int) -> bool:
+        if pi == len(pat):
+            return ti == len(text)
+        ch = pat[pi]
+        if ch == "*":
+            return dp(pi + 1, ti) or (ti < len(text) and dp(pi, ti + 1))
+        if ch == "?":
+            return ti < len(text) and dp(pi + 1, ti + 1)
+        return ti < len(text) and text[ti] == ch and dp(pi + 1, ti + 1)
+
+    return dp(0, 0)
+
+
+def match_path(pat_parts: tuple[str, ...], path_parts: tuple[str, ...]) -> bool:
+    """Anchored glob matcher over path segments ('**' crosses zero or more dirs)."""
+
+    @cache
+    def dp(pi: int, si: int) -> bool:
+        if pi == len(pat_parts):
+            return si == len(path_parts)
+        seg = pat_parts[pi]
+        if seg == "**":
+            return dp(pi + 1, si) or (si < len(path_parts) and dp(pi, si + 1))
+        return si < len(path_parts) and match_segment(seg, path_parts[si]) and dp(pi + 1, si + 1)
+
+    return dp(0, 0)
+
+
+def pattern_prefix_matches_dir(pat_parts: tuple[str, ...], dir_parts: tuple[str, ...]) -> bool:
+    """True when a directory prefix could still match ``pat_parts`` below it."""
+    if not dir_parts:
+        return True
+    for i, dseg in enumerate(dir_parts):
+        if i >= len(pat_parts):
+            return False
+        pseg = pat_parts[i]
+        if pseg == "**":
+            return True
+        if not match_segment(pseg, dseg):
+            return False
+    return len(pat_parts) > len(dir_parts)
+
+
+def validate_config_relpath(raw: str) -> str:
+    """Validate optional config path string before descriptor-relative opening."""
+    if _has_control_or_nul(raw):
+        raise LintError("config contains control characters or NUL bytes")
+    if "\\" in raw:
+        raise LintError("config must use '/' separators, not backslashes")
+    if "=" in raw:
+        raise LintError("config must be a repository-relative file path, not an inline key=value override")
+    if raw.startswith(("/", "-")) or raw.endswith("/"):
+        raise LintError("config must be a repository-relative file path")
+    parts = raw.split("/")
+    if any(seg in ("", ".", "..") for seg in parts):
+        raise LintError("config must not contain empty, '.', or '..' path segments")
+    if parts[0] == ".git":
+        raise LintError("config must not point inside .git")
+    if len(raw) > MAX_PATTERN_LENGTH:
+        raise LintError(f"config path exceeds {MAX_PATTERN_LENGTH} characters")
+    return raw
+
+
+def open_root_fd(root: Path) -> int:
+    """Open the checkout root without following a symlink at the final component."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(root, flags)
+    except OSError as exc:
+        raise LintError(f"cannot open root directory: {exc.strerror or exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise LintError("root path is not a directory")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def verify_confined_regular_file(root_fd: int, rel_path: str, *, max_bytes: int, label: str) -> None:
+    """Traverse from root_fd component by component with O_NOFOLLOW and fstat S_ISREG."""
+    parts = rel_path.split("/")
+    cur_fd = root_fd
+    opened_dirs: list[int] = []
+    file_fd: int | None = None
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        for seg in parts[:-1]:
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise LintError(
+                    f"{label} directory component {seg!r} is missing, a symlink, or not a directory"
+                ) from exc
+            opened_dirs.append(next_fd)
+            cur_fd = next_fd
+        try:
+            file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            raise LintError(f"{label} {rel_path!r} is missing, a symlink, or unreadable") from exc
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LintError(f"{label} {rel_path!r} is not a regular file")
+        if st.st_size > max_bytes:
+            raise LintError(f"{label} {rel_path!r} exceeds the {max_bytes}-byte size limit")
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        for fd in reversed(opened_dirs):
+            os.close(fd)
+
+
+def verify_rumdl_bin(raw_bin: str) -> str:
+    """Verify that RUMDL_BIN points to an existing executable non-symlink regular file."""
+    if not raw_bin or _has_control_or_nul(raw_bin):
+        raise LintError("RUMDL_BIN must be a non-empty executable path")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(raw_bin, flags)
+    except OSError as exc:
+        raise LintError(f"rumdl binary is missing, a symlink, or unreadable: {exc.strerror or exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LintError("rumdl binary path is not a regular file")
+        if (st.st_mode & 0o111) == 0:
+            raise LintError("rumdl binary is not executable")
+    finally:
+        os.close(fd)
+    return raw_bin
+
+
+def collect_matched_files(root_fd: int, patterns: list[tuple[str, ...]]) -> list[str]:
+    """Walk root_fd without following symlinks and return sorted confined relative paths."""
+    matched: list[str] = []
+    literal_hits: dict[tuple[str, ...], bool] = {p: False for p in patterns if is_literal_pattern(p)}
+    scanned_files = 0
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+    def walk(dir_fd: int, rel_parts: tuple[str, ...], depth: int) -> None:
+        nonlocal scanned_files
+        if depth > MAX_DEPTH:
+            raise LintError(f"repository directory depth exceeds {MAX_DEPTH}")
+        try:
+            with os.scandir(dir_fd) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            raise LintError(f"cannot list directory: {exc.strerror or exc}") from exc
+        if len(entries) > MAX_DIR_ENTRIES:
+            raise LintError(f"directory entry count exceeds {MAX_DIR_ENTRIES}")
+
+        for entry in entries:
+            name = entry.name
+            if name in SKIP_DIRS:
+                continue
+            child_parts = (*rel_parts, name)
+            try:
+                lst = os.lstat(name, dir_fd=dir_fd)
+            except OSError as exc:
+                raise LintError(f"cannot lstat entry in repository: {exc.strerror or exc}") from exc
+
+            if stat.S_ISLNK(lst.st_mode):
+                if any(match_path(p, child_parts) for p in patterns):
+                    raise LintError(f"matched path {'/'.join(child_parts)!r} is a symlink")
+                if any(
+                    is_literal_pattern(p) and len(p) > len(child_parts) and p[: len(child_parts)] == child_parts
+                    for p in patterns
+                ):
+                    raise LintError(f"path {'/'.join(child_parts)!r} traverses a symlink")
+                if any(
+                    not is_literal_pattern(p)
+                    and len(p) > len(child_parts)
+                    and all(seg != "**" and "*" not in seg and "?" not in seg for seg in p[: len(child_parts)])
+                    and p[: len(child_parts)] == child_parts
+                    for p in patterns
+                ):
+                    raise LintError(f"glob prefix {'/'.join(child_parts)!r} traverses a symlink")
+                continue
+
+            if stat.S_ISDIR(lst.st_mode):
+                if not any(pattern_prefix_matches_dir(p, child_parts) for p in patterns):
+                    continue
+                try:
+                    sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise LintError(
+                        f"cannot open subdirectory {'/'.join(child_parts)!r}: {exc.strerror or exc}"
+                    ) from exc
+                try:
+                    sub_st = os.fstat(sub_fd)
+                    if not stat.S_ISDIR(sub_st.st_mode):
+                        raise LintError(f"entry {'/'.join(child_parts)!r} changed to non-directory")
+                    walk(sub_fd, child_parts, depth + 1)
+                finally:
+                    os.close(sub_fd)
+                continue
+
+            scanned_files += 1
+            if scanned_files > MAX_SCANNED_FILES:
+                raise LintError(f"scanned file count exceeds {MAX_SCANNED_FILES}")
+
+            hit_patterns = [p for p in patterns if match_path(p, child_parts)]
+            if not hit_patterns:
+                continue
+
+            rel_str = "/".join(child_parts)
+            if _has_control_or_nul(rel_str):
+                raise LintError("matched file path contains control characters")
+            if not stat.S_ISREG(lst.st_mode):
+                raise LintError(f"matched path {rel_str!r} is not a regular file")
+            try:
+                file_fd = os.open(name, file_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                raise LintError(f"cannot open matched file {rel_str!r}: {exc.strerror or exc}") from exc
+            try:
+                fst = os.fstat(file_fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise LintError(f"matched path {rel_str!r} is not a regular file")
+                if fst.st_size > MAX_MARKDOWN_BYTES:
+                    raise LintError(f"matched file {rel_str!r} exceeds the {MAX_MARKDOWN_BYTES}-byte size limit")
+            finally:
+                os.close(file_fd)
+
+            matched.append(rel_str)
+            if len(matched) > MAX_MATCHED_FILES:
+                raise LintError(f"matched file count exceeds {MAX_MATCHED_FILES}")
+            for p in hit_patterns:
+                if p in literal_hits:
+                    literal_hits[p] = True
+
+    walk(root_fd, (), 0)
+    missing_literals = ["/".join(p) for p, seen in literal_hits.items() if not seen]
+    if missing_literals:
+        raise LintError(f"path did not match a regular file in the repository: {missing_literals[0]!r}")
+    if not matched:
+        raise LintError("no Markdown files matched the configured files patterns")
+    return sorted(matched)
+
+
+def sanitize_rumdl_stdout(text: str, *, fail_on_findings: bool) -> list[str]:
+    """Allow only error/warning/notice workflow annotations from rumdl stdout."""
+    out: list[str] = []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    for raw_line in normalized.split("\n"):
+        if raw_line == "":
+            continue
+        clean = strip_control_chars(raw_line)
+        stripped = clean.lstrip()
+        if stripped.startswith("::"):
+            match = ALLOWED_ANNOTATION_RE.match(stripped)
+            if match:
+                cmd = match.group("cmd")
+                if not fail_on_findings and cmd == "error":
+                    cmd = "warning"
+                out.append(f"::{cmd}{match.group('rest')}")
+            else:
+                out.append(f"[rumdl] {stripped}")
+        else:
+            out.append(clean)
+    return out
+
+
+def sanitize_rumdl_stderr(text: str) -> list[str]:
+    """Neutralize any workflow-command lines on stderr and strip control chars."""
+    out: list[str] = []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    for raw_line in normalized.split("\n"):
+        if raw_line == "":
+            continue
+        clean = strip_control_chars(raw_line)
+        if clean.lstrip().startswith("::"):
+            out.append(f"[rumdl] {clean.lstrip()}")
+        else:
+            out.append(clean)
+    return out
+
+
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def run_bounded_batch(
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_seconds: float,
+) -> tuple[int, str, str]:
+    """Execute one rumdl batch with strict timeout and output-byte ceilings."""
+    if timeout_seconds <= 0:
+        raise LintError("total lint timeout exceeded")
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise LintError(f"failed to execute rumdl: {exc.strerror or exc}") from exc
+
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = proc.stderr.fileno()
+    sel = selectors.DefaultSelector()
+    buffers: dict[int, bytearray] = {stdout_fd: bytearray(), stderr_fd: bytearray()}
+    total_bytes = 0
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        for stream in (proc.stdout, proc.stderr):
+            os.set_blocking(stream.fileno(), False)
+            sel.register(stream, selectors.EVENT_READ)
+
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_process_group(proc)
+                proc.wait(timeout=5)
+                raise LintError(f"rumdl timed out after {timeout_seconds:g}s")
+            events = sel.select(timeout=min(remaining, 0.5))
+            for key, _ in events:
+                fd = key.fileobj.fileno()
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > MAX_OUTPUT_BYTES:
+                    _kill_process_group(proc)
+                    proc.wait(timeout=5)
+                    raise LintError(f"rumdl output exceeded {MAX_OUTPUT_BYTES} bytes")
+                buffers[fd].extend(chunk)
+
+        remaining = max(0.1, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_group(proc)
+            proc.wait(timeout=5)
+            raise LintError(f"rumdl timed out after {timeout_seconds:g}s") from exc
+    finally:
+        sel.close()
+        proc.stdout.close()
+        proc.stderr.close()
+
+    stdout_text = buffers[stdout_fd].decode("utf-8", errors="replace")
+    stderr_text = buffers[stderr_fd].decode("utf-8", errors="replace")
+    return rc, stdout_text, stderr_text
+
+
+def run_lint(
+    *,
+    root: Path,
+    rumdl_bin: str,
+    files_raw: str,
+    config_raw: str,
+    fail_on_findings: bool,
+    total_timeout: float = TOTAL_TIMEOUT_SECONDS,
+    batch_timeout: float = BATCH_TIMEOUT_SECONDS,
+) -> int:
+    patterns = parse_patterns(files_raw)
+    config_rel = validate_config_relpath(config_raw) if config_raw else ""
+    verified_bin = verify_rumdl_bin(rumdl_bin)
+
+    root_fd = open_root_fd(root)
+    try:
+        if config_rel:
+            verify_confined_regular_file(root_fd, config_rel, max_bytes=MAX_CONFIG_BYTES, label="config")
+        matched = collect_matched_files(root_fd, patterns)
+    finally:
+        os.close(root_fd)
+
+    findings = False
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="rumdl-home.") as clean_home:
+        clean_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": clean_home,
+            "XDG_CONFIG_HOME": clean_home,
+            "LC_ALL": "C.UTF-8",
+            "LANG": "C.UTF-8",
+            "NO_COLOR": "1",
+        }
+        for i in range(0, len(matched), BATCH_SIZE):
+            batch = matched[i : i + BATCH_SIZE]
+            argv = [verified_bin, "check", "--output-format", "github", "--no-cache"]
+            if config_rel:
+                argv.extend(["--config", f"./{config_rel}"])
+            argv.append("--")
+            argv.extend(f"./{path}" for path in batch)
+
+            remaining = total_timeout - (time.monotonic() - started)
+            rc, stdout_text, stderr_text = run_bounded_batch(
+                argv,
+                cwd=root,
+                env=clean_env,
+                timeout_seconds=min(batch_timeout, remaining),
+            )
+            for line in sanitize_rumdl_stdout(stdout_text, fail_on_findings=fail_on_findings):
+                print(line, flush=True)
+            for line in sanitize_rumdl_stderr(stderr_text):
+                print(line, file=sys.stderr, flush=True)
+
+            if rc == 0:
+                continue
+            if rc == 1:
+                findings = True
+                continue
+            raise LintError(f"rumdl exited with unexpected status {rc}")
+
+    if findings:
+        if fail_on_findings:
+            return 1
+        emit_annotation(
+            "notice",
+            f"Checked {len(matched)} Markdown file(s); findings reported as warnings (fail-on-findings is false).",
+        )
+        return 0
+
+    emit_annotation("notice", f"Checked {len(matched)} Markdown file(s) with no findings.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run a pinned rumdl binary over repository-relative Markdown globs.")
+    parser.add_argument("--root", default=os.environ.get("MD_ROOT", "."), help="Repository checkout root directory.")
+    parser.add_argument("--rumdl-bin", default=os.environ.get("RUMDL_BIN", ""), help="Path to verified rumdl binary.")
+    parser.add_argument("--files", default=os.environ.get("MD_FILES", DEFAULT_FILES), help="Newline-separated globs.")
+    parser.add_argument("--config", default=os.environ.get("MD_CONFIG", ""), help="Optional repo-relative config path.")
+    parser.add_argument(
+        "--fail-on-findings",
+        default=os.environ.get("MD_FAIL_ON_FINDINGS", "true"),
+        help="true or false",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        fail_on_findings = parse_bool(args.fail_on_findings, "fail-on-findings")
+        return run_lint(
+            root=Path(args.root),
+            rumdl_bin=args.rumdl_bin,
+            files_raw=args.files,
+            config_raw=args.config,
+            fail_on_findings=fail_on_findings,
+        )
+    except LintError as exc:
+        emit_annotation("error", str(exc))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

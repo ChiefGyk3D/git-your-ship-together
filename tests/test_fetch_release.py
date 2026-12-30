@@ -476,6 +476,7 @@ def test_the_guard_collected_every_release_download():
         "base-image-digest.yml",
         "bash-ci.yml",
         "container-release.yml",
+        "markdown-lint.yml",
         "python-package-release.yml",
         "security.yml",
         "tofu-ci.yml",
