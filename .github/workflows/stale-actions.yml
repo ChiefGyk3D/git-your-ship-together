@@ -165,6 +165,7 @@ jobs:
           from collections.abc import Callable
           from dataclasses import dataclass
           from pathlib import Path
+          from typing import Any
           from urllib.parse import urlsplit
 
           USES = re.compile(
@@ -577,7 +578,7 @@ jobs:
 
 
           def _read_bounded_body(
-              response: object,
+              response: Any,
               *,
               limit: int,
               timeout: float,

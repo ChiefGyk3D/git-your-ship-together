@@ -95,6 +95,13 @@ def _git(*args: str) -> str:
     return done.stdout
 
 
+def _release_sort_key(tag: str) -> tuple[int, int, int]:
+    match = RELEASE_TAG.fullmatch(tag)
+    if match is None:
+        raise WikiError(f"not a release tag: {tag!r}")
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
 def release_facts() -> dict[str, str]:
     """The values behind the placeholders, read from git (no network)."""
     tags = [t for t in _git("tag", "--merged", "HEAD", "--list", "v*").split() if RELEASE_TAG.fullmatch(t)]
@@ -103,7 +110,7 @@ def release_facts() -> dict[str, str]:
             "no vX.Y.Z tag is reachable from HEAD; the wiki's release facts come from the tags. "
             "Fetch them: git fetch --tags --unshallow (checkout in CI needs fetch-depth: 0)"
         )
-    tag = max(tags, key=lambda t: tuple(int(n) for n in RELEASE_TAG.fullmatch(t).groups()))
+    tag = max(tags, key=_release_sort_key)
     # ^{commit} peels an annotated tag to the commit a caller pins; the tag object's own SHA is not that.
     sha = _git("rev-parse", "--verify", f"{tag}^{{commit}}").strip()
     date = _git("log", "-1", "--format=%cs", sha).strip()

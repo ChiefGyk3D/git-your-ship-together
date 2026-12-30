@@ -537,6 +537,8 @@ jobs:
 
           # The API lists at most this many files of a pull request; a list this long may be cut short.
           API_FILE_LIMIT = 3000
+          # Valid GitHub pull request file statuses (GET /repos/{owner}/{repo}/pulls/{pull_number}/files).
+          VALID_FILE_STATUSES = frozenset({"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"})
           # Never docs only, whatever the caller's patterns say: the workflows, actions and rule files that
           # decide what runs. Changing them is changing the gate.
           ALWAYS_RUN = (".github/**",)
@@ -636,7 +638,25 @@ jobs:
               if read_meta().get("head", {}).get("sha") != head_sha:
                   raise RuntimeError("the pull request head is no longer the commit this run was started for")
               pages = gh_json(["--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/files?per_page=100"])
-              files = [f for page in pages for f in page]
+              if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+                  raise RuntimeError("the pull request file listing could not be read")
+              files: list[dict] = []
+              for page in pages:
+                  for entry in page:
+                      if not isinstance(entry, dict):
+                          raise RuntimeError("the pull request file listing contains a non-object entry")
+                      filename = entry.get("filename")
+                      if not isinstance(filename, str) or not filename:
+                          raise RuntimeError("the pull request file listing entry has an invalid filename")
+                      status = entry.get("status")
+                      if not isinstance(status, str) or status not in VALID_FILE_STATUSES:
+                          raise RuntimeError("the pull request file listing entry has an invalid status")
+                      previous = entry.get("previous_filename")
+                      if status == "renamed" and (not isinstance(previous, str) or not previous):
+                          raise RuntimeError("the pull request file listing rename entry has no valid previous_filename")
+                      if previous is not None and (not isinstance(previous, str) or not previous):
+                          raise RuntimeError("the pull request file listing entry has an invalid previous_filename")
+                      files.append(entry)
               final = read_meta()
               if final.get("head", {}).get("sha") != head_sha:
                   raise RuntimeError("the pull request head moved while its files were being listed")

@@ -249,6 +249,43 @@ def test_script_an_unreadable_api_runs_everything_and_does_not_fail_the_job(tmp_
     assert done.returncode == 0 and out["docs-only"] == "false" and "::warning" in done.stdout
 
 
+@pytest.mark.parametrize(
+    "bad_listing",
+    [
+        [None],
+        ["docs/a.md"],
+        [{"status": "modified"}],
+        [{"filename": None}],
+        [{"filename": 123}],
+        [{"filename": ""}],
+        [{"filename": "docs/a.md", "status": "modified", "previous_filename": 123}],
+        [{"filename": "docs/a.md", "status": "modified", "previous_filename": ""}],
+        [{"filename": "docs/a.md", "status": "modified", "previous_filename": []}],
+        [{"filename": "docs/new.md"}],
+        [{"filename": "docs/new.md", "status": None}],
+        [{"filename": "docs/new.md", "status": ""}],
+        [{"filename": "docs/new.md", "status": "RENAMED"}],
+        [{"filename": "docs/new.md", "status": "moved"}],
+        [{"filename": "docs/new.md", "status": 123}],
+        [{"filename": "docs/new.md", "status": "renamed"}],
+        [{"filename": "docs/new.md", "status": "renamed", "previous_filename": None}],
+    ],
+)
+def test_script_malformed_file_entries_fail_closed_with_docs_only_false(tmp_path, bad_listing):
+    """Malformed file entries in API pages (e.g. [[null]]) must fail closed, never raise uncaught exceptions."""
+    done, out = run_classify(tmp_path, bad_listing)
+    assert done.returncode == 0, done.stderr
+    assert out["docs-only"] == "false"
+    assert "::warning title=classify-changes::" in done.stdout
+
+
+@pytest.mark.parametrize("status", ["added", "removed", "modified", "copied", "changed", "unchanged"])
+def test_script_accepts_valid_non_rename_statuses_and_null_previous_filename(tmp_path, status):
+    done, out = run_classify(tmp_path, [{"filename": "docs/a.md", "previous_filename": None, "status": status}])
+    assert done.returncode == 0, done.stderr
+    assert out["docs-only"] == "true" and out["changed"] == "1"
+
+
 def test_script_a_head_that_moves_during_the_listing_runs_everything(tmp_path):
     """The head read before the pages was right; a push landed while they were fetched: the list is of no commit."""
     done, out = run_classify(tmp_path, files("docs/a.md"), later_head="b" * 40)

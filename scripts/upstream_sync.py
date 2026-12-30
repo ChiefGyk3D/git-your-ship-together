@@ -50,7 +50,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 
 SEEN_BRANCH = "upstream-seen"
 SEEN_FILE = "seen.json"
@@ -243,7 +243,7 @@ def parse_config(env: Mapping[str, str]) -> tuple[Config | None, list[str]]:
     )
 
 
-def valid_tag(tag: object) -> bool:
+def valid_tag(tag: object) -> TypeGuard[str]:
     return isinstance(tag, str) and bool(TAG_RE.fullmatch(tag)) and ".." not in tag and not tag.endswith((".", ".lock"))
 
 
