@@ -1,7 +1,9 @@
-# This repository's own weekly audit: scripts/audit_baseline.py over every
-# repository in baseline/repos.txt, so drift in any repository's settings is a
-# red job rather than something somebody remembers to check. NOT a reusable
-# workflow; no caller uses it.
+# This repository's own weekly audit: scripts/audit_baseline.py enumerates
+# every non-fork, non-archived, non-empty repository across the configured
+# owners (ChiefGyk3D and Renegade-Penguin) at run time, logs the diff against
+# baseline/repos.txt, and audits each repository against BASELINE.md, so drift
+# in any repository's settings is a red job rather than something somebody
+# remembers to check. NOT a reusable workflow; no caller uses it.
 #
 # The credential. The audit reads settings only an administrator can read. It
 # does so with GitHub App installation tokens, one per owner of a repository in
@@ -28,9 +30,10 @@
 #        Organization: Administration: read, Members: read
 #      Generate a private key (a .pem) and note the App's Client ID.
 #   2. GitHub: install the App on the user account ChiefGyk3D (repository
-#      permissions only apply there) selecting the repositories listed in
-#      baseline/repos.txt, and on the organization Renegade-Penguin (the same
-#      for its repositories; approve the organization permissions).
+#      permissions only apply there) and on the organization Renegade-Penguin
+#      (approve the organization permissions), selecting "All repositories" on
+#      both accounts so live enumeration covers every non-fork, non-archived,
+#      non-empty repository automatically without manual list updates.
 #   3. Doppler: create the project `audit` with the config `prd`, and add the
 #      secret AUDIT_APP_PRIVATE_KEY (the whole .pem); delete AUDIT_GITHUB_TOKEN
 #      and revoke the old fine-grained token.
@@ -67,8 +70,8 @@ jobs:
   audit:
     name: Audit the baseline
     runs-on: ubuntu-24.04
-    # normal: no fixture history
-    timeout-minutes: 15
+    # normal: no fixture history; 30 min covers live enumeration across both owners
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write  # the Doppler fetch over OIDC
@@ -236,10 +239,11 @@ jobs:
       # none for the repository Variables permission the doppler-identity check
       # reads, and narrowing without it would turn that check UNKNOWN; the App
       # itself holds read-only permissions only (see the header), which is the
-      # bound. No `repositories` input: the App is installed on the repositories
-      # in baseline/repos.txt only (owner step 2), which is the same scoping, and
-      # a new repository is covered by selecting it there. The action revokes
-      # both tokens when the job ends.
+      # bound. No `repositories` input: the audit auto-enumerates every
+      # non-fork, non-archived, non-empty repository across both owners at run
+      # time (owner step 2 installs the App on "All repositories"), and the App
+      # itself is strictly read-only. The action revokes both tokens when the
+      # job ends.
       - name: Mint a one-hour installation token for the user account
         id: app-user
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
@@ -255,9 +259,11 @@ jobs:
           private-key: ${{ steps.doppler-oidc.outputs.AUDIT_APP_PRIVATE_KEY }}
           owner: Renegade-Penguin
 
-      # An owner in baseline/repos.txt with no --owner-token below is UNKNOWN
-      # in the report (tests/test_audit_workflow.py also fails on one), never
-      # read with another owner's token.
+      # Auto-enumerate every non-fork, non-archived, non-empty repository for
+      # both owners and log the diff against baseline/repos.txt. An owner in
+      # baseline/repos.txt with no --owner-token below is UNKNOWN in the report
+      # (tests/test_audit_workflow.py also fails on one), never read with
+      # another owner's token.
       - name: Audit every repository against BASELINE.md
         env:
           AUDIT_TOKEN_USER: ${{ steps.app-user.outputs.token }}
@@ -265,8 +271,11 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/audit_baseline.py \
+            --owner ChiefGyk3D \
+            --owner Renegade-Penguin \
             --owner-token ChiefGyk3D=AUDIT_TOKEN_USER \
-            --owner-token Renegade-Penguin=AUDIT_TOKEN_ORG | tee audit.txt
+            --owner-token Renegade-Penguin=AUDIT_TOKEN_ORG \
+            --deadline-minutes 25 | tee audit.txt
 
       - name: Put the report in the job summary
         if: always()

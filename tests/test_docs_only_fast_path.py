@@ -544,16 +544,16 @@ def test_tofu_gate_other_failures_still_fail():
     )
 
 
-# --- python-ci: xdist is opt-in and touches only pytest --------------------------------------------------------
+# --- python-ci: xdist is on by default and touches only pytest -------------------------------------------------
 
 
 def python_ci():
     return load(WORKFLOWS / "python-ci.yml")
 
 
-def test_xdist_is_off_by_default_with_a_pinned_version():
+def test_xdist_is_on_by_default_with_a_pinned_version():
     inputs = python_ci()[True]["workflow_call"]["inputs"]
-    assert inputs["xdist"]["default"] is False and inputs["xdist"]["type"] == "boolean"
+    assert inputs["xdist"]["default"] is True and inputs["xdist"]["type"] == "boolean"
     assert inputs["xdist-workers"]["default"] == "auto"
     assert "xdist-version" not in inputs, "a free-form version cannot coexist with the hash lock"
 
@@ -618,8 +618,8 @@ def test_xdist_is_installed_with_require_hashes_from_the_lock_and_no_input_reach
         assert re.search(r"--hash=sha256:[0-9a-f]{64}", entry), f"no hash: {entry.splitlines()[0]}"
 
 
-def test_a_default_caller_sees_an_empty_addopts():
-    """With xdist off the expression is `false && ... || ''`: the empty string, so PYTEST_ADDOPTS adds nothing."""
+def test_opting_out_of_xdist_leaves_addopts_empty():
+    """With xdist set to false the expression is `false && ... || ''`, so PYTEST_ADDOPTS adds nothing."""
     expr = step_named(python_ci()["jobs"]["test"], "Run tests")["env"]["PYTEST_ADDOPTS"]
     assert expr.startswith("${{ inputs.xdist && ") and expr.endswith(" || '' }}")
 

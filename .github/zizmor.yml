@@ -6,8 +6,8 @@ rules:
     # `permission-*` input for the repository Variables permission that the
     # `doppler-identity` check reads, so narrowing would turn that check
     # UNKNOWN; the audit App itself holds read-only permissions only, which is
-    # the bound, and its installations are limited to the repositories in
-    # baseline/repos.txt, which is the repository scoping. project-sync.yml
+    # the bound, and the audit auto-enumerates every non-fork, non-archived,
+    # non-empty repository across both owners at run time. project-sync.yml
     # does set `permission-*` and is not listed here.
     ignore:
       - audit.yml
