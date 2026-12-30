@@ -78,6 +78,21 @@ The CPython support floor moves from 3.11 to 3.12 (fleet servers run Ubuntu 24.0
 - **README workflow table and count parity guard (issue #319, PR #603).** `scripts/gen_wiki.py --check` verifies `README.md` workflow/action tables, count headings, and caller YAML examples against live definitions.
 - **Starter caller, exit codes, cooldown docs, and roadmap catch-up (issues #258, #317, #406, #444, #445, #449, PRs #575, #578, #579, #591, #608, #609).** Added `examples/config-notes-dotfiles-caller.yml`; documented script exit-code conventions and exceptions; fixed Dependabot cooldown doc drift with boundary tests; addressed review triage follow-ups across `verify_main.py`, `project-sync.yml`, DAST tests, and docs; documented `v1.22.0` through `v1.45.0` in `docs/wiki/Roadmap.md`; replaced stale `# v1.3.1` / `# v1.4.0` README pin examples with `# vX.Y.Z`.
 
+## v1.45.0 (2026-12-24)
+
+### Security and workflow hardening
+
+- **`security.yml` Semgrep SARIF suppression filter (issue #521, PR #522).** Strips in-source suppressed (`nosemgrep`) Semgrep findings before uploading SARIF so GitHub code scanning does not keep suppressed alerts open.
+- **`security.yml` pinned Snyk CLI download (issue #508, PR #515).** Replaced `snyk/actions/setup` with a pinned, SHA-256-verified Snyk CLI (`v1.1309.1`) download via `fetch_release` without `sudo`.
+- **Default `block` egress policy on measured workflows (issue #511, PR #516).** Enforced `egress-policy: block` defaults across measured workflows and `security-self.yml`.
+- **Doppler, runner, `lory-audit.yml`, baseline audit, and AI workflow hardening (issues #509, #512, #513, #523, PRs #525, #529, #531, #534).** Hardened Doppler secret scoping, runner guards, and `lory-audit.yml` egress and event gating; hardened baseline audit checks and `selected-actions` policy; hardened `threat-model.yml` and `agent-scan.yml` and added GYST's own threat model; hardened pre-commit gitleaks hook cache verification and runtime execution.
+- **Credential rotation schedule and self-security checks (issues #510, #514, PRs #524, #533).** Added a non-secret credential rotation schedule with audit expiry reminders; enabled Python CodeQL and strict tool-lock `pip-audit` checks in `security-self.yml`.
+
+### Added and dependencies
+
+- **`python-ci.yml` optional `coverage-test-command` input (issue #527, PR #528).** Added optional `coverage-test-command`, hardened coverage threshold bounds, and banned `workflow_run` across `.yml` and `.yaml` workflows in tests.
+- **Tool locks and dev dependencies (issue #492, PRs #501, #517, #518, #532).** Bumped `filelock` across tool locks under the 7-day cooldown; bumped `pytest-xdist` (`3.9.0`), `ruff` (`0.17.7`), and `cyclonedx-python-lib` (`11.14.0`).
+
 ## v1.44.0 (2026-12-09)
 
 ### Added: opt-in SARIF severity limit (issue #496)
@@ -141,6 +156,18 @@ Callers must add `pull-requests: read` to their `permissions:` when they bump, w
 ### Added: a Dependabot template with the 7-day cooldown, and an audit that reads the value (issue #445)
 
 `examples/dependabot-template.yml` is a `dependabot.yml` for a new repository with GitHub Actions, pip, docker, npm and gomod entries, each with `cooldown: default-days: 7`. The weekly audit's `dependabot-config` check used to look for the word `cooldown`; it now parses the file and fails a repository whose update entry has no cooldown, no `default-days`, or a `default-days` or `semver-*-days` under 7 (the failure names the ecosystem and value). A cooldown never delays a Dependabot security update. `examples/dependabot-gyst.yml` moved from a 2-day to a 7-day cooldown to match, so a repository that copied it will now fail the audit until it re-copies the value.
+
+## v1.39.0 (2026-11-26)
+
+### Added: `runs-on` and `allow-self-hosted` inputs (PR #453)
+
+- Added `runs-on` (JSON string) and `allow-self-hosted` (default `false`) inputs to `tofu-ci.yml`, `bash-ci.yml`, `python-ci.yml`, and `container-release.yml`, running the self-hosted runner trust guard first in every job.
+
+## v1.38.0 (2026-11-25)
+
+### Added: `runs-on` input on security and DAST workflows (PR #440)
+
+- Added a `runs-on` input (JSON string) to `security.yml` and `dast.yml` with a self-hosted runner trust guard that blocks untrusted `pull_request_target` and fork pull requests on self-hosted runners.
 
 ## v1.37.0 (2026-11-25)
 
