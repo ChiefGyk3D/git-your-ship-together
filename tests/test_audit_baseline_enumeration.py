@@ -473,15 +473,44 @@ def test_full_100_item_last_page_with_valid_prev_link_does_not_probe_extra_page(
     assert len(enum.repos) == 200
 
 
-def test_cross_host_last_link_on_full_page_does_not_suppress_probing_next_page():
+def test_terminal_and_contradictory_non_next_link_headers_fail_closed():
     page1 = [_repo_item(f"a-{i:03d}", owner=ORG) for i in range(100)]
-    fetch = _HeaderFetcher(
+    # Same-origin rel="last" pointing to page=2 on page 1 without rel="next" must fail closed, never stop early.
+    contradictory_last = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                200,
+                page1,
+                {"Link": f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="last"'},
+            ),
+        }
+    )
+    enum_last = audit.enumerate_owner_repos(ORG, contradictory_last)
+    assert enum_last.error is not None and "invalid Link header" in enum_last.error
+
+    # Cross-host rel="last" must fail closed too.
+    cross_host_last = _HeaderFetcher(
         {
             f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
             f"/orgs/{ORG}/repos?type=all&per_page=100": (
                 200,
                 page1,
                 {"Link": '<https://evil.example/orgs/x/repos?page=1>; rel="last"'},
+            ),
+        }
+    )
+    enum_cross = audit.enumerate_owner_repos(ORG, cross_host_last)
+    assert enum_cross.error is not None and "invalid Link header" in enum_cross.error
+
+    # Unrelated rel="first" alone on a full page does not end enumeration early; it probes page 2.
+    first_only = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                200,
+                page1,
+                {"Link": f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=1>; rel="first"'},
             ),
             f"/orgs/{ORG}/repos?type=all&per_page=100&page=2": (
                 200,
@@ -490,9 +519,23 @@ def test_cross_host_last_link_on_full_page_does_not_suppress_probing_next_page()
             ),
         }
     )
-    enum = audit.enumerate_owner_repos(ORG, fetch)
-    assert enum.error is None
-    assert f"{ORG}/hidden-repo" in enum.repos
+    enum_first = audit.enumerate_owner_repos(ORG, first_only)
+    assert enum_first.error is None
+    assert f"{ORG}/hidden-repo" in enum_first.repos
+
+    # rel="prev" on page 1 is invalid and fails closed.
+    prev_on_page1 = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                200,
+                [_repo_item("only", owner=ORG)],
+                {"Link": f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=1>; rel="prev"'},
+            ),
+        }
+    )
+    enum_prev = audit.enumerate_owner_repos(ORG, prev_on_page1)
+    assert enum_prev.error is not None and "invalid Link header" in enum_prev.error
 
 
 def test_pagination_cap_fails_closed_on_truncation(monkeypatch):
@@ -526,6 +569,7 @@ def test_pagination_cap_fails_closed_on_truncation(monkeypatch):
         '<https://api.github.com/orgs/OtherOrg/repos?type=all&per_page=100&page=2>; rel="next"',
         f'<https://api.github.com/orgs/{ORG}/repos?type=member&per_page=100&page=2>; rel="next"',
         f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=1>; rel="next"',
+        f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=3>; rel="next"',
         f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=0>; rel="next"',
         f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next", '
         f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=3>; rel="next"',
@@ -546,7 +590,7 @@ def test_hostile_link_headers_fail_closed(bad_link):
     )
     enum = audit.enumerate_owner_repos(ORG, fetch)
     assert enum.error is not None
-    assert any(msg in enum.error for msg in ("invalid Link header", "non-advancing pagination"))
+    assert any(msg in enum.error for msg in ("invalid Link header", "non-contiguous pagination"))
 
 
 def test_oversized_repo_page_fails_closed():
