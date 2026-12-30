@@ -71,6 +71,7 @@ def _run_step(
     *,
     ruff_config: str,
     command: str = "ruff check .",
+    runner_os: str = "Linux",
     path_prefix: Path | None = None,
     strip_ruff: bool = False,
 ) -> subprocess.CompletedProcess[str]:
@@ -97,6 +98,7 @@ def _run_step(
         "HOME": str(workspace.parent),
         "TMPDIR": str(workspace.parent),
         "GITHUB_WORKSPACE": str(workspace),
+        "RUNNER_OS_NAME": runner_os,
         "RUFF_CONFIG_INPUT": ruff_config,
         "COMMAND": command,
     }
@@ -286,16 +288,20 @@ def test_python_ci_ruff_config_input_and_step_wiring():
     assert validate_step["if"] == "inputs.ruff-config != ''"
     assert "continue-on-error" not in validate_step, "bad ruff-config must fail even if lint-continue-on-error is true"
     assert validate_step["shell"] == "bash"
+    assert validate_step["env"]["RUNNER_OS_NAME"] == "${{ runner.os }}"
     assert validate_step["env"]["RUFF_CONFIG_INPUT"] == "${{ inputs.ruff-config }}"
     assert "${{" not in validate_step["run"]
     assert "sudo" not in validate_step["run"]
+    assert "os.supports_dir_fd" in validate_step["run"]
 
     assert lint_step["shell"] == "bash"
     assert lint_step["continue-on-error"] == "${{ inputs.lint-continue-on-error }}"
     assert lint_step["env"]["COMMAND"] == "${{ inputs.lint-command }}"
+    assert lint_step["env"]["RUNNER_OS_NAME"] == "${{ runner.os }}"
     assert lint_step["env"]["RUFF_CONFIG_INPUT"] == "${{ inputs.ruff-config }}"
     assert "${{" not in lint_step["run"]
     assert "sudo" not in lint_step["run"]
+    assert "os.supports_dir_fd" in lint_step["run"]
 
 
 @pytest.mark.parametrize(
@@ -425,6 +431,43 @@ def test_empty_ruff_config_preserves_existing_lint_command_behavior(tmp_path):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert marker.read_text(encoding="utf-8") == "rc=UNSET\n"
+
+
+@pytest.mark.parametrize("win_os", ["Windows", "windows", "WINDOWS"])
+def test_ruff_config_fails_closed_on_windows_and_empty_still_passes(tmp_path, win_os):
+    validate_step, lint_step, _ = _python_ci_steps()
+    ws = tmp_path / "ws"
+    (ws / "vendor").mkdir(parents=True)
+    shutil.copyfile(BASELINE_RUFF, ws / "vendor" / "ruff.toml")
+    bin_dir = tmp_path / "bin"
+    log_file = tmp_path / "ruff.jsonl"
+    _write_fake_ruff(bin_dir, log_file)
+
+    for step in (validate_step, lint_step):
+        proc = _run_step(
+            step,
+            ws,
+            ruff_config="vendor/ruff.toml",
+            command="ruff check .",
+            runner_os=win_os,
+            path_prefix=bin_dir,
+        )
+        assert proc.returncode != 0, f"expected POSIX refusal for {win_os!r} in {step['name']}"
+        assert "::error title=ruff-config::ruff-config is only supported on POSIX runners" in proc.stdout
+        assert not log_file.exists()
+
+    # Empty ruff-config remains supported on Windows runners unchanged.
+    marker = ws / "win-ok.txt"
+    ok = _run_step(
+        lint_step,
+        ws,
+        ruff_config="",
+        command=f'printf "ok\\n" > "{marker}"',
+        runner_os=win_os,
+        strip_ruff=True,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert marker.read_text(encoding="utf-8") == "ok\n"
 
 
 def test_valid_ruff_config_injects_config_flag_for_check_and_format(tmp_path):

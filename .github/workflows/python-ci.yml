@@ -187,11 +187,12 @@ on:
         description: >-
           Optional repository-relative path to a shared Ruff TOML configuration file (for example
           `vendor/gyst/ruff.toml`, vendored from `baseline/ruff.toml` and checked with
-          `vendored-drift.yml`). Empty, the default, leaves existing callers unchanged. When set,
-          the path is validated inside the workspace (rejecting whitespace-only values, leading `-`,
-          `=`, `..`, absolute paths, control characters, symlinks, non-regular files and malformed
-          TOML) and passed via `--config` to `ruff check` and `ruff format` invocations inside
-          `lint-command` (and exported as `RUFF_CONFIG`).
+          `vendored-drift.yml`). Empty, the default, leaves existing callers unchanged. Supported
+          on POSIX runners (Linux or macOS) only; non-POSIX/Windows runners fail closed when set.
+          When set, the path is validated inside the workspace (rejecting whitespace-only values,
+          leading `-`, `=`, `..`, absolute paths, control characters, symlinks, non-regular files
+          and malformed TOML or invalid Ruff config schemas) and passed via `--config` to `ruff check`
+          and `ruff format` invocations inside `lint-command` (and exported as `RUFF_CONFIG`).
         type: string
         default: ""
       lint-continue-on-error:
@@ -799,6 +800,7 @@ jobs:
         shell: bash
         working-directory: ${{ github.workspace }}
         env:
+          RUNNER_OS_NAME: ${{ runner.os }}
           RUFF_CONFIG_INPUT: ${{ inputs.ruff-config }}
         run: |
           set -euo pipefail
@@ -823,6 +825,11 @@ jobs:
 
 
           def validate(raw: str, workspace: Path) -> Path:
+              runner_os = os.environ.get("RUNNER_OS_NAME", "").strip().lower()
+              if os.name != "posix" or runner_os == "windows":
+                  fail("ruff-config is only supported on POSIX runners (Linux or macOS)")
+              if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+                  fail("ruff-config requires a POSIX runner supporting dir_fd, O_NOFOLLOW and O_DIRECTORY")
               if not raw or not raw.strip() or raw != raw.strip():
                   fail("ruff-config must be a non-empty relative path with no leading or trailing whitespace")
               if len(raw) > 1000:
@@ -840,15 +847,9 @@ jobs:
                   fail("ruff-config must not contain empty, '.' or '..' path segments")
 
               ws_resolved = workspace.resolve(strict=True)
-              nofollow = getattr(os, "O_NOFOLLOW", 0)
-              o_dir = getattr(os, "O_DIRECTORY", 0)
+              nofollow = os.O_NOFOLLOW
+              o_dir = os.O_DIRECTORY
               o_nonblock = getattr(os, "O_NONBLOCK", 0)
-              if nofollow == 0:
-                  walk = ws_resolved
-                  for part in parts:
-                      walk = walk / part
-                      if walk.is_symlink():
-                          fail("ruff-config must not traverse or point to a symlink")
 
               cur_fd = -1
               try:
@@ -946,6 +947,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           COMMAND: ${{ inputs.lint-command }}
+          RUNNER_OS_NAME: ${{ runner.os }}
           RUFF_CONFIG_INPUT: ${{ inputs.ruff-config }}
         run: |
           set -euo pipefail
@@ -977,6 +979,11 @@ jobs:
 
 
           def validate(raw: str, workspace: Path) -> Path:
+              runner_os = os.environ.get("RUNNER_OS_NAME", "").strip().lower()
+              if os.name != "posix" or runner_os == "windows":
+                  fail("ruff-config is only supported on POSIX runners (Linux or macOS)")
+              if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+                  fail("ruff-config requires a POSIX runner supporting dir_fd, O_NOFOLLOW and O_DIRECTORY")
               if not raw or not raw.strip() or raw != raw.strip():
                   fail("ruff-config must be a non-empty relative path with no leading or trailing whitespace")
               if len(raw) > 1000:
@@ -994,15 +1001,9 @@ jobs:
                   fail("ruff-config must not contain empty, '.' or '..' path segments")
 
               ws_resolved = workspace.resolve(strict=True)
-              nofollow = getattr(os, "O_NOFOLLOW", 0)
-              o_dir = getattr(os, "O_DIRECTORY", 0)
+              nofollow = os.O_NOFOLLOW
+              o_dir = os.O_DIRECTORY
               o_nonblock = getattr(os, "O_NONBLOCK", 0)
-              if nofollow == 0:
-                  walk = ws_resolved
-                  for part in parts:
-                      walk = walk / part
-                      if walk.is_symlink():
-                          fail("ruff-config must not traverse or point to a symlink")
 
               cur_fd = -1
               try:
