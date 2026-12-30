@@ -131,6 +131,8 @@ And what keeps the callers honest:
 | `baseline/selected-actions.json` | The allowed-actions policy every repository sets: GitHub-owned plus the named third parties these workflows use, subdirectory forms included |
 | `baseline/risk-register.yaml` | Every advisory a pipeline is told to ignore, with the reason, the mitigation, an owner and an expiry. See [Risk register](#risk-register) |
 | `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity (`critical`, `high`, `medium`, `low`), shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
+| `baseline/ruff.toml` | Canonical shared Ruff baseline configuration (`target-version = "py312"`, `line-length = 100`, unified rules `E, F, B, I, UP, S, SIM, RUF`, `S101` test ignores). Extended directly by this repository's `pyproject.toml`, or vendored by callers with `vendored-drift.yml` and passed via `python-ci.yml`'s `ruff-config` input |
+| `baseline/mypy.toml` | Canonical shared mypy baseline template (`python_version = "3.12"`, `check_untyped_defs`, `warn_redundant_casts`, `warn_unused_ignores`). Vendored by callers with `vendored-drift.yml` and passed via `mypy --config-file` in `typecheck-command`, or copied into `pyproject.toml` |
 | `scripts/audit_baseline.py` | Reads each repository's settings and workflows from the API and reports PASS, FAIL or UNKNOWN per baseline item. Exit 0 only when every check passed |
 | `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that, commits on a branch and opens the pull request, applies every BASELINE setting, appends to `baseline/repos.txt`. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
 | `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
@@ -320,6 +322,7 @@ Inputs of `python-ci.yml`:
 | `lint-python-version` | `3.13` | Python for the lint job |
 | `lint-install-command` | `pip install "ruff==0.17.3"` | Installs the linters; ruff is pinned so a new ruff release cannot turn every caller red at once |
 | `lint-command` | `ruff check .` | The lint step |
+| `ruff-config` | empty (off) | Optional repository-relative path to a shared Ruff TOML config file (for example `vendor/gyst/ruff.toml`, vendored from `baseline/ruff.toml` and guarded by `vendored-drift.yml`). Empty leaves existing callers unchanged. When set, the path is validated inside the workspace (rejecting whitespace-only values, leading `-`, `=`, `..`, absolute paths, control characters, symlinks, non-regular files and malformed TOML) in a step that fails closed even when `lint-continue-on-error` is set, passed via `--config` to `ruff check` and `ruff format` invocations inside `lint-command`, and exported as `RUFF_CONFIG` |
 | `lint-continue-on-error` | `false` | Report lint failures without failing CI. A migration aid; no caller sets it any more |
 | `typecheck-install-command` | empty | Installs the type checker, e.g. `pip install mypy==2.4.1`; empty installs nothing |
 | `typecheck-command` | empty (skips the job) | Type-checks, e.g. `mypy src`; runs as the `Type check` job on `lint-python-version` and is part of the gate |
@@ -1699,6 +1702,12 @@ jobs:
       lock-files: vendor/brand/tokens.lock.json
       generator-command: python3 scripts/generate_tokens.py
 ```
+
+To share the canonical lint and type-checking baseline across Python repositories (`baseline/ruff.toml` and
+`baseline/mypy.toml`), vendor both files into your repository (for example `vendor/gyst/ruff.toml` and
+`vendor/gyst/mypy.toml`), commit a lock file for each under `lock-files`, pass `ruff-config: vendor/gyst/ruff.toml`
+(or set `extend = "vendor/gyst/ruff.toml"` in `pyproject.toml`), and pass
+`typecheck-command: mypy --config-file vendor/gyst/mypy.toml src` to `python-ci.yml`.
 
 Inputs of `vendored-drift.yml`:
 

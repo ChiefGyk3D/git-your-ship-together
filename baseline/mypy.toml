@@ -1,0 +1,19 @@
+# Canonical shared mypy configuration template for ChiefGyk3D Python repositories.
+#
+# Single source of truth for the baseline static type-checking settings (issue #446),
+# matching this repository's `[tool.mypy]` baseline in `pyproject.toml` and tracking
+# `.github/python-support.json` (CPython 3.12+ floor).
+#
+# Adoption patterns:
+#   1. Vendor this file (for example to `vendor/gyst/mypy.toml`) with a lock checked by
+#      `.github/workflows/vendored-drift.yml`, then pass
+#      `typecheck-command: mypy --config-file vendor/gyst/mypy.toml src` to
+#      `.github/workflows/python-ci.yml`.
+#   2. Copy the `[tool.mypy]` settings below into `pyproject.toml` and add repository-specific
+#      `files = [...]` and `[[tool.mypy.overrides]]` entries as needed.
+
+[tool.mypy]
+python_version = "3.12"
+check_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
