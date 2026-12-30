@@ -14,9 +14,12 @@ import hashlib
 import io
 import json
 import os
+import re
+import selectors
+import shutil
 import subprocess
 import tarfile
-from urllib.request import Request, urlopen
+import time
 
 import pytest
 from test_workflows import README, REPO, WORKFLOWS, jobs, load, steps_of, triggers
@@ -390,15 +393,136 @@ def test_canary_and_real_scans_use_the_one_argument_list_built_in_the_resolve_st
 # --- against the real, pinned binary (needs the network) ----------------------------
 
 
+MAX_GITLEAKS_ARCHIVE_BYTES = 64 * 1024 * 1024
+GITLEAKS_DOWNLOAD_DEADLINE_SECONDS = 120.0
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _gitleaks_curl_cmd(url: str, deadline_seconds: float) -> list[str]:
+    curl = shutil.which("curl")
+    if curl is None:
+        raise OSError("curl is not installed")
+    max_time = max(1, int(deadline_seconds))
+    return [
+        curl,
+        "-q",
+        "-sSfL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        str(max_time),
+        "--",
+        url,
+    ]
+
+
+def _run_bounded_fetch(
+    cmd: list[str],
+    *,
+    max_bytes: int = MAX_GITLEAKS_ARCHIVE_BYTES,
+    deadline_seconds: float = GITLEAKS_DOWNLOAD_DEADLINE_SECONDS,
+) -> bytes:
+    """Run a download command enforcing a hard stdout byte cap, bounded stderr, and a wall-clock deadline."""
+    deadline = time.monotonic() + deadline_seconds
+    chunks: list[bytes] = []
+    err_buf = bytearray()
+    total = 0
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+    out_fd = proc.stdout.fileno()
+    err_fd = proc.stderr.fileno()
+    os.set_blocking(out_fd, False)
+    os.set_blocking(err_fd, False)
+    sel = selectors.DefaultSelector()
+    open_fds = {out_fd, err_fd}
+    try:
+        sel.register(out_fd, selectors.EVENT_READ)
+        sel.register(err_fd, selectors.EVENT_READ)
+        while open_fds:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+            events = sel.select(timeout=remaining)
+            if not events:
+                raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+            for key, _ in events:
+                fd = key.fd
+                try:
+                    read_size = min(65536, max_bytes - total + 1) if fd == out_fd else 4096
+                    chunk = os.read(fd, read_size)
+                except BlockingIOError:
+                    continue
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+                if not chunk:
+                    sel.unregister(fd)
+                    open_fds.discard(fd)
+                    continue
+                if fd == out_fd:
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"download exceeded {max_bytes} byte limit")
+                    chunks.append(chunk)
+                elif len(err_buf) < 512:
+                    err_buf.extend(chunk[: 512 - len(err_buf)])
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as err:
+            raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline") from err
+        if rc != 0:
+            detail = _CONTROL_CHARS.sub(" ", bytes(err_buf).decode("utf-8", errors="replace")).strip()
+            raise OSError(f"download exited {rc}: {detail}" if detail else f"download exited {rc}")
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        raise
+    finally:
+        sel.close()
+        proc.stdout.close()
+        proc.stderr.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    return b"".join(chunks)
+
+
+def _download_gitleaks(
+    version: str,
+    sha: str,
+    *,
+    max_bytes: int | None = None,
+    deadline_seconds: float | None = None,
+) -> bytes:
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version), f"invalid gitleaks version: {version!r}"
+    assert re.fullmatch(r"[0-9a-f]{64}", sha), f"invalid gitleaks sha256: {sha!r}"
+    limit = MAX_GITLEAKS_ARCHIVE_BYTES if max_bytes is None else max_bytes
+    budget = GITLEAKS_DOWNLOAD_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
+    url = f"https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_x64.tar.gz"
+    try:
+        cmd = _gitleaks_curl_cmd(url, budget)
+        data = _run_bounded_fetch(cmd, max_bytes=limit, deadline_seconds=budget)
+    except OSError as err:
+        message = f"cannot download pinned gitleaks v{version} ({url}): {err}"
+        if os.environ.get("CI"):
+            pytest.fail(message)
+        pytest.skip(f"no network: {err}")
+    assert hashlib.sha256(data).hexdigest() == sha, "the pinned sha256 does not match the release asset"
+    return data
+
+
 @pytest.fixture(scope="module")
 def gitleaks(tmp_path_factory):
     version, sha = INPUTS["gitleaks-version"]["default"], INPUTS["gitleaks-sha256"]["default"]
-    url = f"https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_x64.tar.gz"
-    try:
-        data = urlopen(Request(url), timeout=60).read()
-    except OSError as err:
-        pytest.skip(f"no network: {err}")
-    assert hashlib.sha256(data).hexdigest() == sha, "the pinned sha256 does not match the release asset"
+    data = _download_gitleaks(version, sha)
     bindir = tmp_path_factory.mktemp("gitleaks-bin")
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         member = tar.extractfile(tar.getmember("gitleaks"))

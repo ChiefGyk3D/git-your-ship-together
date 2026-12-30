@@ -19,7 +19,9 @@ as [vendored-drift](Workflow-vendored-drift.md); use that workflow when a genera
 }
 ```
 
-Exactly those keys. Paths are relative and must stay inside the repository after symbolic links are followed.
+Exactly those required keys, plus the optional `note` and `outputs` keys shared with [vendored-drift](Workflow-vendored-drift.md)
+(validated strictly; unknown keys are rejected, and generator checks stay in `vendored-drift`). Paths are relative and must stay
+inside the repository after symbolic links are followed.
 
 ## What fails the job
 

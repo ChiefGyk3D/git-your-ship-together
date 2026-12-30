@@ -74,10 +74,11 @@ def _run_gate(
     step = _step("ci-green", "Every job passed or was deliberately skipped")
     env = {
         **os.environ,
-        "RESULTS": json.dumps(needs),
-        "LINT_REQUESTED": "true" if lint_requested else "false",
-        "TYPECHECK_REQUESTED": "true" if typecheck_requested else "false",
-        "WORKFLOW_LINT_REQUESTED": "true" if workflow_lint_requested else "false",
+        "NEEDS": json.dumps(needs),
+        "EXPECTED": step["env"]["EXPECTED"],
+        "SKIP_LINT": "false" if lint_requested else "true",
+        "SKIP_TYPECHECK": "false" if typecheck_requested else "true",
+        "SKIP_WORKFLOW_LINT": "false" if workflow_lint_requested else "true",
     }
     return subprocess.run(
         ["bash", "-eo", "pipefail", "-c", step["run"]],
@@ -314,7 +315,7 @@ def test_ci_green_gate_accepts_passing_and_deliberately_skipped_optional_jobs():
                 "workflow-lint": {"result": "success"},
             },
             {},
-            "test(missing)",
+            'expected job "test" is missing from NEEDS',
         ),
     ],
 )
