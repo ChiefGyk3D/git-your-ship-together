@@ -12,9 +12,12 @@ door in an open wall; the baseline is the wall.
 Workflows can be reviewed in a pull request. Branch protection, the Actions
 allow-list and secret scanning cannot: they are switches in a settings page, and a
 switch nobody checks drifts. The audit exists so that drift is a red job on Monday
-and not something somebody remembers to look at. It is run against every
-repository in [`baseline/repos.txt`](../../baseline/repos.txt); a repository not on
-the list is not covered.
+and not something somebody remembers to look at. By default (with no explicit
+repository arguments), it auto-enumerates every non-fork, non-archived, non-empty
+repository across the configured owners at run time and prints the difference
+against [`baseline/repos.txt`](../../baseline/repos.txt) so missing or stale
+inventory entries are visible immediately. Pass `--static-list` to audit only
+`baseline/repos.txt`.
 
 The design rule that matters most: **UNKNOWN is never PASS.** A check the token could
 not make (a 403, a 404 on an endpoint) is reported UNKNOWN and turns the run red.
@@ -42,6 +45,7 @@ it can be read back. Each section closes one of those.
 | Scanning | Secret scanning, push protection, Dependabot security updates, private vulnerability reporting on; `.githooks/pre-commit` present and byte-identical to the shared gitleaks hook; open Dependabot and code-scanning alerts within `baseline/severity-policy.yaml` age bounds | Push protection stops a known credential shape at push time, before gitleaks sees it. The hook stops it earlier, at commit time, but only in a checkout that enabled it with `git config core.hooksPath .githooks`; push protection and the CI scan are the two that always run, which is why the hook is checked for presence and not relied on. `open-alerts` fails on overdue Critical or High alerts (counts only) and reports UNKNOWN if either alert feed is unreadable | `secret-scanning`, `push-protection`, `dependabot-security-updates`, `private-vulnerability-reporting`, `pre-commit-hook`, `open-alerts` |
 | Security policy | Every repository has a `SECURITY.md` copied from `baseline/SECURITY.template.md`, with its latest supported tag and project-specific scope | OpenSSF Scorecard's SecurityPolicy check looks for a security policy; the private reporting link must point to an enabled repository setting | |
 | Risk exceptions | Every ignored advisory is in the register, for that repository, unexpired | An exception cannot be taken quietly or forgotten | `risk-exceptions`, `trivyignore` |
+| Fleet scope | Live enumeration across configured owners completes without truncation, API refusal, or malformed pagination | New or unlisted repositories are audited automatically and logged against `baseline/repos.txt` instead of drifting unseen | `repository-enumeration` |
 
 Copy the security template to the root of each calling repository, then fill
 in its owner and repository name, latest tagged release, and project-specific
@@ -128,7 +132,9 @@ a one-line reason, and the last line counts them.
 Run it yourself with your own `gh auth login`:
 
 ```sh
-python scripts/audit_baseline.py                  # every repository in baseline/repos.txt
+python scripts/audit_baseline.py                  # live-enumerate owners from baseline/repos.txt and print diff
+python scripts/audit_baseline.py --owner ChiefGyk3D --owner Renegade-Penguin
+python scripts/audit_baseline.py --static-list    # audit only baseline/repos.txt (no live enumeration)
 python scripts/audit_baseline.py owner/repo       # just this one
 python scripts/audit_baseline.py --expiring 21    # register entries due within 21 days; no token
 ```
@@ -177,6 +183,6 @@ A repository under a user account has none of these rows. A field the token cann
 
 ## What this refuses to do
 
-It never counts UNKNOWN as PASS, never writes to a repository (the tokens are read-only), and
-never covers a repository that is not in `baseline/repos.txt`: the list is the scope, and
-adding to it is how a repository joins.
+It never counts UNKNOWN as PASS, never writes to a repository (the tokens are read-only),
+never follows cross-host redirects or untrusted pagination links with an API token, and
+never treats failed or truncated owner enumeration (`repository-enumeration`) as a clean pass.
