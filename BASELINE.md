@@ -175,8 +175,8 @@ rules: any caller job invoking the SAFO Action
 `step-security/harden-runner` before it (flagging `run:` steps,
 `actions/checkout`, or other actions; this repository's own
 `workflow_call`-only `project-sync.yml` wrapper is accepted only when its
-`sync` job preamble matches the checked-in, contract-tested
-`.github/workflows/project-sync.yml` verbatim), and any workflow triggered by
+`sync` job preamble matches the parsed YAML structure and types of the
+checked-in, contract-tested `.github/workflows/project-sync.yml`), and any workflow triggered by
 `pull_request_target` fails if any job runs `actions/checkout`; unreadable or
 malformed workflow YAML reports `UNKNOWN`.
 

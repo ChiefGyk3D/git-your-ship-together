@@ -693,6 +693,23 @@ def _is_allowed_safo_preamble(step: object) -> bool:
     return action_ref.rstrip("/").lower() in SAFO_PREAMBLE_ALLOWLIST
 
 
+def _strict_equal(left: object, right: object) -> bool:
+    """Recursive equality requiring identical Python types (so bool False != int 0)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_strict_equal(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, dict) and isinstance(right, dict):
+        if len(left) != len(right):
+            return False
+        for key, value in left.items():
+            matches = [rv for rk, rv in right.items() if type(rk) is type(key) and rk == key]
+            if len(matches) != 1 or not _strict_equal(value, matches[0]):
+                return False
+        return True
+    return bool(left == right)
+
+
 def _shared_project_sync_preamble() -> list[dict[Any, Any]] | None:
     """Exact preamble step sequence before SAFO in this repository's checked-in project-sync.yml.
 
@@ -839,7 +856,7 @@ def _caller_lint(
 
         if last_safo_index > 0:
             shared_preamble = _shared_project_sync_preamble() if shared_wrapper and job_id == "sync" else None
-            if shared_preamble is not None and steps[:last_safo_index] == shared_preamble:
+            if shared_preamble is not None and _strict_equal(steps[:last_safo_index], shared_preamble):
                 continue
             for idx in range(last_safo_index):
                 step = steps[idx]

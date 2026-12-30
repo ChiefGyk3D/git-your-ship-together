@@ -491,13 +491,14 @@ def test_every_gyst_workflow_passes_shared_repo_audit_and_mutated_project_sync_f
     run_status, run_detail = by_check(run_results)["workflows-pinned"]
     assert run_status == audit.FAIL and "before SAFO Action" in run_detail
 
-    # Mutating Doppler inject-env-vars in GYST's project-sync.yml must also fail.
-    mutated_doppler = original.replace("inject-env-vars: false", "inject-env-vars: true", 1)
-    assert mutated_doppler != original
-    answers[f"/repos/{shared}/contents/.github/workflows/project-sync.yml"] = (200, encoded(mutated_doppler))
-    dop_results, _, _, _ = audit.check_workflows(shared, fetcher(answers))
-    dop_status, dop_detail = by_check(dop_results)["workflows-pinned"]
-    assert dop_status == audit.FAIL and "before SAFO Action" in dop_detail
+    # Mutating Doppler inject-env-vars in GYST's project-sync.yml (including bool False -> int 0) must fail.
+    for bad_value in ("inject-env-vars: true", "inject-env-vars: 0"):
+        mutated_doppler = original.replace("inject-env-vars: false", bad_value, 1)
+        assert mutated_doppler != original
+        answers[f"/repos/{shared}/contents/.github/workflows/project-sync.yml"] = (200, encoded(mutated_doppler))
+        dop_results, _, _, _ = audit.check_workflows(shared, fetcher(answers))
+        dop_status, dop_detail = by_check(dop_results)["workflows-pinned"]
+        assert dop_status == audit.FAIL and "before SAFO Action" in dop_detail, bad_value
 
     # A second job in GYST's project-sync.yml cannot borrow the sync wrapper preamble.
     second_job = (
