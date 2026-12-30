@@ -13,6 +13,7 @@ WIKI_DIR = REPO / "docs" / "wiki"
 POLICY_PAGE = WIKI_DIR / "Versioning-and-deprecation.md"
 SIDEBAR = WIKI_DIR / "_Sidebar.md"
 HOME = WIKI_DIR / "Home.md"
+CONTRIBUTING = WIKI_DIR / "Contributing-and-developing.md"
 README = REPO / "README.md"
 CHANGELOG = REPO / "CHANGELOG.md"
 FRAGMENTS_SCRIPT = REPO / "scripts" / "changelog_fragments.py"
@@ -91,30 +92,36 @@ def test_versioning_policy_covers_semver_and_breaking_criteria() -> None:
 
 def test_versioning_policy_covers_deprecation_window_and_removal_target() -> None:
     text = POLICY_PAGE.read_text(encoding="utf-8")
-    lower = text.lower()
-    assert "2 minor releases" in lower, "policy must state a minimum minor-release deprecation window"
-    assert "30 calendar days" in lower, "policy must state a minimum calendar-day deprecation window"
+    normalized = " ".join(text.lower().split())
+    assert "at least **2 minor releases** and at least **30 calendar days** (whichever is longer)" in normalized, (
+        "policy must state the combined minimum deprecation window (at least 2 minor releases and 30 calendar days)"
+    )
     assert "### Deprecated" in text, "policy must document the '### Deprecated' changelog heading"
     assert "CHANGELOG.md" in text, "policy must require recording deprecations in CHANGELOG.md"
     assert "description:" in text, "policy must require recording deprecation notice in workflow input descriptions"
-    assert "removal version" in lower or "removal target" in lower
+    assert "removal version" in normalized or "removal target" in normalized
     assert "YYYY-MM-DD" in text, "policy must show the date format for removal targets"
-    assert "migration path" in lower, "policy must require a documented migration path"
+    assert "migration path" in normalized, "policy must require a documented migration path"
 
 
 def test_versioning_policy_covers_sha_pin_insulation_and_repin_guard() -> None:
     text = POLICY_PAGE.read_text(encoding="utf-8")
+    normalized = " ".join(text.lower().split())
     assert "@<sha> # vX.Y.Z" in text, "policy must show the SHA-pinned caller format"
     assert "repin.yml" in text, "policy must explain how repin.yml handles breaking input changes"
     assert "scripts/repin.sh" in text, "policy must reference scripts/repin.sh"
-    lower = text.lower()
-    assert "refuses automatic re-pin" in lower
-    assert "drops" in lower and "changes its type" in lower and "adds a required input" in lower
+    assert "--allow-input-changes" in text, "policy must note the CLI override on scripts/repin.sh"
+    assert "refuses automatic re-pin" in normalized
+    assert "drops" in normalized and "changes its type" in normalized and "adds a newly required input" in normalized
+    assert "already `required: true`" in normalized, (
+        "policy must accurately note how repin handles default removal on an already-required input"
+    )
 
 
-def test_versioning_policy_is_linked_from_sidebar_home_and_readme() -> None:
+def test_versioning_policy_is_linked_from_sidebar_home_contributing_and_readme() -> None:
     assert "(Versioning-and-deprecation.md)" in SIDEBAR.read_text(encoding="utf-8")
     assert "(Versioning-and-deprecation.md)" in HOME.read_text(encoding="utf-8")
+    assert "(Versioning-and-deprecation.md)" in CONTRIBUTING.read_text(encoding="utf-8")
     assert "docs/wiki/Versioning-and-deprecation.md" in README.read_text(encoding="utf-8")
 
 

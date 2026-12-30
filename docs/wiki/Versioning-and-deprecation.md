@@ -35,7 +35,9 @@ of the following:
   input, secret, or output.
 - **Changes an input's type** or tightens input validation so previously valid
   caller values are rejected.
-- **Adds a required input** (an input with `required: true` and no default).
+- **Adds a required input** (an input with `required: true` and no default), or
+  removes the default from an existing `required: true` input so callers that
+  previously omitted it now fail at workflow startup.
 - **Raises a required permission** (adds a new permission or widens a `read`
   scope to `write` on a reusable workflow job), because GitHub Actions fails a
   caller at workflow startup when the caller's static `permissions:` block does
@@ -134,13 +136,18 @@ before rewriting pins:
 
 - It inspects each called workflow's `workflow_call.inputs` at both the old and
   new commits and compares them against the `with:` keys the caller passes.
-- It **refuses automatic re-pin** (exits `5`, opens no pull request, and names
-  every incompatible input) whenever the new release **drops** an input the
-  caller uses, **changes its type**, or **adds a required input** (no default)
-  that the caller does not supply.
-- When a release changes the default of an input the caller does not set,
-  `repin` lists the default change as a note in the pull request body so the
-  maintainer sees it during review.
+- It **refuses automatic re-pin** by default (exits `5`, opens no pull request,
+  and names every incompatible input; `repin.yml` never overrides this, while
+  operators running `scripts/repin.sh` by hand can explicitly pass
+  `--allow-input-changes`) whenever the new release **drops** an input the
+  caller uses, **changes its type**, or **adds a newly required input** (an
+  input that was absent or not `required: true` in the old release and is now
+  `required: true` with no default) that the caller does not supply.
+- When a release changes or removes the default of an existing input the caller
+  does not set (including removing the default from an input that was already
+  `required: true`, which `scripts/repin.sh` does not block as a newly required
+  input), `repin` lists the default change as a note in the pull request body so
+  the maintainer sees it during review.
 - `repin.yml` and `scripts/repin.sh` never merge pull requests; the caller's own
   CI runs against the new pin before a human merges.
 
