@@ -565,6 +565,12 @@ def test_terminal_and_contradictory_non_next_link_headers_fail_closed():
             f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next", '
             f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=1>; rel="prev"'
         ),
+        (
+            f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next", '
+            '<https://evil.example/repos?per_page=1&page=2> rel="last"'
+        ),
+        f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next", ',
+        f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next"; malformed',
     ):
         paired_fetch = _HeaderFetcher(
             {

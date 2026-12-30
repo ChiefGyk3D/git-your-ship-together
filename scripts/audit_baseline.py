@@ -2310,13 +2310,27 @@ def _parse_repo_link_header(
         return None, False, "invalid Link header"
 
     rel_pages: dict[str, int] = {}
-    for match in LINK_ENTRY.finditer(link):
-        url, params = match.group(1).strip(), match.group(2)
+    for raw_entry in link.split(","):
+        entry = raw_entry.strip()
+        match = LINK_ENTRY.fullmatch(entry)
+        if match is None:
+            return None, False, "invalid Link header"
+        url, params = match.group(1).strip(), match.group(2).strip()
+        if not url or not params:
+            return None, False, "invalid Link header"
         rels: set[str] = set()
-        for param in params.split(";"):
-            key, sep, raw_val = param.strip().partition("=")
-            if sep and key.strip().lower() == "rel":
-                rels.update(raw_val.strip().strip('"').lower().split())
+        for raw_param in params.split(";"):
+            param = raw_param.strip()
+            key, sep, raw_val = param.partition("=")
+            if not sep or not key.strip() or not raw_val.strip():
+                return None, False, "invalid Link header"
+            if key.strip().lower() == "rel":
+                rel_tokens = raw_val.strip().strip('"').lower().split()
+                if not rel_tokens:
+                    return None, False, "invalid Link header"
+                rels.update(rel_tokens)
+        if not rels:
+            return None, False, "invalid Link header"
         for rel in rels & {"next", "prev", "first", "last"}:
             if rel in rel_pages:
                 return None, False, "invalid Link header"
