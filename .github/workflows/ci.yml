@@ -178,7 +178,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/coverage"
-          pytest -q -n auto --cov=scripts --cov-report= --cov-fail-under=0
+          pytest -q -rs -n auto --cov=scripts --cov-report= --cov-fail-under=0
           shopt -s nullglob
           suffixed=("$COVERAGE_FILE".*)
           if [ "${#suffixed[@]}" -gt 0 ]; then
@@ -1002,7 +1002,7 @@ jobs:
       - name: Run the live rescans
         env:
           RESCAN_LIVE: "1"
-        run: pytest tests/test_verify_published.py -k live
+        run: pytest -rs tests/test_verify_published.py -k live
 
   # dast.yml at this ref over the fixture's loopback server, which sends the
   # security headers a ZAP baseline looks for: it must pass at `low`, the
@@ -1119,7 +1119,7 @@ jobs:
             fi
             targets+=("tests/test_dast.py::$name")
           done
-          pytest -vv "${targets[@]}"
+          pytest -vv -rs "${targets[@]}"
 
   # The SBOMs the fixture-package job just wrote, validated against the
   # CycloneDX schema: the product of the workflow, not a sample of it. The
@@ -1156,7 +1156,7 @@ jobs:
           set -euo pipefail
           ls -l "$SBOM_DIR"
           pip install --require-hashes -r requirements-dev.txt
-          pytest tests/test_sbom.py
+          pytest -rs tests/test_sbom.py
 
   # The GYST model must pass independently of the teaching fixture, including on forks.
   gyst-threat-model:

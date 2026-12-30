@@ -151,17 +151,23 @@ def run_snyk_install(tmp_path, requirements_text):
         **os.environ,
         "PATH": f"{stubs}:{os.environ['PATH']}",
         "PIP_LOG": str(log),
-        "REQUIREMENTS": str(lock),
+        "REQUIREMENTS": "requirements.txt",
         "INSTALL": "",
     }
-    result = subprocess.run(["bash", "-e", "-c", snyk_install_step()["run"]], env=env, capture_output=True, text=True)
+    result = subprocess.run(
+        ["bash", "-e", "-c", snyk_install_step()["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     return result, log.read_text() if log.exists() else ""
 
 
 def test_snyk_installs_a_hashed_lock_under_require_hashes(tmp_path):
     result, calls = run_snyk_install(tmp_path, "requests==2.0.0 \\\n    --hash=sha256:" + "a" * 64 + "\n")
     assert result.returncode == 0, result.stderr
-    assert calls.strip() == f"install --require-hashes -r {tmp_path / 'requirements.txt'}"
+    assert calls.strip() == "install --require-hashes -r requirements.txt"
 
 
 def test_snyk_refuses_a_lock_without_hashes_and_installs_nothing(tmp_path):

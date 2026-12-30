@@ -1,0 +1,321 @@
+# Tag-triggered self-release workflow for this repository (issue #317).
+# NOT a reusable workflow; no caller uses it.
+#
+# Pushing a signed annotated `vMAJOR.MINOR.PATCH` tag triggers two separated jobs:
+#   1. `verify` (read-only: contents: read, checks: read) checks out the tagged commit
+#      and runs `scripts/check_release_tag.py` to fail closed unless:
+#        - the event is `push` and the tag strictly matches `vMAJOR.MINOR.PATCH`
+#          (no leading zeros, prerelease suffix, or build metadata);
+#        - the tag is an annotated tag pointing directly to the checked-out commit with
+#          a GitHub-verified cryptographic signature;
+#        - the tagged commit is reachable from `main` (explicitly pinned via
+#          `--branch main`, regardless of repository default-branch metadata);
+#        - `CI green` (from GitHub Actions) completed with `conclusion == "success"` on
+#          that exact commit SHA;
+#        - no published GitHub release already exists for the tag; and
+#        - `CHANGELOG.md` has a unique, non-empty `## vX.Y.Z (YYYY-MM-DD)` section.
+#      It uploads the extracted notes as a 1-day artifact together with its SHA-256.
+#   2. `publish` (`contents: write` only, no checkout) downloads the verified notes
+#      artifact, verifies its SHA-256 digest and tag/SHA identity, refuses if a
+#      published or draft release already exists for the tag, re-verifies the live
+#      signed annotated tag target immediately before creation, and creates the
+#      GitHub Release with the extracted CHANGELOG notes.
+#
+# Trust boundary and limits:
+#   - On a `push` tag event, GitHub loads `.github/workflows/release.yml` from the
+#     tagged commit. This workflow is a release-integrity guardrail for authorized
+#     maintainers (preventing accidental unsigned, off-main, un-CI'd, or
+#     undocumented releases), not a control against an actor who already holds
+#     direct repository write access and a verified signing key (who can already
+#     create releases directly via the API). `BASELINE.md` enforces zero outside
+#     write collaborators, branch protection on `main`, and immutable `v*` tag
+#     rulesets as the platform controls.
+name: Release
+
+on:
+  push:
+    tags:
+      # GitHub Actions tag filters use glob syntax (not regex); scripts/check_release_tag.py
+      # and the publish job enforce strict vMAJOR.MINOR.PATCH SemVer validation.
+      - 'v*.*.*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release tag
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    # normal: ~1 min (API verification + CHANGELOG.md extraction + artifact upload)
+    timeout-minutes: 10
+    permissions:
+      contents: read  # check out CHANGELOG.md and scripts/check_release_tag.py; read tag/compare API
+      checks: read  # verify CI green check run on the exact tagged commit SHA
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      sha: ${{ steps.verify.outputs.sha }}
+      notes-sha256: ${{ steps.verify.outputs.notes_sha256 }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: api.github.com:443 github.com:443 results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          disable-telemetry: true
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify tag, signature, CI green, and changelog
+        id: verify
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_EVENT: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_REPO: ${{ github.repository }}
+          NOTES_OUT: ${{ runner.temp }}/release-notes.md
+        run: |
+          set -euo pipefail
+          python3 -I scripts/check_release_tag.py \
+            --repo "$RELEASE_REPO" \
+            --event "$RELEASE_EVENT" \
+            --ref "$RELEASE_REF" \
+            --expected-sha "$RELEASE_SHA" \
+            --branch main \
+            --changelog CHANGELOG.md \
+            --required-check "CI green" \
+            --notes-out "$NOTES_OUT"
+
+      - name: Upload verified release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          include-hidden-files: false
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Create GitHub release
+    needs: [verify]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.verify.outputs.tag != '' &&
+      needs.verify.outputs.sha != '' &&
+      needs.verify.outputs.notes-sha256 != ''
+    runs-on: ubuntu-24.04
+    # normal: ~1 min (download notes, verify digest and release absence, create release)
+    timeout-minutes: 10
+    permissions:
+      contents: write  # create the GitHub release for the verified tag (never overwrites existing releases)
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: api.github.com:443 github.com:443 results-receiver.actions.githubusercontent.com:443
+          disable-sudo: true
+          disable-telemetry: true
+
+      - name: Download verified release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: notes/
+
+      - name: Create the GitHub release
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
+          VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+          EXPECTED_NOTES_SHA256: ${{ needs.verify.outputs.notes-sha256 }}
+          NOTES_FILE: notes/release-notes.md
+        run: |
+          set -euo pipefail
+          shopt -u nocasematch nocaseglob
+          export LC_ALL=C
+
+          # Re-verify trust-boundary inputs before any write call.
+          if [ "$EVENT_NAME" != "push" ]; then
+            echo "::error title=release::only push events may publish a release"
+            exit 1
+          fi
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          sha_re='^[0-9a-f]{40}$'
+          sha256_re='^[0-9a-f]{64}$'
+          repo_re='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+          if ! [[ "$GH_REPO" =~ $repo_re ]]; then
+            echo "::error title=release::invalid repository identifier"
+            exit 1
+          fi
+          if ! [[ "$VERIFIED_TAG" =~ $tag_re ]]; then
+            echo "::error title=release::verified tag must strictly match vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          if [ "$REF" != "refs/tags/$VERIFIED_TAG" ] || [ "$REF_NAME" != "$VERIFIED_TAG" ]; then
+            echo "::error title=release::ref does not match verified tag"
+            exit 1
+          fi
+          if ! [[ "$VERIFIED_SHA" =~ $sha_re ]] || [ "$EXPECTED_SHA" != "$VERIFIED_SHA" ]; then
+            echo "::error title=release::commit SHA does not match verified tag target"
+            exit 1
+          fi
+          if ! [[ "$EXPECTED_NOTES_SHA256" =~ $sha256_re ]]; then
+            echo "::error title=release::invalid release notes SHA-256 digest"
+            exit 1
+          fi
+          if [ ! -d notes ] || [ -L notes ] || [ ! -f "$NOTES_FILE" ] || [ -L "$NOTES_FILE" ] || [ ! -s "$NOTES_FILE" ]; then
+            echo "::error title=release::verified release notes file is missing, symlinked, or empty"
+            exit 1
+          fi
+          actual_sha256="$(sha256sum -- "$NOTES_FILE" | cut -d' ' -f1)"
+          if [ "$actual_sha256" != "$EXPECTED_NOTES_SHA256" ]; then
+            echo "::error title=release::release notes digest mismatch (expected $EXPECTED_NOTES_SHA256, got $actual_sha256)"
+            exit 1
+          fi
+
+          # Fail closed if a published or draft release already exists for this tag.
+          status_re='^[Hh][Tt][Tt][Pp]/[0-9.]+[[:space:]]+([0-9]{3})([[:space:]].*)?$'
+          out="$(timeout -k 5 60 gh api --include "repos/$GH_REPO/releases/tags/$VERIFIED_TAG" 2>/dev/null)" || true
+          first="${out%%$'\n'*}"
+          first="${first%$'\r'}"
+          status=""
+          if [[ "$first" =~ $status_re ]]; then
+            status="${BASH_REMATCH[1]}"
+          fi
+          if [ "$status" = "200" ]; then
+            echo "::error title=release::release $VERIFIED_TAG already exists; refusing to overwrite an existing release"
+            exit 1
+          fi
+          if [ "$status" != "404" ]; then
+            echo "::error title=release::could not verify release absence for $VERIFIED_TAG (HTTP status ${status:-none})"
+            exit 1
+          fi
+
+          # Bounded pagination with strict single-document JSON validation (stops on match or short page).
+          max_pages=20
+          max_page_bytes=4194304
+          scan_done=false
+          for ((page = 1; page <= max_pages; page++)); do
+            if ! page_json="$(timeout -k 5 60 gh api "repos/$GH_REPO/releases?per_page=100&page=$page" 2>/dev/null | head -c "$((max_page_bytes + 1))")"; then
+              echo "::error title=release::could not list releases (page $page) to check for a draft of $VERIFIED_TAG"
+              exit 1
+            fi
+            if [ "${#page_json}" -gt "$max_page_bytes" ]; then
+              echo "::error title=release::release listing page $page exceeded size cap; refusing to publish"
+              exit 1
+            fi
+            if ! verdict="$(jq -ser --arg t "$VERIFIED_TAG" '
+              select(length == 1) | .[0] |
+              select(type == "array" and all(.[]; type == "object" and (.tag_name | type) == "string")) |
+              if any(.[]; .tag_name == $t) then "match"
+              elif length < 100 then "done"
+              else "more"
+              end
+            ' <<< "$page_json" 2>/dev/null)"; then
+              echo "::error title=release::release listing page $page was malformed; refusing to publish"
+              exit 1
+            fi
+            case "$verdict" in
+              match)
+                echo "::error title=release::a draft or existing release for $VERIFIED_TAG already exists; refusing to overwrite"
+                exit 1
+                ;;
+              done)
+                scan_done=true
+                break
+                ;;
+              more)
+                ;;
+              *)
+                echo "::error title=release::unexpected release listing verdict; refusing to publish"
+                exit 1
+                ;;
+            esac
+          done
+          if [ "$scan_done" != "true" ]; then
+            echo "::error title=release::release listing exceeded $max_pages pages; refusing to publish without ruling out a draft"
+            exit 1
+          fi
+
+          # Re-verify the live signed annotated tag target immediately before creating the release.
+          max_tag_bytes=1048576
+          if ! ref_json="$(timeout -k 5 60 gh api "repos/$GH_REPO/git/ref/tags/$VERIFIED_TAG" 2>/dev/null | head -c "$((max_tag_bytes + 1))")"; then
+            echo "::error title=release::could not read live tag ref for $VERIFIED_TAG"
+            exit 1
+          fi
+          if [ "${#ref_json}" -gt "$max_tag_bytes" ]; then
+            echo "::error title=release::live tag ref response exceeded size cap"
+            exit 1
+          fi
+          if ! live_tag_sha="$(jq -ser --arg ref "refs/tags/$VERIFIED_TAG" '
+            select(length == 1) | .[0] |
+            select(
+              type == "object" and
+              .ref == $ref and
+              (.object | type) == "object" and
+              .object.type == "tag" and
+              (.object.sha | type) == "string"
+            ) |
+            .object.sha
+          ' <<< "$ref_json" 2>/dev/null)"; then
+            echo "::error title=release::live tag ref for $VERIFIED_TAG is not a valid annotated tag"
+            exit 1
+          fi
+          if ! [[ "$live_tag_sha" =~ $sha_re ]]; then
+            echo "::error title=release::live tag object SHA for $VERIFIED_TAG is invalid"
+            exit 1
+          fi
+          if ! tag_json="$(timeout -k 5 60 gh api "repos/$GH_REPO/git/tags/$live_tag_sha" 2>/dev/null | head -c "$((max_tag_bytes + 1))")"; then
+            echo "::error title=release::could not read live tag object for $VERIFIED_TAG"
+            exit 1
+          fi
+          if [ "${#tag_json}" -gt "$max_tag_bytes" ]; then
+            echo "::error title=release::live tag object response exceeded size cap"
+            exit 1
+          fi
+          if ! live_commit_sha="$(jq -ser --arg tag "$VERIFIED_TAG" --arg tag_sha "$live_tag_sha" '
+            select(length == 1) | .[0] |
+            select(
+              type == "object" and
+              .sha == $tag_sha and
+              .tag == $tag and
+              (.object | type) == "object" and
+              .object.type == "commit" and
+              (.object.sha | type) == "string" and
+              (.verification | type) == "object" and
+              .verification.verified == true and
+              .verification.reason == "valid" and
+              (.verification.signature | type) == "string" and
+              (.verification.signature | length) > 0
+            ) |
+            .object.sha
+          ' <<< "$tag_json" 2>/dev/null)"; then
+            echo "::error title=release::live tag object for $VERIFIED_TAG failed signature or target verification"
+            exit 1
+          fi
+          if [ "$live_commit_sha" != "$VERIFIED_SHA" ]; then
+            echo "::error title=release::live tag $VERIFIED_TAG moved away from verified commit $VERIFIED_SHA"
+            exit 1
+          fi
+
+          timeout -k 5 60 gh release create "$VERIFIED_TAG" \
+            --title "$VERIFIED_TAG" \
+            --notes-file "$NOTES_FILE" \
+            --verify-tag
+          echo "Created GitHub release $VERIFIED_TAG for commit $VERIFIED_SHA"
