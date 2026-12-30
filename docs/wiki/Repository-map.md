@@ -71,6 +71,7 @@ publish).
 | `token-drift.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a vendored file no longer matches its pin, or (opt-in) the pin no longer matches the source repository's file |
 | `node-typecheck.yml` | [Automation](Which-workflow-do-I-need.md) | `npm ci` with scripts off, then `tsc -p .` from one directory; fixed commands, fixed egress list |
 | `pr-title-lint.yml` | [Automation](Workflow-pr-title-lint.md) | Fail a pull request whose title breaks the configured pattern or length limit |
+| `markdown-lint.yml` | [Automation](Workflow-markdown-lint.md) | Lint repository-relative Markdown files with a pinned, SHA-256-verified `rvben/rumdl` binary and GitHub Actions annotations |
 | `vendored-drift.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a vendored file or its generated output no longer matches its lock |
 | `upstream-sync.yml` | [Automation](Workflow-upstream-sync.md) | Scheduled: pin an upstream release by commit SHA, hold it N days from when this job first saw it (record on the `upstream-seen` branch), build, open a pull request |
 | `repin.yml` | [Automation](Which-workflow-do-I-need.md) | Scheduled: open one pin-only pull request when a caller's GYST pins are behind the latest release ([repin](Workflow-repin.md)) |
@@ -141,13 +142,14 @@ publish).
 | `scripts/verify_main.py` | The logic of `main-verify.yml` (assess, dispatch, confirm); stdlib only, run by the workflow from the checkout ([Verify main](Verify-main.md)) |
 | `scripts/check_token_drift.py` | The pin-and-source drift check `token-drift.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pr_title.py` | The bounded pull request title check `pr-title-lint.yml` inlines byte for byte; also runnable locally |
+| `scripts/run_markdown_lint.py` | The confined Markdown glob runner and annotation sanitizer `markdown-lint.yml` inlines byte for byte; also runnable locally |
 | `scripts/changelog_fragments.py` | Shared stdlib-only changelog-fragment CLI (`validate`/`verify`, `check-pr`, `assemble`, `release`) for repositories wiring `fragment-check-command` in `python-ci.yml` or `bash-ci.yml` |
 | `scripts/check_vendored_drift.py` | The drift check `vendored-drift.yml` inlines byte for byte; also runnable locally |
 | `scripts/upstream_sync.py` | The release watcher, first-seen record and pin writer `upstream-sync.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pin_comments.py` | The pin-comment check `pin-comments.yml` inlines byte for byte; also runnable locally |
 | `scripts/stale_actions.py` | The stale-action report `stale-actions.yml` inlines byte for byte (REST only, stdlib only); also runnable locally |
 | `scripts/base_image_digest.py` | The pin reader and report comparison `base-image-digest.yml` inlines byte for byte |
-| `scripts/fetch-release.sh` | `fetch_release URL OUT SHA256`: the one release-asset download `bash-ci`, `tofu-ci`, `arduino-ci`, `security`, `container-release`, `python-package-release`, `base-image-digest` and `verify-published` inline byte for byte: reuses a cached regular file only when its SHA-256 matches (removing tampered or non-regular entries first), at most 5 tries with backoff and jitter inside 170 s, the pinned SHA-256 mandatory and fatal, the job token sent to github.com only where a job already holds one |
+| `scripts/fetch-release.sh` | `fetch_release URL OUT SHA256`: the one release-asset download `bash-ci`, `tofu-ci`, `arduino-ci`, `security`, `container-release`, `python-package-release`, `base-image-digest`, `markdown-lint` and `verify-published` inline byte for byte: reuses a cached regular file only when its SHA-256 matches (removing tampered or non-regular entries first), at most 5 tries with backoff and jitter inside 170 s, the pinned SHA-256 mandatory and fatal, the job token sent to github.com only where a job already holds one |
 | `scripts/trivy_sarif_summary.py` | The failed-scan diagnostic `container-release.yml` inlines byte for byte: rule id, path and count per hit and the totals by severity from the scan's SARIF (never the matched text); also runnable locally |
 | `scripts/doppler-ci-set.sh` | Set one Doppler secret without the value touching a command line |
 | `.github/requirements/` | `pip-audit` and `semgrep`: the one-line `.in` and the hash lock `security.yml` carries inline |

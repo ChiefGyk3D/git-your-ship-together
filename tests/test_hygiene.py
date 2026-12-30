@@ -55,6 +55,7 @@ CACHED_DOWNLOADS = {
     "bash-ci.yml": {"shellcheck": "shellcheck-version", "shfmt": "shfmt-version"},
     "tofu-ci.yml": {"tofu": "tofu-version", "tflint": "tflint-version", "opa": "opa-version"},
     "arduino-ci.yml": {"arduino-cli": "arduino-cli-version"},
+    "markdown-lint.yml": {"rumdl": "rumdl-version"},
 }
 
 
