@@ -69,14 +69,8 @@ SHARED_REPO_CHECK = GATE  # this repository runs the gate directly, so the check
 REUSABLE_PREFIX = "ChiefGyk3D/git-your-ship-together/"
 SAFO_ACTION_REPO = "chiefgyk3d/scrum-around-and-find-out"
 CHECKOUT_ACTION_REPO = "actions/checkout"
-# Steps allowed before the SAFO Action in a caller job: only runner egress hardening.
+# Steps allowed before the SAFO Action in a caller job: only SHA-pinned runner egress hardening.
 SAFO_PREAMBLE_ALLOWLIST = frozenset({"step-security/harden-runner"})
-# Narrow preamble steps in this repository's own reusable project-sync.yml wrapper
-# (verified by tests/test_project_sync_wrapper.py, test_egress_policy.py, and test_doppler_gate.py).
-SHARED_PROJECT_SYNC_PREAMBLE_ACTIONS = frozenset({"step-security/harden-runner", "dopplerhq/secrets-fetch-action"})
-SHARED_PROJECT_SYNC_PREAMBLE_RUN_NAMES = frozenset(
-    {"Validate the egress policy inputs", "Decide how to authenticate to Doppler"}
-)
 # A caller job that uses one of the shared CI workflows, or the gate on its own
 # (`ci-gate.yml`, which is how a security-only caller gets a `CI green`). The
 # release and security workflows have no gate, so a job calling them is not a check.
@@ -97,6 +91,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 REGISTER = REPO_ROOT / "baseline" / "risk-register.yaml"
 SEVERITY_POLICY = REPO_ROOT / "baseline" / "severity-policy.yaml"
 PRE_COMMIT_HOOK = REPO_ROOT / ".githooks" / "pre-commit"
+SHARED_PROJECT_SYNC = REPO_ROOT / ".github" / "workflows" / "project-sync.yml"
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 
@@ -683,16 +678,11 @@ def _is_repo_action(uses: str, repo: str) -> bool:
     return action == repo or action.startswith(repo + "/")
 
 
-def _is_allowed_safo_preamble(step: object, *, allow_shared_project_sync: bool = False) -> bool:
+def _is_allowed_safo_preamble(step: object) -> bool:
     """True only for explicitly allowlisted steps appearing before a SAFO Action step."""
-    if not isinstance(step, dict):
+    if not isinstance(step, dict) or "run" in step:
         return False
     uses = step.get("uses")
-    if "run" in step:
-        if not allow_shared_project_sync or "uses" in step:
-            return False
-        step_name = step.get("name")
-        return type(step_name) is str and step_name in SHARED_PROJECT_SYNC_PREAMBLE_RUN_NAMES
     if type(uses) is not str or not uses.strip():
         return False
     if _is_repo_action(uses, SAFO_ACTION_REPO):
@@ -700,10 +690,34 @@ def _is_allowed_safo_preamble(step: object, *, allow_shared_project_sync: bool =
     action_ref, sep, ref = uses.strip().partition("@")
     if not sep or not SHA.match(ref):
         return False
-    action = action_ref.rstrip("/").lower()
-    if action in SAFO_PREAMBLE_ALLOWLIST:
-        return True
-    return allow_shared_project_sync and action in SHARED_PROJECT_SYNC_PREAMBLE_ACTIONS
+    return action_ref.rstrip("/").lower() in SAFO_PREAMBLE_ALLOWLIST
+
+
+def _shared_project_sync_preamble() -> list[dict[Any, Any]] | None:
+    """Exact preamble step sequence before SAFO in this repository's checked-in project-sync.yml.
+
+    Read safely through `_read_file_bytes_capped` (no symlinks, FIFOs, traversal, or oversize files).
+    Returns None on any error so the caller fails closed to the strict `SAFO_PREAMBLE_ALLOWLIST`.
+    """
+    try:
+        raw = _read_file_bytes_capped(
+            SHARED_PROJECT_SYNC, MAX_WORKFLOW_BYTES, REPO_ROOT, UnsafeYaml, "shared project-sync"
+        )
+        doc = _workflow_yaml(raw.decode("utf-8"))
+    except Exception:
+        return None
+    jobs = doc.get("jobs")
+    sync = jobs.get("sync") if isinstance(jobs, dict) else None
+    steps = sync.get("steps") if isinstance(sync, dict) else None
+    if not isinstance(steps, list):
+        return None
+    last_safo = -1
+    for idx, step in enumerate(steps):
+        if isinstance(step, dict) and type(step.get("uses")) is str and _is_repo_action(step["uses"], SAFO_ACTION_REPO):
+            last_safo = idx
+    if last_safo <= 0 or not all(isinstance(step, dict) for step in steps[:last_safo]):
+        return None
+    return list(steps[:last_safo])
 
 
 def _step_label(step: object) -> str:
@@ -824,9 +838,12 @@ def _caller_lint(
                     )
 
         if last_safo_index > 0:
+            shared_preamble = _shared_project_sync_preamble() if shared_wrapper and job_id == "sync" else None
+            if shared_preamble is not None and steps[:last_safo_index] == shared_preamble:
+                continue
             for idx in range(last_safo_index):
                 step = steps[idx]
-                if not _is_allowed_safo_preamble(step, allow_shared_project_sync=shared_wrapper):
+                if not _is_allowed_safo_preamble(step):
                     findings.append(
                         f"{where}: step #{idx + 1} ({_step_label(step)}) runs before SAFO Action "
                         f"({shown(last_safo_uses)})"

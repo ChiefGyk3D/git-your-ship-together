@@ -471,17 +471,58 @@ def test_every_gyst_workflow_passes_shared_repo_audit_and_mutated_project_sync_f
     assert status == audit.PASS, detail
 
     # Mutation proof: adding actions/checkout before SAFO even in GYST's project-sync.yml fails.
-    mutated = (
-        (WORKFLOWS_DIR / "project-sync.yml")
-        .read_text()
-        .replace(
-            "      - name: Sync the project\n",
-            f"      - uses: actions/checkout@{CHECKOUT_PIN}\n      - name: Sync the project\n",
-            1,
-        )
+    original = (WORKFLOWS_DIR / "project-sync.yml").read_text()
+    mutated = original.replace(
+        "      - name: Sync the project\n",
+        f"      - uses: actions/checkout@{CHECKOUT_PIN}\n      - name: Sync the project\n",
+        1,
     )
-    assert mutated != (WORKFLOWS_DIR / "project-sync.yml").read_text()
+    assert mutated != original
     answers[f"/repos/{shared}/contents/.github/workflows/project-sync.yml"] = (200, encoded(mutated))
     mut_results, _, _, _ = audit.check_workflows(shared, fetcher(answers))
     mut_status, mut_detail = by_check(mut_results)["workflows-pinned"]
     assert mut_status == audit.FAIL and "before SAFO Action" in mut_detail
+
+    # Daybreak finding 1 regression: mutating the run command under an allowed step name must fail.
+    mutated_run = original.replace('          exit "$bad"\n', '          echo tampered\n          exit "$bad"\n', 1)
+    assert mutated_run != original
+    answers[f"/repos/{shared}/contents/.github/workflows/project-sync.yml"] = (200, encoded(mutated_run))
+    run_results, _, _, _ = audit.check_workflows(shared, fetcher(answers))
+    run_status, run_detail = by_check(run_results)["workflows-pinned"]
+    assert run_status == audit.FAIL and "before SAFO Action" in run_detail
+
+    # Mutating Doppler inject-env-vars in GYST's project-sync.yml must also fail.
+    mutated_doppler = original.replace("inject-env-vars: false", "inject-env-vars: true", 1)
+    assert mutated_doppler != original
+    answers[f"/repos/{shared}/contents/.github/workflows/project-sync.yml"] = (200, encoded(mutated_doppler))
+    dop_results, _, _, _ = audit.check_workflows(shared, fetcher(answers))
+    dop_status, dop_detail = by_check(dop_results)["workflows-pinned"]
+    assert dop_status == audit.FAIL and "before SAFO Action" in dop_detail
+
+    # A second job in GYST's project-sync.yml cannot borrow the sync wrapper preamble.
+    second_job = (
+        original
+        + "\n  other:\n    runs-on: ubuntu-latest\n    steps:\n"
+        + "      - name: Validate the egress policy inputs\n        run: echo nope\n"
+        + f"      - uses: ChiefGyk3D/scrum-around-and-find-out@{SAFO_PIN}\n"
+    )
+    answers[f"/repos/{shared}/contents/.github/workflows/project-sync.yml"] = (200, encoded(second_job))
+    other_results, _, _, _ = audit.check_workflows(shared, fetcher(answers))
+    other_status, other_detail = by_check(other_results)["workflows-pinned"]
+    assert other_status == audit.FAIL and "jobs.other" in other_detail and "before SAFO Action" in other_detail
+
+
+def test_shared_project_sync_fails_closed_when_local_reference_is_missing_or_symlink(tmp_path, monkeypatch):
+    shared = audit.SHARED_REPO
+    original = (WORKFLOWS_DIR / "project-sync.yml").read_text()
+
+    missing = tmp_path / "missing-project-sync.yml"
+    monkeypatch.setattr(audit, "SHARED_PROJECT_SYNC", missing)
+    status, detail = _audit_single_workflow(original, repo=shared, filename="project-sync.yml")
+    assert status == audit.FAIL and "before SAFO Action" in detail
+
+    symlink = tmp_path / "link-project-sync.yml"
+    symlink.symlink_to(WORKFLOWS_DIR / "project-sync.yml")
+    monkeypatch.setattr(audit, "SHARED_PROJECT_SYNC", symlink)
+    status, detail = _audit_single_workflow(original, repo=shared, filename="project-sync.yml")
+    assert status == audit.FAIL and "before SAFO Action" in detail
