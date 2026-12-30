@@ -122,6 +122,8 @@ publish).
 | `baseline/selected-actions.json` | The Actions allow-list every repository sets |
 | `baseline/risk-register.yaml` | Every advisory a pipeline ignores, with reason and expiry |
 | `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity, shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
+| `baseline/ruff.toml` | Canonical shared Ruff baseline configuration (`py312`, `line-length = 100`, unified rules `E, F, B, I, UP, S, SIM, RUF`, test `S101` ignores), extended by `pyproject.toml` and vendored by callers via `vendored-drift.yml` and `python-ci.yml` (`ruff-config`) |
+| `baseline/mypy.toml` | Canonical shared mypy baseline template (`python_version = "3.12"`, `check_untyped_defs`, `warn_redundant_casts`, `warn_unused_ignores`), vendored by callers via `vendored-drift.yml` or copied into `pyproject.toml` |
 | `baseline/credential-schedule.yaml` | Non-secret rotation metadata for tracked credentials (store, project, owner, cadence, and due date) |
 | `scripts/audit_baseline.py` | Reads repository settings from the API: PASS / FAIL / UNKNOWN ([Exit codes](Exit-codes.md)) |
 | `scripts/audit_locks.py` | Audits every version in the fixture and tool locks, including pins for other Python versions and platforms |

@@ -87,6 +87,14 @@ jobs:
 To re-vendor: copy the new file, update `sha256` and `source.commit` in the lock (and `generator_sha256` if a pinned
 generator changed), regenerate, and commit all of it together. The check then passes only if all of them agree.
 
+## Sharing the lint and type baseline
+
+Python repositories can vendor [`baseline/ruff.toml`](../../baseline/ruff.toml) and
+[`baseline/mypy.toml`](../../baseline/mypy.toml) from this repository (for example to `vendor/gyst/ruff.toml` and
+`vendor/gyst/mypy.toml`), pin each with a lock file in `lock-files` (no `generator-command` needed), and pass
+`ruff-config: vendor/gyst/ruff.toml` and `typecheck-command: mypy --config-file vendor/gyst/mypy.toml src` to
+[python-ci](Workflow-python-ci.md).
+
 ## Running it locally
 
 The script is `scripts/check_vendored_drift.py`, standard library only. `python3 -I scripts/check_vendored_drift.py --lock

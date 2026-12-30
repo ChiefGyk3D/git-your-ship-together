@@ -111,6 +111,7 @@ project before any caller pins them:
 | `.github/workflows/ci.yml` | actionlint, zizmor, the pytest contract, then `python-ci.yml`, `bash-ci.yml`, `tofu-ci.yml`, `arduino-ci.yml`, `python-package-release.yml`, `artifact-release.yml`, `docs-pages.yml`, `wiki-publish.yml`, `threat-model.yml`, `agent-scan.yml` and `python-docker-release.yml` called at the pull request's own ref against `fixture/` (bash-ci over the whole repository; bash-ci and the package build in block mode), and a `CI green` gate that needs all of it |
 | `.github/workflows/security-self.yml` | `security.yml` called the same way, on push, pull request and a Monday schedule |
 | `.github/workflows/fixture-image.yml` | Publishes the fixture image `ghcr.io/chiefgyk3d/gyst-fixture` from `fixture/gyst-fixture/` through this repository's own `container-release.yml` (signed, SBOM and provenance attested), on a manual run or a push to `main` that changes the image source. `fixture verify` and `fixture rescan` check it, pinned by the digest in `fixture/gyst-fixture/DIGEST`. Not reusable |
+| `.github/workflows/fixture-upstream-sync.yml` | Runs `upstream-sync.yml` at this ref as a dry run against `fixture/upstream-sync/upstream.json` on pushes to `main` that change upstream-sync files or on manual runs; validates inputs and prints the plan without writing branches or pull requests. Not reusable |
 | `.github/workflows/dependabot-auto-merge-self.yml` | `dependabot-auto-merge.yml` called the same way, so this repository's own bumps exercise it |
 | `.github/workflows/main-verify.yml` | After a push to `main`, every six hours and by hand: read the head commit's required checks; none reported after 10 minutes, start `ci.yml` by `workflow_dispatch` (`actions: write` on that one job) and wait, bounded; fail when a required check is red or never completes. Logic in `scripts/verify_main.py`. See [Verify main](docs/wiki/Verify-main.md) |
 | `.github/workflows/wiki.yml` | `wiki-publish.yml` called the same way for this repository's own wiki: `docs/wiki/` is the source and `scripts/gen_wiki.py` the generator, which renders every reusable workflow's inputs table from its YAML. Publishes from `main` only. See [`docs/wiki/Maintaining-this-wiki.md`](docs/wiki/Maintaining-this-wiki.md) |
@@ -132,6 +133,8 @@ And what keeps the callers honest:
 | `baseline/selected-actions.json` | The allowed-actions policy every repository sets: GitHub-owned plus the named third parties these workflows use, subdirectory forms included |
 | `baseline/risk-register.yaml` | Every advisory a pipeline is told to ignore, with the reason, the mitigation, an owner and an expiry. See [Risk register](#risk-register) |
 | `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity (`critical`, `high`, `medium`, `low`), shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
+| `baseline/ruff.toml` | Canonical shared Ruff baseline configuration (`target-version = "py312"`, `line-length = 100`, unified rules `E, F, B, I, UP, S, SIM, RUF`, `S101` test ignores). Extended directly by this repository's `pyproject.toml`, or vendored by callers with `vendored-drift.yml` and passed via `python-ci.yml`'s `ruff-config` input |
+| `baseline/mypy.toml` | Canonical shared mypy baseline template (`python_version = "3.12"`, `check_untyped_defs`, `warn_redundant_casts`, `warn_unused_ignores`). Vendored by callers with `vendored-drift.yml` and passed via `mypy --config-file` in `typecheck-command`, or copied into `pyproject.toml` |
 | `scripts/audit_baseline.py` | Reads each repository's settings and workflows from the API and reports PASS, FAIL or UNKNOWN per baseline item. Exit 0 only when every check passed |
 | `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that, commits on a branch and opens the pull request, applies every BASELINE setting, appends to `baseline/repos.txt`. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
 | `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
@@ -139,7 +142,7 @@ And what keeps the callers honest:
 | `scripts/wait-ci.sh` | The CI watcher behind `.github/actions/wait-ci`: pins the head SHA, waits for the required check and every other check on that commit, optionally squash-merges it. A second line only: the atomic guarantee is GitHub-enforced required checks or a merge queue (`--require-protection` fails when the base branch has none). Tested against a fake `gh` in `tests/test_wait_ci.py` |
 | `scripts/doppler-ci-set.sh` | Sets one secret in the shared Doppler `ci` config. The value is typed twice with echo off and never reaches a command line, shell history or the terminal |
 | `docs/wiki/` | The source of the [GitHub wiki](https://github.com/ChiefGyk3D/git-your-ship-together/wiki), a generated mirror: edit here, never on github.com. A change that alters what a person would read changes the page in the same pull request |
-| `scripts/gen_wiki.py` | Builds the wiki from `docs/wiki/`: rewrites links for a flat wiki (a link to nothing is an error) and renders each workflow's inputs, secrets and outputs from its YAML. `--check` writes nothing and goes red on a stale tree |
+| `scripts/gen_wiki.py` | Builds the wiki from `docs/wiki/`: rewrites links for a flat wiki (a link to nothing is an error) and renders each workflow's inputs, secrets and outputs from its YAML. `--check` writes nothing and goes red on a stale wiki tree or README workflow/action table, count heading, or caller-example drift |
 | `docs/DESIGN.md` | The reasoning: the threat model, why Doppler, the products, what the tests enforce |
 | `docs/ROADMAP.md` | What is done, what is next, and what the lab could carry |
 
@@ -180,7 +183,9 @@ Applied throughout, and each one is a test:
 ## Calling the workflows
 
 Callers pin a **commit SHA with the version in a comment**, the same rule
-every third-party action is held to here, and Dependabot moves the pin:
+every third-party action is held to here, and Dependabot moves the pin (see
+[Versioning and deprecation](docs/wiki/Versioning-and-deprecation.md) for
+SemVer rules, breaking-change criteria, and deprecation windows):
 
 ```yaml
 uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.3.1
@@ -322,6 +327,7 @@ Inputs of `python-ci.yml`:
 | `lint-python-version` | `3.13` | Python for the lint job |
 | `lint-install-command` | `pip install "ruff==0.17.3"` | Installs the linters; ruff is pinned so a new ruff release cannot turn every caller red at once |
 | `lint-command` | `ruff check .` | The lint step |
+| `ruff-config` | empty (off) | Optional repository-relative path to a shared Ruff TOML config file (for example `vendor/gyst/ruff.toml`, vendored from `baseline/ruff.toml` and guarded by `vendored-drift.yml`). Empty leaves existing callers unchanged. Supported on POSIX runners (Linux or macOS) only; non-POSIX/Windows runners fail closed when set. When set, the path is validated inside the workspace (rejecting whitespace-only values, leading `-`, `=`, `..`, absolute paths, control characters, symlinks, non-regular files and malformed TOML or invalid Ruff config schemas) in a step that fails closed even when `lint-continue-on-error` is set, passed via `--config` to `ruff check` and `ruff format` invocations inside `lint-command`, and exported as `RUFF_CONFIG` |
 | `lint-continue-on-error` | `false` | Report lint failures without failing CI. A migration aid; no caller sets it any more |
 | `typecheck-install-command` | empty | Installs the type checker, e.g. `pip install mypy==2.4.1`; empty installs nothing |
 | `typecheck-command` | empty (skips the job) | Type-checks, e.g. `mypy src`; runs as the `Type check` job on `lint-python-version` and is part of the gate |
@@ -1726,6 +1732,12 @@ jobs:
       needs-json: ${{ toJSON(needs) }}
 ```
 
+To share the canonical lint and type-checking baseline across Python repositories (`baseline/ruff.toml` and
+`baseline/mypy.toml`), vendor both files into your repository (for example `vendor/gyst/ruff.toml` and
+`vendor/gyst/mypy.toml`), commit a lock file for each under `lock-files`, pass `ruff-config: vendor/gyst/ruff.toml`
+(or set `extend = "vendor/gyst/ruff.toml"` in `pyproject.toml`), and pass
+`typecheck-command: mypy --config-file vendor/gyst/mypy.toml src` to `python-ci.yml`.
+
 Inputs of `vendored-drift.yml`:
 
 | Input | Default | Meaning |
@@ -2267,7 +2279,7 @@ jobs:
       build-install-command: sudo apt-get install -y dpkg-dev
       build-command: ./packaging/debian/build.sh dist
       artifacts: dist/*.deb
-      verify-command: dpkg-deb --info dist/*.deb | grep -q "Version: $VERSION"
+      verify-command: 'dpkg-deb --info dist/*.deb | grep -q "Version: $VERSION"'
       egress-policy: block
       extra-allowed-endpoints: azure.archive.ubuntu.com:80
 ```
@@ -3733,7 +3745,10 @@ commits is signing (roadmap item 14).
 
 ## Releasing a version of this repository
 
-Callers' Dependabot follows the tags, so a tag is the release.
+Callers' Dependabot follows the tags, so a tag is the release. Choose the
+version bump and record deprecations or breaking changes according to
+[docs/wiki/Versioning-and-deprecation.md](docs/wiki/Versioning-and-deprecation.md)
+and [`CHANGELOG.md`](CHANGELOG.md).
 
 ```sh
 git fetch --tags && git tag -l | sort -V | tail -3   # see what exists before choosing a number

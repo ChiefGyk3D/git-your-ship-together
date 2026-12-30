@@ -2464,9 +2464,7 @@ def _read_repo_pages(
             if page_num == MAX_REPO_PAGES:
                 return code, pages_succeeded, items, f"repository listing truncated after {MAX_REPO_PAGES} pages"
             path = next_path
-        elif terminal:
-            break
-        elif len(page_items) < REPO_PAGE_SIZE:
+        elif terminal or len(page_items) < REPO_PAGE_SIZE:
             break
         elif page_num < MAX_REPO_PAGES:
             next_page = page_num + 1

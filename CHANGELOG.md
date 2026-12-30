@@ -5,6 +5,17 @@ name what a caller sees after that.
 
 ## Unreleased
 
+### Deprecated
+
+Deprecation entries follow [docs/wiki/Versioning-and-deprecation.md](docs/wiki/Versioning-and-deprecation.md)
+and the `Deprecated` category in `scripts/changelog_fragments.py`. Each entry names
+the workflow or action, the deprecated input or alias, the replacement or opt-out,
+and an explicit removal target (`remove in vA.B.C` or `remove after YYYY-MM-DD`,
+at least 2 minor releases and 30 calendar days after announcement):
+
+- **Format:** `**<workflow-or-action>** (<input-or-alias>): deprecated in vX.Y.0; remove in vA.B.C (or after YYYY-MM-DD). Use <replacement> (or set <opt-out>).`
+- **Legacy deprecations awaiting a scheduled removal target:** `python-ci.yml` (`doppler-project`, `doppler-config`, `doppler-identity-id`, `doppler-trusted-refs-only`, secret `DOPPLER_TOKEN`), `security.yml` (`semgrep-version`), `project-sync.yml` (`app-id`), and `python-docker-release.yml` (forwarding alias for `container-release.yml`). None of these will be removed until a release sets an explicit removal version or date and the minimum deprecation window passes.
+
 ### Breaking: drop CPython 3.11 support (issue #566)
 
 The CPython support floor moves from 3.11 to 3.12 (fleet servers run Ubuntu 24.04 with Python 3.12). Callers see this after they re-pin:
