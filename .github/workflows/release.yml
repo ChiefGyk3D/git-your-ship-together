@@ -192,16 +192,110 @@ jobs:
             exit 1
           fi
 
-          if ! pages="$(timeout -k 5 60 gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" 2>/dev/null)"; then
-            echo "::error title=release::could not list releases to check for a draft of $VERIFIED_TAG"
+          # Bounded pagination with strict single-document JSON validation (stops on match or short page).
+          max_pages=20
+          max_page_bytes=4194304
+          scan_done=false
+          for ((page = 1; page <= max_pages; page++)); do
+            if ! page_json="$(timeout -k 5 60 gh api "repos/$GH_REPO/releases?per_page=100&page=$page" 2>/dev/null | head -c "$((max_page_bytes + 1))")"; then
+              echo "::error title=release::could not list releases (page $page) to check for a draft of $VERIFIED_TAG"
+              exit 1
+            fi
+            if [ "${#page_json}" -gt "$max_page_bytes" ]; then
+              echo "::error title=release::release listing page $page exceeded size cap; refusing to publish"
+              exit 1
+            fi
+            if ! verdict="$(jq -ser --arg t "$VERIFIED_TAG" '
+              select(length == 1) | .[0] |
+              select(type == "array" and all(.[]; type == "object" and (.tag_name | type) == "string")) |
+              if any(.[]; .tag_name == $t) then "match"
+              elif length < 100 then "done"
+              else "more"
+              end
+            ' <<< "$page_json" 2>/dev/null)"; then
+              echo "::error title=release::release listing page $page was malformed; refusing to publish"
+              exit 1
+            fi
+            case "$verdict" in
+              match)
+                echo "::error title=release::a draft or existing release for $VERIFIED_TAG already exists; refusing to overwrite"
+                exit 1
+                ;;
+              done)
+                scan_done=true
+                break
+                ;;
+              more)
+                ;;
+              *)
+                echo "::error title=release::unexpected release listing verdict; refusing to publish"
+                exit 1
+                ;;
+            esac
+          done
+          if [ "$scan_done" != "true" ]; then
+            echo "::error title=release::release listing exceeded $max_pages pages; refusing to publish without ruling out a draft"
             exit 1
           fi
-          if ! releases="$(jq -ce 'select(type == "array" and all(.[]; type == "array")) | add // [] | select(all(.[]; type == "object" and (.tag_name | type) == "string"))' <<< "$pages" 2>/dev/null)"; then
-            echo "::error title=release::release listing response was malformed; refusing to publish"
+
+          # Re-verify the live signed annotated tag target immediately before creating the release.
+          max_tag_bytes=1048576
+          if ! ref_json="$(timeout -k 5 60 gh api "repos/$GH_REPO/git/ref/tags/$VERIFIED_TAG" 2>/dev/null | head -c "$((max_tag_bytes + 1))")"; then
+            echo "::error title=release::could not read live tag ref for $VERIFIED_TAG"
             exit 1
           fi
-          if jq -e --arg t "$VERIFIED_TAG" 'any(.[]; .tag_name == $t)' <<< "$releases" >/dev/null; then
-            echo "::error title=release::a draft or existing release for $VERIFIED_TAG already exists; refusing to overwrite"
+          if [ "${#ref_json}" -gt "$max_tag_bytes" ]; then
+            echo "::error title=release::live tag ref response exceeded size cap"
+            exit 1
+          fi
+          if ! live_tag_sha="$(jq -ser --arg ref "refs/tags/$VERIFIED_TAG" '
+            select(length == 1) | .[0] |
+            select(
+              type == "object" and
+              .ref == $ref and
+              (.object | type) == "object" and
+              .object.type == "tag" and
+              (.object.sha | type) == "string"
+            ) |
+            .object.sha
+          ' <<< "$ref_json" 2>/dev/null)"; then
+            echo "::error title=release::live tag ref for $VERIFIED_TAG is not a valid annotated tag"
+            exit 1
+          fi
+          if ! [[ "$live_tag_sha" =~ $sha_re ]]; then
+            echo "::error title=release::live tag object SHA for $VERIFIED_TAG is invalid"
+            exit 1
+          fi
+          if ! tag_json="$(timeout -k 5 60 gh api "repos/$GH_REPO/git/tags/$live_tag_sha" 2>/dev/null | head -c "$((max_tag_bytes + 1))")"; then
+            echo "::error title=release::could not read live tag object for $VERIFIED_TAG"
+            exit 1
+          fi
+          if [ "${#tag_json}" -gt "$max_tag_bytes" ]; then
+            echo "::error title=release::live tag object response exceeded size cap"
+            exit 1
+          fi
+          if ! live_commit_sha="$(jq -ser --arg tag "$VERIFIED_TAG" --arg tag_sha "$live_tag_sha" '
+            select(length == 1) | .[0] |
+            select(
+              type == "object" and
+              .sha == $tag_sha and
+              .tag == $tag and
+              (.object | type) == "object" and
+              .object.type == "commit" and
+              (.object.sha | type) == "string" and
+              (.verification | type) == "object" and
+              .verification.verified == true and
+              .verification.reason == "valid" and
+              (.verification.signature | type) == "string" and
+              (.verification.signature | length) > 0
+            ) |
+            .object.sha
+          ' <<< "$tag_json" 2>/dev/null)"; then
+            echo "::error title=release::live tag object for $VERIFIED_TAG failed signature or target verification"
+            exit 1
+          fi
+          if [ "$live_commit_sha" != "$VERIFIED_SHA" ]; then
+            echo "::error title=release::live tag $VERIFIED_TAG moved away from verified commit $VERIFIED_SHA"
             exit 1
           fi
 

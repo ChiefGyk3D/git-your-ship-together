@@ -725,8 +725,11 @@ def _run_publish_step(
     tmp_path: Path,
     *,
     tag_lookup_status: str = "404",
-    releases_pages: str = "[[]]",
+    releases_by_page: dict[int, str] | None = None,
+    releases_default_page: str = "[]",
     releases_exit: int = 0,
+    live_ref_json: str | None = None,
+    live_tag_json: str | None = None,
     create_exit: int = 0,
     env_overrides: dict[str, str] | None = None,
     notes_content: bytes | None = b"### Added\n\n- Verified release notes.\n",
@@ -750,17 +753,51 @@ def _run_publish_step(
     else:
         digest = "0" * 64
 
+    default_ref_json = json.dumps(
+        {
+            "ref": f"refs/tags/{GOOD_TAG}",
+            "object": {"sha": GOOD_TAG_SHA, "type": "tag"},
+        }
+    )
+    default_tag_json = json.dumps(
+        {
+            "sha": GOOD_TAG_SHA,
+            "tag": GOOD_TAG,
+            "object": {"sha": GOOD_COMMIT_SHA, "type": "commit"},
+            "verification": {
+                "verified": True,
+                "reason": "valid",
+                "signature": "-----BEGIN SSH SIGNATURE-----\nabc\n-----END SSH SIGNATURE-----\n",
+            },
+        }
+    )
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     log_file = tmp_path / "gh-calls.jsonl"
+    pages_file = tmp_path / "stub-pages.json"
+    pages_file.write_text(
+        json.dumps(
+            {
+                "pages": {str(k): v for k, v in (releases_by_page or {}).items()},
+                "default": releases_default_page,
+                "live_ref": default_ref_json if live_ref_json is None else live_ref_json,
+                "live_tag": default_tag_json if live_tag_json is None else live_tag_json,
+            }
+        ),
+        encoding="utf-8",
+    )
     stub_gh = bin_dir / "gh"
     stub_gh.write_text(
         f"""#!{sys.executable}
-import json, os, sys
+import json, os, sys, urllib.parse
 
 argv = sys.argv[1:]
 with open(os.environ["GH_LOG_FILE"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps(argv) + "\\n")
+
+with open(os.environ["STUB_CFG_FILE"], encoding="utf-8") as fh:
+    cfg = json.load(fh)
 
 if argv[:2] == ["api", "--include"]:
     status = os.environ["STUB_TAG_STATUS"]
@@ -775,9 +812,19 @@ if argv[:2] == ["api", "--include"]:
         sys.exit(1)
     sys.exit(1)
 
-if argv[:3] == ["api", "--paginate", "--slurp"]:
-    print(os.environ["STUB_RELEASES_PAGES"])
+if len(argv) == 2 and argv[0] == "api" and "/releases?" in argv[1]:
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(argv[1]).query)
+    page = query.get("page", ["1"])[0]
+    print(cfg["pages"].get(page, cfg["default"]))
     sys.exit(int(os.environ["STUB_RELEASES_EXIT"]))
+
+if len(argv) == 2 and argv[0] == "api" and "/git/ref/tags/" in argv[1]:
+    print(cfg["live_ref"])
+    sys.exit(0)
+
+if len(argv) == 2 and argv[0] == "api" and "/git/tags/" in argv[1]:
+    print(cfg["live_tag"])
+    sys.exit(0)
 
 if argv[:2] == ["release", "create"]:
     print("https://github.com/ChiefGyk3D/git-your-ship-together/releases/tag/" + argv[2])
@@ -793,8 +840,8 @@ sys.exit(99)
     env = {
         "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
         "GH_LOG_FILE": str(log_file),
+        "STUB_CFG_FILE": str(pages_file),
         "STUB_TAG_STATUS": tag_lookup_status,
-        "STUB_RELEASES_PAGES": releases_pages,
         "STUB_RELEASES_EXIT": str(releases_exit),
         "STUB_CREATE_EXIT": str(create_exit),
         "GH_TOKEN": "example-gh-token",
@@ -890,8 +937,8 @@ def test_publish_step_refuses_existing_published_or_draft_release(tmp_path):
     # Draft release exists in /releases listing.
     p2 = tmp_path / "draft"
     p2.mkdir()
-    draft_pages = json.dumps([[{"tag_name": GOOD_TAG, "draft": True}]])
-    proc2, calls2 = _run_publish_step(p2, tag_lookup_status="404", releases_pages=draft_pages)
+    draft_page = json.dumps([{"tag_name": GOOD_TAG, "draft": True}])
+    proc2, calls2 = _run_publish_step(p2, tag_lookup_status="404", releases_by_page={1: draft_page})
     assert proc2.returncode == 1
     assert "draft or existing release" in proc2.stdout
     assert not any(c[:2] == ["release", "create"] for c in calls2)
@@ -907,10 +954,75 @@ def test_publish_step_refuses_existing_published_or_draft_release(tmp_path):
     # Malformed /releases payload fails closed.
     p4 = tmp_path / "malformed"
     p4.mkdir()
-    proc4, calls4 = _run_publish_step(p4, tag_lookup_status="404", releases_pages='{"bad": true}')
+    proc4, calls4 = _run_publish_step(p4, tag_lookup_status="404", releases_by_page={1: '{"bad": true}'})
     assert proc4.returncode == 1
     assert "malformed" in proc4.stdout
     assert not any(c[:2] == ["release", "create"] for c in calls4)
+
+
+def test_publish_step_daybreak_r1_refuses_moved_tag_two_doc_json_and_unbounded_pages(tmp_path):
+    # Daybreak R1 #1 (Medium/X1): tag moved to a different commit SHA after verify.
+    p_moved = tmp_path / "moved"
+    p_moved.mkdir()
+    moved_tag = json.dumps(
+        {
+            "sha": GOOD_TAG_SHA,
+            "tag": GOOD_TAG,
+            "object": {"sha": OTHER_SHA, "type": "commit"},
+            "verification": {"verified": True, "reason": "valid", "signature": "sig"},
+        }
+    )
+    proc_moved, calls_moved = _run_publish_step(p_moved, live_tag_json=moved_tag)
+    assert proc_moved.returncode == 1
+    assert "moved away from verified commit" in proc_moved.stdout
+    assert not any(c[:2] == ["release", "create"] for c in calls_moved)
+
+    # Daybreak R1 #1 (Medium/X1): live tag replaced with unsigned or lightweight tag.
+    p_unsigned = tmp_path / "unsigned"
+    p_unsigned.mkdir()
+    unsigned_tag = json.dumps(
+        {
+            "sha": GOOD_TAG_SHA,
+            "tag": GOOD_TAG,
+            "object": {"sha": GOOD_COMMIT_SHA, "type": "commit"},
+            "verification": {"verified": False, "reason": "unsigned", "signature": None},
+        }
+    )
+    proc_unsigned, calls_unsigned = _run_publish_step(p_unsigned, live_tag_json=unsigned_tag)
+    assert proc_unsigned.returncode == 1
+    assert "failed signature or target verification" in proc_unsigned.stdout
+    assert not any(c[:2] == ["release", "create"] for c in calls_unsigned)
+
+    # Daybreak R1 #2 (Medium/O1): two JSON documents (first holding a draft for this tag, second empty) fail closed.
+    p_twodoc = tmp_path / "twodoc"
+    p_twodoc.mkdir()
+    two_docs = json.dumps([{"tag_name": GOOD_TAG, "draft": True}]) + "\n[]\n"
+    proc_twodoc, calls_twodoc = _run_publish_step(p_twodoc, releases_by_page={1: two_docs})
+    assert proc_twodoc.returncode == 1
+    assert "malformed" in proc_twodoc.stdout
+    assert not any(c[:2] == ["release", "create"] for c in calls_twodoc)
+
+    # Daybreak R1 #3 (Low/B1): stops on page 2 when draft is found (does not fetch page 3) and caps at 20 full pages.
+    full_other_page = json.dumps([{"tag_name": f"v0.0.{i}", "draft": False} for i in range(100)])
+    p_stop = tmp_path / "stop-on-page2"
+    p_stop.mkdir()
+    proc_stop, calls_stop = _run_publish_step(
+        p_stop,
+        releases_by_page={1: full_other_page, 2: json.dumps([{"tag_name": GOOD_TAG, "draft": True}])},
+    )
+    assert proc_stop.returncode == 1
+    assert "draft or existing release" in proc_stop.stdout
+    page_calls = [c for c in calls_stop if len(c) == 2 and c[0] == "api" and "/releases?" in c[1]]
+    assert len(page_calls) == 2
+
+    p_cap = tmp_path / "page-cap"
+    p_cap.mkdir()
+    proc_cap, calls_cap = _run_publish_step(p_cap, releases_default_page=full_other_page)
+    assert proc_cap.returncode == 1
+    assert "exceeded 20 pages" in proc_cap.stdout
+    cap_page_calls = [c for c in calls_cap if len(c) == 2 and c[0] == "api" and "/releases?" in c[1]]
+    assert len(cap_page_calls) == 20
+    assert not any(c[:2] == ["release", "create"] for c in calls_cap)
 
 
 # ---------------------------------------------------------------------------
