@@ -541,7 +541,10 @@ def test_xdist_reaches_pytest_through_the_environment_not_the_callers_command():
 def run_xdist_install(tmp_path, workers):
     """The real step under bash, with a `python` that records its arguments and the requirements file it was given."""
     step = step_named(python_ci()["jobs"]["test"], "Install pytest-xdist")
-    stub = 'python() { echo "pip: $*"; cat "$RUNNER_TEMP/xdist-requirements.txt"; }; export -f python;'
+    stub = (
+        'python() { if [ "$3" = show ]; then return 0; fi; echo "pip: $*"; '
+        'cat "$RUNNER_TEMP/xdist-requirements.txt"; }; export -f python;'
+    )
     env = {**os.environ, **step["env"], "WORKERS": workers, "RUNNER_TEMP": str(tmp_path)}
     return subprocess.run(["bash", "-c", stub + step["run"]], env=env, capture_output=True, text=True, timeout=60)
 

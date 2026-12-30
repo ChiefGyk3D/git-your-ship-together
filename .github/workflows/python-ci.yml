@@ -136,10 +136,13 @@ on:
           Run the test job's pytest in parallel with pytest-xdist. On by default (`true`) so test suites parallelize automatically;
           set `xdist: false` with a comment naming the reason for a suite that cannot run in parallel (such as shared fixed ports
           or global state). Installs `pytest-xdist` (the one version locked with hashes in this workflow, with `execnet`; no input
-          changes it) after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step, so it
-          reaches every `pytest` in the command and nothing else, whatever else the command chains (scripts, checks) and however
-          pytest is spelled (`pytest`, `python -m pytest`, `python -I -m pytest`). Only the test job; the distro job runs the
-          command as written. Tests must not share state (a fixed port, one file path) to run under it.
+          changes it) after `install-command` when `pytest` is installed in the active `PATH` Python (and
+          `PYTEST_DISABLE_PLUGIN_AUTOLOAD` is unset) and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step, so
+          it reaches every `pytest` in the command and nothing else, whatever else the command chains (scripts, checks) and however
+          pytest is spelled (`pytest`, `python -m pytest`, `python -I -m pytest`). If `pytest` is not installed in the active
+          `PATH` Python (for example, an unactivated `.venv` or a `unittest`-only suite), the step emits a notice and leaves
+          `PYTEST_ADDOPTS` without `-n`. Only the test job; the distro job runs the command as written. Tests must not share state
+          (a fixed port, one file path) to run under it.
         type: boolean
         default: true
       xdist-workers:
@@ -1431,6 +1434,7 @@ jobs:
       # The lock is .github/requirements/pytest-xdist.txt (scripts/tool_locks.py copies it in below);
       # a reusable workflow cannot check out its own commit. pytest itself is the caller's, so it is not locked here.
       - name: Install pytest-xdist
+        id: xdist
         if: inputs.xdist
         env:
           WORKERS: ${{ inputs.xdist-workers }}
@@ -1448,8 +1452,19 @@ jobs:
             echo "::error::xdist-workers must be auto, logical or a whole number"
             exit 1
           fi
+          if [ -n "${PYTEST_DISABLE_PLUGIN_AUTOLOAD:-}" ]; then
+            echo "::notice title=xdist::PYTEST_DISABLE_PLUGIN_AUTOLOAD is set; skipping pytest-xdist"
+            if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "active=false" >> "$GITHUB_OUTPUT"; fi
+            exit 0
+          fi
+          if ! (cd "$RUNNER_TEMP" && unset PYTHONPATH PYTHONSTARTUP && python -m pip show pytest >/dev/null 2>&1); then
+            echo "::notice title=xdist::pytest is not installed in the active PATH Python; skipping pytest-xdist (add your virtualenv bin directory to GITHUB_PATH to parallelize it, or set xdist: false)"
+            if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "active=false" >> "$GITHUB_OUTPUT"; fi
+            exit 0
+          fi
           printf '%s\n' "$REQUIREMENTS" > "$RUNNER_TEMP/xdist-requirements.txt"
           python -m pip install --require-hashes --no-deps --only-binary=:all: -r "$RUNNER_TEMP/xdist-requirements.txt"
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "active=true" >> "$GITHUB_OUTPUT"; fi
 
       - name: Check the pull request Python versions
         if: inputs.pr-python-versions != ''
@@ -1496,8 +1511,9 @@ jobs:
           COVERAGE_TEST_COMMAND: ${{ inputs.coverage-test-command }}
           IS_COVERAGE_LEG: ${{ matrix.python-version == inputs.coverage-python-version && matrix.runner == fromJSON(inputs.runners)[0] && 'true' || 'false' }}
           # pytest reads this itself, so `-n` reaches each pytest in the command
-          # and no other program; empty when xdist is off.
-          PYTEST_ADDOPTS: ${{ inputs.xdist && format('-n {0}', inputs.xdist-workers) || '' }}
+          # and no other program; empty when xdist is off or skipped because pytest
+          # is not installed in the active PATH Python.
+          PYTEST_ADDOPTS: ${{ inputs.xdist && steps.xdist.outputs.active == 'true' && format('-n {0}', inputs.xdist-workers) || '' }}
         shell: bash
         run: |
           if [ "$IS_COVERAGE_LEG" = true ] && [ -n "$COVERAGE_TEST_COMMAND" ]; then

@@ -82,11 +82,101 @@ def test_xdist_defaults_to_true_with_opt_out_and_hash_lock():
 
 
 def test_xdist_addopts_expression_supports_opt_out_and_no_template_in_run():
+    install = step_named(TEST_JOB, "Install pytest-xdist")
+    assert install["id"] == "xdist"
     step = step_named(TEST_JOB, "Run tests")
     expr = step["env"]["PYTEST_ADDOPTS"]
-    assert expr == "${{ inputs.xdist && format('-n {0}', inputs.xdist-workers) || '' }}"
+    expected_expr = (
+        "${{ inputs.xdist && steps.xdist.outputs.active == 'true' && format('-n {0}', inputs.xdist-workers) || '' }}"
+    )
+    assert expr == expected_expr
     assert "${{" not in step["run"]
     assert "inputs." not in step["run"]
+
+
+def _exec_xdist_install(
+    tmp_path: Path,
+    *,
+    workers: str = "auto",
+    has_pytest_in_path_python: bool = True,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    step = step_named(TEST_JOB, "Install pytest-xdist")
+    gh_out = tmp_path / "github_output"
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir(exist_ok=True)
+    bin_dir = tmp_path / "pybin"
+    bin_dir.mkdir(exist_ok=True)
+    show_rc = 0 if has_pytest_in_path_python else 1
+    py_stub = bin_dir / "python"
+    py_stub.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "pip" ] && [ "$3" = "show" ] && [ "$4" = "pytest" ]; then\n'
+        '  printf "show_cwd=%s|pypath=%s|pystart=%s\\n" "$PWD" "${PYTHONPATH-}" "${PYTHONSTARTUP-}" >> "$RECORD_FILE"\n'
+        f"  exit {show_rc}\n"
+        "fi\n"
+        'printf "pip_install:%s\\n" "$*" >> "$RECORD_FILE"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    py_stub.chmod(py_stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    record_file = tmp_path / "record.txt"
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "WORKERS": workers,
+        "REQUIREMENTS": step["env"]["REQUIREMENTS"],
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_OUTPUT": str(gh_out),
+        "RECORD_FILE": str(record_file),
+    }
+    if extra_env:
+        env.update(extra_env)
+    done = subprocess.run(
+        ["bash", "-c", step["run"]],
+        env=env,
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    output_text = gh_out.read_text(encoding="utf-8") if gh_out.exists() else ""
+    return done, output_text
+
+
+def test_xdist_install_activates_when_pytest_is_in_active_python_and_isolates_probe(tmp_path):
+    done, gh_out = _exec_xdist_install(
+        tmp_path,
+        has_pytest_in_path_python=True,
+        extra_env={"PYTHONPATH": str(tmp_path), "PYTHONSTARTUP": str(tmp_path / "startup.py")},
+    )
+    assert done.returncode == 0, done.stderr
+    assert "active=true" in gh_out
+    record = (tmp_path / "record.txt").read_text(encoding="utf-8")
+    assert f"show_cwd={tmp_path / 'runner_temp'}|pypath=|pystart=" in record
+    assert "pip_install:-m pip install --require-hashes --no-deps --only-binary=:all: -r" in record
+
+
+def test_xdist_install_skips_cleanly_when_pytest_is_only_in_unactivated_venv(tmp_path):
+    """If PATH Python lacks pytest (e.g. caller uses .venv/bin/python -m pytest), skip xdist so -n is not injected."""
+    done, gh_out = _exec_xdist_install(tmp_path, has_pytest_in_path_python=False)
+    assert done.returncode == 0, done.stderr
+    assert "::notice title=xdist::" in done.stdout
+    assert "active=false" in gh_out
+    record = (tmp_path / "record.txt").read_text(encoding="utf-8")
+    assert "pip_install:" not in record
+
+
+def test_xdist_install_skips_cleanly_when_plugin_autoload_disabled(tmp_path):
+    done, gh_out = _exec_xdist_install(
+        tmp_path,
+        has_pytest_in_path_python=True,
+        extra_env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+    )
+    assert done.returncode == 0, done.stderr
+    assert "::notice title=xdist::" in done.stdout
+    assert "active=false" in gh_out
+    assert not (tmp_path / "record.txt").exists()
 
 
 def test_fixture_ci_dogfoods_default_xdist_and_single_leg_coverage():

@@ -34,8 +34,11 @@ many stacks and modules.
 ## `xdist` in python-ci
 
 `xdist` defaults to `true` (with `xdist-workers: auto`). With `xdist: true` the `test` job installs `pytest-xdist` after
-`install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step. Set `xdist: false` (with a
-comment stating the reason) for a suite that cannot run in parallel. `PYTEST_ADDOPTS` is read by pytest itself, so:
+`install-command` when `pytest` is installed in the active `PATH` Python (and `PYTEST_DISABLE_PLUGIN_AUTOLOAD` is unset) and
+sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step. If `pytest` is absent from the active `PATH` Python
+(such as an unactivated `.venv` or a `unittest`-only suite), the step skips with a notice so `-n` is not passed to a pytest
+that lacks xdist. Set `xdist: false` (with a comment stating the reason) for a suite that cannot run in parallel.
+`PYTEST_ADDOPTS` is read by pytest itself, so:
 
 - the caller's `test-command` runs exactly as written: a command that chains scripts and gates before `pytest` keeps its
   semantics, and the `-n` reaches every `pytest` in it (`pytest`, `python -m pytest`, `python -I -m pytest`) and no other program;
