@@ -349,6 +349,36 @@ def test_pull_request_target_reusable_callee_with_checkout_fails_and_unverifiabl
     mutable_status, mutable_detail = by_check(mutable_results)["workflows-pinned"]
     assert mutable_status == audit.UNKNOWN and "mutable" in mutable_detail
 
+    # Diamond DAG of repeated callees is memoized (linear work) and huge distinct fan-out hits visit budget (B1-1).
+    fan_jobs = "".join(f"  j{i}:\n    uses: ./.github/workflows/lvl2.yml\n" for i in range(40))
+    lvl2_jobs = "".join(f"  k{i}:\n    uses: ./.github/workflows/leaf.yml\n" for i in range(40))
+    leaf_wf = "on:\n  workflow_call:\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+    dag_answers = {
+        LOCAL_WORKFLOWS: (
+            200,
+            [{"name": "sync.yml"}, {"name": "lvl1.yml"}, {"name": "lvl2.yml"}, {"name": "leaf.yml"}],
+        ),
+        f"{LOCAL_WORKFLOWS}/sync.yml": (200, encoded(caller.replace("helper.yml", "lvl1.yml"))),
+        f"{LOCAL_WORKFLOWS}/lvl1.yml": (200, encoded("on:\n  workflow_call:\njobs:\n" + fan_jobs)),
+        f"{LOCAL_WORKFLOWS}/lvl2.yml": (200, encoded("on:\n  workflow_call:\njobs:\n" + lvl2_jobs)),
+        f"{LOCAL_WORKFLOWS}/leaf.yml": (200, encoded(leaf_wf)),
+    }
+    dag_results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(dag_answers))
+    assert by_check(dag_results)["workflows-pinned"][0] == audit.PASS
+
+    distinct_count = audit.MAX_CALLEE_VISITS + 2
+    wide_jobs = "".join(f"  j{i}:\n    uses: ./.github/workflows/w{i}.yml\n" for i in range(distinct_count))
+    wide_answers: dict[str, tuple[int, dict | list]] = {
+        LOCAL_WORKFLOWS: (200, [{"name": "sync.yml"}, {"name": "wide.yml"}]),
+        f"{LOCAL_WORKFLOWS}/sync.yml": (200, encoded(caller.replace("helper.yml", "wide.yml"))),
+        f"{LOCAL_WORKFLOWS}/wide.yml": (200, encoded("on:\n  workflow_call:\njobs:\n" + wide_jobs)),
+    }
+    for i in range(distinct_count):
+        wide_answers[f"{LOCAL_WORKFLOWS}/w{i}.yml"] = (200, encoded(leaf_wf))
+    wide_results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(wide_answers))
+    wide_status, wide_detail = by_check(wide_results)["workflows-pinned"]
+    assert wide_status == audit.UNKNOWN and "budget" in wide_detail
+
 
 def test_pull_request_with_checkout_passes():
     wf = (

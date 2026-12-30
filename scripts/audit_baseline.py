@@ -70,6 +70,7 @@ REUSABLE_PREFIX = "ChiefGyk3D/git-your-ship-together/"
 SAFO_ACTION_REPO = "chiefgyk3d/scrum-around-and-find-out"
 CHECKOUT_ACTION_REPO = "actions/checkout"
 MAX_CALLEE_DEPTH = 4
+MAX_CALLEE_VISITS = 64
 # Steps allowed before the SAFO Action in a caller job: only SHA-pinned runner egress hardening.
 SAFO_PREAMBLE_ALLOWLIST = frozenset({"step-security/harden-runner"})
 # A caller job that uses one of the shared CI workflows, or the gate on its own
@@ -1311,19 +1312,27 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         except Exception as err:  # Never echo YAML snippets or parser messages.
             return {}, f"invalid workflow or inputs, {type(err).__name__}"
 
+    callee_memo: dict[tuple[str, str, str], tuple[bool, str]] = {}
+
     def _callee_has_checkout(
         owner_repo: str,
         path: str,
         ref: str,
         seen: frozenset[tuple[str, str, str]],
+        visits: list[int],
     ) -> tuple[bool, str]:
         if ref and not SHA.match(ref):
             return False, "mutable callee ref"
         target = (owner_repo.lower(), path, ref)
         if target in seen:
             return False, "cyclic reusable workflow call"
+        if target in callee_memo:
+            return callee_memo[target]
         if len(seen) >= MAX_CALLEE_DEPTH:
             return False, "reusable workflow call depth exceeded"
+        visits[0] += 1
+        if visits[0] > MAX_CALLEE_VISITS:
+            return False, "reusable workflow inspection budget exceeded"
         text, reason = read_workflow(owner_repo, path, ref) if ref else local_workflow(path)
         if text is None:
             return False, reason
@@ -1359,8 +1368,9 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
                         continue
                     if not nested_ref and ref:
                         nested_ref = ref
-                    found, nested_reason = _callee_has_checkout(nested_repo, nested_path, nested_ref, next_seen)
+                    found, nested_reason = _callee_has_checkout(nested_repo, nested_path, nested_ref, next_seen, visits)
                     if found:
+                        callee_memo[target] = (True, "")
                         return True, ""
                     if nested_reason:
                         unread_reason = unread_reason or nested_reason
@@ -1379,12 +1389,15 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
                     unread_reason = unread_reason or "invalid callee step uses"
                     continue
                 if type(uses) is str and uses.strip() and _is_repo_action(uses, CHECKOUT_ACTION_REPO):
+                    callee_memo[target] = (True, "")
                     return True, ""
+        if not unread_reason:
+            callee_memo[target] = (False, "")
         return False, unread_reason
 
     @cache
     def callee_checkout(owner_repo: str, path: str, ref: str) -> tuple[bool, str]:
-        return _callee_has_checkout(owner_repo, path, ref, frozenset())
+        return _callee_has_checkout(owner_repo, path, ref, frozenset(), [0])
 
     missing: list[str] = []
     findings: list[str] = []
