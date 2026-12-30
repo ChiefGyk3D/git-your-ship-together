@@ -8,6 +8,7 @@
 - [Security scanning explained](Security-scanning-explained.md)
 - [The baseline and the weekly audit](Baseline-and-the-weekly-audit.md)
 - [Releases and supply chain](Releases-and-supply-chain.md)
+- [Versioning and deprecation](Versioning-and-deprecation.md)
 - [Keeping a project board current](Keeping-a-project-board-current.md)
 - [Adopting GYST in your own project](Adopting-GYST-in-your-own-project.md)
 - [Glossary](Glossary.md)

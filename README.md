@@ -179,7 +179,9 @@ Applied throughout, and each one is a test:
 ## Calling the workflows
 
 Callers pin a **commit SHA with the version in a comment**, the same rule
-every third-party action is held to here, and Dependabot moves the pin:
+every third-party action is held to here, and Dependabot moves the pin (see
+[Versioning and deprecation](docs/wiki/Versioning-and-deprecation.md) for
+SemVer rules, breaking-change criteria, and deprecation windows):
 
 ```yaml
 uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.3.1
@@ -3670,7 +3672,10 @@ commits is signing (roadmap item 14).
 
 ## Releasing a version of this repository
 
-Callers' Dependabot follows the tags, so a tag is the release.
+Callers' Dependabot follows the tags, so a tag is the release. Choose the
+version bump and record deprecations or breaking changes according to
+[docs/wiki/Versioning-and-deprecation.md](docs/wiki/Versioning-and-deprecation.md)
+and [`CHANGELOG.md`](CHANGELOG.md).
 
 ```sh
 git fetch --tags && git tag -l | sort -V | tail -3   # see what exists before choosing a number
