@@ -60,7 +60,7 @@ Read in this order. Each one is short.
 
 ## What is in the repository
 
-Thirty-two reusable workflows and five composite actions:
+Thirty-three reusable workflows and five composite actions:
 
 | File | What it does |
 |---|---|
@@ -81,6 +81,7 @@ Thirty-two reusable workflows and five composite actions:
 | `.github/workflows/token-drift.yml` | Opt-in check that a vendored file (brand tokens) still equals its pin, and with `check-live` that the pin still equals the source repository's file at one resolved commit (public source, `api.github.com` only). Read-only, no secret |
 | `.github/workflows/node-typecheck.yml` | Opt-in TypeScript type-check for a Node project with a lockfile: `npm ci --ignore-scripts --no-audit --no-fund` then `npx --no-install tsc -p .` from one directory. The commands and the egress list (`github.com`, `api.github.com`, `registry.npmjs.org`) are fixed; no secret, `contents: read` |
 | `.github/workflows/pr-title-lint.yml` | Opt-in pull request title check: a configurable Python regular expression, length ceiling and prefix bypass list. Reads only the event payload, checks out no code and holds no token |
+| `.github/workflows/markdown-lint.yml` | Opt-in Markdown linter using a pinned, SHA-256-verified `rvben/rumdl` single binary installed through `fetch_release` with digest-keyed caching, configurable repository-relative globs, `block` egress, and GitHub Actions annotations. Script: `scripts/run_markdown_lint.py`. Holds no secret, `contents: read` only |
 | `.github/workflows/base-image-digest.yml` | Opt-in scheduled check of a Dockerfile's `FROM image:tag@sha256:...` pins: resolves today's digest of each tag and fails when the pinned digest has a fixable HIGH or CRITICAL finding (Trivy, container-release.yml's flags) that the current digest does not. Read-only, no secret, no issue write |
 | `.github/workflows/parallel-ci.yml` | One build, then caller-supplied checks as separate jobs that share it: a matrix over a `jobs` list, each leg downloading the one-day build artifact, with path rules that skip checks a change cannot affect (failing closed: a push, a schedule, an unmatched path or an unreadable diff runs everything), pip and tool-download caches keyed on pin files, and one `CI green` gate that counts only deliberate skips as passed. Holds no token |
 | `.github/workflows/ci-gate.yml` | The gate on its own: `CI green` over the jobs a caller hands it (`parallel-ci.yml`, `bash-ci.yml`, `security.yml`, a job of its own), red on anything that failed, was cancelled or was skipped without being named. Holds no token. A reusable workflow called as a job, not the composite action `.github/actions/ci-gate` below |
@@ -1837,6 +1838,42 @@ Inputs of `stale-actions.yml`:
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner; the job holds the job token, so it follows `egress-policy` |
 | `egress-policy-secretless` | `block` | Validated but unused: this job holds the job token, so it follows `egress-policy` |
 | `timeout-minutes` | `10` | Job timeout |
+
+### Markdown lint
+
+`markdown-lint.yml` is an opt-in reusable workflow that lints repository-relative Markdown files with a pinned
+`rvben/rumdl` release (`v0.4.3`, published `2026-12-20T21:16:22Z`), downloaded through `fetch_release` with a mandatory
+SHA-256 and a digest-keyed `actions/cache` entry (no `restore-keys`). Findings are reported as GitHub Actions
+annotations (`--output-format github`), and any unexpected workflow command on stdout or stderr is neutralized. The
+Python runner `scripts/run_markdown_lint.py` is inlined byte for byte, walks the checkout without following symlinks,
+refuses non-regular files, path traversal, inline `key=value` config overrides, and empty matches, and always fails
+closed (exit `2`) on configuration, confinement, or tool errors even when `fail-on-findings` is `false`.
+
+```yaml
+jobs:
+  markdown-lint:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/markdown-lint.yml@<sha> # vX.Y.Z
+    permissions:
+      contents: read
+    with:
+      files: |
+        README.md
+        docs/**/*.md
+```
+
+Inputs of `markdown-lint.yml`:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `files` | `**/*.md` | Newline-separated repository-relative globs or file paths to lint; matching zero files fails closed |
+| `config` | empty | Optional repository-relative path to a `rumdl` configuration file (for example `.rumdl.toml`) |
+| `fail-on-findings` | `true` | Fail the job (exit `1`) on lint findings; `false` emits warning annotations and exits `0` unless a tool or config error occurs (exit `2`) |
+| `rumdl-version` | `0.4.3` | Pinned `rvben/rumdl` version without the leading `v` |
+| `rumdl-sha256` | pinned `0.4.3` hash | Mandatory 64-hex SHA-256 of `rumdl-v<rumdl-version>-x86_64-unknown-linux-gnu.tar.gz` |
+| `egress-policy`, `egress-policy-secretless`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, `block`, GitHub download hosts, empty | harden-runner; this secretless job follows `egress-policy-secretless` |
+| `timeout-minutes` | `10` | Job timeout |
+
+See [the workflow page](docs/wiki/Workflow-markdown-lint.md) for the confinement rules and exit codes.
 
 ### Base image digest check
 
