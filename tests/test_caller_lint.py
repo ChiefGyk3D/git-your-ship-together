@@ -567,3 +567,20 @@ def test_check_workflows_hardens_listing_errors_and_comment_only_shared_prefix()
     answers[f"{LOCAL_WORKFLOWS}/ci.yml"] = (200, encoded(non_workflow))
     results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(answers))
     assert by_check(results)["uses-shared-workflows"][0] == audit.FAIL
+
+
+def test_flow_style_unpinned_step_and_job_uses_fail_workflows_pinned():
+    flow_step = (
+        "on: [issues]\n"
+        'jobs: {sync: {runs-on: ubuntu-latest, steps: [{uses: "ChiefGyk3D/scrum-around-and-find-out@main"}]}}\n'
+    )
+    findings = audit.workflow_findings("sync.yml", flow_step)
+    assert any("not a commit SHA" in item for item in findings), findings
+    status, detail = _audit_single_workflow(flow_step)
+    assert status == audit.FAIL and "not a commit SHA" in detail
+
+    flow_job = f'on: [push]\njobs: {{ci: {{uses: "{SHARED}python-ci.yml@main"}}}}\n'
+    findings = audit.workflow_findings("ci.yml", flow_job)
+    assert any("not a commit SHA" in item for item in findings), findings
+    status, detail = _audit_single_workflow(flow_job, filename="ci.yml")
+    assert status == audit.FAIL and "not a commit SHA" in detail

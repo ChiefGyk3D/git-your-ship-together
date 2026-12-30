@@ -678,6 +678,15 @@ def _is_repo_action(uses: str, repo: str) -> bool:
     return action == repo or action.startswith(repo + "/")
 
 
+def _is_unpinned_uses(uses: str) -> bool:
+    """True when a non-local `uses` value lacks a 40-hex commit SHA pin."""
+    cleaned = uses.strip()
+    if cleaned.startswith(("./", "$/")):
+        return False
+    action, sep, ref = cleaned.partition("@")
+    return not action or not sep or not SHA.match(ref)
+
+
 def _is_allowed_safo_preamble(step: object) -> bool:
     """True only for explicitly allowlisted steps appearing before a SAFO Action step."""
     if not isinstance(step, dict) or "run" in step:
@@ -826,6 +835,12 @@ def _caller_lint(
         if not isinstance(job, dict):
             unread.append(f"{where}: invalid job")
             continue
+        if "uses" in job:
+            job_uses = job.get("uses")
+            if type(job_uses) is not str or not job_uses.strip():
+                unread.append(f"{where}: invalid uses")
+            elif _is_unpinned_uses(job_uses):
+                findings.append(f"{where}: uses {shown(job_uses)}, not a commit SHA")
         if "steps" not in job:
             continue
         steps = job["steps"]
@@ -846,6 +861,8 @@ def _caller_lint(
                 unread.append(f"{where}: step #{idx + 1}: invalid uses")
                 continue
             if type(uses) is str and uses.strip():
+                if _is_unpinned_uses(uses):
+                    findings.append(f"{where}: step #{idx + 1} uses {shown(uses)}, not a commit SHA")
                 if _is_repo_action(uses, SAFO_ACTION_REPO):
                     last_safo_index = idx
                     last_safo_uses = uses
