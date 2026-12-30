@@ -23,7 +23,7 @@ a build failure. Change:
 - The owner in OIDC subjects and audiences, and in the allowed-actions list
   `baseline/selected-actions.json` (it ends in `OWNER/*` so the shared workflows resolve).
 - The Doppler project and config names, if you use Doppler.
-- `baseline/repos.txt`, to your repositories. A repository not on the list is not covered.
+- `baseline/repos.txt`, to your repositories (used for risk-register checks, default owner discovery, `--static-list` runs, and live-enumeration diff reporting).
 - Docker Hub and Snyk inputs, if you do not use them (both are off by default).
 
 Nothing in the repository is a secret; identifiers, hostnames and tokens that make a pipeline run

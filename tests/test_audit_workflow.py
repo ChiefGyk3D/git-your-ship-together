@@ -48,7 +48,7 @@ def test_the_jobs_and_their_permissions():
     assert d["jobs"]["audit"]["permissions"] == {"contents": "read", "id-token": "write"}
     assert d["jobs"]["register-issues"]["permissions"] == {"contents": "read", "issues": "write"}
     assert d["jobs"]["audit"]["runs-on"] == "ubuntu-24.04"
-    assert d["jobs"]["audit"]["timeout-minutes"] == 15
+    assert d["jobs"]["audit"]["timeout-minutes"] == 30
 
 
 def test_every_job_starts_with_a_blocking_harden_runner_and_the_exact_allow_list():
@@ -115,9 +115,14 @@ def test_one_installation_token_is_minted_per_owner_from_the_app_key_with_the_cl
 def test_the_audit_reads_each_owner_with_its_own_token_and_fails_the_job_on_fail_or_unknown():
     step = next(s for s in steps("audit") if "audit_baseline.py" in s.get("run", ""))
     run = step["run"]
+    assert "--owner ChiefGyk3D" in run
+    assert "--owner Renegade-Penguin" in run
     assert "--owner-token ChiefGyk3D=AUDIT_TOKEN_USER" in run
     assert "--owner-token Renegade-Penguin=AUDIT_TOKEN_ORG" in run
+    assert "--static-list" not in run
     assert "--allow-unknown" not in run
+    deadline = re.search(r"--deadline-minutes\s+(\d+)", run)
+    assert deadline is not None and int(deadline.group(1)) < doc()["jobs"]["audit"]["timeout-minutes"]
     assert "set -euo pipefail" in run and "| tee audit.txt" in run
     users = {s["id"]: s for s in mint_steps()}
     assert step["env"]["AUDIT_TOKEN_USER"] == "${{ steps.app-user.outputs.token }}"
@@ -132,12 +137,14 @@ def test_every_owner_in_the_repository_list_has_a_token_in_the_workflow():
     """An owner added to baseline/repos.txt with no --owner-token is UNKNOWN every Monday; fail here first."""
     run = next(s["run"] for s in steps("audit") if "audit_baseline.py" in s.get("run", ""))
     covered = set(re.findall(r"--owner-token (\S+?)=", run))
+    enumerated = set(re.findall(r"--owner (\S+)", run))
     owners = {
         line.split("/", 1)[0]
         for line in (REPO / "baseline" / "repos.txt").read_text().splitlines()
         if line.strip() and not line.startswith("#")
     }
     assert owners <= covered, f"no installation token for {sorted(owners - covered)}: add a mint step and --owner-token"
+    assert owners <= enumerated, f"no --owner enumeration flag for {sorted(owners - enumerated)}"
 
 
 def test_no_personal_access_token_is_used_or_named_anywhere_in_the_workflow():

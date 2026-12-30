@@ -43,6 +43,7 @@ refuses to do.
 | Know what each scan catches and where results land | [Security scanning explained](Security-scanning-explained.md) |
 | Know the repository settings no YAML can set | [The baseline and the weekly audit](Baseline-and-the-weekly-audit.md) |
 | Know how a release is signed and verified | [Releases and supply chain](Releases-and-supply-chain.md) |
+| Understand SemVer rules, breaking changes and deprecation windows | [Versioning and deprecation](Versioning-and-deprecation.md) |
 | Keep a GitHub Projects board current | [Keeping a project board current](Keeping-a-project-board-current.md) |
 | Copy it for your own projects | [Adopting GYST in your own project](Adopting-GYST-in-your-own-project.md) |
 | See what is next | [Roadmap](Roadmap.md) |

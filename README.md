@@ -60,7 +60,7 @@ Read in this order. Each one is short.
 
 ## What is in the repository
 
-Thirty-two reusable workflows and five composite actions:
+Thirty-three reusable workflows and five composite actions:
 
 | File | What it does |
 |---|---|
@@ -81,6 +81,7 @@ Thirty-two reusable workflows and five composite actions:
 | `.github/workflows/token-drift.yml` | Opt-in check that a vendored file (brand tokens) still equals its pin, and with `check-live` that the pin still equals the source repository's file at one resolved commit (public source, `api.github.com` only). Read-only, no secret |
 | `.github/workflows/node-typecheck.yml` | Opt-in TypeScript type-check for a Node project with a lockfile: `npm ci --ignore-scripts --no-audit --no-fund` then `npx --no-install tsc -p .` from one directory. The commands and the egress list (`github.com`, `api.github.com`, `registry.npmjs.org`) are fixed; no secret, `contents: read` |
 | `.github/workflows/pr-title-lint.yml` | Opt-in pull request title check: a configurable Python regular expression, length ceiling and prefix bypass list. Reads only the event payload, checks out no code and holds no token |
+| `.github/workflows/markdown-lint.yml` | Opt-in Markdown linter using a pinned, SHA-256-verified `rvben/rumdl` single binary installed through `fetch_release` with digest-keyed caching, configurable repository-relative globs, `block` egress, and GitHub Actions annotations. Script: `scripts/run_markdown_lint.py`. Holds no secret, `contents: read` only |
 | `.github/workflows/base-image-digest.yml` | Opt-in scheduled check of a Dockerfile's `FROM image:tag@sha256:...` pins: resolves today's digest of each tag and fails when the pinned digest has a fixable HIGH or CRITICAL finding (Trivy, container-release.yml's flags) that the current digest does not. Read-only, no secret, no issue write |
 | `.github/workflows/parallel-ci.yml` | One build, then caller-supplied checks as separate jobs that share it: a matrix over a `jobs` list, each leg downloading the one-day build artifact, with path rules that skip checks a change cannot affect (failing closed: a push, a schedule, an unmatched path or an unreadable diff runs everything), pip and tool-download caches keyed on pin files, and one `CI green` gate that counts only deliberate skips as passed. Holds no token |
 | `.github/workflows/ci-gate.yml` | The gate on its own: `CI green` over the jobs a caller hands it (`parallel-ci.yml`, `bash-ci.yml`, `security.yml`, a job of its own), red on anything that failed, was cancelled or was skipped without being named. Holds no token. A reusable workflow called as a job, not the composite action `.github/actions/ci-gate` below |
@@ -114,7 +115,7 @@ project before any caller pins them:
 | `.github/workflows/dependabot-auto-merge-self.yml` | `dependabot-auto-merge.yml` called the same way, so this repository's own bumps exercise it |
 | `.github/workflows/main-verify.yml` | After a push to `main`, every six hours and by hand: read the head commit's required checks; none reported after 10 minutes, start `ci.yml` by `workflow_dispatch` (`actions: write` on that one job) and wait, bounded; fail when a required check is red or never completes. Logic in `scripts/verify_main.py`. See [Verify main](docs/wiki/Verify-main.md) |
 | `.github/workflows/wiki.yml` | `wiki-publish.yml` called the same way for this repository's own wiki: `docs/wiki/` is the source and `scripts/gen_wiki.py` the generator, which renders every reusable workflow's inputs table from its YAML. Publishes from `main` only. See [`docs/wiki/Maintaining-this-wiki.md`](docs/wiki/Maintaining-this-wiki.md) |
-| `.github/workflows/audit.yml` | The weekly audit: `scripts/audit_baseline.py` over every repository in `baseline/repos.txt` on Monday 07:00 UTC, with GitHub App installation tokens (one per owner) minted from a key in its own Doppler project; and an issue here for each risk-register entry about to expire. Not reusable; see [The weekly audit](#the-weekly-audit) |
+| `.github/workflows/audit.yml` | The weekly audit: `scripts/audit_baseline.py` auto-enumerating every non-fork, non-archived, non-empty repository across both owners on Monday 07:00 UTC (logging the diff against `baseline/repos.txt`), with GitHub App installation tokens (one per owner) minted from a key in its own Doppler project; and an issue here for each risk-register entry about to expire. Not reusable; see [The weekly audit](#the-weekly-audit) |
 | `.github/workflows/fleet-status.yml` | The fleet report: `scripts/fleet_status.py` on Monday 06:37 UTC and on demand, one table in the job summary and a JSON artifact: GYST pins against the latest release, open Dependabot alert counts by severity, default-branch protection and required check names, and the newest push result, for the non-archived, non-fork repositories of the owner. Counts only; `contents: read`, no secret, so what the job token cannot read is `n/a`. Not reusable; the script also runs by hand with your own token |
 | `.github/dependabot.yml` | Weekly action and pip bumps with a seven-day cooldown, actions grouped into one pull request |
 | `fixture/` | A package with a console script, one test, a non-root Dockerfile, a hash-pinned `requirements.txt`, and one shell script with its own test: one of everything a job needs. `fixture/README.md` says how to regenerate the lock |
@@ -127,11 +128,13 @@ And what keeps the callers honest:
 | Path | What it is |
 |---|---|
 | `BASELINE.md` | The minimum every calling repository meets: people, branch protection, secrets, workflows, Actions settings, scanning, risk exceptions |
-| `baseline/repos.txt` | The repositories the baseline covers, one per line, this one included |
+| `baseline/repos.txt` | The tracked repository inventory used for `risk-register.yaml` validation, default owner discovery, `--static-list` runs, and live-enumeration diff reporting |
 | `baseline/SECURITY.template.md` | The private vulnerability reporting policy copied and filled in as `SECURITY.md` in each calling repository |
 | `baseline/selected-actions.json` | The allowed-actions policy every repository sets: GitHub-owned plus the named third parties these workflows use, subdirectory forms included |
 | `baseline/risk-register.yaml` | Every advisory a pipeline is told to ignore, with the reason, the mitigation, an owner and an expiry. See [Risk register](#risk-register) |
 | `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity (`critical`, `high`, `medium`, `low`), shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
+| `baseline/ruff.toml` | Canonical shared Ruff baseline configuration (`target-version = "py312"`, `line-length = 100`, unified rules `E, F, B, I, UP, S, SIM, RUF`, `S101` test ignores). Extended directly by this repository's `pyproject.toml`, or vendored by callers with `vendored-drift.yml` and passed via `python-ci.yml`'s `ruff-config` input |
+| `baseline/mypy.toml` | Canonical shared mypy baseline template (`python_version = "3.12"`, `check_untyped_defs`, `warn_redundant_casts`, `warn_unused_ignores`). Vendored by callers with `vendored-drift.yml` and passed via `mypy --config-file` in `typecheck-command`, or copied into `pyproject.toml` |
 | `scripts/audit_baseline.py` | Reads each repository's settings and workflows from the API and reports PASS, FAIL or UNKNOWN per baseline item. Exit 0 only when every check passed |
 | `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that, commits on a branch and opens the pull request, applies every BASELINE setting, appends to `baseline/repos.txt`. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
 | `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
@@ -180,7 +183,9 @@ Applied throughout, and each one is a test:
 ## Calling the workflows
 
 Callers pin a **commit SHA with the version in a comment**, the same rule
-every third-party action is held to here, and Dependabot moves the pin:
+every third-party action is held to here, and Dependabot moves the pin (see
+[Versioning and deprecation](docs/wiki/Versioning-and-deprecation.md) for
+SemVer rules, breaking-change criteria, and deprecation windows):
 
 ```yaml
 uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.3.1
@@ -322,6 +327,7 @@ Inputs of `python-ci.yml`:
 | `lint-python-version` | `3.13` | Python for the lint job |
 | `lint-install-command` | `pip install "ruff==0.17.3"` | Installs the linters; ruff is pinned so a new ruff release cannot turn every caller red at once |
 | `lint-command` | `ruff check .` | The lint step |
+| `ruff-config` | empty (off) | Optional repository-relative path to a shared Ruff TOML config file (for example `vendor/gyst/ruff.toml`, vendored from `baseline/ruff.toml` and guarded by `vendored-drift.yml`). Empty leaves existing callers unchanged. Supported on POSIX runners (Linux or macOS) only; non-POSIX/Windows runners fail closed when set. When set, the path is validated inside the workspace (rejecting whitespace-only values, leading `-`, `=`, `..`, absolute paths, control characters, symlinks, non-regular files and malformed TOML or invalid Ruff config schemas) in a step that fails closed even when `lint-continue-on-error` is set, passed via `--config` to `ruff check` and `ruff format` invocations inside `lint-command`, and exported as `RUFF_CONFIG` |
 | `lint-continue-on-error` | `false` | Report lint failures without failing CI. A migration aid; no caller sets it any more |
 | `typecheck-install-command` | empty | Installs the type checker, e.g. `pip install mypy==2.4.1`; empty installs nothing |
 | `typecheck-command` | empty (skips the job) | Type-checks, e.g. `mypy src`; runs as the `Type check` job on `lint-python-version` and is part of the gate |
@@ -1702,6 +1708,12 @@ jobs:
       generator-command: python3 scripts/generate_tokens.py
 ```
 
+To share the canonical lint and type-checking baseline across Python repositories (`baseline/ruff.toml` and
+`baseline/mypy.toml`), vendor both files into your repository (for example `vendor/gyst/ruff.toml` and
+`vendor/gyst/mypy.toml`), commit a lock file for each under `lock-files`, pass `ruff-config: vendor/gyst/ruff.toml`
+(or set `extend = "vendor/gyst/ruff.toml"` in `pyproject.toml`), and pass
+`typecheck-command: mypy --config-file vendor/gyst/mypy.toml src` to `python-ci.yml`.
+
 Inputs of `vendored-drift.yml`:
 
 | Input | Default | Meaning |
@@ -1838,6 +1850,42 @@ Inputs of `stale-actions.yml`:
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner; the job holds the job token, so it follows `egress-policy` |
 | `egress-policy-secretless` | `block` | Validated but unused: this job holds the job token, so it follows `egress-policy` |
 | `timeout-minutes` | `10` | Job timeout |
+
+### Markdown lint
+
+`markdown-lint.yml` is an opt-in reusable workflow that lints repository-relative Markdown files with a pinned
+`rvben/rumdl` release (`v0.4.3`, published `2026-12-20T21:16:22Z`), downloaded through `fetch_release` with a mandatory
+SHA-256 and a digest-keyed `actions/cache` entry (no `restore-keys`). Findings are reported as GitHub Actions
+annotations (`--output-format github`), and any unexpected workflow command on stdout or stderr is neutralized. The
+Python runner `scripts/run_markdown_lint.py` is inlined byte for byte, walks the checkout without following symlinks,
+refuses non-regular files, path traversal, inline `key=value` config overrides, and empty matches, and always fails
+closed (exit `2`) on configuration, confinement, or tool errors even when `fail-on-findings` is `false`.
+
+```yaml
+jobs:
+  markdown-lint:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/markdown-lint.yml@<sha> # vX.Y.Z
+    permissions:
+      contents: read
+    with:
+      files: |
+        README.md
+        docs/**/*.md
+```
+
+Inputs of `markdown-lint.yml`:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `files` | `**/*.md` | Newline-separated repository-relative globs or file paths to lint; matching zero files fails closed |
+| `config` | empty | Optional repository-relative path to a `rumdl` configuration file (for example `.rumdl.toml`) |
+| `fail-on-findings` | `true` | Fail the job (exit `1`) on lint findings; `false` emits warning annotations and exits `0` unless a tool or config error occurs (exit `2`) |
+| `rumdl-version` | `0.4.3` | Pinned `rvben/rumdl` version without the leading `v` |
+| `rumdl-sha256` | pinned `0.4.3` hash | Mandatory 64-hex SHA-256 of `rumdl-v<rumdl-version>-x86_64-unknown-linux-gnu.tar.gz` |
+| `egress-policy`, `egress-policy-secretless`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, `block`, GitHub download hosts, empty | harden-runner; this secretless job follows `egress-policy-secretless` |
+| `timeout-minutes` | `10` | Job timeout |
+
+See [the workflow page](docs/wiki/Workflow-markdown-lint.md) for the confinement rules and exit codes.
 
 ### Base image digest check
 
@@ -3671,7 +3719,10 @@ commits is signing (roadmap item 14).
 
 ## Releasing a version of this repository
 
-Callers' Dependabot follows the tags, so a tag is the release.
+Callers' Dependabot follows the tags, so a tag is the release. Choose the
+version bump and record deprecations or breaking changes according to
+[docs/wiki/Versioning-and-deprecation.md](docs/wiki/Versioning-and-deprecation.md)
+and [`CHANGELOG.md`](CHANGELOG.md).
 
 ```sh
 git fetch --tags && git tag -l | sort -V | tail -3   # see what exists before choosing a number
@@ -3823,6 +3874,7 @@ The tests are the contract, one file per thing they hold still:
 | `tests/test_workflows.py` | SHA pins with version comments; no reference to this repository by branch; no `pull_request_target`; the write-permission allow-list; per-job permissions and timeouts; harden-runner first in every job; `persist-credentials: false` on every checkout; no untrusted interpolation; the inlined Doppler script identical to the composite action and gated on the decide step; no OIDC token on a job a pull request can run, and none on the test job; every input declared, defaulted, used and documented here; `CI green` needing every other job; signing and attestation only after a push; no Actions cache on a publishing build; the allow-list defaults one sorted line; every reusable workflow run against the fixture from this repository at the pull request's ref, never publishing |
 | `tests/test_doppler_gate.py` | The decide script, run under bash for the push, schedule, dispatch, pull request and non-PR events and the ref shapes listed there: trusted refs fetch, untrusted refs get a notice and never fail, a fork's `pull_request` never fetches (`pull_request_target` with the gate off is pinned as it is), a refused tag fails a job that asked for a secret, the Service Token path is gated the same way |
 | `tests/test_audit_baseline.py` | The audit, fed a passing repository and a broken one per criterion; a 403 comes back UNKNOWN, never PASS; exit codes tell FAIL from UNKNOWN |
+| `tests/test_audit_baseline_enumeration.py` | Live multi-owner repository enumeration (users and organizations), fork/archived/empty filtering, deterministic diff against `baseline/repos.txt`, `--static-list` mode, bounded pagination, Link-header validation, and redirect refusal |
 | `tests/test_security_policy.py` | The shared SECURITY.md template's reporting, support, scope and response terms, and the baseline's copy-and-fill instructions |
 | `tests/test_risk_register.py` | The register's shape, its dates, no duplicate advisory, every repository named is in the baseline list, and no entry has expired |
 | `tests/test_dast.py` | `dast.yml`'s contract, its steps run under bash (refusals, a service that blocks, detaches, dies or never answers; the `fail-on` threshold and the SARIF against canned ZAP reports; the scan step against a fake `docker`, so each `scan-type` is shown to run its ZAP script with its flags), and, in the `dast-live` CI job, the real ZAP image against `fixture/dast/server.py`: the baseline with and without its headers, the full scan against a page that reflects its query and one that escapes it, the api scan against its OpenAPI definition, the anonymous and the signed-in full scan against the login fixture |
@@ -3865,9 +3917,14 @@ is not covered.
 `.github/workflows/audit.yml` runs on Monday at 07:00 UTC and on demand
 (Actions, Audit, Run workflow). It has two jobs.
 
-**`audit`** runs `scripts/audit_baseline.py` over every repository in
-`baseline/repos.txt` and puts the report in the job summary. The job is red on
-any FAIL and on any UNKNOWN: a check the token could not make is not a pass.
+**`audit`** runs `scripts/audit_baseline.py` with live repository enumeration
+over every non-fork, non-archived, non-empty repository across both configured
+owners (`ChiefGyk3D` and `Renegade-Penguin`), logs the deterministic diff
+against `baseline/repos.txt` (showing repositories missing from `repos.txt` and
+listed repositories absent from live enumeration), and puts the report in the
+job summary. Use `--static-list` locally to audit only `baseline/repos.txt`.
+The job is red on any FAIL and on any UNKNOWN: a check the token could not make
+(including failed or truncated repository enumeration) is not a pass.
 The credential is a **GitHub App**, never a personal access token. The App's
 private key, `AUDIT_APP_PRIVATE_KEY`, is fetched from Doppler over the job's
 OIDC identity, and `actions/create-github-app-token` trades it for one
@@ -3938,9 +3995,11 @@ run".
 2. **GitHub:** install the App on the user account `ChiefGyk3D` (only the
    repository permissions apply there) and on the organization
    `Renegade-Penguin` (approve the organization permissions), choosing
-   "Only select repositories" and selecting the repositories in
-   `baseline/repos.txt` for each. A repository added to the list later also
-   has to be selected in the installation, or its token cannot see it.
+   "All repositories" on both accounts so live enumeration covers every
+   non-fork, non-archived, non-empty repository automatically. If an
+   installation is limited to selected repositories, public repositories
+   outside the selection still surface in the diff and report `UNKNOWN` on
+   protected settings until included.
 3. **Doppler:** create the project `audit` with the config `prd` and add the
    secret `AUDIT_APP_PRIVATE_KEY` (the whole `.pem`, in the dashboard).
    Delete `AUDIT_GITHUB_TOKEN` there if it exists and revoke the old
@@ -3961,9 +4020,10 @@ The two mint steps are exempt from zizmor's `github-app` audit in
 `actions/create-github-app-token` v3.2.0 has no `permission-*` input for the
 repository Variables permission, so narrowing would turn the `doppler-identity`
 check UNKNOWN, and the App's own read-only permissions are the bound instead;
-and the `repositories` input is not set because the installation is already
-limited to the listed repositories (step 2). A third owner in
-`baseline/repos.txt` needs a third mint step and `--owner-token`;
+and the `repositories` input is not set because the weekly audit
+auto-enumerates every non-fork, non-archived, non-empty repository across both
+owners at run time (step 2). A third owner in
+`baseline/repos.txt` needs a third mint step, `--owner`, and `--owner-token`;
 `tests/test_audit_workflow.py` fails until it has them.
 
 ### Reading a red run
