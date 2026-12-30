@@ -16,16 +16,69 @@ at least 2 minor releases and 30 calendar days after announcement):
 - **Format:** `**<workflow-or-action>** (<input-or-alias>): deprecated in vX.Y.0; remove in vA.B.C (or after YYYY-MM-DD). Use <replacement> (or set <opt-out>).`
 - **Legacy deprecations awaiting a scheduled removal target:** `python-ci.yml` (`doppler-project`, `doppler-config`, `doppler-identity-id`, `doppler-trusted-refs-only`, secret `DOPPLER_TOKEN`), `security.yml` (`semgrep-version`), `project-sync.yml` (`app-id`), and `python-docker-release.yml` (forwarding alias for `container-release.yml`). None of these will be removed until a release sets an explicit removal version or date and the minimum deprecation window passes.
 
-### Breaking: drop CPython 3.11 support (issue #566)
+## v1.46.0 (2026-12-30)
+
+### Breaking: drop CPython 3.11 support (issue #566, PR #580)
 
 The CPython support floor moves from 3.11 to 3.12 (fleet servers run Ubuntu 24.04 with Python 3.12). Callers see this after they re-pin:
 
 - **`.github/python-support.json`.** Drops `3.11`; the supported list is now `3.12`, `3.13`, `3.14`, `3.15` (`coverage_version` stays `3.13`, `tool_locks.newest` stays `3.14`).
 - **`python-ci.yml`.** `python-versions` defaults to `'["3.12", "3.13", "3.14", "3.15"]'`. A caller that still needs Python 3.11 can pass `python-versions` explicitly.
 - **`docs-pages.yml` and `wiki-publish.yml`.** `python-version` defaults move from `3.11` to `3.13` (matching `security.yml`, `bash-ci.yml`, `agent-scan.yml`, and `python-package-release.yml`).
-- **Tool locks (`security.yml`, `agent-scan.yml`, `python-ci.yml`).** All five tool locks (`pip-audit`, `semgrep`, `cisco-ai-skill-scanner`, `cisco-ai-mcp-scanner`, `pytest-xdist`) are re-locked for CPython 3.12 through 3.14 (dropping the 3.11-only pins such as `bracex < 3.11.5` and `numpy < 3.12`). **A caller passing `python-version: "3.11"` to `security.yml` or `agent-scan.yml` must move to 3.12, 3.13, or 3.14** (the default `3.13` is unaffected); on 3.11 the `--only-binary` hash-locked install now fails.
+- **Tool locks (`security.yml`, `agent-scan.yml`, `python-ci.yml`).** All five tool locks (`pip-audit`, `semgrep`, `cisco-ai-skill-scanner`, `cisco-ai-mcp-scanner`, `pytest-xdist`) are re-locked for CPython 3.12 through 3.14 (dropping 3.11-only pins such as `bracex < 3.11.5` and `numpy < 3.12`). **Migration:** a caller passing `python-version: "3.11"` to `security.yml` or `agent-scan.yml` must move to `3.12`, `3.13`, or `3.14` (the default `3.13` is unaffected); on 3.11 the `--only-binary` hash-locked install now fails.
 - **`scripts/new-repo.sh`.** Fallback `python-versions` is `'["3.12", "3.13", "3.14", "3.15"]'`, and `requires-python` inference clamps to the 3.12 floor.
 - **This repository's own CI and fixture.** `ci.yml` drops `debian:12` (Python 3.11) from `fixture-ci` `distros` while keeping `ubuntu:24.04`, `debian:13`, Kali, and Parrot; `fixture/pyproject.toml` raises `requires-python` to `>=3.12`; `pyproject.toml` raises Ruff `target-version` to `py312`.
+
+### New workflows
+
+- **Reusable `pages-deploy.yml` (issue #343, PR #499).** Builds static sites on every event and deploys to Cloudflare Pages with a pinned, integrity-checked `wrangler` only from the default branch or a verified default-branch `v` tag, never from a pull request. Cloudflare credentials come from Doppler over OIDC in a separate deploy job that runs no caller command, with an optional live-URL verify job.
+- **Reusable `node-ci.yml` (issue #500, PR #588).** Runs a `node --test` matrix with optional lint and typecheck steps behind a fail-closed `CI green` gate.
+- **Reusable `stale-actions.yml` and `scripts/stale_actions.py` (issue #395, PR #595).** Reports stale SHA-pinned GitHub Actions across a repository's workflows.
+- **Reusable `markdown-lint.yml` and `scripts/run_markdown_lint.py` (issue #394, PR #599).** Opt-in Markdown linting reusable workflow with strict path confinement and bounded execution.
+- **Own-pipeline `release.yml` and `scripts/check_release_tag.py` (issue #317, PR #609).** Tag-triggered self-release workflow (`push: tags: ['v*.*.*']`) that verifies a GitHub-verified signed annotated tag, `main` reachability (`--branch main`), a green `CI green` check run, no existing release, and a unique valid `CHANGELOG.md` section before creating the GitHub Release in a separate no-checkout `publish` job.
+
+### Security and gate hardening
+
+- **All 14 direct `ci.yml` `harden-runner` jobs moved to `block` (issue #280, PR #611).** Switched all 14 direct jobs in `.github/workflows/ci.yml` from `egress-policy: audit` to `egress-policy: block` with measured per-job `allowed-endpoints` and `disable-telemetry: true`, restored `cache: pip` (`cache-dependency-path: requirements-dev.txt`) on the 5 `setup-python` steps, and pinned the allow-lists in `tests/test_egress_policy.py`.
+- **Unified fail-closed `CI green` gates across 7 reusable workflows (issue #305, PR #606).** Hardened `arduino-ci.yml`, `bash-ci.yml`, `ci-gate.yml`, `node-ci.yml`, `parallel-ci.yml`, `python-ci.yml`, `tofu-ci.yml`, and `scripts/parallel_ci_gate.py` so unexpected skips, cancelled jobs, or malformed verdicts fail closed.
+- **Caller workflow lint in `scripts/audit_baseline.py` (issue #251, PR #610).** Flags pre-SAFO steps and `pull_request_target` jobs that check out untrusted pull request code.
+- **Baseline severity policy and `open-alerts` age audit check (issue #443, PR #581).** Added `baseline/severity-policy.yaml` and open-alert SLA age auditing in `scripts/audit_baseline.py` and `audit.yml`.
+- **Shared Ruff and mypy baseline configs (issue #446, PR #601).** Added `baseline/ruff.toml`, `baseline/mypy.toml`, and an optional `ruff-config` input on `python-ci.yml`.
+- **7-day `--exclude-newer` default in `scripts/tool_locks.py` (issue #585, PR #587).** Enforces the 7-day dependency cooldown when regenerating hash-pinned tool locks.
+- **Egress probe guard hardening (issue #415, PR #571).** Tightened the egress probe guard and scoped the loopback exemption in `tests/test_egress_policy.py`.
+- **`doppler-secrets` action hardening (issues #427, #436, PRs #457, #544, #545).** Strictly validates `required`, treats an unknown tag ancestry verdict as untrusted (fail closed), and reports safe HTTP status and error diagnostics without leaking secrets.
+- **`wiki-publish.yml` hardening (issues #431, #432, #448, PRs #551, #596).** Hardened published tree validation, added an optional `expected-sha` guard, and verified `persist-credentials` scopes strictly to `${{ github.repository }}.wiki`.
+- **`upstream-sync.yml` hardening (issue #486, PR #553).** Hardened record branch rules, added pre-push open-PR and tip rechecks, verified authenticated `github-actions[bot]` push activity before reusing branches or refreshing pull requests, and added opt-in `refresh-stale-pr` (default `false`).
+- **`python-ci.yml` non-root distro and clean Python options (issues #459, #526, PR #552).** Added opt-in `distro-user` (drops privileges after root package setup using atomic `0700` temp directories) and `non-group-writable-python` (prepares a verified interpreter and venv under a clean `0700` prefix).
+- **8 Python CodeQL fixes in tests (issue #536, PR #538).** Resolved CodeQL alerts #104 through #111 across test fixtures and helpers.
+
+### CI reliability, speed, and tooling
+
+- **`python-ci.yml` parallel `xdist: true` default and single-leg coverage (issue #409, PR #598).** Enabled `pytest-xdist` by default in `python-ci.yml` and documented single-leg coverage execution.
+- **SHA-256-verified caching for CI tool downloads (issue #372, PR #593).** Cached verified release binaries across `scripts/fetch-release.sh` and 8 workflows (`arduino-ci.yml`, `base-image-digest.yml`, `bash-ci.yml`, `container-release.yml`, `python-package-release.yml`, `security.yml`, `tofu-ci.yml`, `verify-published.yml`).
+- **Docker mirror pull retries without S3 egress (issues #428, #474, PR #559).** Added bounded mirror pull retries and removed the Docker Hub S3 blob endpoint from `base-image-digest.yml`, `bash-ci.yml`, `container-release.yml`, and `python-ci.yml`.
+- **Distro test leg stall bounds (issue #410, PR #590).** Hardened `python-ci.yml` and `bash-ci.yml` distro test legs against silent 10-minute stalls.
+- **Opt-in `skip-docs-only` in `security.yml` and per-area skip gating in `ci-gate` (issues #462, #554, PRs #556, #557).** Added opt-in docs-only skipping to `security.yml` and optional `area-skippable-jobs` support to `.github/actions/ci-gate` and `scripts/ci_gate.py`.
+- **Multi-file `pip-audit-requirements` in `security.yml` (issue #256, PR #604).** Accepts multiple requirement lock files in `pip-audit-requirements`.
+- **`vendored-drift.yml` and `token-drift.yml` lock extensions and gate output (issue #300, PR #605).** Allowed optional `note` and `outputs` keys in lock files (with pinned `generator_sha256` verification, sanitized outside-root `PATH`, and bounded output) and added a `result` output on `vendored-drift.yml` for `ci-gate.yml`.
+- **Shared `scripts/changelog_fragments.py` (issue #461, PR #584).** Added a stdlib-only fragment validator, PR checker, assembler, and release helper for `fragment-check-command` in `python-ci.yml` and `bash-ci.yml`.
+- **Multi-owner live repository auto-enumeration in `scripts/audit_baseline.py` (issue #442, PR #600).** Added live owner/org repository discovery to `audit.yml` and `scripts/audit_baseline.py`.
+- **`scripts/new-repo.sh` stack detection (issue #320, PR #592).** Added automatic detection for OpenTofu (`tofu-ci.yml`), Arduino (`arduino-ci.yml`), and Cloudflare Pages (`pages-deploy.yml`).
+- **`scripts/fleet_status.py` and `scripts/trivy_sarif_summary.py` improvements (issues #397, #405, PRs #573, #574).** Fixed unknown totals, encoding, multi-org handling, and truncation in `fleet_status.py`; improved Trivy failed-scan diagnostics for vendor gate severity in `trivy_sarif_summary.py` and `container-release.yml`.
+- **Own-pipeline test quality and speed (issues #304, #414, #448, #475, #539, #547, #548, #555, PRs #540, #543, #549, #550, #558, #572, #596, #607).** Enforced offline download skip failures in CI and enabled `pytest -rs`; sharded `ci.yml` into 8 balanced test shards and 7 `dast-live` groups; added a 60% `scripts/` coverage gate, `mypy` across `scripts/`, `scripts/doppler-ci-set.sh` hardening and 40 tests, and `classify_changes` diff-entry status validation; added the `tests/workflow_files.py` AST meta-guard for `.yaml` and `action.yaml` collection; checked composite actions outside `.github/actions` for BuildKit pins; fixed host gitconfig isolation in pytest fixtures; cleaned pre-existing Ruff lint/format issues in `scripts/`.
+
+### Dependencies, tool locks, and base images
+
+- **Tool locks and scanners (issues #198, #541, #546, #565, PRs #542, #567, #568, #586).** Updated Semgrep to `1.190.0`, `cisco-ai-skill-scanner` to `2.3.4`, and refreshed `pytest-xdist` and Cisco scanner locks; cleared the expired `CVE-2026-103111` risk register exception in `baseline/risk-register.yaml` and `ci.yml`.
+- **Pinned actions and dev dependencies (issues #198, #463, PRs #490, #502, #530, #537, #560, #561, #570, #583).** Bumped `step-security/harden-runner` to `v2.24.1`, `actions/create-github-app-token` to `v3.5.0`, `pypa/gh-action-pypi-publish` to `v1.14.3`, and the Dependabot actions group; updated `ruff` (`0.17.8`), `pyyaml` (`6.0.5`), and fixture `python`/`alpine` base digests.
+
+### Documentation and templates
+
+- **Versioning and deprecation policy (issue #316, PR #602).** Added [docs/wiki/Versioning-and-deprecation.md](docs/wiki/Versioning-and-deprecation.md) and the `### Deprecated` contract under `## Unreleased`.
+- **README workflow table and count parity guard (issue #319, PR #603).** `scripts/gen_wiki.py --check` verifies `README.md` workflow/action tables, count headings, and caller YAML examples against live definitions.
+- **Starter caller, exit codes, cooldown docs, and roadmap catch-up (issues #258, #317, #406, #444, #445, #449, PRs #575, #578, #579, #591, #608, #609).** Added `examples/config-notes-dotfiles-caller.yml`; documented script exit-code conventions and exceptions; fixed Dependabot cooldown doc drift with boundary tests; addressed review triage follow-ups across `verify_main.py`, `project-sync.yml`, DAST tests, and docs; documented `v1.22.0` through `v1.45.0` in `docs/wiki/Roadmap.md`; replaced stale `# v1.3.1` / `# v1.4.0` README pin examples with `# vX.Y.Z`.
+
+## v1.44.0 (2026-12-09)
 
 ### Added: opt-in SARIF severity limit (issue #496)
 
@@ -36,6 +89,8 @@ The CPython support floor moves from 3.11 to 3.12 (fleet servers run Ubuntu 24.0
 - Release listing reads 100 per page and fails if all 30 pages are full instead of choosing from a partial list. A pinned tag that moves to another SHA is recorded and held as a new revision.
 - Once the new commit's hold has ended and an update is planned, an open pull request of this job for an older commit of a moved tag makes the plan fail with an instruction to close it; the next run can propose the new commit. The job does not refresh the pull request automatically.
 - The plan has a `build` output. On a schedule or manual start on the default branch, a dry run builds and checks any candidate, including one held or already proposed, and writes nothing; from any other event or ref it plans only. `branch-prefix` rejects Git-invalid names and the reserved `upstream-seen/` namespace; an unreadable `seen.json` on an existing record branch fails the run.
+
+## v1.43.0 (2026-12-06)
 
 ### New: opt-in `upstream-sync.yml` (issue #484)
 
@@ -51,11 +106,15 @@ A new reusable workflow generalized from the upstream watcher in Mastodon_Tweaks
 - **`fixture/Dockerfile` and `fixture/gyst-fixture/Dockerfile`** now start `FROM mirror.gcr.io/library/<image>:<tag>@sha256:<digest>`, with the digests they already had (the mirror serves the same index digests as Docker Hub; checked for both). Main run 46549238135 failed in `fixture / Container build` pulling `python:3.14-slim`: the Docker Hub blob redirect to `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, the same class as #472. That S3 host is still NOT allowed (any bucket can be addressed through the `Host` header); `mirror.gcr.io:443` is already in the allow-lists. No workflow file changes. No caller sees a difference: the images are the fixture's own.
 - **Guard.** `tests/test_workflows.py` fails if a FROM in either fixture Dockerfile is not `mirror.gcr.io/library/...@sha256:...`, with a negative case proving it bites. Dependabot keeps tracking both directories; if its pull request ever rewrites the registry prefix, the test fails it.
 
+## v1.42.0 (2026-11-29)
+
 ### Fixed: setup-buildx no longer pulls BuildKit from Docker Hub (issue #472)
 
 - **`container-release.yml` and `python-ci.yml`** (the only users of `docker/setup-buildx-action`; the test collects `.yml`, `.yaml` and composite actions) now set `driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:<digest>`, the `moby/buildkit:buildx-stable-1` index digest, which equals Docker Hub's. In Reach-Around Release run 46277068843 the Docker Hub pull was redirected to `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com`, which is not in the `block` allow-list, and the build timed out. That S3 host is deliberately NOT added: a virtual-hosted S3 hostname lets the HTTP `Host` header pick any bucket, an exfiltration path from a job that holds a secret. `python-ci.yml`'s `allowed-endpoints` default gains `mirror.gcr.io:443` for its docker job (already allowed in `container-release.yml`).
 - **Evidence.** The pinned image pulled and booted in five `block`-mode runs (harden-runner v2.23.0, `container-release.yml`'s default list without the S3 host) with no denied-domain message: amd64 runs 46280826286, 46280841531, 46280848636 and native arm64 (`ubuntu-24.04-arm`) runs 46281747819, 46281810253. In every run harden-runner's egress report listed `mirror.gcr.io` (dockerd) as the only host the pull contacted. `python-ci.yml`'s own docker job in `block` is covered by CI, not by these runs.
 - **One reference, updated by Dependabot.** `tests/test_workflows.py` holds the single approved reference (`BUILDKIT_IMAGE`) and requires every setup-buildx step to match it exactly. Dependabot cannot edit `driver-opts`, so `.github/buildkit/Dockerfile` (`FROM moby/buildkit:buildx-stable-1@sha256:...` and a non-root `USER` so the Trivy configuration scan passes; never built) is tracked by the `docker` ecosystem on the weekly Monday schedule with the 7-day cooldown; its pull request fails the test until the constant and the four `driver-opts` lines are edited to the same digest. Owner: the repository maintainer. Bound: a BuildKit bump is evaluated in the first weekly run after its 7-day cooldown, and one that fixes a security problem is merged within 14 days.
+
+## v1.41.0 (2026-11-29)
 
 ### New: opt-in `node-typecheck.yml` (issue #468)
 
@@ -66,6 +125,8 @@ A new reusable workflow. Nothing existing changes: a caller sees it only by addi
   allow-list is fixed (`github.com`, `api.github.com`, `registry.npmjs.org`, the results receiver) with no extension input.
   Node comes from the runner's tool cache (`node-version`, default `22`). `egress-policy` is `audit` or `block` (default
   `block`). `contents: read`, no secret, `persist-credentials: false`, harden-runner `disable-sudo`.
+
+## v1.40.0 (2026-11-28)
 
 ### Added: `skip-docs-only` in tofu-ci (issue #460)
 
@@ -80,6 +141,8 @@ Callers must add `pull-requests: read` to their `permissions:` when they bump, w
 ### Added: a Dependabot template with the 7-day cooldown, and an audit that reads the value (issue #445)
 
 `examples/dependabot-template.yml` is a `dependabot.yml` for a new repository with GitHub Actions, pip, docker, npm and gomod entries, each with `cooldown: default-days: 7`. The weekly audit's `dependabot-config` check used to look for the word `cooldown`; it now parses the file and fails a repository whose update entry has no cooldown, no `default-days`, or a `default-days` or `semver-*-days` under 7 (the failure names the ecosystem and value). A cooldown never delays a Dependabot security update. `examples/dependabot-gyst.yml` moved from a 2-day to a 7-day cooldown to match, so a repository that copied it will now fail the audit until it re-copies the value.
+
+## v1.37.0 (2026-11-25)
 
 ### Fixed: failed Semgrep scans show safe finding locations (issue #435)
 
