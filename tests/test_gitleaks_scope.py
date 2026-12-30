@@ -19,7 +19,6 @@ import selectors
 import shutil
 import subprocess
 import tarfile
-import tempfile
 import time
 
 import pytest
@@ -428,58 +427,71 @@ def _run_bounded_fetch(
     max_bytes: int = MAX_GITLEAKS_ARCHIVE_BYTES,
     deadline_seconds: float = GITLEAKS_DOWNLOAD_DEADLINE_SECONDS,
 ) -> bytes:
-    """Run a download command enforcing both a hard byte cap and a wall-clock deadline."""
+    """Run a download command enforcing a hard stdout byte cap, bounded stderr, and a wall-clock deadline."""
     deadline = time.monotonic() + deadline_seconds
     chunks: list[bytes] = []
+    err_buf = bytearray()
     total = 0
-    with tempfile.TemporaryFile() as stderr_file:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr_file)
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        os.set_blocking(fd, False)
-        sel = selectors.DefaultSelector()
-        try:
-            sel.register(fd, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
-                if not sel.select(timeout=remaining):
-                    raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+    out_fd = proc.stdout.fileno()
+    err_fd = proc.stderr.fileno()
+    os.set_blocking(out_fd, False)
+    os.set_blocking(err_fd, False)
+    sel = selectors.DefaultSelector()
+    open_fds = {out_fd, err_fd}
+    try:
+        sel.register(out_fd, selectors.EVENT_READ)
+        sel.register(err_fd, selectors.EVENT_READ)
+        while open_fds:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+            events = sel.select(timeout=remaining)
+            if not events:
+                raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+            for key, _ in events:
+                fd = key.fd
                 try:
-                    chunk = os.read(fd, min(65536, max_bytes - total + 1))
+                    read_size = min(65536, max_bytes - total + 1) if fd == out_fd else 4096
+                    chunk = os.read(fd, read_size)
                 except BlockingIOError:
                     continue
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
                 if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError(f"download exceeded {max_bytes} byte limit")
-                chunks.append(chunk)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
-            try:
-                rc = proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired as err:
-                raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline") from err
-            if rc != 0:
-                stderr_file.seek(0)
-                detail = _CONTROL_CHARS.sub(" ", stderr_file.read(512).decode("utf-8", errors="replace")).strip()
-                raise OSError(f"download exited {rc}: {detail}" if detail else f"download exited {rc}")
-        except BaseException:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
-            raise
-        finally:
-            sel.close()
-            proc.stdout.close()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+                    sel.unregister(fd)
+                    open_fds.discard(fd)
+                    continue
+                if fd == out_fd:
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"download exceeded {max_bytes} byte limit")
+                    chunks.append(chunk)
+                elif len(err_buf) < 512:
+                    err_buf.extend(chunk[: 512 - len(err_buf)])
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as err:
+            raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline") from err
+        if rc != 0:
+            detail = _CONTROL_CHARS.sub(" ", bytes(err_buf).decode("utf-8", errors="replace")).strip()
+            raise OSError(f"download exited {rc}: {detail}" if detail else f"download exited {rc}")
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        raise
+    finally:
+        sel.close()
+        proc.stdout.close()
+        proc.stderr.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
     return b"".join(chunks)
 
 

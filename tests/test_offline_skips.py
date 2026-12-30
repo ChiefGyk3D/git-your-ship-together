@@ -234,6 +234,14 @@ def test_bounded_fetch_non_zero_exit_raises_oserror_with_sanitized_stderr():
     assert "\x1b" not in str(exc_info.value)
 
 
+def test_bounded_fetch_bounds_large_stderr_without_deadlock_or_disk_growth():
+    script = "import sys\nsys.stderr.buffer.write(b'E' * 500000)\nsys.stderr.buffer.flush()\nsys.exit(7)\n"
+    cmd = [sys.executable, "-c", script]
+    with pytest.raises(OSError, match="download exited 7:") as exc_info:
+        test_gitleaks_scope._run_bounded_fetch(cmd, max_bytes=1024, deadline_seconds=10.0)
+    assert len(str(exc_info.value)) < 600
+
+
 def test_download_gitleaks_verifies_sha256_and_passes_hardened_curl_flags(monkeypatch):
     payload = b"verified-archive-bytes"
     digest = hashlib.sha256(payload).hexdigest()
