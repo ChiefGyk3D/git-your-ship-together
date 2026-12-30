@@ -250,6 +250,10 @@ def test_release_workflow_security_properties():
             assert "--latest=false" not in step["run"]
             assert "--clobber" not in step["run"]
 
+    # Verify step explicitly pins --branch main.
+    verify_step = next(s for s in verify["steps"] if s.get("id") == "verify")
+    assert "--branch main" in verify_step["run"]
+
     # Every uses: is pinned to a 40-hex SHA with a # vX.Y.Z comment.
     uses_re = re.compile(r"uses:\s*(?P<action>[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)@(?P<ref>\S+)(?P<rest>.*)$")
     pinned_count = 0
@@ -434,8 +438,21 @@ def test_tag_commit_sha_mismatch_fails_closed():
 )
 def test_off_main_commits_fail_closed(compare_status, ahead_by, merge_base_sha):
     api = StubApi(_happy_routes(compare_status=compare_status, ahead_by=ahead_by, merge_base_sha=merge_base_sha))
-    with pytest.raises(mod.CheckFailure, match="not reachable from default branch"):
+    with pytest.raises(mod.CheckFailure, match="not reachable from branch"):
         mod.verify_commit_on_default_branch(api, GOOD_REPO, GOOD_COMMIT_SHA)
+
+
+def test_required_branch_pins_main_even_if_default_branch_changes():
+    # Daybreak R4-1 (Low/X1,D1): --branch main compares against main directly, ignoring default_branch metadata.
+    routes = _happy_routes(default_branch="staging", compare_status="identical", ahead_by=0)
+    routes[f"/repos/{GOOD_REPO}/compare/main...{GOOD_COMMIT_SHA}"] = (
+        200,
+        {"status": "diverged", "ahead_by": 1, "behind_by": 0, "merge_base_commit": {"sha": OTHER_SHA}},
+        {},
+    )
+    api = StubApi(routes)
+    with pytest.raises(mod.CheckFailure, match="not reachable from branch"):
+        mod.verify_commit_on_default_branch(api, GOOD_REPO, GOOD_COMMIT_SHA, required_branch="main")
 
 
 @pytest.mark.parametrize(

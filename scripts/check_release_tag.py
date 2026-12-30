@@ -489,12 +489,21 @@ def verify_tag_and_signature(api: Any, repo: str, tag: str, expected_sha: str | 
     return commit_sha
 
 
-def verify_commit_on_default_branch(api: Any, repo: str, commit_sha: str) -> str:
-    """Verify `commit_sha` is identical to or an ancestor of the repository's default branch."""
-    repo_doc = api.get(f"/repos/{repo}")
-    if not isinstance(repo_doc, dict):
-        raise CheckFailure("unexpected repository metadata response")
-    branch = repo_doc.get("default_branch")
+def verify_commit_on_default_branch(
+    api: Any,
+    repo: str,
+    commit_sha: str,
+    *,
+    required_branch: str | None = None,
+) -> str:
+    """Verify `commit_sha` is identical to or an ancestor of `required_branch` (or the repository's default branch)."""
+    if required_branch is not None:
+        branch: Any = required_branch
+    else:
+        repo_doc = api.get(f"/repos/{repo}")
+        if not isinstance(repo_doc, dict):
+            raise CheckFailure("unexpected repository metadata response")
+        branch = repo_doc.get("default_branch")
     if (
         not isinstance(branch, str)
         or not branch
@@ -503,12 +512,12 @@ def verify_commit_on_default_branch(api: Any, repo: str, commit_sha: str) -> str
         or any(ch.isspace() for ch in branch)
         or _has_forbidden_control_chars(branch, allow_newlines=False)
     ):
-        raise CheckFailure(f"invalid default_branch in repository metadata: {q(branch)}")
+        raise CheckFailure(f"invalid branch name for reachability check: {q(branch)}")
 
     encoded_branch = urllib.parse.quote(branch, safe="")
     cmp_doc = api.get(f"/repos/{repo}/compare/{encoded_branch}...{commit_sha}")
     if not isinstance(cmp_doc, dict):
-        raise CheckFailure("unexpected compare response when checking default-branch reachability")
+        raise CheckFailure("unexpected compare response when checking branch reachability")
     status = cmp_doc.get("status")
     ahead_by = cmp_doc.get("ahead_by")
     merge_base = cmp_doc.get("merge_base_commit")
@@ -520,7 +529,7 @@ def verify_commit_on_default_branch(api: Any, repo: str, commit_sha: str) -> str
         or merge_base_sha != commit_sha
     ):
         raise CheckFailure(
-            f"tagged commit {commit_sha[:12]} is not reachable from default branch {q(branch)} "
+            f"tagged commit {commit_sha[:12]} is not reachable from branch {q(branch)} "
             f"(status={q(status)}, ahead_by={q(ahead_by)})"
         )
     return branch
@@ -721,11 +730,12 @@ def run_checks(
     required_check: str,
     notes_out: Path | None,
     github_output: str | None,
+    required_branch: str | None = None,
 ) -> dict[str, str]:
     validate_event(event)
     tag = validate_tag_ref(ref)
     commit_sha = verify_tag_and_signature(api, repo, tag, expected_sha=expected_sha)
-    default_branch = verify_commit_on_default_branch(api, repo, commit_sha)
+    target_branch = verify_commit_on_default_branch(api, repo, commit_sha, required_branch=required_branch)
     green_count = verify_ci_green(api, repo, commit_sha, required_check)
     verify_release_absent(api, repo, tag)
 
@@ -746,7 +756,7 @@ def run_checks(
         write_github_output(github_output, outputs)
 
     print(
-        f"ok   {tag} ({release_date}) -> {commit_sha[:12]} on {q(default_branch)}; "
+        f"ok   {tag} ({release_date}) -> {commit_sha[:12]} on {q(target_branch)}; "
         f"signed annotated tag verified; {green_count} {q(required_check)} check(s) green; "
         f"release notes {len(notes_bytes)} bytes (sha256:{notes_sha256[:12]})"
     )
@@ -761,6 +771,7 @@ def main(argv: list[str], api: Any = None) -> int:
     parser.add_argument("--expected-sha", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--changelog", default="CHANGELOG.md")
+    parser.add_argument("--branch", default=None)
     parser.add_argument("--required-check", default="CI green")
     parser.add_argument("--notes-out", type=Path, default=None)
     parser.add_argument("--api-base", default=API)
@@ -788,6 +799,7 @@ def main(argv: list[str], api: Any = None) -> int:
             required_check=required_check,
             notes_out=args.notes_out,
             github_output=os.environ.get("GITHUB_OUTPUT"),
+            required_branch=args.branch,
         )
     except (CheckFailure, ApiError) as exc:
         print(f"::error title=release-check::{exc}")

@@ -86,6 +86,7 @@ jobs:
             --event "$RELEASE_EVENT" \
             --ref "$RELEASE_REF" \
             --expected-sha "$RELEASE_SHA" \
+            --branch main \
             --changelog CHANGELOG.md \
             --required-check "CI green" \
             --notes-out "$NOTES_OUT"
