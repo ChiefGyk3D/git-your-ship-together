@@ -19,6 +19,7 @@ line-length = 120
 "scripts/fleet_status.py" = ["S310", "SIM105"]
 "scripts/gen_wiki.py" = ["S603", "S607", "SIM108"]
 "scripts/parallel_ci_plan.py" = ["S101"]
+"scripts/run_markdown_lint.py" = ["S101", "S603", "SIM105"]
 "scripts/stale_actions.py" = ["RUF100", "S101", "S110", "S310", "SIM103", "SIM105"]
 "scripts/tool_locks.py" = ["S603"]
 "scripts/upstream_sync.py" = ["S310", "S603", "S607"]
