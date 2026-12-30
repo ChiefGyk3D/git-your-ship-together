@@ -16,8 +16,10 @@ dependency tree into CI.
    archive with a fatal `sha256sum -c -`, verifies that `rumdl` sits at the archive root as a regular non-symlink
    file, and installs it under `RUNNER_TEMP`.
 3. Walks the checkout without following symlinks using `scripts/run_markdown_lint.py` (inlined byte for byte), matches
-   repository-relative paths against the configured `files` globs, validates any optional `config` path, and executes
-   `rumdl check --output-format github --no-cache` with a scrubbed environment, bounded timeouts, and bounded output.
+   repository-relative paths against every configured `files` glob, validates any explicit or auto-discovered config
+   file via `O_NOFOLLOW`, copies the verified regular-file bytes into a private `0700` staging directory, and executes
+   `rumdl check --output-format github --no-cache` inside that staging directory (passing `--config` for the staged
+   config or `--no-config` when none applies) with a scrubbed environment, bounded timeouts, and bounded output.
 
 Exit codes follow [Exit codes](Exit-codes.md):
 
@@ -64,7 +66,7 @@ byte.
 - It never interpolates caller inputs into a shell command line and never passes raw globs to a shell.
 - It never follows symlinks, never opens FIFOs or non-regular files, never reads files outside the repository root,
   and never treats an inline `key=value` string as a `config` file path.
-- It never silently passes when `files` matches zero regular Markdown files, and never masks a tool, configuration, or
-  confinement error as a clean run when `fail-on-findings: false`.
+- It never silently passes when any configured pattern in `files` matches zero regular Markdown files, and never masks
+  a tool, configuration, or confinement error as a clean run when `fail-on-findings: false`.
 - It never lets untrusted Markdown content emit GitHub Actions workflow commands other than `error`, `warning`, or
   `notice` annotations.

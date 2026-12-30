@@ -363,10 +363,12 @@ def test_runner_matches_default_globs_skips_git_and_scrubs_env(tmp_path):
         "--output-format",
         "github",
         "--no-cache",
+        "--no-config",
         "--",
         "./README.md",
         "./docs/nested/guide.md",
     ]
+    assert Path(calls[0]["cwd"]) != repo
     child_env = calls[0]["env"]
     assert "RUMDL_OUTPUT_FORMAT" not in child_env
     assert "SECRET_TOKEN" not in child_env
@@ -553,12 +555,17 @@ def test_runner_refuses_symlinks_fifos_missing_matches_and_oversize_files(tmp_pa
     # Empty match fails closed
     res_empty = _run_script(root=repo, rumdl_bin=stub, files="nonexistent/**/*.md")
     assert res_empty.returncode == 2
-    assert "no Markdown files matched" in res_empty.stdout
+    assert "pattern matched no regular files" in res_empty.stdout
 
     # Missing literal file fails closed even if another pattern matches
     res_lit = _run_script(root=repo, rumdl_bin=stub, files="README.md\nmissing.md")
     assert res_lit.returncode == 2
-    assert "did not match a regular file" in res_lit.stdout
+    assert "pattern matched no regular files" in res_lit.stdout
+
+    # Unmatched wildcard fails closed even when another pattern matches (Daybreak 394-2)
+    res_wild = _run_script(root=repo, rumdl_bin=stub, files="README.md\nsecurity/**/*.md")
+    assert res_wild.returncode == 2
+    assert "security/**/*.md" in res_wild.stdout
 
     # Symlink config refused
     (repo / "link.toml").symlink_to(outside / "cfg.toml")
@@ -631,3 +638,127 @@ def test_runner_enforces_timeout_and_output_cap(tmp_path, monkeypatch):
             config_raw="",
             fail_on_findings=True,
         )
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    [".rumdl.toml", "rumdl.toml", ".config/rumdl.toml", "pyproject.toml", ".markdownlint.json"],
+)
+def test_runner_refuses_symlinked_auto_discovered_config_when_config_input_empty(tmp_path, config_name):
+    """Daybreak 394-1: auto-discovered config symlinks fail closed even when config=''."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.toml").write_text("[global]\n")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Root\n")
+    link = repo / config_name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(outside / "secret.toml")
+
+    stub = _make_stub_rumdl(tmp_path / "rumdl", exit_code=0)
+    res = _run_script(root=repo, rumdl_bin=stub, files="README.md", config="")
+    assert res.returncode == 2
+    assert "discovered config" in res.stdout
+
+
+def test_runner_refuses_symlinked_dotconfig_dir_and_allows_regular_dotconfig_file(tmp_path):
+    """Daybreak 394-1: symlinked .config dir fails closed; unrelated regular .config file is ignored."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "rumdl.toml").write_text("[global]\n")
+
+    repo_bad = tmp_path / "repo-bad"
+    repo_bad.mkdir()
+    (repo_bad / "README.md").write_text("# Root\n")
+    (repo_bad / ".config").symlink_to(outside, target_is_directory=True)
+    stub = _make_stub_rumdl(tmp_path / "rumdl", exit_code=0)
+    res_bad = _run_script(root=repo_bad, rumdl_bin=stub, files="README.md", config="")
+    assert res_bad.returncode == 2
+    assert "discovered config" in res_bad.stdout
+
+    repo_ok = tmp_path / "repo-ok"
+    repo_ok.mkdir()
+    (repo_ok / "README.md").write_text("# Root\n")
+    (repo_ok / ".config").write_text("CONFIG_FOO=y\n")
+    record = tmp_path / "ok-calls.jsonl"
+    stub_ok = _make_stub_rumdl(tmp_path / "rumdl-ok", exit_code=0, record_file=record)
+    res_ok = _run_script(root=repo_ok, rumdl_bin=stub_ok, files="README.md", config="")
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert "--no-config" in json.loads(record.read_text().splitlines()[0])["argv"]
+
+
+def test_runner_discovers_regular_root_config_and_stages_isolated_tree(tmp_path):
+    """Daybreak 394-1 and 394-4: rumdl executes in a private 0700 staging mirror, never the checkout."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "config").write_text("[core]\n")
+    (repo / "README.md").write_text("# Verified content\n")
+    (repo / "secret.txt").write_text("do not stage\n")
+    (repo / ".rumdl.toml").write_text("[global]\nline-length = 120\n")
+
+    inspect_out = tmp_path / "staged-info.json"
+    stub = _make_stub_rumdl(
+        tmp_path / "rumdl-inspect",
+        exit_code=0,
+        extra_body=(
+            "import pathlib, stat\n"
+            "cwd = pathlib.Path.cwd()\n"
+            "entries = sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob('*'))\n"
+            f"pathlib.Path({str(inspect_out)!r}).write_text(json.dumps({{"
+            "'cwd': str(cwd), 'mode': stat.S_IMODE(cwd.stat().st_mode), "
+            "'entries': entries, 'readme': (cwd / 'README.md').read_text(), "
+            "'argv': sys.argv[1:]"
+            "}))\n"
+        ),
+    )
+    res = _run_script(root=repo, rumdl_bin=stub, files="README.md", config="")
+    assert res.returncode == 0, res.stdout + res.stderr
+    info = json.loads(inspect_out.read_text())
+    assert Path(info["cwd"]) != repo
+    assert info["mode"] == 0o700
+    assert info["entries"] == [".rumdl.toml", "README.md"]
+    assert info["readme"] == "# Verified content\n"
+    assert "--config" in info["argv"] and "./.rumdl.toml" in info["argv"]
+    assert "--no-config" not in info["argv"]
+
+
+def test_runner_discovers_pyproject_only_when_tool_rumdl_section_exists(tmp_path):
+    repo_plain = tmp_path / "plain"
+    repo_plain.mkdir()
+    (repo_plain / "README.md").write_text("# Root\n")
+    (repo_plain / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+    rec_plain = tmp_path / "plain.jsonl"
+    stub_plain = _make_stub_rumdl(tmp_path / "rumdl-plain", exit_code=0, record_file=rec_plain)
+    assert _run_script(root=repo_plain, rumdl_bin=stub_plain, files="README.md").returncode == 0
+    assert "--no-config" in json.loads(rec_plain.read_text().splitlines()[0])["argv"]
+
+    repo_rumdl = tmp_path / "with-rumdl"
+    repo_rumdl.mkdir()
+    (repo_rumdl / "README.md").write_text("# Root\n")
+    (repo_rumdl / "pyproject.toml").write_text("[tool.rumdl]\nline-length = 120\n")
+    rec_rumdl = tmp_path / "with-rumdl.jsonl"
+    stub_rumdl = _make_stub_rumdl(tmp_path / "rumdl-py", exit_code=0, record_file=rec_rumdl)
+    assert _run_script(root=repo_rumdl, rumdl_bin=stub_rumdl, files="README.md").returncode == 0
+    argv = json.loads(rec_rumdl.read_text().splitlines()[0])["argv"]
+    assert "--config" in argv and "./pyproject.toml" in argv
+
+
+def test_fixture_markdown_and_workflow_are_never_skipped_as_docs_only():
+    """Daybreak 394-3: fixture/markdown/sample.md is outside ci.yml docs-only-patterns."""
+    cc_spec = importlib.util.spec_from_file_location("classify_changes", REPO / "scripts" / "classify_changes.py")
+    assert cc_spec is not None and cc_spec.loader is not None
+    cc = importlib.util.module_from_spec(cc_spec)
+    cc_spec.loader.exec_module(cc)
+
+    ci = yaml.safe_load(CI_WORKFLOW.read_text())
+    classify_step = next(s for s in ci["jobs"]["changes"]["steps"] if s.get("id") == "c")
+    patterns = cc.compile_patterns(classify_step["with"]["docs-only-patterns"], "docs-only-patterns", True)
+    for path in (
+        "fixture/markdown/sample.md",
+        ".github/workflows/markdown-lint.yml",
+        "scripts/run_markdown_lint.py",
+    ):
+        docs_only, _ = cc.classify([{"filename": path}], patterns, [])
+        assert docs_only is False, f"{path} must never be classified as docs-only"

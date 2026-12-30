@@ -15,6 +15,12 @@ runs), never through shell interpolation:
   RUMDL_BIN            path to the verified executable rumdl binary
   MD_ROOT              checkout root directory (default: current working dir)
 
+All matched Markdown files and the resolved configuration file are read through
+descriptor-relative ``O_NOFOLLOW`` opens, verified with ``fstat`` as regular
+files within size bounds, and materialized into a private ``0700`` staging
+directory before ``rumdl`` runs. ``rumdl`` never reads the checkout tree
+directly, closing both auto-discovered symlink configs and TOCTOU path swaps.
+
 Exit codes follow GYST's standard three-code contract (docs/wiki/Exit-codes.md):
 
   0  Every matched file passed rumdl, or findings were reported with
@@ -22,13 +28,15 @@ Exit codes follow GYST's standard three-code contract (docs/wiki/Exit-codes.md):
   1  Confirmed Markdown lint findings with ``fail-on-findings: true`` and zero
      tool/config errors.
   2  Input, configuration, path confinement, symlink/non-regular file, empty
-     match, timeout, oversize output, or rumdl execution error. Always takes
-     precedence over 1 and fails even when ``fail-on-findings: false``.
+     or unmatched pattern, timeout, oversize output, or rumdl execution error.
+     Always takes precedence over 1 and fails even when
+     ``fail-on-findings: false``.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import re
 import selectors
@@ -38,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from functools import cache
 from pathlib import Path
 
@@ -51,11 +60,22 @@ MAX_SCANNED_FILES = 50_000
 MAX_MATCHED_FILES = 5000
 MAX_CONFIG_BYTES = 1 * 1024 * 1024
 MAX_MARKDOWN_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_STAGED_BYTES = 64 * 1024 * 1024
 BATCH_SIZE = 200
 BATCH_TIMEOUT_SECONDS = 120.0
 TOTAL_TIMEOUT_SECONDS = 300.0
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 SKIP_DIRS = frozenset({".git"})
+AUTO_CONFIG_CANDIDATES = (
+    ".rumdl.toml",
+    "rumdl.toml",
+    ".config/rumdl.toml",
+    "pyproject.toml",
+    ".markdownlint.json",
+    ".markdownlint.jsonc",
+    ".markdownlint.yaml",
+    ".markdownlint.yml",
+)
 
 ALLOWED_ANNOTATION_RE = re.compile(r"^::(?P<cmd>error|warning|notice)(?P<rest>(?:\s+(?:(?!::).)*)?::.*)$")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -135,10 +155,6 @@ def parse_patterns(raw: str) -> list[tuple[str, ...]]:
     if not patterns:
         raise LintError("files must contain at least one pattern")
     return patterns
-
-
-def is_literal_pattern(pat_parts: tuple[str, ...]) -> bool:
-    return not any(seg == "**" or "*" in seg or "?" in seg for seg in pat_parts)
 
 
 def match_segment(pat: str, text: str) -> bool:
@@ -225,8 +241,30 @@ def open_root_fd(root: Path) -> int:
     return fd
 
 
-def verify_confined_regular_file(root_fd: int, rel_path: str, *, max_bytes: int, label: str) -> None:
-    """Traverse from root_fd component by component with O_NOFOLLOW and fstat S_ISREG."""
+def _read_bounded_fd(fd: int, *, max_bytes: int, label: str, rel_path: str) -> bytes:
+    """Read at most ``max_bytes`` from an already-opened regular-file descriptor."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise LintError(f"{label} {rel_path!r} exceeds the {max_bytes}-byte size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def read_confined_regular_file(
+    root_fd: int,
+    rel_path: str,
+    *,
+    max_bytes: int,
+    label: str,
+    missing_ok: bool = False,
+) -> bytes | None:
+    """Traverse from root_fd with O_NOFOLLOW, verify S_ISREG, and read bounded bytes."""
     parts = rel_path.split("/")
     cur_fd = root_fd
     opened_dirs: list[int] = []
@@ -238,6 +276,15 @@ def verify_confined_regular_file(root_fd: int, rel_path: str, *, max_bytes: int,
             try:
                 next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
+                if missing_ok and exc.errno == errno.ENOENT:
+                    return None
+                if missing_ok and exc.errno == errno.ENOTDIR:
+                    try:
+                        seg_st = os.lstat(seg, dir_fd=cur_fd)
+                    except OSError:
+                        seg_st = None
+                    if seg_st is not None and not stat.S_ISLNK(seg_st.st_mode):
+                        return None
                 raise LintError(
                     f"{label} directory component {seg!r} is missing, a symlink, or not a directory"
                 ) from exc
@@ -246,17 +293,45 @@ def verify_confined_regular_file(root_fd: int, rel_path: str, *, max_bytes: int,
         try:
             file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
         except OSError as exc:
+            if missing_ok and exc.errno == errno.ENOENT:
+                return None
             raise LintError(f"{label} {rel_path!r} is missing, a symlink, or unreadable") from exc
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
             raise LintError(f"{label} {rel_path!r} is not a regular file")
         if st.st_size > max_bytes:
             raise LintError(f"{label} {rel_path!r} exceeds the {max_bytes}-byte size limit")
+        return _read_bounded_fd(file_fd, max_bytes=max_bytes, label=label, rel_path=rel_path)
     finally:
         if file_fd is not None:
             os.close(file_fd)
         for fd in reversed(opened_dirs):
             os.close(fd)
+
+
+def discover_confined_config(root_fd: int) -> tuple[str, bytes] | None:
+    """Verify every auto-discovered root config candidate via O_NOFOLLOW and pick the first active one."""
+    selected: tuple[str, bytes] | None = None
+    for candidate in AUTO_CONFIG_CANDIDATES:
+        data = read_confined_regular_file(
+            root_fd,
+            candidate,
+            max_bytes=MAX_CONFIG_BYTES,
+            label="discovered config",
+            missing_ok=True,
+        )
+        if data is None or selected is not None:
+            continue
+        if candidate == "pyproject.toml":
+            try:
+                parsed = tomllib.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+                continue
+            tool = parsed.get("tool")
+            if not isinstance(tool, dict) or "rumdl" not in tool:
+                continue
+        selected = (candidate, data)
+    return selected
 
 
 def verify_rumdl_bin(raw_bin: str) -> str:
@@ -279,16 +354,37 @@ def verify_rumdl_bin(raw_bin: str) -> str:
     return raw_bin
 
 
-def collect_matched_files(root_fd: int, patterns: list[tuple[str, ...]]) -> list[str]:
-    """Walk root_fd without following symlinks and return sorted confined relative paths."""
+def _write_staged_file(stage_dir: Path, rel_path: str, data: bytes) -> None:
+    """Write verified bytes into the private staging tree at ``rel_path``."""
+    dest = stage_dir / rel_path
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+    finally:
+        os.close(fd)
+
+
+def collect_and_stage_matched_files(
+    root_fd: int,
+    patterns: list[tuple[str, ...]],
+    stage_dir: Path,
+    *,
+    already_staged: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Walk root_fd without following symlinks, verify every match, and stage its bytes."""
     matched: list[str] = []
-    literal_hits: dict[tuple[str, ...], bool] = {p: False for p in patterns if is_literal_pattern(p)}
+    pattern_hits: dict[tuple[str, ...], bool] = {p: False for p in patterns}
     scanned_files = 0
+    staged_bytes = 0
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
     def walk(dir_fd: int, rel_parts: tuple[str, ...], depth: int) -> None:
-        nonlocal scanned_files
+        nonlocal scanned_files, staged_bytes
         if depth > MAX_DEPTH:
             raise LintError(f"repository directory depth exceeds {MAX_DEPTH}")
         try:
@@ -313,18 +409,12 @@ def collect_matched_files(root_fd: int, patterns: list[tuple[str, ...]]) -> list
                 if any(match_path(p, child_parts) for p in patterns):
                     raise LintError(f"matched path {'/'.join(child_parts)!r} is a symlink")
                 if any(
-                    is_literal_pattern(p) and len(p) > len(child_parts) and p[: len(child_parts)] == child_parts
-                    for p in patterns
-                ):
-                    raise LintError(f"path {'/'.join(child_parts)!r} traverses a symlink")
-                if any(
-                    not is_literal_pattern(p)
-                    and len(p) > len(child_parts)
+                    len(p) > len(child_parts)
                     and all(seg != "**" and "*" not in seg and "?" not in seg for seg in p[: len(child_parts)])
                     and p[: len(child_parts)] == child_parts
                     for p in patterns
                 ):
-                    raise LintError(f"glob prefix {'/'.join(child_parts)!r} traverses a symlink")
+                    raise LintError(f"path prefix {'/'.join(child_parts)!r} traverses a symlink")
                 continue
 
             if stat.S_ISDIR(lst.st_mode):
@@ -368,20 +458,26 @@ def collect_matched_files(root_fd: int, patterns: list[tuple[str, ...]]) -> list
                     raise LintError(f"matched path {rel_str!r} is not a regular file")
                 if fst.st_size > MAX_MARKDOWN_BYTES:
                     raise LintError(f"matched file {rel_str!r} exceeds the {MAX_MARKDOWN_BYTES}-byte size limit")
+                data = _read_bounded_fd(file_fd, max_bytes=MAX_MARKDOWN_BYTES, label="matched file", rel_path=rel_str)
             finally:
                 os.close(file_fd)
+
+            if rel_str not in already_staged:
+                staged_bytes += len(data)
+                if staged_bytes > MAX_TOTAL_STAGED_BYTES:
+                    raise LintError(f"total staged Markdown size exceeds {MAX_TOTAL_STAGED_BYTES} bytes")
+                _write_staged_file(stage_dir, rel_str, data)
 
             matched.append(rel_str)
             if len(matched) > MAX_MATCHED_FILES:
                 raise LintError(f"matched file count exceeds {MAX_MATCHED_FILES}")
             for p in hit_patterns:
-                if p in literal_hits:
-                    literal_hits[p] = True
+                pattern_hits[p] = True
 
     walk(root_fd, (), 0)
-    missing_literals = ["/".join(p) for p, seen in literal_hits.items() if not seen]
-    if missing_literals:
-        raise LintError(f"path did not match a regular file in the repository: {missing_literals[0]!r}")
+    unmatched = ["/".join(p) for p, seen in pattern_hits.items() if not seen]
+    if unmatched:
+        raise LintError(f"pattern matched no regular files in the repository: {unmatched[0]!r}")
     if not matched:
         raise LintError("no Markdown files matched the configured files patterns")
     return sorted(matched)
@@ -521,20 +617,45 @@ def run_lint(
     batch_timeout: float = BATCH_TIMEOUT_SECONDS,
 ) -> int:
     patterns = parse_patterns(files_raw)
-    config_rel = validate_config_relpath(config_raw) if config_raw else ""
+    explicit_config = validate_config_relpath(config_raw) if config_raw else ""
     verified_bin = verify_rumdl_bin(rumdl_bin)
 
-    root_fd = open_root_fd(root)
-    try:
-        if config_rel:
-            verify_confined_regular_file(root_fd, config_rel, max_bytes=MAX_CONFIG_BYTES, label="config")
-        matched = collect_matched_files(root_fd, patterns)
-    finally:
-        os.close(root_fd)
+    with (
+        tempfile.TemporaryDirectory(prefix="rumdl-home.") as clean_home,
+        tempfile.TemporaryDirectory(prefix="rumdl-stage.") as stage_root,
+    ):
+        stage_dir = Path(stage_root)
+        os.chmod(stage_dir, 0o700)
+        staged_config_rel = ""
 
-    findings = False
-    started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="rumdl-home.") as clean_home:
+        root_fd = open_root_fd(root)
+        try:
+            if explicit_config:
+                cfg_bytes = read_confined_regular_file(
+                    root_fd,
+                    explicit_config,
+                    max_bytes=MAX_CONFIG_BYTES,
+                    label="config",
+                )
+                assert cfg_bytes is not None
+                _write_staged_file(stage_dir, explicit_config, cfg_bytes)
+                staged_config_rel = explicit_config
+            else:
+                discovered = discover_confined_config(root_fd)
+                if discovered is not None:
+                    staged_config_rel, cfg_bytes = discovered
+                    _write_staged_file(stage_dir, staged_config_rel, cfg_bytes)
+            matched = collect_and_stage_matched_files(
+                root_fd,
+                patterns,
+                stage_dir,
+                already_staged=frozenset({staged_config_rel}) if staged_config_rel else frozenset(),
+            )
+        finally:
+            os.close(root_fd)
+
+        findings = False
+        started = time.monotonic()
         clean_env = {
             "PATH": "/usr/bin:/bin",
             "HOME": clean_home,
@@ -546,15 +667,17 @@ def run_lint(
         for i in range(0, len(matched), BATCH_SIZE):
             batch = matched[i : i + BATCH_SIZE]
             argv = [verified_bin, "check", "--output-format", "github", "--no-cache"]
-            if config_rel:
-                argv.extend(["--config", f"./{config_rel}"])
+            if staged_config_rel:
+                argv.extend(["--config", f"./{staged_config_rel}"])
+            else:
+                argv.append("--no-config")
             argv.append("--")
             argv.extend(f"./{path}" for path in batch)
 
             remaining = total_timeout - (time.monotonic() - started)
             rc, stdout_text, stderr_text = run_bounded_batch(
                 argv,
-                cwd=root,
+                cwd=stage_dir,
                 env=clean_env,
                 timeout_seconds=min(batch_timeout, remaining),
             )

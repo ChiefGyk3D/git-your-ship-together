@@ -681,8 +681,9 @@ jobs:
       allow-prefixes: "build(deps):,build(deps-dev):,docker:,ci(deps):,chore(deps):"
 
   # markdown-lint.yml at this ref in block mode: downloads the pinned rumdl binary through fetch_release with its
-  # mandatory SHA-256 and lints fixture/markdown/sample.md. Hostile globs, symlinks, FIFOs, advisory mode, and
-  # workflow-command neutralization are proved by tests/test_markdown_lint.py against stub binaries.
+  # mandatory SHA-256 and lints fixture/markdown/sample.md (which is outside docs-only-patterns, so changes to the
+  # fixture, workflow, or runner always run this job). Hostile globs, symlinks, FIFOs, advisory mode, staged
+  # execution, and workflow-command neutralization are proved by tests/test_markdown_lint.py against stub binaries.
   fixture-markdown-lint:
     name: fixture markdown lint
     needs: changes
