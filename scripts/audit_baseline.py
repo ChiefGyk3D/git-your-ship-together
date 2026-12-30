@@ -2386,6 +2386,7 @@ def _read_repo_pages(
     path = f"{base_path}?{base_query}"
     items: list[object] = []
     seen_pages: set[int] = {1}
+    seen_feed_keys: set[str] = set()
     last_code = 0
     pages_succeeded = 0
     expected_total: int | None = None
@@ -2428,6 +2429,19 @@ def _read_repo_pages(
             page_items = body
         if len(page_items) > REPO_PAGE_SIZE:
             return code, pages_succeeded, items, "unexpected repository page size"
+        for raw_item in page_items:
+            if isinstance(raw_item, dict):
+                raw_owner = raw_item.get("owner")
+                raw_name = raw_item.get("name")
+                if (
+                    isinstance(raw_owner, dict)
+                    and isinstance(raw_owner.get("login"), str)
+                    and isinstance(raw_name, str)
+                ):
+                    item_key = f"{raw_owner['login'].lower()}/{raw_name.lower()}"
+                    if item_key in seen_feed_keys:
+                        return code, pages_succeeded, items, "duplicate repository entry in paginated listing"
+                    seen_feed_keys.add(item_key)
         pages_succeeded += 1
         items.extend(page_items)
 
@@ -2487,8 +2501,42 @@ def _verify_repo_has_branches(owner: str, name: str, fetch: Fetcher) -> tuple[bo
     return len(body) > 0, None
 
 
+def _unique_owner_repos(owner: str, items: list[object]) -> tuple[set[str], set[str]]:
+    """Return (all_unique_keys, private_unique_keys) for valid owner-matching repository items."""
+    all_keys: set[str] = set()
+    private_keys: set[str] = set()
+    owner_lower = owner.lower()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_owner = item.get("owner")
+        name = item.get("name")
+        if (
+            not isinstance(item_owner, dict)
+            or not isinstance(item_owner.get("login"), str)
+            or type(item_owner["login"]) is not str
+            or not isinstance(name, str)
+            or type(name) is not str
+        ):
+            continue
+        login = item_owner["login"]
+        if (
+            login.lower() != owner_lower
+            or not OWNER_SEGMENT.fullmatch(login)
+            or not REPO_SEGMENT.fullmatch(name)
+            or name in {".", ".."}
+        ):
+            continue
+        key = f"{login.lower()}/{name.lower()}"
+        all_keys.add(key)
+        if item.get("private") is True:
+            private_keys.add(key)
+    return all_keys, private_keys
+
+
 def _verify_org_private_coverage(org: str, org_items: list[object], fetch: Fetcher) -> str | None:
     """Ensure org enumeration is not silently missing private repos due to a selected-repos App or narrow PAT."""
+    unique_org_repos, unique_org_private = _unique_owner_repos(org, org_items)
     audit_limit = _limits["audit"]
     if audit_limit is not None and _clock() >= audit_limit:
         return "the audit deadline passed while verifying organization repository scope"
@@ -2508,11 +2556,11 @@ def _verify_org_private_coverage(org: str, org_items: list[object], fetch: Fetch
             return f"installation repository_selection is {shown(selection)!r}, want 'all'"
         sample_repos = body["repositories"]
         inst_total = body["total_count"]
-        if inst_total == 0 and org_items:
+        if inst_total == 0 and unique_org_repos:
             return "installation has 0 accessible repositories for non-empty organization"
-        if inst_total > len(org_items):
+        if inst_total > len(unique_org_repos):
             return (
-                f"organization listing returned {len(org_items)} repo(s), "
+                f"organization listing returned {len(unique_org_repos)} unique repo(s), "
                 f"fewer than installation total_count {inst_total}"
             )
         for sample in sample_repos:
@@ -2538,14 +2586,17 @@ def _verify_org_private_coverage(org: str, org_items: list[object], fetch: Fetch
         return (
             f"cannot verify organization private repository coverage (total_private_repos missing); needs {ORG_ADMIN}"
         )
-    private_seen = sum(1 for item in org_items if isinstance(item, dict) and item.get("private") is True)
-    if private_seen < total_private:
-        return f"organization listing returned {private_seen} private repo(s), expected at least {total_private}"
+    if len(unique_org_private) < total_private:
+        return (
+            f"organization listing returned {len(unique_org_private)} unique private repo(s), "
+            f"expected at least {total_private}"
+        )
     return None
 
 
 def _verify_user_private_coverage(owner: str, user_items: list[object], fetch: Fetcher) -> str | None:
     """Ensure PAT /user/repos enumeration belongs to owner and covers every private repository."""
+    _, unique_user_private = _unique_owner_repos(owner, user_items)
     audit_limit = _limits["audit"]
     if audit_limit is not None and _clock() >= audit_limit:
         return "the audit deadline passed while verifying user repository scope"
@@ -2558,17 +2609,11 @@ def _verify_user_private_coverage(owner: str, user_items: list[object], fetch: F
     total_private = body.get("total_private_repos")
     if type(total_private) is not int or total_private < 0:
         return "cannot verify user private repository coverage (total_private_repos missing)"
-    private_seen = sum(
-        1
-        for item in user_items
-        if isinstance(item, dict)
-        and item.get("private") is True
-        and isinstance(item.get("owner"), dict)
-        and isinstance(item["owner"].get("login"), str)
-        and item["owner"]["login"].lower() == owner.lower()
-    )
-    if private_seen < total_private:
-        return f"user listing returned {private_seen} private repo(s), expected at least {total_private}"
+    if len(unique_user_private) < total_private:
+        return (
+            f"user listing returned {len(unique_user_private)} unique private repo(s), "
+            f"expected at least {total_private}"
+        )
     return None
 
 

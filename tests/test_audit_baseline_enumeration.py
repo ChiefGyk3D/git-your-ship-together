@@ -346,7 +346,7 @@ def test_enumerate_owner_fails_closed_on_malformed_repo_entries(bad_item):
         {
             f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
             f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [bad_item], {}),
-            "/installation/repositories?per_page=1": _org_scope_ok(total_count=1),
+            "/installation/repositories?per_page=1": _org_scope_ok([]),
         }
     )
     enum = audit.enumerate_owner_repos(ORG, fetch)
@@ -504,7 +504,8 @@ def test_selected_repos_installation_and_unverified_private_scope_fail_closed():
     )
     enum_pat_short = audit.enumerate_owner_repos(ORG, org_pat_missing_private)
     assert (
-        enum_pat_short.error is not None and "returned 0 private repo(s), expected at least 2" in enum_pat_short.error
+        enum_pat_short.error is not None
+        and "returned 0 unique private repo(s), expected at least 2" in enum_pat_short.error
     )
 
     org_pat_no_count = _HeaderFetcher(
@@ -542,8 +543,61 @@ def test_selected_repos_installation_and_unverified_private_scope_fail_closed():
     )
     enum_user_short = audit.enumerate_owner_repos(OWNER, user_pat_short)
     assert (
-        enum_user_short.error is not None and "returned 0 private repo(s), expected at least 1" in enum_user_short.error
+        enum_user_short.error is not None
+        and "returned 0 unique private repo(s), expected at least 1" in enum_user_short.error
     )
+
+
+def test_duplicate_repo_entries_in_paginated_listing_fail_closed():
+    # E1-02: duplicate repo A returned twice to satisfy total_count=2 while omitting B must fail closed.
+    dup_inst = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
+            "/installation/repositories?per_page=100": (
+                200,
+                _inst_body([_repo_item("priv-a", private=True), _repo_item("Priv-A", private=True)], total_count=2),
+                {},
+            ),
+        }
+    )
+    enum_dup_inst = audit.enumerate_owner_repos(OWNER, dup_inst)
+    assert enum_dup_inst.error is not None and "duplicate repository entry in paginated listing" in enum_dup_inst.error
+
+    # Duplicate across pages of an org feed fails closed even when counts match.
+    dup_org = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                200,
+                [_repo_item("priv-a", owner=ORG, private=True)],
+                {"Link": f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next"'},
+            ),
+            f"/orgs/{ORG}/repos?type=all&per_page=100&page=2": (
+                200,
+                [_repo_item("priv-a", owner=ORG, private=True)],
+                {},
+            ),
+        }
+    )
+    enum_dup_org = audit.enumerate_owner_repos(ORG, dup_org)
+    assert enum_dup_org.error is not None and "duplicate repository entry in paginated listing" in enum_dup_org.error
+
+    # Direct helper check: _verify_org_private_coverage and _verify_user_private_coverage count unique repos only.
+    dup_items = [_repo_item("priv-a", owner=ORG, private=True), _repo_item("Priv-A", owner=ORG, private=True)]
+    org_pat_fetch = _HeaderFetcher(
+        {
+            "/installation/repositories?per_page=1": (403, {"message": "PAT"}, {}),
+            f"/orgs/{ORG}": (200, {"login": ORG, "total_private_repos": 2}, {}),
+        }
+    )
+    org_err = audit._verify_org_private_coverage(ORG, dup_items, org_pat_fetch)
+    assert org_err is not None and "returned 1 unique private repo(s), expected at least 2" in org_err
+
+    user_dup_items = [_repo_item("priv-a", private=True), _repo_item("Priv-A", private=True)]
+    user_pat_fetch = _HeaderFetcher({"/user": (200, {"login": OWNER, "total_private_repos": 2}, {})})
+    user_err = audit._verify_user_private_coverage(OWNER, user_dup_items, user_pat_fetch)
+    assert user_err is not None and "returned 1 unique private repo(s), expected at least 2" in user_err
 
 
 def test_zero_size_repo_with_branch_is_audited_and_unreadable_branch_check_fails_closed():
