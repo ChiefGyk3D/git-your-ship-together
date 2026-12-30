@@ -45,8 +45,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: api.github.com:443 github.com:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -90,8 +92,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: api.github.com:443 files.pythonhosted.org:443 github.com:443 pypi.org:443 raw.githubusercontent.com:443 registry.npmjs.org:443 release-assets.githubusercontent.com:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -111,8 +115,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: api.github.com:443 files.pythonhosted.org:443 github.com:443 pypi.org:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -141,7 +147,9 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: files.pythonhosted.org:443 github.com:443 pypi.org:443 release-assets.githubusercontent.com:443 results-receiver.actions.githubusercontent.com:443
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -150,7 +158,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-          # No pip cache in an audit job: audit.yml (block, Doppler) restores the same key (EX-0001).
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
 
       - name: Install test dependencies
         run: pip install --require-hashes -r requirements-dev.txt
@@ -215,15 +224,18 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: files.pythonhosted.org:443 github.com:443 pypi.org:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-          # No pip cache in an audit job: audit.yml (block, Doppler) restores the same key (EX-0001).
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
       - name: Install test dependencies
         run: pip install --require-hashes -r requirements-dev.txt
       - name: Download shard coverage
@@ -583,8 +595,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: github.com:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: fixture/gyst-fixture/DIGEST
@@ -880,8 +894,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - name: The check fired on the planted fixtures
         env:
           PIN: ${{ needs.fixture-token-drift-planted-pin.outputs.drifted }}
@@ -986,15 +1002,18 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: files.pythonhosted.org:443 ghcr.io:443 github.com:443 mirror.gcr.io:443 pkg-containers.githubusercontent.com:443 pypi.org:443 release-assets.githubusercontent.com:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-          # No pip cache in an audit job: audit.yml (block, Doppler) restores the same key (EX-0001).
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
 
       - name: Install test dependencies
         run: pip install --require-hashes -r requirements-dev.txt
@@ -1002,6 +1021,7 @@ jobs:
       - name: Run the live rescans
         env:
           RESCAN_LIVE: "1"
+          TRIVY_DISABLE_TELEMETRY: "true"
         run: pytest -rs tests/test_verify_published.py -k live
 
   # dast.yml at this ref over the fixture's loopback server, which sends the
@@ -1082,15 +1102,18 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: files.pythonhosted.org:443 ghcr.io:443 github.com:443 pkg-containers.githubusercontent.com:443 pypi.org:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-          # No pip cache in an audit job: audit.yml (block, Doppler) restores the same key (EX-0001).
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
 
       - name: Install test dependencies
         run: pip install --require-hashes -r requirements-dev.txt
@@ -1136,15 +1159,18 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: files.pythonhosted.org:443 github.com:443 pypi.org:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-          # No pip cache in an audit job: audit.yml (block, Doppler) restores the same key (EX-0001).
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sbom
@@ -1239,8 +1265,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - name: The scanners fired on the planted files
         env:
           SKILL_MAX: ${{ needs.fixture-agent-scan-planted.outputs.skill-max-severity }}
@@ -1280,8 +1308,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: github.com:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1317,8 +1347,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: api.github.com:443 github.com:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1356,8 +1388,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: github.com:443 results-receiver.actions.githubusercontent.com:443
           disable-sudo: true
+          disable-telemetry: true
       # The code that judges a pull request must not come from the pull request: on a pull request this reads the gate
       # action and script from the base commit, otherwise from the commit that triggered the run. The verdict inputs
       # still come from `needs` and the changes job.

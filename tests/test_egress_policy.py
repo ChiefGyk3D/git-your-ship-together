@@ -333,9 +333,9 @@ def test_the_evaluator_follows_github_semantics():
 @pytest.mark.parametrize("path,name,job,steps", list(workflow_jobs()), ids=lambda v: v if isinstance(v, str) else "")
 def test_every_job_gets_the_policy_check_before_harden_runner(path, name, job, steps):
     policy = steps[0]["with"]["egress-policy"]
-    if path.name in ("ci.yml", "main-verify.yml"):
-        pytest.skip("this repository's own workflows are audit by construction, there is nothing to guard")
-    hardcoded = policy == "block"  # audit.yml
+    if path.name == "main-verify.yml":
+        pytest.skip("main-verify.yml is audit by construction, there is nothing to guard")
+    hardcoded = policy == "block"  # audit.yml, ci.yml, fleet-status.yml
     declared = declared_policy_inputs(path)
     if not hardcoded:
         check = job["steps"][0]
@@ -848,9 +848,265 @@ def test_every_cache_site_in_the_workflows_was_seen():
     assert kinds.get("hash-verified tool cache"), "the tool caches are the hash-verified exception"
 
 
-def test_this_repositorys_audit_jobs_use_no_cache_that_the_blocking_audit_workflow_restores():
-    """ci.yml jobs are audit by construction and share setup-python's key with audit.yml (block, Doppler)."""
+# Reviewed per-job allow-list for every direct (non-`uses:`) job in `.github/workflows/ci.yml` (issue #280).
+# Measured from green main/PR audit logs and pinned action manifests; any new direct job or new egress host
+# requires an intentional, reviewed update here alongside the workflow diff.
+CI_DIRECT_ALLOWED_ENDPOINTS: dict[str, tuple[str, ...]] = {
+    "changes": (
+        "api.github.com:443",
+        "github.com:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "actionlint": (
+        "api.github.com:443",
+        "files.pythonhosted.org:443",
+        "github.com:443",
+        "pypi.org:443",
+        "raw.githubusercontent.com:443",
+        "registry.npmjs.org:443",
+        "release-assets.githubusercontent.com:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "zizmor": (
+        "api.github.com:443",
+        "files.pythonhosted.org:443",
+        "github.com:443",
+        "pypi.org:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "test": (
+        "files.pythonhosted.org:443",
+        "github.com:443",
+        "pypi.org:443",
+        "release-assets.githubusercontent.com:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "coverage": (
+        "files.pythonhosted.org:443",
+        "github.com:443",
+        "pypi.org:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "fixture-pin": (
+        "github.com:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "token-drift-control": ("results-receiver.actions.githubusercontent.com:443",),
+    "rescan-live": (
+        "files.pythonhosted.org:443",
+        "ghcr.io:443",
+        "github.com:443",
+        "mirror.gcr.io:443",
+        "pkg-containers.githubusercontent.com:443",
+        "pypi.org:443",
+        "release-assets.githubusercontent.com:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "dast-live": (
+        "files.pythonhosted.org:443",
+        "ghcr.io:443",
+        "github.com:443",
+        "pkg-containers.githubusercontent.com:443",
+        "pypi.org:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "fixture-sbom": (
+        "files.pythonhosted.org:443",
+        "github.com:443",
+        "pypi.org:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "agent-scan-control": ("results-receiver.actions.githubusercontent.com:443",),
+    "fixture-ci-gate-action": (
+        "github.com:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "fixture-classify-action": (
+        "api.github.com:443",
+        "github.com:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+    "ci-green": (
+        "github.com:443",
+        "results-receiver.actions.githubusercontent.com:443",
+    ),
+}
+
+
+def ci_direct_harden_runner_problems(doc: dict) -> list[str]:
+    """Every direct (non-`uses:`) job in ci.yml must start unconditionally with harden-runner in literal block mode
+    with its reviewed, sorted allow-list and telemetry disabled, and every setup-python step must restore the pip
+    cache keyed on requirements-dev.txt."""
+    problems: list[str] = []
+    seen_direct: set[str] = set()
+    setup_python_seen = 0
+    jobs_map = doc.get("jobs")
+    if not isinstance(jobs_map, dict) or not jobs_map:
+        return ["ci.yml: jobs mapping is missing or empty"]
+    for name, job in jobs_map.items():
+        if not isinstance(job, dict):
+            problems.append(f"{name}: job definition must be a mapping")
+            continue
+        uses = job.get("uses")
+        if isinstance(uses, str) and uses.strip() and "steps" not in job:
+            continue
+        if "uses" in job:
+            problems.append(f"{name}: malformed job mixes or leaves blank uses ({uses!r})")
+            continue
+        seen_direct.add(name)
+        steps = job.get("steps")
+        if not isinstance(steps, list) or not steps or not isinstance(steps[0], dict):
+            problems.append(f"{name}: direct job must start with a step-security/harden-runner step")
+            continue
+        first = steps[0]
+        if not str(first.get("uses", "")).startswith("step-security/harden-runner@"):
+            problems.append(f"{name}: first step must be step-security/harden-runner@, got {first.get('uses')!r}")
+            continue
+        if "if" in first:
+            problems.append(f"{name}: harden-runner step must be unconditional (found if: {first.get('if')!r})")
+        if "continue-on-error" in first:
+            problems.append(
+                f"{name}: harden-runner step must not set continue-on-error (found {first.get('continue-on-error')!r})"
+            )
+        with_ = first.get("with") if isinstance(first.get("with"), dict) else {}
+        if with_.get("egress-policy") != "block":
+            problems.append(f"{name}: egress-policy must be literal 'block', got {with_.get('egress-policy')!r}")
+        if with_.get("disable-telemetry") is not True:
+            problems.append(f"{name}: disable-telemetry must be true in block mode")
+        allowed = with_.get("allowed-endpoints")
+        if not isinstance(allowed, str) or not allowed.strip():
+            problems.append(f"{name}: allowed-endpoints must be a non-empty literal string")
+        else:
+            if "\n" in allowed or "${{" in allowed or "*" in allowed:
+                problems.append(f"{name}: allowed-endpoints must be a single line with no expressions or wildcards")
+            entries = allowed.split(" ")
+            if entries != sorted(entries) or len(entries) != len(set(entries)):
+                problems.append(f"{name}: allowed-endpoints must be sorted and duplicate-free")
+            for entry in entries:
+                if not re.fullmatch(r"[a-z0-9.-]+:\d+", entry):
+                    problems.append(f"{name}: invalid endpoint entry {entry!r}")
+                if "amazonaws" in entry:
+                    problems.append(f"{name}: shared S3/amazonaws host not allowed ({entry})")
+                if entry.startswith(("check.trivy.dev:", "get.trivy.dev:")):
+                    problems.append(f"{name}: Trivy telemetry/version-check host not allowed ({entry})")
+            if "results-receiver.actions.githubusercontent.com:443" not in entries:
+                problems.append(f"{name}: missing results-receiver.actions.githubusercontent.com:443")
+            if any(
+                isinstance(s, dict) and str(s.get("uses", "")).startswith("raven-actions/actionlint@") for s in steps
+            ):
+                for host in ("pypi.org:443", "files.pythonhosted.org:443"):
+                    if host not in entries:
+                        problems.append(f"{name}: actionlint job missing {host} for pipx pyflakes")
+            expected = CI_DIRECT_ALLOWED_ENDPOINTS.get(name)
+            if expected is None:
+                problems.append(
+                    f"{name}: unreviewed direct job; add its measured allow-list to CI_DIRECT_ALLOWED_ENDPOINTS"
+                )
+            elif tuple(entries) != expected:
+                extra = sorted(set(entries) - set(expected))
+                missing = sorted(set(expected) - set(entries))
+                problems.append(
+                    f"{name}: allowed-endpoints differs from reviewed baseline (extra={extra}, missing={missing})"
+                )
+        for step in steps:
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/setup-python@"):
+                setup_python_seen += 1
+                py_with = step.get("with") if isinstance(step.get("with"), dict) else {}
+                if py_with.get("cache") != "pip":
+                    problems.append(f"{name}: setup-python must enable cache: pip now that the job runs in block mode")
+                if py_with.get("cache-dependency-path") != "requirements-dev.txt":
+                    problems.append(
+                        f"{name}: setup-python must set cache-dependency-path: requirements-dev.txt, "
+                        f"got {py_with.get('cache-dependency-path')!r}"
+                    )
+    missing_jobs = sorted(set(CI_DIRECT_ALLOWED_ENDPOINTS) - seen_direct)
+    if missing_jobs:
+        problems.append(f"ci.yml: expected direct job(s) missing: {missing_jobs}")
+    if setup_python_seen < 5:
+        problems.append(f"expected at least 5 setup-python steps in ci.yml, found {setup_python_seen}")
+    return problems
+
+
+def test_ci_yml_direct_harden_runner_jobs_enforce_block_mode_and_restore_pip_cache():
+    """Issue #280: every direct harden-runner job in ci.yml runs in block mode with an explicit allow-list."""
     doc = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text())
+    assert ci_direct_harden_runner_problems(doc) == []
+
+
+def test_the_ci_yml_block_mode_guard_bites():
+    """Negative control: audit regression, conditional/bypassed harden-runner, unreviewed endpoints, or missing
+    pip cache all fail the guard."""
+    base = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text())
+    assert ci_direct_harden_runner_problems(base) == []
+
+    reverted_audit = copy.deepcopy(base)
+    reverted_audit["jobs"]["actionlint"]["steps"][0]["with"]["egress-policy"] = "audit"
+    assert any("actionlint: egress-policy" in p for p in ci_direct_harden_runner_problems(reverted_audit))
+
+    conditional_hr = copy.deepcopy(base)
+    conditional_hr["jobs"]["changes"]["steps"][0]["if"] = "${{ false }}"
+    assert any("must be unconditional" in p for p in ci_direct_harden_runner_problems(conditional_hr))
+
+    continue_on_error_hr = copy.deepcopy(base)
+    continue_on_error_hr["jobs"]["changes"]["steps"][0]["continue-on-error"] = True
+    assert any("continue-on-error" in p for p in ci_direct_harden_runner_problems(continue_on_error_hr))
+
+    step_before_hr = copy.deepcopy(base)
+    step_before_hr["jobs"]["changes"]["steps"].insert(0, {"name": "Sneaky step", "run": "true"})
+    assert any(
+        "first step must be step-security/harden-runner@" in p for p in ci_direct_harden_runner_problems(step_before_hr)
+    )
+
+    unreviewed_host = copy.deepcopy(base)
+    unreviewed_host["jobs"]["changes"]["steps"][0]["with"]["allowed-endpoints"] = (
+        "api.github.com:443 attacker.example:443 github.com:443 results-receiver.actions.githubusercontent.com:443"
+    )
+    assert any(
+        "differs from reviewed baseline" in p and "attacker.example:443" in p
+        for p in ci_direct_harden_runner_problems(unreviewed_host)
+    )
+
+    unreviewed_job = copy.deepcopy(base)
+    unreviewed_job["jobs"]["new-direct"] = {
+        "runs-on": "ubuntu-latest",
+        "steps": [
+            {
+                "uses": "step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c",
+                "with": {
+                    "egress-policy": "block",
+                    "allowed-endpoints": "results-receiver.actions.githubusercontent.com:443",
+                    "disable-telemetry": True,
+                },
+            }
+        ],
+    }
+    assert any("unreviewed direct job" in p for p in ci_direct_harden_runner_problems(unreviewed_job))
+
+    wildcard = copy.deepcopy(base)
+    wildcard["jobs"]["zizmor"]["steps"][0]["with"]["allowed-endpoints"] = "*.github.com:443"
+    assert any("wildcards" in p for p in ci_direct_harden_runner_problems(wildcard))
+
+    unsorted = copy.deepcopy(base)
+    unsorted["jobs"]["changes"]["steps"][0]["with"]["allowed-endpoints"] = (
+        "github.com:443 api.github.com:443 results-receiver.actions.githubusercontent.com:443"
+    )
+    assert any("sorted" in p for p in ci_direct_harden_runner_problems(unsorted))
+
+    missing_cache = copy.deepcopy(base)
+    py_step = next(
+        s for s in missing_cache["jobs"]["test"]["steps"] if str(s.get("uses", "")).startswith("actions/setup-python@")
+    )
+    del py_step["with"]["cache"]
+    assert any("cache: pip" in p for p in ci_direct_harden_runner_problems(missing_cache))
+
+    no_telemetry_disable = copy.deepcopy(base)
+    del no_telemetry_disable["jobs"]["ci-green"]["steps"][0]["with"]["disable-telemetry"]
+    assert any("disable-telemetry" in p for p in ci_direct_harden_runner_problems(no_telemetry_disable))
+
+
+def test_main_verify_audit_jobs_use_no_non_hash_verified_cache():
+    """main-verify.yml still runs audit by construction and must never restore or save an unverified cache."""
+    doc = yaml.safe_load((REPO / ".github" / "workflows" / "main-verify.yml").read_text())
     seen = 0
     for name, job in doc["jobs"].items():
         steps = job.get("steps") or []
@@ -858,7 +1114,7 @@ def test_this_repositorys_audit_jobs_use_no_cache_that_the_blocking_audit_workfl
             assert steps[0]["with"]["egress-policy"] == "audit"
             seen += 1
             assert [label for label, kind, _ in cache_sites(job) if kind != "hash-verified tool cache"] == [], name
-    assert seen >= 6
+    assert seen >= 3
 
 
 def test_the_expressions_depend_on_the_policy_check_for_exactness():
@@ -1535,8 +1791,8 @@ def test_every_harden_runner_step_blocks_unless_the_policy_says_exactly_audit():
     """The effective policy of every harden-runner step is `block`, or an expression whose fallback is `block`."""
     seen = 0
     for path, name, _job, steps in workflow_jobs():
-        if path.name in ("ci.yml", "main-verify.yml"):
-            continue  # this repository's own workflows are audit by construction
+        if path.name == "main-verify.yml":
+            continue  # main-verify.yml is audit by construction
         seen += 1
         policy = steps[0]["with"]["egress-policy"]
         assert policy == "block" or policy.endswith("'audit' || 'block' }}"), f"{path.name}:{name}: {policy}"
