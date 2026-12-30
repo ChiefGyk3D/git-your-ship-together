@@ -1129,13 +1129,20 @@ def caller_opt_outs(
 
 
 def _calls_shared_workflow(text: str) -> bool:
-    """True when a non-comment `uses:` line invokes a shared workflow in this repository."""
+    """True when a parsed job-level `uses` invokes a shared workflow in this repository."""
+    try:
+        workflow = _workflow_yaml(text)
+    except Exception:
+        return False
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict):
+        return False
     prefix = REUSABLE_PREFIX.lower()
-    for line in text.splitlines():
-        if line.lstrip().startswith("#"):
+    for job in jobs.values():
+        if not isinstance(job, dict):
             continue
-        match = USES.match(line)
-        if match and match["action"].lower().startswith(prefix):
+        uses = job.get("uses")
+        if type(uses) is str and uses.strip().lower().startswith(prefix):
             return True
     return False
 

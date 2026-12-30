@@ -551,3 +551,13 @@ def test_check_workflows_hardens_listing_errors_and_comment_only_shared_prefix()
     }
     results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(answers))
     assert by_check(results)["uses-shared-workflows"][0] == audit.FAIL
+
+    # A valid YAML flow-mapping shared workflow call still satisfies uses-shared-workflows.
+    flow_caller = f"on: [push]\njobs: {{ci: {{uses: {SHARED}python-ci.yml@{PIN}}}}}\n"
+    answers[f"{LOCAL_WORKFLOWS}/ci.yml"] = (200, encoded(flow_caller))
+    answers[f"/repos/{audit.SHARED_REPO}/contents/.github/workflows/python-ci.yml?ref={PIN}"] = (
+        200,
+        encoded("on:\n  workflow_call: {}\njobs: {}\n"),
+    )
+    results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(answers))
+    assert by_check(results)["uses-shared-workflows"][0] == audit.PASS
