@@ -652,6 +652,26 @@ def test_check_workflows_hardens_listing_errors_and_comment_only_shared_prefix()
     results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher({LOCAL_WORKFLOWS: (200, [{"name": 7}])}))
     assert by_check(results)["workflows-pinned"][0] == audit.UNKNOWN
 
+    # Malformed listing alongside a valid workflow still fails closed as UNKNOWN (5103318928).
+    clean_wf = f"name: CI\non: [push]\njobs:\n  ci:\n    uses: {SHARED}python-ci.yml@{PIN} # v1.0.0\n"
+    mixed_answers = {
+        LOCAL_WORKFLOWS: (200, [{"name": "ci.yml"}, {"name": 7}]),
+        f"{LOCAL_WORKFLOWS}/ci.yml": (200, encoded(clean_wf)),
+        f"/repos/{audit.SHARED_REPO}/contents/.github/workflows/python-ci.yml?ref={PIN}": (
+            200,
+            encoded("on:\n  workflow_call: {}\njobs: {}\n"),
+        ),
+    }
+    mixed_status, mixed_detail = by_check(audit.check_workflows(REPO_NAME, fetcher(mixed_answers))[0])[
+        "workflows-pinned"
+    ]
+    assert mixed_status == audit.UNKNOWN and "malformed" in mixed_detail
+
+    # Real findings still take precedence as FAIL over malformed listing entries.
+    bad_wf = f"name: CI\non: [push]\njobs:\n  ci:\n    uses: {SHARED}python-ci.yml@main\n"
+    mixed_answers[f"{LOCAL_WORKFLOWS}/ci.yml"] = (200, encoded(bad_wf))
+    assert by_check(audit.check_workflows(REPO_NAME, fetcher(mixed_answers))[0])["workflows-pinned"][0] == audit.FAIL
+
     # Transport exception on directory listing returns UNKNOWN instead of raising.
     def boom(_path: str, _payload=None):
         raise TimeoutError("timed out")
@@ -728,3 +748,22 @@ def test_flow_style_unpinned_step_and_job_uses_fail_workflows_pinned():
     assert any("no `# vX.Y.Z` comment" in item for item in findings), findings
     status, detail = _audit_single_workflow(spoofed_env, filename="ci.yml")
     assert status == audit.FAIL and "no `# vX.Y.Z` comment" in detail
+
+    # Valid flow-style GYST reusable workflow call WITH a line-bound `# vX.Y.Z` comment passes (5103318956).
+    flow_with_comment = f"on: [push]\njobs: {{ci: {{uses: {SHARED}python-ci.yml@{PIN}}}}} # v1.45.0\n"
+    assert audit.workflow_findings("ci.yml", flow_with_comment) == []
+    assert _audit_single_workflow(flow_with_comment, filename="ci.yml")[0] == audit.PASS
+
+    # Multi-line flow mapping with comma and `# vX.Y.Z` comment on the `uses:` line passes.
+    flow_multiline = f"on: [push]\njobs:\n  ci: {{\n    uses: {SHARED}python-ci.yml@{PIN}, # v1.45.0\n  }}\n"
+    assert audit.workflow_findings("ci.yml", flow_multiline) == []
+    assert _audit_single_workflow(flow_multiline, filename="ci.yml")[0] == audit.PASS
+
+    # Two flow-style jobs sharing one trailing comment still flag the first job as missing its own comment.
+    two_flow_one_comment = (
+        f"on: [push]\njobs: {{a: {{uses: {SHARED}python-ci.yml@{PIN}}}, "
+        f"b: {{uses: {SHARED}security.yml@{PIN}}}}} # v1.45.0\n"
+    )
+    findings = audit.workflow_findings("ci.yml", two_flow_one_comment)
+    assert any("jobs.a" in item and "no `# vX.Y.Z` comment" in item for item in findings), findings
+    assert not any("jobs.b" in item for item in findings), findings

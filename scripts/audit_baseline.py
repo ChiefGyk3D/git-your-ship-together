@@ -81,8 +81,9 @@ SHARED_CI_CALL = re.compile(
 )
 JOB_KEY = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
-USES = re.compile(r"^\s*(?:-\s*)?uses:\s*(?P<action>[^@\s]+)@(?P<ref>\S+)(?P<rest>.*)$")
+USES = re.compile(r"^\s*(?:-\s*)?uses:\s*(?P<action>[^@\s]+)@(?P<ref>[^\s,}\]]+)(?P<rest>.*)$")
 VERSION_COMMENT = re.compile(r"^\s*#\s*v\d+\.\d+(\.\d+)?\s*$")
+FLOW_VERSION_COMMENT = re.compile(r"^(?:[\s}\],]*\s)#\s*v\d+\.\d+(\.\d+)?\s*$")
 IGNORE_VULN = re.compile(r"--ignore-vuln[\s=]+([A-Za-z0-9-]+)")
 # Same-line whitespace only: `\s*` would cross the newline of a bare input
 # declaration and capture the `type:` line beneath it.
@@ -689,8 +690,8 @@ def _is_unpinned_uses(uses: str) -> bool:
     return not action or not sep or not SHA.match(ref)
 
 
-def _workflow_uses_lines(text: str) -> dict[tuple[str, int | None], int]:
-    """Map `(job_id, step_index_or_None)` to the 0-based line number of its `uses` value node."""
+def _workflow_uses_spans(text: str) -> dict[tuple[str, int | None], tuple[int, int]]:
+    """Map `(job_id, step_index_or_None)` to `(line_no, end_col)` for single-line `uses` value nodes."""
     import yaml
 
     root = yaml.compose(text, Loader=_safe_loader())  # noqa: S506 - a SafeLoader subclass
@@ -702,7 +703,7 @@ def _workflow_uses_lines(text: str) -> dict[tuple[str, int | None], int]:
     )
     if not isinstance(jobs_node, yaml.MappingNode):
         return {}
-    out: dict[tuple[str, int | None], int] = {}
+    out: dict[tuple[str, int | None], tuple[int, int]] = {}
     for job_key, job_val in jobs_node.value:
         if not isinstance(job_key, yaml.ScalarNode) or not isinstance(job_val, yaml.MappingNode):
             continue
@@ -711,27 +712,31 @@ def _workflow_uses_lines(text: str) -> dict[tuple[str, int | None], int]:
             if not isinstance(jk, yaml.ScalarNode):
                 continue
             if jk.value == "uses" and isinstance(jv, yaml.ScalarNode):
-                out[(job_id, None)] = jv.start_mark.line
+                if jv.start_mark.line == jv.end_mark.line:
+                    out[(job_id, None)] = (jv.end_mark.line, jv.end_mark.column)
             elif jk.value == "steps" and isinstance(jv, yaml.SequenceNode):
                 for idx, step_node in enumerate(jv.value):
                     if not isinstance(step_node, yaml.MappingNode):
                         continue
                     for sk, sv in step_node.value:
-                        if isinstance(sk, yaml.ScalarNode) and sk.value == "uses" and isinstance(sv, yaml.ScalarNode):
-                            out[(job_id, idx)] = sv.start_mark.line
+                        if (
+                            isinstance(sk, yaml.ScalarNode)
+                            and sk.value == "uses"
+                            and isinstance(sv, yaml.ScalarNode)
+                            and sv.start_mark.line == sv.end_mark.line
+                        ):
+                            out[(job_id, idx)] = (sv.end_mark.line, sv.end_mark.column)
     return out
 
 
-def _line_has_version_comment(lines: list[str], line_no: int | None, action: str, ref: str) -> bool:
-    """True when `lines[line_no]` is a standalone `uses:` line for `action@ref` with `# vX.Y.Z`."""
-    if line_no is None or not 0 <= line_no < len(lines):
+def _line_has_version_comment(lines: list[str], span: tuple[int, int] | None) -> bool:
+    """True when the parsed `uses` node's own line ends with a `# vX.Y.Z` tag comment."""
+    if span is None:
         return False
-    match = USES.match(lines[line_no])
-    if not match:
+    line_no, end_col = span
+    if not 0 <= line_no < len(lines):
         return False
-    line_action = match["action"].strip("'\"")
-    line_ref = match["ref"].strip("'\"")
-    return line_action.lower() == action.lower() and line_ref == ref and bool(VERSION_COMMENT.match(match["rest"]))
+    return bool(FLOW_VERSION_COMMENT.match(lines[line_no][end_col:]))
 
 
 def _is_allowed_safo_preamble(step: object) -> bool:
@@ -875,9 +880,9 @@ def _caller_lint(
     shared_wrapper = allow_shared_project_sync and events == {"workflow_call"}
     lines = text.splitlines()
     try:
-        uses_lines = _workflow_uses_lines(text)
+        uses_spans = _workflow_uses_spans(text)
     except Exception:
-        uses_lines = {}
+        uses_spans = {}
     reusable_prefix_lower = REUSABLE_PREFIX.lower()
 
     jobs = workflow.get("jobs")
@@ -892,10 +897,10 @@ def _caller_lint(
             return
         if cleaned.startswith(("./", "$/")):
             return
-        action, _, ref = cleaned.partition("@")
+        action, _, _ = cleaned.partition("@")
         if action.lower().startswith(reusable_prefix_lower):
-            line_no = uses_lines.get((job_key, step_idx)) if type(job_key) is str else None
-            if not _line_has_version_comment(lines, line_no, action, ref):
+            span = uses_spans.get((job_key, step_idx)) if type(job_key) is str else None
+            if not _line_has_version_comment(lines, span):
                 findings.append(f"{location}: {shown(action)} has no `# vX.Y.Z` comment naming its tag")
 
     for job_id, job in jobs.items():
@@ -994,7 +999,9 @@ def _workflow_line_findings(name: str, text: str) -> list[str]:
             continue  # a local action or workflow has no ref
         if not SHA.match(ref):
             findings.append(f"{shown(name)}:{number}: {shown(action)} pinned to {shown(ref)!r}, not a commit SHA")
-        elif action.startswith(REUSABLE_PREFIX) and not VERSION_COMMENT.match(rest):
+        elif action.startswith(REUSABLE_PREFIX) and not (
+            VERSION_COMMENT.match(rest) or FLOW_VERSION_COMMENT.match(rest)
+        ):
             findings.append(f"{shown(name)}:{number}: {shown(action)} has no `# vX.Y.Z` comment naming its tag")
     return findings
 
@@ -1405,7 +1412,6 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
     opt_outs: list[str] = []
     unread: list[str] = []
     callers = 0
-    workflows_seen = 0
     malformed_listing = False
     reads_doppler = False
     exceptions: set[tuple[str, str]] = set()
@@ -1417,7 +1423,6 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         name = entry["name"]
         if not name.endswith((".yml", ".yaml")):
             continue
-        workflows_seen += 1
         text, detail = local_workflow(f".github/workflows/{name}")
         if text is None:
             missing.append(f"{shown(name)}: {detail}")
@@ -1445,8 +1450,8 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
             caller_opt_outs(name, text, repo, contract, opt_outs, unread)
         except Exception as err:  # Keep parser messages and workflow contents out of the report.
             unread.append(f"{shown(name)}: could not read caller inputs ({type(err).__name__})")
-    if malformed_listing and workflows_seen == 0:
-        workflow_unread.append("workflow listing had malformed entries and no readable workflows")
+    if malformed_listing:
+        workflow_unread.append("workflow listing had malformed entries")
     results = []
     unread.extend(missing)
     status = FAIL if opt_outs else UNKNOWN if unread else PASS
