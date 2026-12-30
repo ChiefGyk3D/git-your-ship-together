@@ -1317,6 +1317,8 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         ref: str,
         seen: frozenset[tuple[str, str, str]],
     ) -> tuple[bool, str]:
+        if ref and not SHA.match(ref):
+            return False, "mutable callee ref"
         target = (owner_repo.lower(), path, ref)
         if target in seen:
             return False, "cyclic reusable workflow call"
@@ -1352,6 +1354,9 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
                         unread_reason = unread_reason or "unsupported remote nested reusable workflow"
                         continue
                     nested_repo, nested_path, nested_ref = nested_target
+                    if nested_ref and not SHA.match(nested_ref):
+                        unread_reason = unread_reason or "mutable nested callee ref"
+                        continue
                     if not nested_ref and ref:
                         nested_ref = ref
                     found, nested_reason = _callee_has_checkout(nested_repo, nested_path, nested_ref, next_seen)

@@ -333,6 +333,22 @@ def test_pull_request_target_reusable_callee_with_checkout_fails_and_unverifiabl
     remote_caller = f"on: pull_request_target\njobs:\n  ext:\n    uses: Other/Repo/.github/workflows/ci.yml@{PIN}\n"
     assert _audit_single_workflow(remote_caller)[0] == audit.UNKNOWN
 
+    # A pinned callee that calls a nested GYST workflow at a mutable ref (`@main`) fails closed (R8-1).
+    pinned_caller = f"on: pull_request_target\njobs:\n  sync:\n    uses: {SHARED}parent.yml@{PIN} # v1.0.0\n"
+    parent_wf = f"on:\n  workflow_call:\njobs:\n  nested:\n    uses: {SHARED}child.yml@main\n"
+    clean_child = (
+        "on:\n  workflow_call:\njobs:\n  noop:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+    )
+    mutable_answers = {
+        LOCAL_WORKFLOWS: (200, [{"name": "sync.yml"}]),
+        f"{LOCAL_WORKFLOWS}/sync.yml": (200, encoded(pinned_caller)),
+        f"/repos/{audit.SHARED_REPO}/contents/.github/workflows/parent.yml?ref={PIN}": (200, encoded(parent_wf)),
+        f"/repos/{audit.SHARED_REPO}/contents/.github/workflows/child.yml?ref=main": (200, encoded(clean_child)),
+    }
+    mutable_results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(mutable_answers))
+    mutable_status, mutable_detail = by_check(mutable_results)["workflows-pinned"]
+    assert mutable_status == audit.UNKNOWN and "mutable" in mutable_detail
+
 
 def test_pull_request_with_checkout_passes():
     wf = (
