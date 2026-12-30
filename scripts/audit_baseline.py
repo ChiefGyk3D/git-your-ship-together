@@ -67,6 +67,12 @@ REQUIRED_CHECK = f"ci / {GATE}"  # what a caller with no derivable gate is held 
 SHARED_REPO = "ChiefGyk3D/git-your-ship-together"
 SHARED_REPO_CHECK = GATE  # this repository runs the gate directly, so the check has no `ci /` prefix
 REUSABLE_PREFIX = "ChiefGyk3D/git-your-ship-together/"
+SAFO_ACTION_REPO = "chiefgyk3d/scrum-around-and-find-out"
+CHECKOUT_ACTION_REPO = "actions/checkout"
+MAX_CALLEE_DEPTH = 4
+MAX_CALLEE_VISITS = 64
+# Steps allowed before the SAFO Action in a caller job: only SHA-pinned runner egress hardening.
+SAFO_PREAMBLE_ALLOWLIST = frozenset({"step-security/harden-runner"})
 # A caller job that uses one of the shared CI workflows, or the gate on its own
 # (`ci-gate.yml`, which is how a security-only caller gets a `CI green`). The
 # release and security workflows have no gate, so a job calling them is not a check.
@@ -75,8 +81,9 @@ SHARED_CI_CALL = re.compile(
 )
 JOB_KEY = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
-USES = re.compile(r"^\s*(?:-\s*)?uses:\s*(?P<action>[^@\s]+)@(?P<ref>\S+)(?P<rest>.*)$")
+USES = re.compile(r"^\s*(?:-\s*)?uses:\s*(?P<action>[^@\s]+)@(?P<ref>[^\s,}\]]+)(?P<rest>.*)$")
 VERSION_COMMENT = re.compile(r"^\s*#\s*v\d+\.\d+(\.\d+)?\s*$")
+FLOW_VERSION_COMMENT = re.compile(r"^(?:[\s}\],]*\s)#\s*v\d+\.\d+(\.\d+)?\s*$")
 IGNORE_VULN = re.compile(r"--ignore-vuln[\s=]+([A-Za-z0-9-]+)")
 # Same-line whitespace only: `\s*` would cross the newline of a bare input
 # declaration and capture the `type:` line beneath it.
@@ -87,6 +94,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 REGISTER = REPO_ROOT / "baseline" / "risk-register.yaml"
 SEVERITY_POLICY = REPO_ROOT / "baseline" / "severity-policy.yaml"
 PRE_COMMIT_HOOK = REPO_ROOT / ".githooks" / "pre-commit"
+SHARED_PROJECT_SYNC = REPO_ROOT / ".github" / "workflows" / "project-sync.yml"
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 
@@ -662,15 +670,327 @@ def check_actions_allowlist(repo: str, fetch: Fetcher) -> Result:
     return Result(repo, "actions-allowlist", PASS, f"GitHub-owned plus {len(patterns)} named third-party pattern(s)")
 
 
-def workflow_findings(name: str, text: str) -> list[str]:
-    """What BASELINE.md forbids in a caller's workflow file."""
+def _action_name(uses: str) -> str:
+    """Normalized action path before `@ref` (stripped, lowercased, trailing slashes removed)."""
+    return uses.strip().partition("@")[0].rstrip("/").lower()
+
+
+def _is_repo_action(uses: str, repo: str) -> bool:
+    """True when `uses` targets `repo` directly or a subpath inside `repo`."""
+    action = _action_name(uses)
+    return action == repo or action.startswith(repo + "/")
+
+
+def _is_unpinned_uses(uses: str) -> bool:
+    """True when a non-local `uses` value lacks a 40-hex commit SHA pin."""
+    cleaned = uses.strip()
+    if cleaned.startswith(("./", "$/")):
+        return False
+    action, sep, ref = cleaned.partition("@")
+    return not action or not sep or not SHA.match(ref)
+
+
+def _workflow_uses_spans(text: str) -> dict[tuple[str, int | None], tuple[int, int]]:
+    """Map `(job_id, step_index_or_None)` to `(line_no, end_col)` for single-line `uses` value nodes."""
+    import yaml
+
+    root = yaml.compose(text, Loader=_safe_loader())  # noqa: S506 - a SafeLoader subclass
+    if not isinstance(root, yaml.MappingNode):
+        return {}
+    jobs_node = next(
+        (v for k, v in root.value if isinstance(k, yaml.ScalarNode) and k.value == "jobs"),
+        None,
+    )
+    if not isinstance(jobs_node, yaml.MappingNode):
+        return {}
+    out: dict[tuple[str, int | None], tuple[int, int]] = {}
+    for job_key, job_val in jobs_node.value:
+        if not isinstance(job_key, yaml.ScalarNode) or not isinstance(job_val, yaml.MappingNode):
+            continue
+        job_id = job_key.value
+        for jk, jv in job_val.value:
+            if not isinstance(jk, yaml.ScalarNode):
+                continue
+            if jk.value == "uses" and isinstance(jv, yaml.ScalarNode):
+                if jv.start_mark.line == jv.end_mark.line:
+                    out[(job_id, None)] = (jv.end_mark.line, jv.end_mark.column)
+            elif jk.value == "steps" and isinstance(jv, yaml.SequenceNode):
+                for idx, step_node in enumerate(jv.value):
+                    if not isinstance(step_node, yaml.MappingNode):
+                        continue
+                    for sk, sv in step_node.value:
+                        if (
+                            isinstance(sk, yaml.ScalarNode)
+                            and sk.value == "uses"
+                            and isinstance(sv, yaml.ScalarNode)
+                            and sv.start_mark.line == sv.end_mark.line
+                        ):
+                            out[(job_id, idx)] = (sv.end_mark.line, sv.end_mark.column)
+    return out
+
+
+def _line_has_version_comment(lines: list[str], span: tuple[int, int] | None) -> bool:
+    """True when the parsed `uses` node's own line ends with a `# vX.Y.Z` tag comment."""
+    if span is None:
+        return False
+    line_no, end_col = span
+    if not 0 <= line_no < len(lines):
+        return False
+    return bool(FLOW_VERSION_COMMENT.match(lines[line_no][end_col:]))
+
+
+def _is_allowed_safo_preamble(step: object) -> bool:
+    """True only for explicitly allowlisted steps appearing before a SAFO Action step."""
+    if not isinstance(step, dict) or "run" in step:
+        return False
+    uses = step.get("uses")
+    if type(uses) is not str or not uses.strip():
+        return False
+    if _is_repo_action(uses, SAFO_ACTION_REPO):
+        return True
+    action_ref, sep, ref = uses.strip().partition("@")
+    if not sep or not SHA.match(ref):
+        return False
+    return action_ref.rstrip("/").lower() in SAFO_PREAMBLE_ALLOWLIST
+
+
+def _strict_equal(left: object, right: object) -> bool:
+    """Recursive equality requiring identical Python types (so bool False != int 0)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_strict_equal(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, dict) and isinstance(right, dict):
+        if len(left) != len(right):
+            return False
+        for key, value in left.items():
+            matches = [rv for rk, rv in right.items() if type(rk) is type(key) and rk == key]
+            if len(matches) != 1 or not _strict_equal(value, matches[0]):
+                return False
+        return True
+    return bool(left == right)
+
+
+def _shared_project_sync_preamble() -> list[dict[Any, Any]] | None:
+    """Exact preamble step sequence before SAFO in this repository's checked-in project-sync.yml.
+
+    Read safely through `_read_file_bytes_capped` (no symlinks, FIFOs, traversal, or oversize files).
+    Returns None on any error so the caller fails closed to the strict `SAFO_PREAMBLE_ALLOWLIST`.
+    """
+    try:
+        raw = _read_file_bytes_capped(
+            SHARED_PROJECT_SYNC, MAX_WORKFLOW_BYTES, REPO_ROOT, UnsafeYaml, "shared project-sync"
+        )
+        doc = _workflow_yaml(raw.decode("utf-8"))
+    except Exception:
+        return None
+    jobs = doc.get("jobs")
+    sync = jobs.get("sync") if isinstance(jobs, dict) else None
+    steps = sync.get("steps") if isinstance(sync, dict) else None
+    if not isinstance(steps, list):
+        return None
+    last_safo = -1
+    for idx, step in enumerate(steps):
+        if isinstance(step, dict) and type(step.get("uses")) is str and _is_repo_action(step["uses"], SAFO_ACTION_REPO):
+            last_safo = idx
+    if last_safo <= 0 or not all(isinstance(step, dict) for step in steps[:last_safo]):
+        return None
+    return list(steps[:last_safo])
+
+
+def _step_label(step: object) -> str:
+    """Short sanitized description of a workflow step for caller-lint findings."""
+    if not isinstance(step, dict):
+        return "malformed step"
+    if "run" in step:
+        step_name = step.get("name")
+        return f"run: {shown(step_name)}" if type(step_name) is str and step_name.strip() else "run"
+    uses = step.get("uses")
+    if type(uses) is str and uses.strip():
+        return f"uses: {shown(uses)}"
+    return "unrecognized step"
+
+
+def _extract_event_names(value: object, name: str, unread: list[str]) -> set[str]:
+    events: set[str] = set()
+    if type(value) is str:
+        if value.strip():
+            events.add(value.strip().lower())
+        else:
+            unread.append(f"{shown(name)}: empty workflow trigger")
+    elif isinstance(value, list):
+        if not value:
+            unread.append(f"{shown(name)}: empty workflow triggers list")
+        for item in value:
+            if type(item) is str and item.strip():
+                events.add(item.strip().lower())
+            else:
+                unread.append(f"{shown(name)}: invalid workflow trigger entry")
+    elif isinstance(value, dict):
+        if not value:
+            unread.append(f"{shown(name)}: empty workflow triggers mapping")
+        for key in value:
+            if type(key) is str and key.strip():
+                events.add(key.strip().lower())
+            else:
+                unread.append(f"{shown(name)}: invalid workflow trigger key")
+    else:
+        unread.append(f"{shown(name)}: invalid workflow triggers")
+    return events
+
+
+def _workflow_events(workflow: dict[Any, Any], name: str, unread: list[str]) -> set[str]:
+    """Normalized top-level trigger event names, handling PyYAML's bare `on` -> `True` key."""
+    trigger_values = [v for k, v in workflow.items() if (type(k) is str and k == "on") or k is True]
+    if not trigger_values:
+        unread.append(f"{shown(name)}: missing workflow triggers")
+        return set()
+    if len(trigger_values) > 1:
+        unread.append(f"{shown(name)}: ambiguous workflow triggers")
+    events: set[str] = set()
+    for value in trigger_values:
+        events |= _extract_event_names(value, name, unread)
+    return events
+
+
+def _caller_lint(
+    name: str,
+    text: str,
+    *,
+    allow_shared_project_sync: bool = False,
+    repo: str | None = None,
+    callee_checkout: Callable[[str, str, str], tuple[bool, str]] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Fail-closed structural checks for caller workflows.
+
+    Flags any step before a SAFO Action (`ChiefGyk3D/scrum-around-and-find-out`) outside the
+    explicit safe preamble allowlist, and any `actions/checkout` step in a workflow whose
+    triggers include `pull_request_target`.
+    """
+    findings: list[str] = []
+    unread: list[str] = []
+    try:
+        workflow = _workflow_yaml(text)
+    except Exception as err:  # Keep parser messages and raw YAML out of reports.
+        unread.append(f"{shown(name)}: could not parse workflow YAML ({type(err).__name__})")
+        return findings, unread
+
+    events = _workflow_events(workflow, name, unread)
+    has_prt = "pull_request_target" in events
+    shared_wrapper = allow_shared_project_sync and events == {"workflow_call"}
+    lines = text.splitlines()
+    try:
+        uses_spans = _workflow_uses_spans(text)
+    except Exception:
+        uses_spans = {}
+    reusable_prefix_lower = REUSABLE_PREFIX.lower()
+
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict):
+        unread.append(f"{shown(name)}: invalid or missing jobs mapping")
+        return findings, unread
+
+    def check_parsed_uses(location: str, raw_uses: str, job_key: object, step_idx: int | None) -> None:
+        cleaned = raw_uses.strip()
+        if _is_unpinned_uses(cleaned):
+            findings.append(f"{location} uses {shown(cleaned)}, not a commit SHA")
+            return
+        if cleaned.startswith(("./", "$/")):
+            return
+        action, _, _ = cleaned.partition("@")
+        if action.lower().startswith(reusable_prefix_lower):
+            span = uses_spans.get((job_key, step_idx)) if type(job_key) is str else None
+            if not _line_has_version_comment(lines, span):
+                findings.append(f"{location}: {shown(action)} has no `# vX.Y.Z` comment naming its tag")
+
+    for job_id, job in jobs.items():
+        where = f"{shown(name)}: jobs.{shown(job_id)}"
+        if not isinstance(job, dict):
+            unread.append(f"{where}: invalid job")
+            continue
+        if "secrets" in job:
+            job_secrets = job.get("secrets")
+            if type(job_secrets) is str and job_secrets.strip().lower() == "inherit":
+                findings.append(f"{where}: secrets: inherit")
+            elif job_secrets is not None and not isinstance(job_secrets, dict):
+                unread.append(f"{where}: invalid secrets")
+        if "uses" in job:
+            job_uses = job.get("uses")
+            if type(job_uses) is not str or not job_uses.strip():
+                unread.append(f"{where}: invalid uses")
+            else:
+                check_parsed_uses(where, job_uses, job_id, None)
+                if has_prt and callee_checkout is not None and repo is not None:
+                    try:
+                        target = _callee(job_uses.strip(), repo)
+                    except UnsafeYaml:
+                        unread.append(f"{where}: invalid callee path or ref under pull_request_target")
+                    else:
+                        if target is None:
+                            unread.append(f"{where}: unsupported remote reusable workflow under pull_request_target")
+                        else:
+                            found_co, reason = callee_checkout(*target)
+                            if found_co:
+                                findings.append(
+                                    f"{where}: pairs pull_request_target with actions/checkout via {shown(job_uses)}"
+                                )
+                            elif reason:
+                                unread.append(
+                                    f"{where}: could not verify pull_request_target callee {shown(job_uses)} ({reason})"
+                                )
+        if "steps" not in job:
+            continue
+        steps = job["steps"]
+        if not isinstance(steps, list):
+            unread.append(f"{where}: invalid steps list")
+            continue
+
+        last_safo_index = -1
+        last_safo_uses = ""
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                unread.append(f"{where}: step #{idx + 1}: invalid step")
+                continue
+            if "uses" in step and "run" in step:
+                unread.append(f"{where}: step #{idx + 1}: step defines both uses and run")
+            uses = step.get("uses")
+            if "uses" in step and (type(uses) is not str or not uses.strip()):
+                unread.append(f"{where}: step #{idx + 1}: invalid uses")
+                continue
+            if type(uses) is str and uses.strip():
+                check_parsed_uses(f"{where}: step #{idx + 1}", uses, job_id, idx)
+                if _is_repo_action(uses, SAFO_ACTION_REPO):
+                    last_safo_index = idx
+                    last_safo_uses = uses
+                if has_prt and _is_repo_action(uses, CHECKOUT_ACTION_REPO):
+                    findings.append(
+                        f"{where}: step #{idx + 1} pairs pull_request_target with actions/checkout ({shown(uses)})"
+                    )
+
+        if last_safo_index > 0:
+            shared_preamble = _shared_project_sync_preamble() if shared_wrapper and job_id == "sync" else None
+            if shared_preamble is not None and _strict_equal(steps[:last_safo_index], shared_preamble):
+                continue
+            for idx in range(last_safo_index):
+                step = steps[idx]
+                if not _is_allowed_safo_preamble(step):
+                    findings.append(
+                        f"{where}: step #{idx + 1} ({_step_label(step)}) runs before SAFO Action "
+                        f"({shown(last_safo_uses)})"
+                    )
+
+    return findings, unread
+
+
+def _workflow_line_findings(name: str, text: str) -> list[str]:
+    """Line-level checks: no `secrets: inherit`, commit-SHA pins, and version comments on GYST calls."""
     findings = []
     for number, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
         if stripped.startswith("#"):
             continue
         if re.match(r"^secrets:\s*inherit\s*$", stripped):
-            findings.append(f"{name}:{number}: secrets: inherit")
+            findings.append(f"{shown(name)}:{number}: secrets: inherit")
         match = USES.match(line)
         if not match:
             continue
@@ -678,9 +998,19 @@ def workflow_findings(name: str, text: str) -> list[str]:
         if action.startswith("./") or action.startswith("$/"):
             continue  # a local action or workflow has no ref
         if not SHA.match(ref):
-            findings.append(f"{name}:{number}: {action} pinned to {ref!r}, not a commit SHA")
-        elif action.startswith(REUSABLE_PREFIX) and not VERSION_COMMENT.match(rest):
-            findings.append(f"{name}:{number}: {action} has no `# vX.Y.Z` comment naming its tag")
+            findings.append(f"{shown(name)}:{number}: {shown(action)} pinned to {shown(ref)!r}, not a commit SHA")
+        elif action.startswith(REUSABLE_PREFIX) and not (
+            VERSION_COMMENT.match(rest) or FLOW_VERSION_COMMENT.match(rest)
+        ):
+            findings.append(f"{shown(name)}:{number}: {shown(action)} has no `# vX.Y.Z` comment naming its tag")
+    return findings
+
+
+def workflow_findings(name: str, text: str) -> list[str]:
+    """What BASELINE.md forbids in a caller's workflow file."""
+    findings = _workflow_line_findings(name, text)
+    lint_findings, _ = _caller_lint(name, text)
+    findings.extend(lint_findings)
     return findings
 
 
@@ -913,6 +1243,29 @@ def caller_opt_outs(
                 unread.append(f"{where}.with.{shown(key)}: unknown callee default")
 
 
+def _calls_shared_workflow(text: str) -> bool:
+    """True when a parsed job-level `uses` invokes a shared workflow in this repository."""
+    try:
+        workflow = _workflow_yaml(text)
+    except Exception:
+        return False
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict):
+        return False
+    prefix = REUSABLE_PREFIX.lower()
+    for job in jobs.values():
+        if not isinstance(job, dict):
+            continue
+        uses = job.get("uses")
+        if type(uses) is str and uses.strip().lower().startswith(prefix):
+            try:
+                if _callee(uses.strip(), SHARED_REPO) is not None:
+                    return True
+            except UnsafeYaml:
+                continue
+    return False
+
+
 def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[tuple[str, str]], set[str]]:
     """The workflow checks, whether any workflow reads DOPPLER_IDENTITY_ID, the advisories ignored, and the gates.
 
@@ -920,7 +1273,15 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
     repository whose workflows never pass `doppler-identity-id` (this shared
     repository, or a caller that fetches nothing) has nothing to set.
     """
-    code, listing = fetch(f"/repos/{repo}/contents/.github/workflows")
+    try:
+        code, listing = fetch(f"/repos/{repo}/contents/.github/workflows")
+    except Exception:
+        detail = "Contents request failed"
+        results = [
+            Result(repo, "workflows-pinned", UNKNOWN, detail),
+            Result(repo, "caller-opt-outs", UNKNOWN, detail),
+        ]
+        return results, False, set(), set()
     if code != 200 or not isinstance(listing, list):
         detail = "no .github/workflows directory" if code == 404 else unreadable(code, listing)
         results = [
@@ -958,23 +1319,115 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         except Exception as err:  # Never echo YAML snippets or parser messages.
             return {}, f"invalid workflow or inputs, {type(err).__name__}"
 
+    callee_memo: dict[tuple[str, str, str], tuple[bool, str]] = {}
+
+    def _callee_has_checkout(
+        owner_repo: str,
+        path: str,
+        ref: str,
+        seen: frozenset[tuple[str, str, str]],
+        visits: list[int],
+    ) -> tuple[bool, str]:
+        if ref and not SHA.match(ref):
+            return False, "mutable callee ref"
+        target = (owner_repo.lower(), path, ref)
+        if target in seen:
+            return False, "cyclic reusable workflow call"
+        if target in callee_memo:
+            return callee_memo[target]
+        if len(seen) >= MAX_CALLEE_DEPTH:
+            return False, "reusable workflow call depth exceeded"
+        visits[0] += 1
+        if visits[0] > MAX_CALLEE_VISITS:
+            return False, "reusable workflow inspection budget exceeded"
+        text, reason = read_workflow(owner_repo, path, ref) if ref else local_workflow(path)
+        if text is None:
+            return False, reason
+        try:
+            doc = _workflow_yaml(text)
+        except Exception as err:
+            return False, f"invalid callee YAML ({type(err).__name__})"
+        jobs = doc.get("jobs")
+        if not isinstance(jobs, dict):
+            return False, "invalid callee jobs mapping"
+        next_seen = seen | {target}
+        unread_reason = ""
+        for job in jobs.values():
+            if not isinstance(job, dict):
+                unread_reason = unread_reason or "invalid callee job"
+                continue
+            if "uses" in job:
+                nested_uses = job.get("uses")
+                if type(nested_uses) is not str or not nested_uses.strip():
+                    unread_reason = unread_reason or "invalid nested callee uses"
+                else:
+                    try:
+                        nested_target = _callee(nested_uses.strip(), owner_repo)
+                    except UnsafeYaml:
+                        unread_reason = unread_reason or "invalid nested callee path or ref"
+                        continue
+                    if nested_target is None:
+                        unread_reason = unread_reason or "unsupported remote nested reusable workflow"
+                        continue
+                    nested_repo, nested_path, nested_ref = nested_target
+                    if nested_ref and not SHA.match(nested_ref):
+                        unread_reason = unread_reason or "mutable nested callee ref"
+                        continue
+                    if not nested_ref and ref:
+                        nested_ref = ref
+                    found, nested_reason = _callee_has_checkout(nested_repo, nested_path, nested_ref, next_seen, visits)
+                    if found:
+                        callee_memo[target] = (True, "")
+                        return True, ""
+                    if nested_reason:
+                        unread_reason = unread_reason or nested_reason
+            if "steps" not in job:
+                continue
+            steps = job["steps"]
+            if not isinstance(steps, list):
+                unread_reason = unread_reason or "invalid callee steps list"
+                continue
+            for step in steps:
+                if not isinstance(step, dict):
+                    unread_reason = unread_reason or "invalid callee step"
+                    continue
+                uses = step.get("uses")
+                if "uses" in step and (type(uses) is not str or not uses.strip()):
+                    unread_reason = unread_reason or "invalid callee step uses"
+                    continue
+                if type(uses) is str and uses.strip() and _is_repo_action(uses, CHECKOUT_ACTION_REPO):
+                    callee_memo[target] = (True, "")
+                    return True, ""
+        if not unread_reason:
+            callee_memo[target] = (False, "")
+        return False, unread_reason
+
+    @cache
+    def callee_checkout(owner_repo: str, path: str, ref: str) -> tuple[bool, str]:
+        return _callee_has_checkout(owner_repo, path, ref, frozenset(), [0])
+
     missing: list[str] = []
     findings: list[str] = []
+    workflow_unread: list[str] = []
     opt_outs: list[str] = []
     unread: list[str] = []
     callers = 0
+    malformed_listing = False
     reads_doppler = False
     exceptions: set[tuple[str, str]] = set()
     gates: set[str] = set()
     for entry in listing:
-        name = entry.get("name", "") if isinstance(entry, dict) else ""
-        if type(name) is not str or not name.endswith((".yml", ".yaml")):
+        if not isinstance(entry, dict) or type(entry.get("name")) is not str:
+            malformed_listing = True
+            continue
+        name = entry["name"]
+        if not name.endswith((".yml", ".yaml")):
             continue
         text, detail = local_workflow(f".github/workflows/{name}")
         if text is None:
             missing.append(f"{shown(name)}: {detail}")
             continue
-        if REUSABLE_PREFIX in text:
+        if _calls_shared_workflow(text):
             callers += 1
         gates |= expected_gates(text)
         # The shared variable, as a whole word: audit.yml reads its own
@@ -982,21 +1435,40 @@ def check_workflows(repo: str, fetch: Fetcher) -> tuple[list[Result], bool, set[
         if re.search(r"(?<![A-Z_])DOPPLER_IDENTITY_ID", text):
             reads_doppler = True
         exceptions |= exceptions_by_tool(text)
-        findings.extend(workflow_findings(name, text))
+        findings.extend(_workflow_line_findings(name, text))
+        allow_shared_project_sync = repo.lower() == SHARED_REPO.lower() and name == "project-sync.yml"
+        lint_findings, lint_unread = _caller_lint(
+            name,
+            text,
+            allow_shared_project_sync=allow_shared_project_sync,
+            repo=repo,
+            callee_checkout=callee_checkout,
+        )
+        findings.extend(lint_findings)
+        workflow_unread.extend(lint_unread)
         try:
             caller_opt_outs(name, text, repo, contract, opt_outs, unread)
         except Exception as err:  # Keep parser messages and workflow contents out of the report.
             unread.append(f"{shown(name)}: could not read caller inputs ({type(err).__name__})")
+    if malformed_listing:
+        workflow_unread.append("workflow listing had malformed entries")
     results = []
     unread.extend(missing)
     status = FAIL if opt_outs else UNKNOWN if unread else PASS
     results.append(Result(repo, "caller-opt-outs", status, "; ".join(opt_outs + unread) or "no caller opt-outs"))
     if findings:
-        results.append(Result(repo, "workflows-pinned", FAIL, "; ".join(findings + missing)))
-    elif missing:
-        results.append(Result(repo, "workflows-pinned", UNKNOWN, "; ".join(missing)))
+        results.append(Result(repo, "workflows-pinned", FAIL, "; ".join(findings + workflow_unread + missing)))
+    elif workflow_unread or missing:
+        results.append(Result(repo, "workflows-pinned", UNKNOWN, "; ".join(workflow_unread + missing)))
     else:
-        results.append(Result(repo, "workflows-pinned", PASS, "every action SHA-pinned, no secrets: inherit"))
+        results.append(
+            Result(
+                repo,
+                "workflows-pinned",
+                PASS,
+                "every action SHA-pinned, no secrets: inherit, caller lint clean",
+            )
+        )
     if callers:
         results.append(
             Result(repo, "uses-shared-workflows", PASS, f"{callers} workflow(s) call git-your-ship-together")

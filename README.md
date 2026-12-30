@@ -114,6 +114,7 @@ project before any caller pins them:
 | `.github/workflows/fixture-upstream-sync.yml` | Runs `upstream-sync.yml` at this ref as a dry run against `fixture/upstream-sync/upstream.json` on pushes to `main` that change upstream-sync files or on manual runs; validates inputs and prints the plan without writing branches or pull requests. Not reusable |
 | `.github/workflows/dependabot-auto-merge-self.yml` | `dependabot-auto-merge.yml` called the same way, so this repository's own bumps exercise it |
 | `.github/workflows/main-verify.yml` | After a push to `main`, every six hours and by hand: read the head commit's required checks; none reported after 10 minutes, start `ci.yml` by `workflow_dispatch` (`actions: write` on that one job) and wait, bounded; fail when a required check is red or never completes. Logic in `scripts/verify_main.py`. See [Verify main](docs/wiki/Verify-main.md) |
+| `.github/workflows/release.yml` | Tag-triggered self-release (`push` of `v*.*.*`): read-only `verify` job runs `scripts/check_release_tag.py` to require a strict `vMAJOR.MINOR.PATCH` signed annotated tag reachable from `main`, green `CI green` on that exact SHA, no existing release, and a non-empty `## vX.Y.Z (YYYY-MM-DD)` entry in `CHANGELOG.md`; checkout-free `publish` job (`contents: write`) verifies the notes SHA-256 and draft absence, then creates the GitHub Release without ever overwriting an existing one. Not reusable |
 | `.github/workflows/wiki.yml` | `wiki-publish.yml` called the same way for this repository's own wiki: `docs/wiki/` is the source and `scripts/gen_wiki.py` the generator, which renders every reusable workflow's inputs table from its YAML. Publishes from `main` only. See [`docs/wiki/Maintaining-this-wiki.md`](docs/wiki/Maintaining-this-wiki.md) |
 | `.github/workflows/audit.yml` | The weekly audit: `scripts/audit_baseline.py` auto-enumerating every non-fork, non-archived, non-empty repository across both owners on Monday 07:00 UTC (logging the diff against `baseline/repos.txt`), with GitHub App installation tokens (one per owner) minted from a key in its own Doppler project; and an issue here for each risk-register entry about to expire. Not reusable; see [The weekly audit](#the-weekly-audit) |
 | `.github/workflows/fleet-status.yml` | The fleet report: `scripts/fleet_status.py` on Monday 06:37 UTC and on demand, one table in the job summary and a JSON artifact: GYST pins against the latest release, open Dependabot alert counts by severity, default-branch protection and required check names, and the newest push result, for the non-archived, non-fork repositories of the owner. Counts only; `contents: read`, no secret, so what the job token cannot read is `n/a`. Not reusable; the script also runs by hand with your own token |
@@ -188,7 +189,7 @@ every third-party action is held to here, and Dependabot moves the pin (see
 SemVer rules, breaking-change criteria, and deprecation windows):
 
 ```yaml
-uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.3.1
+uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # vX.Y.Z
 ```
 
 Resolve a tag with `git ls-remote --tags <repo> 'refs/tags/vX.Y.Z*'` and take
@@ -257,7 +258,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.3.1
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # vX.Y.Z
     permissions:
       contents: read
       pull-requests: read   # the skip-docs-only classify job lists the changed files
@@ -1539,9 +1540,9 @@ See [the workflow page](docs/wiki/Workflow-pr-title-lint.md) for the default ver
 ### Token drift check (the pin against its source)
 
 `token-drift.yml` is `vendored-drift.yml`'s sibling for a file that has an upstream that moves: two sites that share brand
-tokens, where one is the source and the other vendors a pinned copy. It reads the same lock file (`vendored`, `sha256`,
-`source` with `repo`, `path`, `commit`), so one lock serves both workflows; use `vendored-drift.yml` when a generator's output
-must also be checked.
+tokens, where one is the source and the other vendors a pinned copy. It reads the same lock file (required `vendored`,
+`sha256`, `source` with `repo`, `path`, `commit`, plus optional `note` and `outputs`), so one lock serves both workflows; use
+`vendored-drift.yml` when a generator's output must also be checked.
 
 It fails when the lock is malformed or disagrees with the `vendored-path`, `source-repo` or `source-path` you state in the
 caller (an edit of the lock alone cannot retarget it), when the vendored file is not a regular file inside the repository or
@@ -1672,22 +1673,38 @@ Inputs of `node-typecheck.yml`:
 ### Vendored-file drift check
 
 `vendored-drift.yml` is for a file copied from another repository (design tokens, a schema, a shared configuration) that
-must not change except by a deliberate re-vendor. Each vendored file has a lock file in your repository:
+must not change except by a deliberate re-vendor. Each vendored file has a lock file in your repository (required keys
+`vendored`, `sha256` and `source`; optional keys `note` and `outputs`; unknown keys are rejected):
 
 ```json
 {
   "vendored": "vendor/brand/tokens.css",
   "sha256": "<64 lowercase hex characters>",
-  "source": {"repo": "owner/name", "path": "dist/tokens.css", "commit": "<40 hex characters>"}
+  "source": {"repo": "owner/name", "path": "dist/tokens.css", "commit": "<40 hex characters>"},
+  "note": "Optional single-line refresh note",
+  "outputs": [
+    {
+      "generator": "scripts/generate_tokens.py",
+      "generator_sha256": "<64 lowercase hex characters>",
+      "output": "dist/generated.css"
+    }
+  ]
 }
 ```
 
-The job fails when a lock is malformed (exact keys, a real commit id, paths that stay inside the repository, no duplicate
-keys), when the vendored file is not a regular file inside the repository, when its SHA-256 differs from the pin, or, with
-`generator-command`, when that command with `--check` appended exits non-zero (the generated output is stale). No lock file
-is a failure, not a pass. The command is split like a shell would split it but run without one, from the repository root,
-with only `PATH`, `HOME`, `LANG`, `LC_ALL` and `TMPDIR` in its environment. The script is `scripts/check_vendored_drift.py`,
-inlined in the workflow byte for byte, so you can also vendor it and run it locally.
+The job fails when a lock is malformed (missing required keys, unknown keys, duplicate keys, a bad commit id, a control
+character in `note`, paths that escape the repository, or `outputs` entries pointing at symlinks, non-regular files or
+mismatched `generator_sha256`), when the vendored file is not a regular file inside the repository, when its SHA-256 differs
+from the pin, when a lock declares `outputs` without a `generator-command` bound to its single pinned generator, or, with
+`generator-command`, when that command with `--check` appended exits non-zero or exceeds its output cap (the generated output
+is stale). If lock validation, any vendored pin, or any pinned `outputs[].generator_sha256` check fails, `generator-command`
+is not run. No lock file is a failure, not a pass. The command is split like a shell would split it but run without one, from
+the repository root, with only `PATH`, `HOME`, `LANG`, `LC_ALL` and `TMPDIR` in its environment. The script is
+`scripts/check_vendored_drift.py`, inlined in the workflow byte for byte, so you can also vendor it and run it locally.
+
+The workflow exposes a `result` output (`success` or `failure`, empty if the job failed before the check step ran) so callers
+can fold `drift` into their required `CI green` aggregate gate via `ci-gate.yml` (`needs: [ci, drift]`, `if: always()`,
+`needs-json: ${{ toJSON(needs) }}`) or check `needs.drift.outputs.result`:
 
 ```yaml
 on:
@@ -1706,6 +1723,14 @@ jobs:
     with:
       lock-files: vendor/brand/tokens.lock.json
       generator-command: python3 scripts/generate_tokens.py
+
+  gate:
+    if: always()
+    needs: [drift]
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@<sha> # vX.Y.Z
+    permissions: {}
+    with:
+      needs-json: ${{ toJSON(needs) }}
 ```
 
 To share the canonical lint and type-checking baseline across Python repositories (`baseline/ruff.toml` and
@@ -1724,6 +1749,8 @@ Inputs of `vendored-drift.yml`:
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, GitHub only, empty | harden-runner; add the package index an `install-command` reaches to the extra list |
 | `egress-policy-secretless` | `block` | harden-runner policy for this job, which holds no secret; exactly `audit` or `block` |
 | `timeout-minutes` | `10` | Job timeout |
+
+Outputs of `vendored-drift.yml`: `result` (`success` or `failure`, empty if the job failed before the check step ran).
 
 ### Upstream sync
 
@@ -2787,7 +2814,7 @@ permissions:
 
 jobs:
   security:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@<sha> # v1.3.1
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@<sha> # vX.Y.Z
     permissions:
       contents: read
       security-events: write
@@ -2983,7 +3010,7 @@ permissions:
 
 jobs:
   auto-merge:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.4.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@<sha> # vX.Y.Z
     permissions:
       contents: write        # enable auto-merge on the pull request
       pull-requests: write   # read its Dependabot metadata

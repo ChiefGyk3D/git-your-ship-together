@@ -214,6 +214,65 @@ def test_a_bad_root_is_a_usage_error(tmp_path):
     assert done.returncode == 2
 
 
+def test_lock_with_optional_note_and_outputs_passes(tree):
+    write_lock(
+        tree,
+        lock_doc(
+            note="Pin for vendored brand tokens.",
+            outputs=[
+                {
+                    "generator": "scripts/gen-brand-theme.py",
+                    "generator_sha256": sha(b"gen"),
+                    "output": "examples/themes/brand-dark.yaml",
+                }
+            ],
+        ),
+    )
+    done = run(tree)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        lock_doc(note=""),
+        lock_doc(note="bad\n::error::forged"),
+        lock_doc(note="a" * 2001),
+        lock_doc(note=123),
+        lock_doc(outputs=[]),
+        lock_doc(outputs="dist/out.css"),
+        lock_doc(outputs=[{"generator": "../gen.py", "generator_sha256": sha(b"g"), "output": "a.css"}]),
+        lock_doc(outputs=[{"generator": "gen.py", "generator_sha256": "short", "output": "a.css"}]),
+        lock_doc(outputs=[{"generator": "gen.py", "generator_sha256": sha(b"g"), "output": "/abs.css"}]),
+        lock_doc(outputs=[{"generator": "gen.py", "generator_sha256": sha(b"g"), "output": "a.css", "extra": 1}]),
+        lock_doc(
+            outputs=[
+                {"generator": "gen.py", "generator_sha256": sha(b"g"), "output": "a.css"},
+                {"generator": "gen.py", "generator_sha256": sha(b"g"), "output": "a.css"},
+            ]
+        ),
+    ],
+    ids=[
+        "empty note",
+        "newline note",
+        "oversize note",
+        "int note",
+        "empty outputs",
+        "string outputs",
+        "generator traversal",
+        "bad generator_sha256",
+        "output absolute",
+        "extra output key",
+        "duplicate output",
+    ],
+)
+def test_bad_optional_note_or_outputs_fails_even_in_advisory_mode(tree, doc):
+    write_lock(tree, doc)
+    done = run(tree, "--advisory")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "FAIL" in done.stdout and "Traceback" not in done.stderr
+
+
 # --- the workflow's inputs, asserted against the lock -------------------------------------------
 
 

@@ -13,8 +13,9 @@
 #   }
 #
 # Checks, each of which fails the job (`advisory` turns drift, never a malformed input, into a warning):
-#   1. the lock is well formed (exact keys, a real commit id, paths that stay inside the repository) and agrees
-#      with `vendored-path`, `source-repo` and `source-path` when those are given;
+#   1. the lock is well formed (required `vendored`, `sha256`, `source`; optional `note`, `outputs`; unknown
+#      keys rejected; a real commit id; paths that stay inside the repository) and agrees with `vendored-path`,
+#      `source-repo` and `source-path` when those are given;
 #   2. the vendored file is a regular file inside the repository whose SHA-256 equals the pin;
 #   3. with `check-live`: `source-ref` (empty means the default branch) is resolved to ONE commit, the source
 #      file is fetched at exactly that commit, and its SHA-256 must equal the pin. A moving ref is allowed on
@@ -52,7 +53,7 @@ on:
   workflow_call:
     inputs:
       lock-file:
-        description: Repository-relative path of the lock file (JSON with `vendored`, `sha256` and `source`). Required; an empty value fails the job rather than passing with nothing checked.
+        description: Repository-relative path of the lock file (JSON with required `vendored`, `sha256`, `source` and optional `note`, `outputs`). Required; an empty value fails the job rather than passing with nothing checked.
         type: string
         default: ""
       vendored-path:
@@ -186,11 +187,15 @@ jobs:
                   [--expect-vendored PATH] [--expect-source-repo OWNER/NAME] [--expect-source-path PATH]
                   [--check-live [--source-ref REF]] [--advisory]
 
-          The lock is the same file `vendored-drift.yml` reads: one JSON object with exactly these keys:
+          The lock is the same file `vendored-drift.yml` reads: one JSON object with these required keys:
 
               vendored   path of the vendored file, relative to --root
               sha256     the pinned SHA-256 of that file (64 lowercase hex characters)
               source     {"repo": "owner/name", "path": "path/upstream", "commit": "<40 hex>"}
+
+          and optional `note` (non-empty single-line string) and `outputs` (non-empty list of
+          `{"generator", "generator_sha256", "output"}` objects); unknown keys are rejected. Generator
+          outputs themselves are verified by `vendored-drift.yml`.
 
           Checks, in order. Malformed input is an error; a difference is drift. Both exit 1, every problem is printed
           (one `FAIL` line each), and nothing is skipped silently.
@@ -219,7 +224,9 @@ jobs:
           import json
           import os
           import re
+          import stat
           import sys
+          import unicodedata
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -229,10 +236,16 @@ jobs:
           COMMIT = re.compile(r"[0-9a-f]{40}")
           REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
           REF = re.compile(r"[A-Za-z0-9._/-]{1,200}")
-          LOCK_KEYS = {"vendored", "sha256", "source"}
-          SOURCE_KEYS = {"repo", "path", "commit"}
+          REQUIRED_LOCK_KEYS = frozenset({"vendored", "sha256", "source"})
+          OPTIONAL_LOCK_KEYS = frozenset({"note", "outputs"})
+          LOCK_KEYS = REQUIRED_LOCK_KEYS | OPTIONAL_LOCK_KEYS
+          SOURCE_KEYS = frozenset({"repo", "path", "commit"})
+          OUTPUT_KEYS = frozenset({"generator", "generator_sha256", "output"})
+          DISALLOWED_NOTE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
           MAX_LOCK_BYTES = 1 << 20
           MAX_BYTES = 16 << 20
+          MAX_NOTE_CHARS = 2000
+          MAX_OUTPUTS = 100
           API = "https://api.github.com"
           API_VERSION = "2022-11-28"
           TIMEOUT = 30
@@ -289,11 +302,66 @@ jobs:
 
 
           def read_lock(path: Path) -> object:
-              if not path.is_file():
-                  raise ValueError("not a regular file")
-              if path.stat().st_size > MAX_LOCK_BYTES:
-                  raise ValueError(f"larger than {MAX_LOCK_BYTES} bytes")
-              return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicates)
+              flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+              fd = os.open(path, flags)
+              try:
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode):
+                      raise ValueError("not a regular file")
+                  if st.st_size > MAX_LOCK_BYTES:
+                      raise ValueError(f"larger than {MAX_LOCK_BYTES} bytes")
+                  chunks: list[bytes] = []
+                  total = 0
+                  while True:
+                      chunk = os.read(fd, 65536)
+                      if not chunk:
+                          break
+                      total += len(chunk)
+                      if total > MAX_LOCK_BYTES:
+                          raise ValueError(f"larger than {MAX_LOCK_BYTES} bytes")
+                      chunks.append(chunk)
+              finally:
+                  os.close(fd)
+              return json.loads(b"".join(chunks).decode("utf-8"), object_pairs_hook=reject_duplicates)
+
+
+          def check_note(name: str, value: object) -> list[str]:
+              if not isinstance(value, str) or not value.strip():
+                  return [f"{name}: note must be a non-empty string"]
+              if len(value) > MAX_NOTE_CHARS:
+                  return [f"{name}: note is longer than {MAX_NOTE_CHARS} characters"]
+              if any(unicodedata.category(ch) in DISALLOWED_NOTE_CATEGORIES for ch in value):
+                  return [f"{name}: note must not contain control or format characters"]
+              return []
+
+
+          def check_outputs_schema(name: str, value: object) -> list[str]:
+              if not isinstance(value, list) or not value:
+                  return [f"{name}: outputs must be a non-empty list"]
+              if len(value) > MAX_OUTPUTS:
+                  return [f"{name}: outputs has more than {MAX_OUTPUTS} entries"]
+              problems: list[str] = []
+              seen_outputs: set[str] = set()
+              for idx, entry in enumerate(value):
+                  label = f"{name}: outputs[{idx}]"
+                  if not isinstance(entry, dict):
+                      problems.append(f"{label} must be an object with exactly {sorted(OUTPUT_KEYS)}")
+                      continue
+                  if set(entry) != OUTPUT_KEYS:
+                      problems.append(f"{label} keys must be exactly {sorted(OUTPUT_KEYS)}, got {q(sorted(map(str, entry)))}")
+                  gen_pin = entry.get("generator_sha256")
+                  if not isinstance(gen_pin, str) or not SHA256.fullmatch(gen_pin):
+                      problems.append(f"{label}.generator_sha256 must be 64 lowercase hex characters")
+                  if relative(entry.get("generator")) is None:
+                      problems.append(f"{label}.generator must be a plain relative path")
+                  out_rel = relative(entry.get("output"))
+                  if out_rel is None:
+                      problems.append(f"{label}.output must be a plain relative path")
+                  elif out_rel in seen_outputs:
+                      problems.append(f"{label}.output {q(out_rel)} is listed twice")
+                  else:
+                      seen_outputs.add(out_rel)
+              return problems
 
 
           def parse_lock(root: Path, lock_path: Path) -> dict[str, object]:
@@ -312,8 +380,13 @@ jobs:
               if not isinstance(lock, dict):
                   raise Error(f"{name}: the lock must be a JSON object")
               problems: list[str] = []
-              if set(lock) != LOCK_KEYS:
-                  problems.append(f"{name}: keys must be exactly {sorted(LOCK_KEYS)}, got {q(sorted(map(str, lock)))}")
+              keys = set(lock)
+              missing = sorted(REQUIRED_LOCK_KEYS - keys)
+              extra = sorted(keys - LOCK_KEYS)
+              if missing:
+                  problems.append(f"{name}: missing required keys {missing}")
+              if extra:
+                  problems.append(f"{name}: unknown keys {q(extra)}; allowed keys are {sorted(LOCK_KEYS)}")
               pin = lock.get("sha256")
               if not isinstance(pin, str) or not SHA256.fullmatch(pin):
                   problems.append(f"{name}: sha256 must be 64 lowercase hex characters")
@@ -327,6 +400,10 @@ jobs:
                       problems.append(f"{name}: source.path must be a plain relative path")
                   if not isinstance(source["commit"], str) or not COMMIT.fullmatch(source["commit"]):
                       problems.append(f"{name}: source.commit must be a 40-character lowercase hex commit id")
+              if "note" in lock:
+                  problems.extend(check_note(name, lock["note"]))
+              if "outputs" in lock:
+                  problems.extend(check_outputs_schema(name, lock["outputs"]))
               if relative(lock.get("vendored")) is None:
                   problems.append(f"{name}: vendored must be a plain relative path")
               if problems:

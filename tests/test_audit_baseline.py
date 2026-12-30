@@ -1870,7 +1870,8 @@ def test_the_strict_decoder_gives_text_only_for_a_whole_plain_utf8_file():
 def test_a_workflow_listing_with_hostile_entries_does_not_raise():
     answers = good_answers()
     answers[f"/repos/{REPO_NAME}/contents/.github/workflows"] = (200, [None, 7, {"name": 5}, {"name": "ci.yml"}])
-    assert by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["workflows-pinned"][0] == audit.PASS
+    status, detail = by_check(audit.audit_repo(REPO_NAME, fetcher(answers)))["workflows-pinned"]
+    assert status == audit.UNKNOWN and "malformed" in detail
 
 
 # the clock

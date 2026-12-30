@@ -169,7 +169,17 @@ CI names, and the identity's subject must be the tight form.
 reference to this repository's workflows names its tag in a `# vX.Y.Z` comment
 so zizmor's online audit can confirm the two agree. Dependabot moves the pins,
 with a seven-day cooldown so a freshly cut release is not adopted the hour it
-appears.
+appears. The `workflows-pinned` check also runs two fail-closed caller-lint
+rules: any caller job invoking the SAFO Action
+(`ChiefGyk3D/scrum-around-and-find-out`) may run only SHA-pinned
+`step-security/harden-runner` before it (flagging `run:` steps,
+`actions/checkout`, or other actions; this repository's own
+`workflow_call`-only `project-sync.yml` wrapper is accepted only when its
+`sync` job preamble matches the parsed YAML structure and types of the
+checked-in, contract-tested `.github/workflows/project-sync.yml`), and any workflow triggered by
+`pull_request_target` fails if any job runs `actions/checkout` (directly or
+through a called reusable workflow); unreadable or malformed workflow YAML or
+unverifiable `pull_request_target` callees report `UNKNOWN`.
 
 **Every job runs under harden-runner in `block` mode** for the CI and release
 workflows, with the measured allow-list the shared workflows carry as their

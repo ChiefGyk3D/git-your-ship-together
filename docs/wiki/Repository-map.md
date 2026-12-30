@@ -103,6 +103,7 @@ publish).
 | `fleet-status.yml` | Weekly and on demand: `scripts/fleet_status.py` writes one table to the job summary and a JSON artifact (pins behind, open alert counts by severity, default-branch protection and required checks, newest push result). Counts only, `contents: read`, no secret; what the job token cannot read is `n/a` |
 | `wiki.yml` | Publishes this wiki from `main`; see [Maintaining this wiki](Maintaining-this-wiki.md) |
 | `main-verify.yml` | After a push to `main`, every six hours and by hand: start `ci.yml` by `workflow_dispatch` when the head has no required check, fail when one is red or missing ([Verify main](Verify-main.md)) |
+| `release.yml` | On a push of a `vMAJOR.MINOR.PATCH` tag: verify tag format, GitHub-verified annotated tag signature, reachability from `main`, `CI green` on the tagged commit, absence of an existing or draft release, and a non-empty `CHANGELOG.md` section, then create the GitHub Release from a separate checkout-free `publish` job |
 
 ### Everything else
 
@@ -140,6 +141,7 @@ publish).
 | `scripts/parallel_ci_gate.py` | The gate rule `parallel-ci.yml` and `ci-gate.yml` inline byte for byte |
 | `scripts/classify_changes.py`, `scripts/ci_gate.py` | The logic behind the `classify-changes` and `ci-gate` actions ([Docs-only fast path](Docs-only-fast-path.md)) |
 | `scripts/verify_main.py` | The logic of `main-verify.yml` (assess, dispatch, confirm); stdlib only, run by the workflow from the checkout ([Verify main](Verify-main.md)) |
+| `scripts/check_release_tag.py` | The verification and changelog extraction logic of `release.yml`: checks strict `vMAJOR.MINOR.PATCH` tag format, GitHub-verified annotated tag signature, branch reachability (pinned to `main` by `release.yml`, or the repository's default branch when `--branch` is omitted), `CI green` on the exact SHA, release absence, and non-empty `## vX.Y.Z (YYYY-MM-DD)` extraction from `CHANGELOG.md`; stdlib only |
 | `scripts/check_token_drift.py` | The pin-and-source drift check `token-drift.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pr_title.py` | The bounded pull request title check `pr-title-lint.yml` inlines byte for byte; also runnable locally |
 | `scripts/run_markdown_lint.py` | The confined Markdown glob runner and annotation sanitizer `markdown-lint.yml` inlines byte for byte; also runnable locally |
