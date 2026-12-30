@@ -440,27 +440,20 @@ def sanitize_path(root: Path, raw_path: str) -> str:
     return os.pathsep.join(safe)
 
 
-def check_generator(root: Path, command: str, pinned_generators: set[str]) -> list[str]:
-    try:
-        argv = shlex.split(command)
-    except ValueError as exc:
-        return [f"generator command cannot be parsed ({q(str(exc))})"]
-    if not argv:
-        return ["generator command is empty"]
+def _generator_env(root: Path) -> tuple[dict[str, str], str]:
+    """Build the scrubbed generator environment and sanitized PATH outside root."""
     env = {k: v for k, v in os.environ.items() if k in ("HOME", "LANG", "LC_ALL", "TMPDIR")}
     safe_path = sanitize_path(root, os.environ.get("PATH", ""))
-    if not safe_path:
-        return ["generator --check cannot run: PATH contains no directory outside the repository root"]
     env["PATH"] = safe_path
-    if pinned_generators:
-        bound_argv, bind_err = bind_generator_command(root, argv, pinned_generators, safe_path)
-        if bind_err is not None or bound_argv is None:
-            return [bind_err or "generator command binding failed"]
-        argv = bound_argv
+    return env, safe_path
+
+
+def _run_bounded_process(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> tuple[int | None, bytes, str | None]:
+    """Run cmd with bounded output capture, deadline timeout, and process-group cleanup."""
     try:
         proc = subprocess.Popen(
-            [*argv, "--check"],
-            cwd=root,
+            cmd,
+            cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -468,12 +461,12 @@ def check_generator(root: Path, command: str, pinned_generators: set[str]) -> li
             start_new_session=True,
         )
     except OSError as exc:
-        return [f"generator --check could not start ({type(exc).__name__}: {q(str(exc))})"]
+        return None, b"", f"generator --check could not start ({type(exc).__name__}: {q(str(exc))})"
 
     stdout = proc.stdout
     if stdout is None:
         _terminate_process(proc)
-        return ["generator --check produced no output pipe"]
+        return None, b"", "generator --check produced no output pipe"
     chunks: list[bytes] = []
     total = 0
     exceeded = False
@@ -521,16 +514,37 @@ def check_generator(root: Path, command: str, pinned_generators: set[str]) -> li
             _terminate_process(proc)
 
     if timed_out:
-        return [f"generator --check did not finish in {GENERATOR_TIMEOUT} seconds"]
+        return None, b"", f"generator --check did not finish in {GENERATOR_TIMEOUT} seconds"
     if exceeded:
-        return [f"generator --check output exceeded {MAX_GENERATOR_OUTPUT_BYTES} bytes"]
-    if proc.returncode == 0:
+        return None, b"", f"generator --check output exceeded {MAX_GENERATOR_OUTPUT_BYTES} bytes"
+    return proc.returncode, b"".join(chunks), None
+
+
+def check_generator(root: Path, command: str, pinned_generators: set[str]) -> list[str]:
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        return [f"generator command cannot be parsed ({q(str(exc))})"]
+    if not argv:
+        return ["generator command is empty"]
+    env, safe_path = _generator_env(root)
+    if not safe_path:
+        return ["generator --check cannot run: PATH contains no directory outside the repository root"]
+    if pinned_generators:
+        bound_argv, bind_err = bind_generator_command(root, argv, pinned_generators, safe_path)
+        if bind_err is not None or bound_argv is None:
+            return [bind_err or "generator command binding failed"]
+        argv = bound_argv
+    returncode, output, error = _run_bounded_process([*argv, "--check"], cwd=root, env=env)
+    if error is not None:
+        return [error]
+    if returncode == 0:
         return []
-    text = b"".join(chunks).decode("utf-8", errors="replace")
+    text = output.decode("utf-8", errors="replace")
     lines = text.splitlines()[:OUTPUT_LINES]
     # Prefixed, so no generator output line can begin with `::` and act as a workflow command.
     detail = "".join(f"\n    | {line[:OUTPUT_COLUMNS]!r}" for line in lines)
-    return [f"drift: generator --check exited {proc.returncode}{detail}"]
+    return [f"drift: generator --check exited {returncode}{detail}"]
 
 
 def write_result_output(root: Path, output_path: str, result: str) -> str | None:
