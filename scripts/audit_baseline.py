@@ -55,7 +55,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
@@ -688,20 +687,49 @@ def _is_unpinned_uses(uses: str) -> bool:
     return not action or not sep or not SHA.match(ref)
 
 
-def _version_commented_uses(text: str) -> Counter[tuple[str, str]]:
-    """Count standalone `uses: action@<40-hex> # vX.Y.Z` lines keyed by `(action.lower(), ref)`."""
-    counts: Counter[tuple[str, str]] = Counter()
-    for line in text.splitlines():
-        if line.lstrip().startswith("#"):
+def _workflow_uses_lines(text: str) -> dict[tuple[str, int | None], int]:
+    """Map `(job_id, step_index_or_None)` to the 0-based line number of its `uses` value node."""
+    import yaml
+
+    root = yaml.compose(text, Loader=_safe_loader())  # noqa: S506 - a SafeLoader subclass
+    if not isinstance(root, yaml.MappingNode):
+        return {}
+    jobs_node = next(
+        (v for k, v in root.value if isinstance(k, yaml.ScalarNode) and k.value == "jobs"),
+        None,
+    )
+    if not isinstance(jobs_node, yaml.MappingNode):
+        return {}
+    out: dict[tuple[str, int | None], int] = {}
+    for job_key, job_val in jobs_node.value:
+        if not isinstance(job_key, yaml.ScalarNode) or not isinstance(job_val, yaml.MappingNode):
             continue
-        match = USES.match(line)
-        if not match:
-            continue
-        action = match["action"].strip("'\"")
-        ref = match["ref"].strip("'\"")
-        if SHA.match(ref) and VERSION_COMMENT.match(match["rest"]):
-            counts[(action.lower(), ref)] += 1
-    return counts
+        job_id = job_key.value
+        for jk, jv in job_val.value:
+            if not isinstance(jk, yaml.ScalarNode):
+                continue
+            if jk.value == "uses" and isinstance(jv, yaml.ScalarNode):
+                out[(job_id, None)] = jv.start_mark.line
+            elif jk.value == "steps" and isinstance(jv, yaml.SequenceNode):
+                for idx, step_node in enumerate(jv.value):
+                    if not isinstance(step_node, yaml.MappingNode):
+                        continue
+                    for sk, sv in step_node.value:
+                        if isinstance(sk, yaml.ScalarNode) and sk.value == "uses" and isinstance(sv, yaml.ScalarNode):
+                            out[(job_id, idx)] = sv.start_mark.line
+    return out
+
+
+def _line_has_version_comment(lines: list[str], line_no: int | None, action: str, ref: str) -> bool:
+    """True when `lines[line_no]` is a standalone `uses:` line for `action@ref` with `# vX.Y.Z`."""
+    if line_no is None or not 0 <= line_no < len(lines):
+        return False
+    match = USES.match(lines[line_no])
+    if not match:
+        return False
+    line_action = match["action"].strip("'\"")
+    line_ref = match["ref"].strip("'\"")
+    return line_action.lower() == action.lower() and line_ref == ref and bool(VERSION_COMMENT.match(match["rest"]))
 
 
 def _is_allowed_safo_preamble(step: object) -> bool:
@@ -841,7 +869,11 @@ def _caller_lint(
     events = _workflow_events(workflow, name, unread)
     has_prt = "pull_request_target" in events
     shared_wrapper = allow_shared_project_sync and events == {"workflow_call"}
-    commented_uses = _version_commented_uses(text)
+    lines = text.splitlines()
+    try:
+        uses_lines = _workflow_uses_lines(text)
+    except Exception:
+        uses_lines = {}
     reusable_prefix_lower = REUSABLE_PREFIX.lower()
 
     jobs = workflow.get("jobs")
@@ -849,7 +881,7 @@ def _caller_lint(
         unread.append(f"{shown(name)}: invalid or missing jobs mapping")
         return findings, unread
 
-    def check_parsed_uses(location: str, raw_uses: str) -> None:
+    def check_parsed_uses(location: str, raw_uses: str, job_key: object, step_idx: int | None) -> None:
         cleaned = raw_uses.strip()
         if _is_unpinned_uses(cleaned):
             findings.append(f"{location} uses {shown(cleaned)}, not a commit SHA")
@@ -858,10 +890,8 @@ def _caller_lint(
             return
         action, _, ref = cleaned.partition("@")
         if action.lower().startswith(reusable_prefix_lower):
-            key = (action.lower(), ref)
-            if commented_uses[key] > 0:
-                commented_uses[key] -= 1
-            else:
+            line_no = uses_lines.get((job_key, step_idx)) if type(job_key) is str else None
+            if not _line_has_version_comment(lines, line_no, action, ref):
                 findings.append(f"{location}: {shown(action)} has no `# vX.Y.Z` comment naming its tag")
 
     for job_id, job in jobs.items():
@@ -880,7 +910,7 @@ def _caller_lint(
             if type(job_uses) is not str or not job_uses.strip():
                 unread.append(f"{where}: invalid uses")
             else:
-                check_parsed_uses(where, job_uses)
+                check_parsed_uses(where, job_uses, job_id, None)
         if "steps" not in job:
             continue
         steps = job["steps"]
@@ -901,7 +931,7 @@ def _caller_lint(
                 unread.append(f"{where}: step #{idx + 1}: invalid uses")
                 continue
             if type(uses) is str and uses.strip():
-                check_parsed_uses(f"{where}: step #{idx + 1}", uses)
+                check_parsed_uses(f"{where}: step #{idx + 1}", uses, job_id, idx)
                 if _is_repo_action(uses, SAFO_ACTION_REPO):
                     last_safo_index = idx
                     last_safo_uses = uses

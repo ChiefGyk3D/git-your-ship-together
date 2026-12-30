@@ -598,3 +598,15 @@ def test_flow_style_unpinned_step_and_job_uses_fail_workflows_pinned():
     assert any("no `# vX.Y.Z` comment" in item for item in findings), findings
     status, detail = _audit_single_workflow(flow_no_comment, filename="ci.yml")
     assert status == audit.FAIL and "no `# vX.Y.Z` comment" in detail
+
+    # Spoofing a commented `uses:` line inside `env:` cannot satisfy a flow-style job's tag comment (R6-1).
+    spoofed_env = (
+        "on: [push]\n"
+        "env:\n"
+        f"  uses: {SHARED}python-ci.yml@{PIN} # v1.0.0\n"
+        f"jobs: {{ci: {{uses: {SHARED}python-ci.yml@{PIN}}}}}\n"
+    )
+    findings = audit.workflow_findings("ci.yml", spoofed_env)
+    assert any("no `# vX.Y.Z` comment" in item for item in findings), findings
+    status, detail = _audit_single_workflow(spoofed_env, filename="ci.yml")
+    assert status == audit.FAIL and "no `# vX.Y.Z` comment" in detail
