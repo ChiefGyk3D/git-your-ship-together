@@ -109,10 +109,16 @@ def test_enumerate_user_merges_public_and_installation_private_repos_and_filters
                 200,
                 _inst_body(
                     [
+                        _repo_item("public-ok"),
                         _repo_item("shared-repo"),
-                        _repo_item("private-ok", private=True),
+                        _repo_item(".github"),
+                        _repo_item("a-fork", fork=True),
                         _repo_item("an-archived", archived=True),
-                        _repo_item("other-owner-repo", owner="SomeoneElse"),
+                        _repo_item("zero-size", size=0),
+                        _repo_item("tiny-non-empty", size=0),
+                        _repo_item("no-branch", size=0, default_branch=None),
+                        _repo_item("empty-branch", size=0, default_branch=""),
+                        _repo_item("private-ok", private=True),
                     ]
                 ),
                 {},
@@ -547,6 +553,34 @@ def test_selected_repos_installation_and_unverified_private_scope_fail_closed():
         and "returned 0 unique private repo(s), expected at least 1" in enum_user_short.error
     )
 
+    # E1-03: User App installation belonging to another account or missing public repos must fail closed.
+    user_wrong_inst = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [_repo_item("pub")], {}),
+            "/installation/repositories?per_page=100": (
+                200,
+                _inst_body([_repo_item("other-repo", owner="SomeoneElse")]),
+                {},
+            ),
+        }
+    )
+    enum_wrong_inst = audit.enumerate_owner_repos(OWNER, user_wrong_inst)
+    assert enum_wrong_inst.error is not None
+    assert "installation repos do not cover all public repositories" in enum_wrong_inst.error
+    assert "malformed repository entry" in enum_wrong_inst.error
+
+    user_empty_inst = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [_repo_item("pub")], {}),
+            "/installation/repositories?per_page=100": (200, _inst_body([]), {}),
+        }
+    )
+    enum_empty_inst = audit.enumerate_owner_repos(OWNER, user_empty_inst)
+    assert enum_empty_inst.error is not None
+    assert "installation repos do not cover all public repositories" in enum_empty_inst.error
+
 
 def test_duplicate_repo_entries_in_paginated_listing_fail_closed():
     # E1-02: duplicate repo A returned twice to satisfy total_count=2 while omitting B must fail closed.
@@ -726,7 +760,11 @@ def test_pagination_accepts_github_numeric_user_and_org_link_paths():
                 [_repo_item("beta")],
                 {"Link": '<https://api.github.com/user/19499446/repos?type=owner&per_page=100&page=1>; rel="prev"'},
             ),
-            "/installation/repositories?per_page=100": (200, _inst_body([]), {}),
+            "/installation/repositories?per_page=100": (
+                200,
+                _inst_body([_repo_item("alpha"), _repo_item("beta")]),
+                {},
+            ),
         }
     )
     user_enum = audit.enumerate_owner_repos(OWNER, user_fetch)
@@ -1153,7 +1191,19 @@ def test_main_live_enumeration_isolates_owner_tokens_and_prints_diff(monkeypatch
             {},
         ),
         f"/repos/{OWNER}/brand-new-empty/branches?per_page=1": (200, [], {}),
-        "/installation/repositories?per_page=100": (200, _inst_body([]), {}),
+        "/installation/repositories?per_page=100": (
+            200,
+            _inst_body(
+                [
+                    _repo_item("example"),
+                    _repo_item("unlisted-live"),
+                    _repo_item("stale-archived", archived=True),
+                    _repo_item("some-fork", fork=True),
+                    _repo_item("brand-new-empty", size=0),
+                ]
+            ),
+            {},
+        ),
     }
     org_enum = {
         f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
@@ -1236,7 +1286,7 @@ def test_main_missing_owner_token_during_enumeration_exits_2_unknown(monkeypatch
     user_enum = {
         f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
         f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [_repo_item("example")], {}),
-        "/installation/repositories?per_page=100": (200, _inst_body([]), {}),
+        "/installation/repositories?per_page=100": (200, _inst_body([_repo_item("example")]), {}),
     }
     inner = fetcher(answers)
 

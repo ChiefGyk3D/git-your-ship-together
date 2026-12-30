@@ -2689,7 +2689,11 @@ def enumerate_owner_repos(owner: str, fetch: Fetcher) -> OwnerEnumeration:
             wrapped_key="repositories",
         )
         if inst_err is None:
-            feeds.append((inst_items, True))
+            feeds.append((inst_items, False))
+            unique_pub_repos, _ = _unique_owner_repos(canonical_owner, pub_items)
+            unique_inst_repos, _ = _unique_owner_repos(canonical_owner, inst_items)
+            if unique_pub_repos and not unique_pub_repos <= unique_inst_repos:
+                errors.append("installation repos do not cover all public repositories of target user")
         elif inst_code == 403 and inst_pages == 0:
             _, _, user_items, user_err = _read_repo_pages(
                 "/user/repos",
