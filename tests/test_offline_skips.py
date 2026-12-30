@@ -252,13 +252,27 @@ def test_download_gitleaks_verifies_sha256_and_passes_hardened_curl_flags(monkey
         test_gitleaks_scope._download_gitleaks("8.30.1", "0" * 64)
 
 
-def test_gitleaks_curl_cmd_enforces_https_tls_and_max_time():
+def test_gitleaks_curl_cmd_enforces_https_tls_and_max_time(monkeypatch):
+    monkeypatch.setattr(
+        test_gitleaks_scope.shutil,
+        "which",
+        lambda name: "/usr/bin/curl" if name == "curl" else None,
+    )
     cmd = test_gitleaks_scope._gitleaks_curl_cmd(
         "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/a.tar.gz", 120.0
     )
+    assert cmd[0] == "/usr/bin/curl"
     assert cmd[1] == "-q"
     assert "--proto" in cmd and "=https" in cmd
     assert "--proto-redir" in cmd
     assert "--tlsv1.2" in cmd
     assert "--max-time" in cmd and "120" in cmd
     assert cmd[-2] == "--"
+
+
+def test_gitleaks_curl_cmd_raises_oserror_when_curl_missing(monkeypatch):
+    monkeypatch.setattr(test_gitleaks_scope.shutil, "which", lambda _name: None)
+    with pytest.raises(OSError, match="curl is not installed"):
+        test_gitleaks_scope._gitleaks_curl_cmd(
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/a.tar.gz", 120.0
+        )
