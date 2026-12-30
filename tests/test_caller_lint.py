@@ -584,3 +584,17 @@ def test_flow_style_unpinned_step_and_job_uses_fail_workflows_pinned():
     assert any("not a commit SHA" in item for item in findings), findings
     status, detail = _audit_single_workflow(flow_job, filename="ci.yml")
     assert status == audit.FAIL and "not a commit SHA" in detail
+
+    # Flow-style secrets: inherit is caught on parsed job mappings (R5-1).
+    flow_inherit = f"on: [push]\njobs: {{ci: {{uses: {SHARED}python-ci.yml@{PIN}, secrets: inherit}}}}\n"
+    findings = audit.workflow_findings("ci.yml", flow_inherit)
+    assert any("secrets: inherit" in item for item in findings), findings
+    status, detail = _audit_single_workflow(flow_inherit, filename="ci.yml")
+    assert status == audit.FAIL and "secrets: inherit" in detail
+
+    # Flow-style GYST reusable workflow call without a `# vX.Y.Z` tag comment fails (R5-2).
+    flow_no_comment = f"on: [push]\njobs: {{ci: {{uses: {SHARED}python-ci.yml@{PIN}}}}}\n"
+    findings = audit.workflow_findings("ci.yml", flow_no_comment)
+    assert any("no `# vX.Y.Z` comment" in item for item in findings), findings
+    status, detail = _audit_single_workflow(flow_no_comment, filename="ci.yml")
+    assert status == audit.FAIL and "no `# vX.Y.Z` comment" in detail

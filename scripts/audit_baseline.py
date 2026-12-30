@@ -55,6 +55,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
@@ -687,6 +688,22 @@ def _is_unpinned_uses(uses: str) -> bool:
     return not action or not sep or not SHA.match(ref)
 
 
+def _version_commented_uses(text: str) -> Counter[tuple[str, str]]:
+    """Count standalone `uses: action@<40-hex> # vX.Y.Z` lines keyed by `(action.lower(), ref)`."""
+    counts: Counter[tuple[str, str]] = Counter()
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        match = USES.match(line)
+        if not match:
+            continue
+        action = match["action"].strip("'\"")
+        ref = match["ref"].strip("'\"")
+        if SHA.match(ref) and VERSION_COMMENT.match(match["rest"]):
+            counts[(action.lower(), ref)] += 1
+    return counts
+
+
 def _is_allowed_safo_preamble(step: object) -> bool:
     """True only for explicitly allowlisted steps appearing before a SAFO Action step."""
     if not isinstance(step, dict) or "run" in step:
@@ -824,23 +841,46 @@ def _caller_lint(
     events = _workflow_events(workflow, name, unread)
     has_prt = "pull_request_target" in events
     shared_wrapper = allow_shared_project_sync and events == {"workflow_call"}
+    commented_uses = _version_commented_uses(text)
+    reusable_prefix_lower = REUSABLE_PREFIX.lower()
 
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict):
         unread.append(f"{shown(name)}: invalid or missing jobs mapping")
         return findings, unread
 
+    def check_parsed_uses(location: str, raw_uses: str) -> None:
+        cleaned = raw_uses.strip()
+        if _is_unpinned_uses(cleaned):
+            findings.append(f"{location} uses {shown(cleaned)}, not a commit SHA")
+            return
+        if cleaned.startswith(("./", "$/")):
+            return
+        action, _, ref = cleaned.partition("@")
+        if action.lower().startswith(reusable_prefix_lower):
+            key = (action.lower(), ref)
+            if commented_uses[key] > 0:
+                commented_uses[key] -= 1
+            else:
+                findings.append(f"{location}: {shown(action)} has no `# vX.Y.Z` comment naming its tag")
+
     for job_id, job in jobs.items():
         where = f"{shown(name)}: jobs.{shown(job_id)}"
         if not isinstance(job, dict):
             unread.append(f"{where}: invalid job")
             continue
+        if "secrets" in job:
+            job_secrets = job.get("secrets")
+            if type(job_secrets) is str and job_secrets.strip().lower() == "inherit":
+                findings.append(f"{where}: secrets: inherit")
+            elif job_secrets is not None and not isinstance(job_secrets, dict):
+                unread.append(f"{where}: invalid secrets")
         if "uses" in job:
             job_uses = job.get("uses")
             if type(job_uses) is not str or not job_uses.strip():
                 unread.append(f"{where}: invalid uses")
-            elif _is_unpinned_uses(job_uses):
-                findings.append(f"{where}: uses {shown(job_uses)}, not a commit SHA")
+            else:
+                check_parsed_uses(where, job_uses)
         if "steps" not in job:
             continue
         steps = job["steps"]
@@ -861,8 +901,7 @@ def _caller_lint(
                 unread.append(f"{where}: step #{idx + 1}: invalid uses")
                 continue
             if type(uses) is str and uses.strip():
-                if _is_unpinned_uses(uses):
-                    findings.append(f"{where}: step #{idx + 1} uses {shown(uses)}, not a commit SHA")
+                check_parsed_uses(f"{where}: step #{idx + 1}", uses)
                 if _is_repo_action(uses, SAFO_ACTION_REPO):
                     last_safo_index = idx
                     last_safo_uses = uses
