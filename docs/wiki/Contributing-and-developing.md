@@ -55,14 +55,21 @@ python scripts/gen_wiki.py --check                       # the wiki generates cl
 
 Callers' Dependabot follows the **tags**, so a tag is the release. Follow the
 [Versioning and deprecation](Versioning-and-deprecation.md) policy when choosing
-a patch, minor, or major version number and recording `### Deprecated` or
-`### Breaking` entries in [`CHANGELOG.md`](../../CHANGELOG.md).
+a patch, minor, or major version number and recording a `## vX.Y.Z (YYYY-MM-DD)`
+entry (including any `### Deprecated` or `### Breaking` items) in
+[`CHANGELOG.md`](../../CHANGELOG.md) on `main` before cutting the tag.
 
 ```sh
 git fetch --tags && git tag -l | sort -V | tail -3   # see what exists BEFORE choosing a number
-git tag -a vX.Y.Z <sha> -m "vX.Y.Z: ..."
+git tag -s vX.Y.Z <sha> -m "vX.Y.Z: ..."
 git push origin vX.Y.Z
 ```
+
+Pushing a `vMAJOR.MINOR.PATCH` tag triggers [`.github/workflows/release.yml`](../../.github/workflows/release.yml),
+which runs `scripts/check_release_tag.py` to verify the signed annotated tag, confirm the tagged commit is
+reachable from `main` with a passing `CI green` check run, extract the non-empty `## vX.Y.Z (YYYY-MM-DD)` section
+from `CHANGELOG.md`, and create the GitHub Release from a separate checkout-free job (refusing to overwrite any
+existing or draft release).
 
 **Fetch first.** Another session once cut v1.3.0 while this one believed the latest was v1.2.0; the v1.2.1 that followed would have
 moved every caller's pin *backwards*, and was deleted and re-cut. Version tags are immutable (a ruleset forbids deleting or moving them),
