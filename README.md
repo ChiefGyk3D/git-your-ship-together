@@ -2850,7 +2850,7 @@ Inputs of `security.yml`:
 | `gitleaks-version`, `gitleaks-sha256` | `8.30.1` and its linux_x64 tarball's hash | The gitleaks release downloaded from gitleaks/gitleaks; the hash is checked with `sha256sum -c` before extraction |
 | `advanced-security` | `true` | Whether the repository has GitHub Advanced Security: exactly `true` (the default, behavior unchanged) or `false`. **A private repository without Advanced Security must set `advanced-security: false` once in its caller**; otherwise the run fails, even on a clean scan. Observed on 2026-10-30 on a private repository without Advanced Security: dependency review fails with "Dependency review is not supported on this repository. Please ensure that Dependency graph is enabled along with GitHub Advanced Security"; CodeQL, Semgrep and the gitleaks SARIF upload each fail with "Resource not accessible by integration" (the failing call is the SARIF upload; the same text also shows as a telemetry warning). With `false`, **dependency review and CodeQL are skipped** (they show as skipped, never failed), **Semgrep and gitleaks still run and still fail the job on a finding** but their SARIF uploads are skipped, and both jobs write a job-summary note saying what was skipped and why. Any other value (`False`, `FALSE`, empty, anything) fails the new always-running `advanced-security-check` job and so the whole call, loudly. It is not a gate: no job has `needs`, the scans run as before (a case variant such as `False` skips CodeQL and dependency review, and the run is still red; any value other than `false` runs those scans). Do not mask that red run: `continue-on-error` on the calling job, or a downstream aggregator that treats a skipped or failed called workflow as success, hides it. Snyk and Scorecard are opt-in and unaffected. `gitleaks-upload-sarif: false` still turns the gitleaks upload off on its own |
 | `gitleaks-upload-sarif` | `true` | Upload the gitleaks SARIF to code scanning. Also skipped when `advanced-security` is `false`; set this to `false` only to skip this upload on a repository that otherwise has Advanced Security. The scan still runs and still fails on a finding |
-| `pip-audit-requirements` | `requirements.txt` | File audited with `--strict`; empty skips that step, and the job when `audit-command` is empty too. With `snyk: true` it must carry hashes (`--generate-hashes`): Snyk installs it under `--require-hashes`, and a file without any fails the job with a message rather than installing unchecked |
+| `pip-audit-requirements` | `requirements.txt` | One or more whitespace- or newline-separated repository-relative requirements files audited with `--strict` (each passed as `--requirement`); empty skips that step, and the job when `audit-command` is empty too. Each path must be a plain relative regular file path (letters, digits, `_`, `.`, `-` and `/`, no leading `-`, no absolute path, no `.` or `..` segments, no symlinks, at most 100 files, no duplicates). With `snyk: true` every listed file must carry hashes (`--generate-hashes`): Snyk installs all of them under `--require-hashes` and scans a freeze of the resulting environment written over the first listed file; any file without hashes fails the job with a message rather than installing unchecked |
 | `pip-audit-continue-on-error` | `false` | Report advisories without failing. A migration aid |
 | `pip-audit-extra-args` | empty | Extra pip-audit flags, e.g. `--ignore-vuln PYSEC-2026-3740` for an advisory with no fix yet; the ID needs an entry in [`baseline/risk-register.yaml`](baseline/risk-register.yaml) |
 | `audit-install-command` | empty | Run before `audit-command`, e.g. `npm ci --ignore-scripts`; Python is available |
@@ -2908,8 +2908,8 @@ The job never rewrites the entries itself: turning an old commit-bound review in
 finding that later lands on a reused line.
 
 Only one job in `security.yml` is Python-shaped, and only by default: the
-dependency audit runs pip-audit when `pip-audit-requirements` names a file
-and whatever `audit-command` names otherwise, or both. CodeQL, gitleaks,
+dependency audit runs pip-audit when `pip-audit-requirements` names one or
+more files and whatever `audit-command` names otherwise, or both. CodeQL, gitleaks,
 dependency review, Snyk and Scorecard read the repository whatever it is
 written in. A shell-only repository therefore calls it with
 `codeql-languages: actions` and `pip-audit-requirements: ""` and changes
@@ -2936,11 +2936,11 @@ wants it. The Snyk job fails only when Snyk did not run: an expired or revoked t
 tab as SARIF and do not fail the job; Snyk is a reporter here, CodeQL and
 pip-audit are the gates. A repository with nothing Snyk reads (exit 3: a
 shell-only repository has no files for Snyk Code and no manifest for Snyk
-Open Source) gets a warning, not a red job. When `pip-audit-requirements` names a lock, Snyk
-Open Source scans a `pip freeze` of the environment that lock installed on
+Open Source) gets a warning, not a red job. When `pip-audit-requirements` names one or more locks, Snyk
+Open Source installs all of them under `--require-hashes` and scans a `pip freeze` of the resulting environment on
 `python-version`, exact versions of everything that actually went in, rather
-than the lock file itself (see the lessons below for why). Alerts attach to
-the lock's path, line 1. A repository with no lock names its install in
+than the lock files themselves (see the lessons below for why). Alerts attach to
+the first listed lock's path, line 1. A repository with no lock names its install in
 `snyk-install-command` (`pip install .`) and gets the same freeze, written
 over `pyproject.toml`, so its alerts attach to the file that declares the
 dependencies; with neither, Snyk Open Source has nothing it can read and
