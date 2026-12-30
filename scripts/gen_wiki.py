@@ -393,7 +393,10 @@ def _validate_workflow_call(call: Any, label: str) -> dict[str, Any]:
     if not isinstance(call, dict):
         raise WikiError(f"{label}: workflow_call must be a mapping")
     for field in ("inputs", "secrets", "outputs"):
-        _require_optional_mapping(call, field, f"{label} workflow_call")
+        section = _require_optional_mapping(call, field, f"{label} workflow_call")
+        for name, spec in section.items():
+            if not isinstance(spec, dict):
+                raise WikiError(f"{label} workflow_call: {field[:-1]} '{name}' must be a mapping")
     return call
 
 
@@ -498,10 +501,9 @@ def _render_tables_from_call(stem: str, call: dict[str, Any]) -> str:
         out.append(f"**Inputs** ({len(inputs)}), read from `{stem}.yml`:\n")
         out.append("| Input | Type | Default | Meaning |")
         out.append("|---|---|---|---|")
-        for name, raw_spec in inputs.items():
-            if raw_spec is not None and not isinstance(raw_spec, dict):
+        for name, spec in inputs.items():
+            if not isinstance(spec, dict):
                 raise WikiError(f"{label}: input '{name}' must be a mapping")
-            spec = raw_spec or {}
             required = " (required)" if spec.get("required") else ""
             meaning = _cell(spec.get("description", "")) + required
             out.append(f"| `{name}` | {spec.get('type', 'string')} | {_default(spec)} | {meaning} |")
@@ -512,10 +514,9 @@ def _render_tables_from_call(stem: str, call: dict[str, Any]) -> str:
         out.append("**Secrets** a caller may pass, by name:\n")
         out.append("| Secret | Required | Meaning |")
         out.append("|---|---|---|")
-        for name, raw_spec in secrets.items():
-            if raw_spec is not None and not isinstance(raw_spec, dict):
+        for name, spec in secrets.items():
+            if not isinstance(spec, dict):
                 raise WikiError(f"{label}: secret '{name}' must be a mapping")
-            spec = raw_spec or {}
             out.append(
                 f"| `{name}` | {'yes' if spec.get('required') else 'no'} | {_cell(spec.get('description', ''))} |"
             )
@@ -526,10 +527,9 @@ def _render_tables_from_call(stem: str, call: dict[str, Any]) -> str:
         out.append("**Outputs** a caller job can read:\n")
         out.append("| Output | Meaning |")
         out.append("|---|---|")
-        for name, raw_spec in outputs.items():
-            if raw_spec is not None and not isinstance(raw_spec, dict):
+        for name, spec in outputs.items():
+            if not isinstance(spec, dict):
                 raise WikiError(f"{label}: output '{name}' must be a mapping")
-            spec = raw_spec or {}
             out.append(f"| `{name}` | {_cell(spec.get('description', ''))} |")
         out.append("")
 

@@ -555,3 +555,21 @@ def test_non_mapping_action_inputs_and_direct_walker_raise_wiki_error(tmp_path):
             {"ci-gate": {"inputs": ["bad"]}},
             errors,
         )
+
+
+@pytest.mark.parametrize("field", ["inputs", "secrets", "outputs"])
+@pytest.mark.parametrize("bad_spec", [None, "scalar", ["list"]])
+def test_null_or_non_mapping_workflow_call_entry_specs_raise_wiki_error(tmp_path, field, bad_spec):
+    """Daybreak fix-induced finding: null or non-mapping input/secret/output entry specs fail closed."""
+    wf_dir, _ = _copy_workflows_and_actions(tmp_path)
+    bad_wf = wf_dir / "python-ci.yml"
+    spec_yaml = "null" if bad_spec is None else ("scalar" if isinstance(bad_spec, str) else "[list]")
+    bad_wf.write_text(f"name: Bad\non:\n  workflow_call:\n    {field}:\n      foo: {spec_yaml}\n")
+
+    expected = f"{field[:-1]} 'foo' must be a mapping"
+    with pytest.raises(gen.WikiError, match=expected):
+        gen.workflow_call(bad_wf)
+    with pytest.raises(gen.WikiError, match=expected):
+        gen.classify_workflows(wf_dir)
+    with pytest.raises(gen.WikiError, match=expected):
+        gen._render_tables_from_call("python-ci", {field: {"foo": bad_spec}})
