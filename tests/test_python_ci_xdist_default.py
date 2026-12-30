@@ -99,6 +99,8 @@ def _exec_xdist_install(
     *,
     workers: str = "auto",
     has_pytest_in_path_python: bool = True,
+    test_command: str = "pytest",
+    coverage_test_command: str = "",
     extra_env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     step = step_named(TEST_JOB, "Install pytest-xdist")
@@ -124,6 +126,8 @@ def _exec_xdist_install(
     env = {
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "WORKERS": workers,
+        "TEST_COMMAND": test_command,
+        "COVERAGE_TEST_COMMAND": coverage_test_command,
         "REQUIREMENTS": step["env"]["REQUIREMENTS"],
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_OUTPUT": str(gh_out),
@@ -177,6 +181,41 @@ def test_xdist_install_skips_cleanly_when_plugin_autoload_disabled(tmp_path):
     assert "::notice title=xdist::" in done.stdout
     assert "active=false" in gh_out
     assert not (tmp_path / "record.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "isolated_cmd",
+    [
+        ".venv/bin/python -m pytest",
+        ".venv/bin/pytest tests/",
+        ".venv\\Scripts\\python.exe -m pytest",
+        "source .venv/bin/activate && pytest",
+        "poetry run pytest",
+        "uv run pytest --cov=pkg",
+    ],
+)
+def test_xdist_install_skips_when_command_uses_isolated_venv_even_if_path_has_pytest(tmp_path, isolated_cmd):
+    """Even if PATH Python also has pytest, a command invoking .venv/bin/... or poetry/uv run skips xdist."""
+    done, gh_out = _exec_xdist_install(
+        tmp_path,
+        has_pytest_in_path_python=True,
+        test_command=isolated_cmd,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "::notice title=xdist::" in done.stdout
+    assert "active=false" in gh_out
+    assert not (tmp_path / "record.txt").exists()
+
+
+@pytest.mark.parametrize("normal_cmd", ["pytest tests/python", "python3 -m pytest tests/pytest/test_a.py"])
+def test_xdist_install_still_activates_for_test_dirs_named_python_or_pytest(tmp_path, normal_cmd):
+    done, gh_out = _exec_xdist_install(
+        tmp_path,
+        has_pytest_in_path_python=True,
+        test_command=normal_cmd,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "active=true" in gh_out
 
 
 def test_fixture_ci_dogfoods_default_xdist_and_single_leg_coverage():
