@@ -49,7 +49,22 @@ def run_gate(results: dict, *, docs_only: str):
     """The real gate step of ci-green on the given needs results; a skipped test passes only on a verdict."""
     step = next(s for s in steps_of(jobs(DOC)["ci-green"]) if s.get("name") == GATE_STEP)
     needs = {k: {"result": v, "outputs": {}} for k, v in results.items()}
-    env = {**os.environ, "RESULTS": json.dumps(needs), "DISTRO_REQUESTED": "false", "DOCS_ONLY": docs_only}
+    docs_ok = results.get("classify") == "success" and docs_only == "true"
+    env = {
+        **os.environ,
+        "NEEDS": json.dumps(needs),
+        "EXPECTED": step["env"]["EXPECTED"],
+        "SKIP_CLASSIFY": "false",
+        "SKIP_TYPECHECK": "false",
+        "SKIP_WORKFLOW_LINT": "false",
+        "SKIP_TEST": "true" if docs_ok else "false",
+        "SKIP_DISTRO": "true",
+        "SKIP_COVERAGE": "false",
+        "SKIP_SMOKE": "false",
+        "SKIP_DOCKER": "false",
+        "SKIP_FRAGMENT_CHECK": "false",
+        "SKIP_COMMIT_CLAIMS": "false",
+    }
     return subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -60,10 +75,12 @@ def test_ci_green_still_needs_test_and_fails_on_a_failed_leg():
     ok = {j: "success" for j in green["needs"]}
     failed = run_gate({**ok, "test": "failure"}, docs_only="")
     assert failed.returncode == 1, failed.stdout
-    assert "::error::failed jobs: test" in failed.stdout, "a failed test leg must be named in the failure"
+    assert '::error title=CI gate::"test" is "failure"' in failed.stdout, (
+        "a failed test leg must be named in the failure"
+    )
     skipped = run_gate({**ok, "test": "skipped"}, docs_only="")
     assert skipped.returncode == 1, "a skipped test with no docs-only verdict must fail"
-    assert "::error::failed jobs: test" in skipped.stdout
+    assert '::error title=CI gate::"test" was skipped and nothing said it should be' in skipped.stdout
     assert run_gate({**ok, "test": "skipped"}, docs_only="true").returncode == 0, "a docs-only verdict tolerates it"
 
 
