@@ -357,11 +357,14 @@ jobs:
             RUMDL_BIN            path to the verified executable rumdl binary
             MD_ROOT              checkout root directory (default: current working dir)
 
-          All matched Markdown files and the resolved configuration file are read through
-          descriptor-relative ``O_NOFOLLOW`` opens, verified with ``fstat`` as regular
-          files within size bounds, and materialized into a private ``0700`` staging
-          directory before ``rumdl`` runs. ``rumdl`` never reads the checkout tree
-          directly, closing both auto-discovered symlink configs and TOCTOU path swaps.
+          All matched Markdown files and any explicit or auto-discovered configuration
+          files (root and per-directory ancestors of matched files, plus confined
+          ``extends`` targets) are read through descriptor-relative ``O_NOFOLLOW`` opens,
+          verified with ``fstat`` as regular files within size bounds, and materialized
+          into a private ``0700`` staging directory bounded by a ``.git`` marker before
+          ``rumdl`` runs. ``rumdl`` never reads the checkout tree directly, closing both
+          auto-discovered symlink configs and TOCTOU path swaps while preserving rumdl's
+          per-directory config discovery.
 
           Exit codes follow GYST's standard three-code contract (docs/wiki/Exit-codes.md):
 
@@ -379,7 +382,9 @@ jobs:
 
           import argparse
           import errno
+          import json
           import os
+          import posixpath
           import re
           import selectors
           import signal
@@ -403,24 +408,33 @@ jobs:
           MAX_CONFIG_BYTES = 1 * 1024 * 1024
           MAX_MARKDOWN_BYTES = 16 * 1024 * 1024
           MAX_TOTAL_STAGED_BYTES = 64 * 1024 * 1024
+          MAX_EXTENDS_DEPTH = 8
           BATCH_SIZE = 200
           BATCH_TIMEOUT_SECONDS = 120.0
           TOTAL_TIMEOUT_SECONDS = 300.0
           MAX_OUTPUT_BYTES = 4 * 1024 * 1024
           SKIP_DIRS = frozenset({".git"})
-          AUTO_CONFIG_CANDIDATES = (
+          DIR_CONFIG_CANDIDATES = (
               ".rumdl.toml",
               "rumdl.toml",
-              ".config/rumdl.toml",
               "pyproject.toml",
               ".markdownlint.json",
               ".markdownlint.jsonc",
               ".markdownlint.yaml",
               ".markdownlint.yml",
+              "markdownlint.json",
+              "markdownlint.jsonc",
+              "markdownlint.yaml",
+              "markdownlint.yml",
+              ".markdownlint-cli2.jsonc",
+              ".markdownlint-cli2.yaml",
+              ".markdownlint-cli2.yml",
           )
+          ROOT_ONLY_CONFIG_CANDIDATES = (".config/rumdl.toml",)
 
           ALLOWED_ANNOTATION_RE = re.compile(r"^::(?P<cmd>error|warning|notice)(?P<rest>(?:\s+(?:(?!::).)*)?::.*)$")
           CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+          YAML_EXTENDS_RE = re.compile(r"""^\s*['"]?extends['"]?\s*:\s*(?:['"]([^'"\r\n]+)['"]|([^\s#'"\r\n]+))""")
 
 
           class LintError(Exception):
@@ -651,33 +665,161 @@ jobs:
                       os.close(fd)
 
 
-          def discover_confined_config(root_fd: int) -> tuple[str, bytes] | None:
-              """Verify every auto-discovered root config candidate via O_NOFOLLOW and pick the first active one."""
-              selected: tuple[str, bytes] | None = None
-              for candidate in AUTO_CONFIG_CANDIDATES:
-                  data = read_confined_regular_file(
-                      root_fd,
-                      candidate,
-                      max_bytes=MAX_CONFIG_BYTES,
-                      label="discovered config",
-                      missing_ok=True,
-                  )
-                  if data is None or selected is not None:
-                      continue
-                  if candidate == "pyproject.toml":
-                      try:
-                          parsed = tomllib.loads(data.decode("utf-8"))
-                      except (UnicodeDecodeError, tomllib.TOMLDecodeError):
-                          continue
+          def _extract_extends_target(rel_path: str, data: bytes) -> str | None:
+              """Return any string ``extends`` target declared inside a config file."""
+              lower = rel_path.lower()
+              try:
+                  text = data.decode("utf-8")
+              except UnicodeDecodeError:
+                  return None
+              if lower.endswith(".toml"):
+                  try:
+                      parsed = tomllib.loads(text)
+                  except tomllib.TOMLDecodeError:
+                      return None
+                  if posixpath.basename(lower) == "pyproject.toml":
                       tool = parsed.get("tool")
-                      if not isinstance(tool, dict) or "rumdl" not in tool:
+                      rumdl_cfg = tool.get("rumdl") if isinstance(tool, dict) else None
+                      target = rumdl_cfg.get("extends") if isinstance(rumdl_cfg, dict) else None
+                  else:
+                      target = parsed.get("extends")
+                  return target if isinstance(target, str) and target else None
+              if lower.endswith(".json"):
+                  try:
+                      obj = json.loads(text)
+                  except json.JSONDecodeError:
+                      return None
+                  target = obj.get("extends") if isinstance(obj, dict) else None
+                  return target if isinstance(target, str) and target else None
+              if lower.endswith((".yaml", ".yml", ".jsonc")):
+                  for line in text.splitlines():
+                      match = YAML_EXTENDS_RE.match(line)
+                      if match:
+                          val = (match.group(1) or match.group(2) or "").rstrip(",")
+                          if val and val not in ("null", "None", "false", "true"):
+                              return val
+              return None
+
+
+          def _resolve_extends_relpath(config_rel: str, extends_target: str) -> str:
+              """Resolve a config ``extends`` path relative to ``config_rel`` inside the repo."""
+              if _has_control_or_nul(extends_target):
+                  raise LintError(f"config {config_rel!r} extends path contains control characters")
+              if "\\" in extends_target or extends_target.startswith("/"):
+                  raise LintError(f"config {config_rel!r} extends path must be repository-relative")
+              parent = posixpath.dirname(config_rel)
+              joined = posixpath.normpath(posixpath.join(parent, extends_target) if parent else extends_target)
+              if joined in ("", ".", "..") or joined.startswith("../") or joined.startswith("/"):
+                  raise LintError(f"config {config_rel!r} extends path {extends_target!r} escapes the repository")
+              parts = joined.split("/")
+              if parts[0] == ".git":
+                  raise LintError(f"config {config_rel!r} extends path must not point inside .git")
+              return joined
+
+
+          def _stage_config_with_extends(
+              root_fd: int,
+              stage_dir: Path,
+              rel_path: str,
+              data: bytes,
+              *,
+              staged: set[str],
+              staged_bytes: list[int],
+              depth: int = 0,
+          ) -> None:
+              """Stage a verified config file and any confined ``extends`` chain into ``stage_dir``."""
+              if depth > MAX_EXTENDS_DEPTH:
+                  raise LintError(f"config extends chain exceeds depth {MAX_EXTENDS_DEPTH}")
+              if rel_path in staged:
+                  return
+              staged_bytes[0] += len(data)
+              if staged_bytes[0] > MAX_TOTAL_STAGED_BYTES:
+                  raise LintError(f"total staged size exceeds {MAX_TOTAL_STAGED_BYTES} bytes")
+              _write_staged_file(stage_dir, rel_path, data)
+              staged.add(rel_path)
+
+              extends_target = _extract_extends_target(rel_path, data)
+              if extends_target is None:
+                  return
+              target_rel = _resolve_extends_relpath(rel_path, extends_target)
+              if target_rel in staged:
+                  return
+              target_data = read_confined_regular_file(
+                  root_fd,
+                  target_rel,
+                  max_bytes=MAX_CONFIG_BYTES,
+                  label="extended config",
+                  missing_ok=True,
+              )
+              if target_data is None:
+                  return
+              _stage_config_with_extends(
+                  root_fd,
+                  stage_dir,
+                  target_rel,
+                  target_data,
+                  staged=staged,
+                  staged_bytes=staged_bytes,
+                  depth=depth + 1,
+              )
+
+
+          def _ancestor_dirs_of(matched: list[str]) -> list[tuple[str, ...]]:
+              """Return sorted unique repository-relative ancestor directories (always including root)."""
+              dirs: set[tuple[str, ...]] = {()}
+              for rel_path in matched:
+                  parts = rel_path.split("/")[:-1]
+                  for i in range(1, len(parts) + 1):
+                      dirs.add(tuple(parts[:i]))
+              return sorted(dirs)
+
+
+          def discover_and_stage_configs(
+              root_fd: int,
+              stage_dir: Path,
+              matched: list[str],
+              *,
+              staged: set[str],
+              staged_bytes: list[int],
+          ) -> list[str]:
+              """Verify and stage all confined root and per-directory rumdl config candidates."""
+              discovered: list[str] = []
+              for dir_parts in _ancestor_dirs_of(matched):
+                  candidates = (*DIR_CONFIG_CANDIDATES, *ROOT_ONLY_CONFIG_CANDIDATES) if not dir_parts else DIR_CONFIG_CANDIDATES
+                  prefix = "/".join(dir_parts)
+                  for name in candidates:
+                      rel_cfg = f"{prefix}/{name}" if prefix else name
+                      data = read_confined_regular_file(
+                          root_fd,
+                          rel_cfg,
+                          max_bytes=MAX_CONFIG_BYTES,
+                          label="discovered config",
+                          missing_ok=True,
+                      )
+                      if data is None:
                           continue
-                  selected = (candidate, data)
-              return selected
+                      if name == "pyproject.toml":
+                          try:
+                              parsed = tomllib.loads(data.decode("utf-8"))
+                          except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+                              continue
+                          tool = parsed.get("tool")
+                          if not isinstance(tool, dict) or "rumdl" not in tool:
+                              continue
+                      _stage_config_with_extends(
+                          root_fd,
+                          stage_dir,
+                          rel_cfg,
+                          data,
+                          staged=staged,
+                          staged_bytes=staged_bytes,
+                      )
+                      discovered.append(rel_cfg)
+              return discovered
 
 
           def verify_rumdl_bin(raw_bin: str) -> str:
-              """Verify that RUMDL_BIN points to an existing executable non-symlink regular file."""
+              """Verify that RUMDL_BIN is an executable non-symlink regular file and return its absolute path."""
               if not raw_bin or _has_control_or_nul(raw_bin):
                   raise LintError("RUMDL_BIN must be a non-empty executable path")
               flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -693,7 +835,7 @@ jobs:
                       raise LintError("rumdl binary is not executable")
               finally:
                   os.close(fd)
-              return raw_bin
+              return os.path.abspath(raw_bin)
 
 
           def _write_staged_file(stage_dir: Path, rel_path: str, data: bytes) -> None:
@@ -715,18 +857,18 @@ jobs:
               patterns: list[tuple[str, ...]],
               stage_dir: Path,
               *,
-              already_staged: frozenset[str] = frozenset(),
+              staged: set[str],
+              staged_bytes: list[int],
           ) -> list[str]:
               """Walk root_fd without following symlinks, verify every match, and stage its bytes."""
               matched: list[str] = []
               pattern_hits: dict[tuple[str, ...], bool] = {p: False for p in patterns}
               scanned_files = 0
-              staged_bytes = 0
               dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
               file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
               def walk(dir_fd: int, rel_parts: tuple[str, ...], depth: int) -> None:
-                  nonlocal scanned_files, staged_bytes
+                  nonlocal scanned_files
                   if depth > MAX_DEPTH:
                       raise LintError(f"repository directory depth exceeds {MAX_DEPTH}")
                   try:
@@ -804,11 +946,12 @@ jobs:
                       finally:
                           os.close(file_fd)
 
-                      if rel_str not in already_staged:
-                          staged_bytes += len(data)
-                          if staged_bytes > MAX_TOTAL_STAGED_BYTES:
-                              raise LintError(f"total staged Markdown size exceeds {MAX_TOTAL_STAGED_BYTES} bytes")
+                      if rel_str not in staged:
+                          staged_bytes[0] += len(data)
+                          if staged_bytes[0] > MAX_TOTAL_STAGED_BYTES:
+                              raise LintError(f"total staged size exceeds {MAX_TOTAL_STAGED_BYTES} bytes")
                           _write_staged_file(stage_dir, rel_str, data)
+                          staged.add(rel_str)
 
                       matched.append(rel_str)
                       if len(matched) > MAX_MATCHED_FILES:
@@ -967,8 +1110,11 @@ jobs:
                   tempfile.TemporaryDirectory(prefix="rumdl-stage.") as stage_root,
               ):
                   stage_dir = Path(stage_root)
-                  os.chmod(stage_dir, 0o700)
-                  staged_config_rel = ""
+                  # Empty .git directory bounds rumdl's upward config discovery to stage_dir.
+                  (stage_dir / ".git").mkdir(mode=0o700)
+                  staged: set[str] = set()
+                  staged_bytes = [0]
+                  discovered_configs: list[str] = []
 
                   root_fd = open_root_fd(root)
                   try:
@@ -980,19 +1126,29 @@ jobs:
                               label="config",
                           )
                           assert cfg_bytes is not None
-                          _write_staged_file(stage_dir, explicit_config, cfg_bytes)
-                          staged_config_rel = explicit_config
-                      else:
-                          discovered = discover_confined_config(root_fd)
-                          if discovered is not None:
-                              staged_config_rel, cfg_bytes = discovered
-                              _write_staged_file(stage_dir, staged_config_rel, cfg_bytes)
+                          _stage_config_with_extends(
+                              root_fd,
+                              stage_dir,
+                              explicit_config,
+                              cfg_bytes,
+                              staged=staged,
+                              staged_bytes=staged_bytes,
+                          )
                       matched = collect_and_stage_matched_files(
                           root_fd,
                           patterns,
                           stage_dir,
-                          already_staged=frozenset({staged_config_rel}) if staged_config_rel else frozenset(),
+                          staged=staged,
+                          staged_bytes=staged_bytes,
                       )
+                      if not explicit_config:
+                          discovered_configs = discover_and_stage_configs(
+                              root_fd,
+                              stage_dir,
+                              matched,
+                              staged=staged,
+                              staged_bytes=staged_bytes,
+                          )
                   finally:
                       os.close(root_fd)
 
@@ -1009,9 +1165,9 @@ jobs:
                   for i in range(0, len(matched), BATCH_SIZE):
                       batch = matched[i : i + BATCH_SIZE]
                       argv = [verified_bin, "check", "--output-format", "github", "--no-cache"]
-                      if staged_config_rel:
-                          argv.extend(["--config", f"./{staged_config_rel}"])
-                      else:
+                      if explicit_config:
+                          argv.extend(["--config", f"./{explicit_config}"])
+                      elif not discovered_configs:
                           argv.append("--no-config")
                       argv.append("--")
                       argv.extend(f"./{path}" for path in batch)

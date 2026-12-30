@@ -140,7 +140,15 @@ def test_workflow_is_collected_and_has_expected_pins_and_permissions():
     steps = job["steps"]
     harden = next(s for s in steps if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
     assert harden["with"]["disable-sudo"] is True
-    assert "results-receiver.actions.githubusercontent.com:443" in harden["with"]["allowed-endpoints"]
+    assert harden["with"]["allowed-endpoints"].split() == [
+        "${{",
+        "inputs.allowed-endpoints",
+        "}}",
+        "${{",
+        "inputs.extra-allowed-endpoints",
+        "}}",
+        "results-receiver.actions.githubusercontent.com:443",
+    ]
     endpoints = inputs["allowed-endpoints"]["default"].split(" ")
     assert endpoints == sorted(endpoints)
     assert endpoints == [
@@ -642,7 +650,23 @@ def test_runner_enforces_timeout_and_output_cap(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "config_name",
-    [".rumdl.toml", "rumdl.toml", ".config/rumdl.toml", "pyproject.toml", ".markdownlint.json"],
+    [
+        ".rumdl.toml",
+        "rumdl.toml",
+        ".config/rumdl.toml",
+        "pyproject.toml",
+        ".markdownlint.json",
+        ".markdownlint.jsonc",
+        ".markdownlint.yaml",
+        ".markdownlint.yml",
+        "markdownlint.json",
+        "markdownlint.jsonc",
+        "markdownlint.yaml",
+        "markdownlint.yml",
+        ".markdownlint-cli2.jsonc",
+        ".markdownlint-cli2.yaml",
+        ".markdownlint-cli2.yml",
+    ],
 )
 def test_runner_refuses_symlinked_auto_discovered_config_when_config_input_empty(tmp_path, config_name):
     """Daybreak 394-1: auto-discovered config symlinks fail closed even when config=''."""
@@ -718,9 +742,9 @@ def test_runner_discovers_regular_root_config_and_stages_isolated_tree(tmp_path)
     info = json.loads(inspect_out.read_text())
     assert Path(info["cwd"]) != repo
     assert info["mode"] == 0o700
-    assert info["entries"] == [".rumdl.toml", "README.md"]
+    assert info["entries"] == [".git", ".rumdl.toml", "README.md"]
     assert info["readme"] == "# Verified content\n"
-    assert "--config" in info["argv"] and "./.rumdl.toml" in info["argv"]
+    assert "--config" not in info["argv"]
     assert "--no-config" not in info["argv"]
 
 
@@ -742,7 +766,128 @@ def test_runner_discovers_pyproject_only_when_tool_rumdl_section_exists(tmp_path
     stub_rumdl = _make_stub_rumdl(tmp_path / "rumdl-py", exit_code=0, record_file=rec_rumdl)
     assert _run_script(root=repo_rumdl, rumdl_bin=stub_rumdl, files="README.md").returncode == 0
     argv = json.loads(rec_rumdl.read_text().splitlines()[0])["argv"]
-    assert "--config" in argv and "./pyproject.toml" in argv
+    assert "--no-config" not in argv and "--config" not in argv
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "markdownlint.json",
+        "markdownlint.jsonc",
+        "markdownlint.yaml",
+        "markdownlint.yml",
+        ".markdownlint-cli2.jsonc",
+        ".markdownlint-cli2.yaml",
+        ".markdownlint-cli2.yml",
+    ],
+)
+def test_runner_discovers_full_markdownlint_and_cli2_config_set(tmp_path, config_name):
+    """Copilot #5094382019: recognize markdownlint.* and .markdownlint-cli2.* configs."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Root\n")
+    (repo / config_name).write_text("{}\n")
+
+    inspect_out = tmp_path / "staged.json"
+    stub = _make_stub_rumdl(
+        tmp_path / "rumdl-cfg",
+        exit_code=0,
+        extra_body=(
+            "import pathlib\n"
+            "cwd = pathlib.Path.cwd()\n"
+            f"pathlib.Path({str(inspect_out)!r}).write_text(json.dumps({{"
+            "'entries': sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob('*')), "
+            "'argv': sys.argv[1:]"
+            "}))\n"
+        ),
+    )
+    res = _run_script(root=repo, rumdl_bin=stub, files="README.md", config="")
+    assert res.returncode == 0, res.stdout + res.stderr
+    info = json.loads(inspect_out.read_text())
+    assert config_name in info["entries"]
+    assert "--no-config" not in info["argv"]
+    assert "--config" not in info["argv"]
+
+
+def test_runner_preserves_per_directory_config_discovery_and_confines_nested_symlinks(tmp_path):
+    """Copilot #5094382113: stage root + nested ancestor configs and extends targets; refuse symlinks/escapes."""
+    repo = tmp_path / "repo"
+    (repo / "docs" / "sub").mkdir(parents=True)
+    (repo / "README.md").write_text("# Root\n")
+    (repo / "docs" / "sub" / "guide.md").write_text("# Guide\n")
+    (repo / "base.rumdl.toml").write_text("[global]\nline-length = 100\n")
+    (repo / ".rumdl.toml").write_text('extends = "base.rumdl.toml"\n')
+    (repo / "docs" / ".rumdl.toml").write_text("[global]\nline-length = 120\n")
+
+    inspect_out = tmp_path / "nested-staged.json"
+    stub = _make_stub_rumdl(
+        tmp_path / "rumdl-nested",
+        exit_code=0,
+        extra_body=(
+            "import pathlib\n"
+            "cwd = pathlib.Path.cwd()\n"
+            f"pathlib.Path({str(inspect_out)!r}).write_text(json.dumps({{"
+            "'entries': sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob('*')), "
+            "'argv': sys.argv[1:]"
+            "}))\n"
+        ),
+    )
+    res = _run_script(root=repo, rumdl_bin=stub, files="**/*.md", config="")
+    assert res.returncode == 0, res.stdout + res.stderr
+    info = json.loads(inspect_out.read_text())
+    assert ".git" in info["entries"]
+    assert ".rumdl.toml" in info["entries"]
+    assert "base.rumdl.toml" in info["entries"]
+    assert "docs/.rumdl.toml" in info["entries"]
+    assert "--no-config" not in info["argv"]
+    assert "--config" not in info["argv"]
+
+    # Escaping extends target fails closed
+    (repo / "docs" / ".rumdl.toml").write_text('extends = "../../outside.toml"\n')
+    res_esc = _run_script(root=repo, rumdl_bin=stub, files="**/*.md", config="")
+    assert res_esc.returncode == 2
+    assert "escapes the repository" in res_esc.stdout
+
+    # Nested symlinked config fails closed
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "evil.toml").write_text("[global]\n")
+    (repo / "docs" / ".rumdl.toml").unlink()
+    (repo / "docs" / ".rumdl.toml").symlink_to(outside / "evil.toml")
+    res_sym = _run_script(root=repo, rumdl_bin=stub, files="**/*.md", config="")
+    assert res_sym.returncode == 2
+    assert "discovered config" in res_sym.stdout
+
+
+def test_runner_resolves_relative_rumdl_bin_before_changing_cwd(tmp_path):
+    """Copilot #5094382067: a relative RUMDL_BIN path works when rumdl runs in stage_dir."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Root\n")
+    bin_dir = tmp_path / "tools"
+    bin_dir.mkdir()
+    record = tmp_path / "rel-calls.jsonl"
+    _make_stub_rumdl(bin_dir / "rumdl", exit_code=0, record_file=record)
+
+    env = {
+        **os.environ,
+        "MD_ROOT": str(repo),
+        "RUMDL_BIN": "./tools/rumdl",
+        "MD_FILES": "README.md",
+        "MD_CONFIG": "",
+        "MD_FAIL_ON_FINDINGS": "true",
+    }
+    res = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert len(record.read_text().splitlines()) == 1
 
 
 def test_fixture_markdown_and_workflow_are_never_skipped_as_docs_only():
