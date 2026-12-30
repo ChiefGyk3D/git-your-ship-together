@@ -537,6 +537,48 @@ def test_terminal_and_contradictory_non_next_link_headers_fail_closed():
     enum_prev = audit.enumerate_owner_repos(ORG, prev_on_page1)
     assert enum_prev.error is not None and "invalid Link header" in enum_prev.error
 
+    # R3-2: rel="last" with wrong per_page (e.g. per_page=1) on a full page must fail closed, never end early.
+    wrong_per_page_last = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                200,
+                page1,
+                {"Link": f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=1&page=1>; rel="last"'},
+            ),
+        }
+    )
+    enum_per_page = audit.enumerate_owner_repos(ORG, wrong_per_page_last)
+    assert enum_per_page.error is not None and "invalid Link header" in enum_per_page.error
+
+    # R3-1: valid rel="next" paired with cross-host or contradictory rel="last"/rel="prev" must fail closed.
+    for bad_paired in (
+        (
+            f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next", '
+            '<https://evil.example/orgs/x/repos?type=all&per_page=100&page=2>; rel="last"'
+        ),
+        (
+            f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next", '
+            f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=1>; rel="last"'
+        ),
+        (
+            f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next", '
+            f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=1>; rel="prev"'
+        ),
+    ):
+        paired_fetch = _HeaderFetcher(
+            {
+                f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+                f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                    200,
+                    [_repo_item("one", owner=ORG)],
+                    {"Link": bad_paired},
+                ),
+            }
+        )
+        enum_paired = audit.enumerate_owner_repos(ORG, paired_fetch)
+        assert enum_paired.error is not None and "invalid Link header" in enum_paired.error
+
 
 def test_pagination_cap_fails_closed_on_truncation(monkeypatch):
     monkeypatch.setattr(audit, "MAX_REPO_PAGES", 2)
@@ -568,6 +610,8 @@ def test_pagination_cap_fails_closed_on_truncation(monkeypatch):
         f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2#frag>; rel="next"',
         '<https://api.github.com/orgs/OtherOrg/repos?type=all&per_page=100&page=2>; rel="next"',
         f'<https://api.github.com/orgs/{ORG}/repos?type=member&per_page=100&page=2>; rel="next"',
+        f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=50&page=2>; rel="next"',
+        f'<https://api.github.com/orgs/{ORG}/repos?type=all&page=2>; rel="next"',
         f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=1>; rel="next"',
         f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=3>; rel="next"',
         f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=0>; rel="next"',

@@ -2288,24 +2288,28 @@ def _parse_link_page(
     for key, expected in fixed_params.items():
         if qs.get(key) != [expected]:
             return None
+    if qs.get("per_page") != [str(REPO_PAGE_SIZE)]:
+        return None
     if "page" not in qs or len(qs["page"]) != 1 or not re.fullmatch(r"[1-9][0-9]{0,5}", qs["page"][0]):
         return None
     return int(qs["page"][0])
 
 
-def _check_terminal_link(
+def _parse_repo_link_header(
     link: object,
     base_path: str,
     fixed_params: dict[str, str],
     alt_path_re: re.Pattern[str] | None,
+    seen_pages: set[int],
     current_page: int,
-) -> tuple[bool, str]:
-    """Validate non-next Link relations against current_page; return (confirmed_last_page, error_message)."""
+) -> tuple[str | None, bool, str]:
+    """Validate all pagination relations in a Link header; return (next_path, confirmed_last_page, error_message)."""
     if not link:
-        return False, ""
+        return None, False, ""
     if type(link) is not str or len(link) > MAX_LINK_HEADER_CHARS:
-        return False, "invalid Link header"
-    confirmed = False
+        return None, False, "invalid Link header"
+
+    rel_pages: dict[str, int] = {}
     for match in LINK_ENTRY.finditer(link):
         url, params = match.group(1).strip(), match.group(2)
         rels: set[str] = set()
@@ -2313,61 +2317,39 @@ def _check_terminal_link(
             key, sep, raw_val = param.strip().partition("=")
             if sep and key.strip().lower() == "rel":
                 rels.update(raw_val.strip().strip('"').lower().split())
-        if "last" in rels:
-            last_page = _parse_link_page(url, base_path, fixed_params, alt_path_re)
-            if last_page is None or last_page != current_page:
-                return False, "invalid Link header"
-            confirmed = True
-        if "prev" in rels:
-            prev_page = _parse_link_page(url, base_path, fixed_params, alt_path_re)
-            if prev_page is None or current_page < 2 or prev_page != current_page - 1:
-                return False, "invalid Link header"
-            confirmed = True
-    return confirmed, ""
+        for rel in rels & {"next", "prev", "first", "last"}:
+            if rel in rel_pages:
+                return None, False, "invalid Link header"
+            page = _parse_link_page(url, base_path, fixed_params, alt_path_re)
+            if page is None:
+                return None, False, "invalid Link header"
+            rel_pages[rel] = page
 
+    if "next" not in rel_pages and NEXT_REL_HINT.search(link):
+        return None, False, "invalid Link header"
+    if "first" in rel_pages and rel_pages["first"] != 1:
+        return None, False, "invalid Link header"
+    if "prev" in rel_pages and (current_page < 2 or rel_pages["prev"] != current_page - 1):
+        return None, False, "invalid Link header"
 
-def _next_repo_page(
-    link: object,
-    base_path: str,
-    fixed_params: dict[str, str],
-    alt_path_re: re.Pattern[str] | None,
-    seen_pages: set[int],
-    current_page: int,
-) -> tuple[str | None, str]:
-    """Extract and validate a same-origin rel='next' repository page path from a Link header."""
-    if not link:
-        return None, ""
-    if type(link) is not str or len(link) > MAX_LINK_HEADER_CHARS:
-        return None, "invalid Link header"
+    if "next" in rel_pages:
+        next_page = rel_pages["next"]
+        if next_page != current_page + 1 or next_page in seen_pages:
+            return None, False, "non-contiguous pagination"
+        if "last" in rel_pages and rel_pages["last"] < next_page:
+            return None, False, "invalid Link header"
+        seen_pages.add(next_page)
+        query_parts = [
+            *(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in fixed_params.items()),
+            f"per_page={REPO_PAGE_SIZE}",
+            f"page={next_page}",
+        ]
+        return f"{base_path}?{'&'.join(query_parts)}", False, ""
 
-    next_urls: list[str] = []
-    for match in LINK_ENTRY.finditer(link):
-        url, params = match.group(1).strip(), match.group(2)
-        for param in params.split(";"):
-            key, sep, raw_val = param.strip().partition("=")
-            if sep and key.strip().lower() == "rel":
-                rels = raw_val.strip().strip('"').lower().split()
-                if "next" in rels:
-                    next_urls.append(url)
-                    break
-
-    if len(next_urls) > 1:
-        return None, "invalid Link header"
-    if not next_urls:
-        return (None, "invalid Link header") if NEXT_REL_HINT.search(link) else (None, "")
-
-    next_page = _parse_link_page(next_urls[0], base_path, fixed_params, alt_path_re)
-    if next_page is None:
-        return None, "invalid Link header"
-    if next_page != current_page + 1 or next_page in seen_pages:
-        return None, "non-contiguous pagination"
-    seen_pages.add(next_page)
-    query_parts = [
-        *(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in fixed_params.items()),
-        f"per_page={REPO_PAGE_SIZE}",
-        f"page={next_page}",
-    ]
-    return f"{base_path}?{'&'.join(query_parts)}", ""
+    if "last" in rel_pages and rel_pages["last"] != current_page:
+        return None, False, "invalid Link header"
+    confirmed_terminal = ("last" in rel_pages) or ("prev" in rel_pages)
+    return None, confirmed_terminal, ""
 
 
 def _read_repo_pages(
@@ -2422,9 +2404,17 @@ def _read_repo_pages(
         items.extend(page_items)
 
         next_path: str | None = None
+        terminal = False
         link_val = headers.get("link", "") if headers is not None else ""
         if headers is not None:
-            next_path, link_err = _next_repo_page(link_val, base_path, fixed_params, alt_path_re, seen_pages, page_num)
+            next_path, terminal, link_err = _parse_repo_link_header(
+                link_val,
+                base_path,
+                fixed_params,
+                alt_path_re,
+                seen_pages,
+                page_num,
+            )
             if link_err:
                 return code, pages_succeeded, items, link_err
 
@@ -2432,22 +2422,18 @@ def _read_repo_pages(
             if page_num == MAX_REPO_PAGES:
                 return code, pages_succeeded, items, f"repository listing truncated after {MAX_REPO_PAGES} pages"
             path = next_path
+        elif terminal:
+            break
+        elif len(page_items) < REPO_PAGE_SIZE:
+            break
+        elif page_num < MAX_REPO_PAGES:
+            next_page = page_num + 1
+            if next_page in seen_pages:
+                return code, pages_succeeded, items, "non-contiguous pagination"
+            seen_pages.add(next_page)
+            path = f"{base_path}?{base_query}&page={next_page}"
         else:
-            terminal, term_err = _check_terminal_link(link_val, base_path, fixed_params, alt_path_re, page_num)
-            if term_err:
-                return code, pages_succeeded, items, term_err
-            if terminal:
-                break
-            if len(page_items) < REPO_PAGE_SIZE:
-                break
-            if page_num < MAX_REPO_PAGES:
-                next_page = page_num + 1
-                if next_page in seen_pages:
-                    return code, pages_succeeded, items, "non-contiguous pagination"
-                seen_pages.add(next_page)
-                path = f"{base_path}?{base_query}&page={next_page}"
-            else:
-                return code, pages_succeeded, items, f"repository listing truncated after {MAX_REPO_PAGES} pages"
+            return code, pages_succeeded, items, f"repository listing truncated after {MAX_REPO_PAGES} pages"
 
     if expected_total is not None and len(items) != expected_total:
         return (
