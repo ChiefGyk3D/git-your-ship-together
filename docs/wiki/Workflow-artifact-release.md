@@ -38,7 +38,7 @@ jobs:
       build-install-command: sudo apt-get install -y dpkg-dev
       build-command: ./packaging/debian/build.sh dist
       artifacts: dist/*.deb
-      verify-command: dpkg-deb --info dist/*.deb | grep -q "Version: $VERSION"
+      verify-command: 'dpkg-deb --info dist/*.deb | grep -q "Version: $VERSION"'
       egress-policy: block
       extra-allowed-endpoints: azure.archive.ubuntu.com:80
 ```
