@@ -390,15 +390,24 @@ def test_canary_and_real_scans_use_the_one_argument_list_built_in_the_resolve_st
 # --- against the real, pinned binary (needs the network) ----------------------------
 
 
+def _download_gitleaks(version: str, sha: str) -> bytes:
+    url = f"https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_x64.tar.gz"
+    try:
+        with urlopen(Request(url), timeout=60) as resp:
+            data = resp.read()
+    except OSError as err:
+        message = f"cannot download pinned gitleaks v{version} ({url}): {err}"
+        if os.environ.get("CI"):
+            pytest.fail(message)
+        pytest.skip(f"no network: {err}")
+    assert hashlib.sha256(data).hexdigest() == sha, "the pinned sha256 does not match the release asset"
+    return data
+
+
 @pytest.fixture(scope="module")
 def gitleaks(tmp_path_factory):
     version, sha = INPUTS["gitleaks-version"]["default"], INPUTS["gitleaks-sha256"]["default"]
-    url = f"https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_x64.tar.gz"
-    try:
-        data = urlopen(Request(url), timeout=60).read()
-    except OSError as err:
-        pytest.skip(f"no network: {err}")
-    assert hashlib.sha256(data).hexdigest() == sha, "the pinned sha256 does not match the release asset"
+    data = _download_gitleaks(version, sha)
     bindir = tmp_path_factory.mktemp("gitleaks-bin")
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         member = tar.extractfile(tar.getmember("gitleaks"))

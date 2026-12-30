@@ -58,4 +58,4 @@ show_missing = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q --strict-markers"
+addopts = "-q -rs --strict-markers"

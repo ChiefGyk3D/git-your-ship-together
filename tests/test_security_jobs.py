@@ -708,14 +708,19 @@ def test_gitleaks_canary_is_wired_before_the_scan():
 def test_gitleaks_pinned_release_catches_a_planted_key(tmp_path):
     """Falsifiability, run for real: the pinned archive is fetched, checked
     against the pinned hash, and the canary step's own script must exit 0 (it
-    exits 1 when the planted key is NOT caught). Needs the network."""
+    exits 1 when the planted key is NOT caught). Fails in CI if the download
+    fails; skips locally when offline."""
     import hashlib
 
     version, sha = INPUTS["gitleaks-version"]["default"], INPUTS["gitleaks-sha256"]["default"]
     url = f"https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_x64.tar.gz"
     try:
-        data = urlopen(Request(url), timeout=60).read()
+        with urlopen(Request(url), timeout=60) as resp:
+            data = resp.read()
     except OSError as err:
+        message = f"cannot download pinned gitleaks v{version} ({url}): {err}"
+        if os.environ.get("CI"):
+            pytest.fail(message)
         pytest.skip(f"no network: {err}")
     assert hashlib.sha256(data).hexdigest() == sha, "the pinned sha256 does not match the release asset"
     import tarfile
