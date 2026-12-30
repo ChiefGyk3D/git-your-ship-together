@@ -1342,9 +1342,7 @@ def _list_of_str(value: object) -> bool:
 
 def unlisted_ecosystems(config: object) -> list[str]:
     """Ecosystem names that are well-formed but not in KNOWN_ECOSYSTEMS: a note, never a failure."""
-    if not isinstance(config, dict):
-        return ["dependabot.yml has no update entries"]
-    updates = config.get("updates")
+    updates = config.get("updates") if isinstance(config, dict) else None
     names = {
         entry["package-ecosystem"]
         for entry in updates or []
@@ -1450,9 +1448,7 @@ def pip_updated_roots(config: object) -> bool:
     Both `directory` and `directories` are read from the structure, so a flow list, a multiline list or a flow
     mapping cannot hide the root. An entry naming neither covers `/`, as Dependabot treats it.
     """
-    if not isinstance(config, dict):
-        return ["dependabot.yml has no update entries"]
-    updates = config.get("updates")
+    updates = config.get("updates") if isinstance(config, dict) else None
     for entry in updates if isinstance(updates, list) else []:
         if not isinstance(entry, dict) or entry.get("package-ecosystem") != "pip":
             continue
@@ -2577,21 +2573,18 @@ def enumerate_owner_repos(owner: str, fetch: Fetcher) -> OwnerEnumeration:
                 malformed += 1
                 continue
             item_owner = item.get("owner")
-            if item_owner is not None:
-                if not isinstance(item_owner, dict) or type(item_owner.get("login")) is not str:
-                    malformed += 1
-                    continue
-                login = item_owner["login"]
-                if not OWNER_SEGMENT.fullmatch(login):
-                    malformed += 1
-                    continue
-                if login.lower() != canonical_owner.lower():
-                    continue
-            elif require_owner_match:
+            if not isinstance(item_owner, dict) or not isinstance(item_owner.get("login"), str):
                 malformed += 1
                 continue
-            else:
-                login = canonical_owner
+            login = item_owner["login"]
+            if type(login) is not str or not OWNER_SEGMENT.fullmatch(login):
+                malformed += 1
+                continue
+            if login.lower() != canonical_owner.lower():
+                if require_owner_match:
+                    continue
+                malformed += 1
+                continue
 
             name = item.get("name")
             if type(name) is not str or not REPO_SEGMENT.fullmatch(name) or name in {".", ".."}:

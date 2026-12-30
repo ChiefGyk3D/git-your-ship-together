@@ -231,16 +231,97 @@ def test_enumerate_owner_rejects_invalid_or_unreadable_owner(owner, answers, exp
     "bad_item",
     [
         "not-a-dict",
-        {"name": "ok", "fork": "false", "archived": False, "size": 10, "default_branch": "main"},
-        {"name": "ok", "fork": False, "archived": 0, "size": 10, "default_branch": "main"},
-        {"name": "ok", "fork": False, "archived": False, "size": True, "default_branch": "main"},
-        {"name": "ok", "fork": False, "archived": False, "size": -1, "default_branch": "main"},
-        {"name": "ok", "fork": False, "archived": False, "size": None, "default_branch": "main"},
-        {"name": "ok", "fork": False, "archived": False, "size": 10, "default_branch": 123},
-        {"name": "../escape", "fork": False, "archived": False, "size": 10, "default_branch": "main"},
-        {"name": "..", "fork": False, "archived": False, "size": 10, "default_branch": "main"},
-        {"name": ".", "fork": False, "archived": False, "size": 10, "default_branch": "main"},
-        {"name": "ok", "owner": {"login": "../bad"}, "fork": False, "archived": False, "size": 10},
+        {"name": "ok", "fork": False, "archived": False, "size": 10, "default_branch": "main"},
+        {"name": "ok", "owner": None, "fork": False, "archived": False, "size": 10, "default_branch": "main"},
+        {"name": "ok", "owner": {}, "fork": False, "archived": False, "size": 10, "default_branch": "main"},
+        {
+            "name": "ok",
+            "owner": {"login": "WrongOwner"},
+            "fork": False,
+            "archived": False,
+            "size": 10,
+            "default_branch": "main",
+        },
+        {
+            "name": "ok",
+            "owner": {"login": ORG},
+            "fork": "false",
+            "archived": False,
+            "size": 10,
+            "default_branch": "main",
+        },
+        {
+            "name": "ok",
+            "owner": {"login": ORG},
+            "fork": False,
+            "archived": 0,
+            "size": 10,
+            "default_branch": "main",
+        },
+        {
+            "name": "ok",
+            "owner": {"login": ORG},
+            "fork": False,
+            "archived": False,
+            "size": True,
+            "default_branch": "main",
+        },
+        {
+            "name": "ok",
+            "owner": {"login": ORG},
+            "fork": False,
+            "archived": False,
+            "size": -1,
+            "default_branch": "main",
+        },
+        {
+            "name": "ok",
+            "owner": {"login": ORG},
+            "fork": False,
+            "archived": False,
+            "size": None,
+            "default_branch": "main",
+        },
+        {
+            "name": "ok",
+            "owner": {"login": ORG},
+            "fork": False,
+            "archived": False,
+            "size": 10,
+            "default_branch": 123,
+        },
+        {
+            "name": "../escape",
+            "owner": {"login": ORG},
+            "fork": False,
+            "archived": False,
+            "size": 10,
+            "default_branch": "main",
+        },
+        {
+            "name": "..",
+            "owner": {"login": ORG},
+            "fork": False,
+            "archived": False,
+            "size": 10,
+            "default_branch": "main",
+        },
+        {
+            "name": ".",
+            "owner": {"login": ORG},
+            "fork": False,
+            "archived": False,
+            "size": 10,
+            "default_branch": "main",
+        },
+        {
+            "name": "ok",
+            "owner": {"login": "../bad"},
+            "fork": False,
+            "archived": False,
+            "size": 10,
+            "default_branch": "main",
+        },
     ],
 )
 def test_enumerate_owner_fails_closed_on_malformed_repo_entries(bad_item):
@@ -253,6 +334,26 @@ def test_enumerate_owner_fails_closed_on_malformed_repo_entries(bad_item):
     enum = audit.enumerate_owner_repos(ORG, fetch)
     assert enum.error is not None and "malformed repository entry" in enum.error
     assert enum.repos == ()
+
+
+def test_user_feed_missing_owner_fails_closed_and_dependabot_helpers_preserve_return_types():
+    missing_user_owner = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (
+                200,
+                [_repo_item("no-owner", include_owner=False)],
+                {},
+            ),
+            "/installation/repositories?per_page=100": (200, {"total_count": 0, "repositories": []}, {}),
+        }
+    )
+    enum = audit.enumerate_owner_repos(OWNER, missing_user_owner)
+    assert enum.repos == ()
+    assert enum.error is not None and "malformed repository entry" in enum.error
+
+    assert audit.pip_updated_roots(["not-a-dict"]) is False
+    assert audit.unlisted_ecosystems(["not-a-dict"]) == []
 
 
 def test_installation_repositories_requires_owner_login_and_valid_total_count():
