@@ -189,6 +189,21 @@ def test_scan_matches_uppercase_and_mixed_case_full_sha_pins(tmp_path: Path) -> 
     assert mod.exit_code(report, fail_on_stale=True) == 1
 
 
+def test_scan_matches_spaced_and_quoted_uses_keys(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        "jobs:\n  a:\n    steps:\n"
+        f"      - uses : acme/spaced@{SHA_A} # v1.0.0\n"
+        f'      - "uses": acme/double@{SHA_A} # v1.0.0\n'
+        f"      - 'uses' : acme/single@{SHA_A} # v1.0.0\n",
+    )
+    fetcher = FakeFetcher({"acme/spaced": "v2.0.0", "acme/double": "v2.0.0", "acme/single": "v2.0.0"})
+    report = mod.run(tmp_path, fetcher)
+    assert report.errors == [] and report.unverified == []
+    assert [e.repo for e in report.stale] == ["acme/double", "acme/single", "acme/spaced"]
+    assert mod.exit_code(report, fail_on_stale=True) == 1
+
+
 def test_empty_repo_fails_closed(tmp_path: Path) -> None:
     fetcher = FakeFetcher({})
     report = mod.run(tmp_path, fetcher)
