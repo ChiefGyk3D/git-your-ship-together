@@ -1404,11 +1404,17 @@ def test_snyk_open_source_scans_a_freeze_of_the_installed_environment():
     gate = "inputs.snyk-on == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
     assert gate in snyk["if"]
     assert "github.event_name != 'pull_request'" in snyk["if"]
+    freeze = next(s for s in steps_of(snyk) if s.get("name") == "Prepare dependency freeze for Snyk Open Source")
+    assert freeze["env"]["REQUIREMENTS"] == "${{ inputs.pip-audit-requirements }}"
+    assert freeze["env"]["INSTALL"] == "${{ inputs.snyk-install-command }}"
+    assert "SNYK_TOKEN" not in freeze["env"], "pip freeze must never run with SNYK_TOKEN in its environment"
+    assert 'pip freeze --exclude-editable > "$target"' in freeze["run"]
+    assert "target=pyproject.toml" in freeze["run"], "a lock-less project is scanned through the file that declares it"
     step = next(s for s in steps_of(snyk) if s.get("name") == "Snyk Open Source (SCA)")
     assert step["env"]["REQUIREMENTS"] == "${{ inputs.pip-audit-requirements }}"
     assert step["env"]["INSTALL"] == "${{ inputs.snyk-install-command }}"
     body = step["run"]
-    assert 'pip freeze --exclude-editable > "$target"' in body
+    assert "pip " not in body, "Snyk Open Source (SCA) must not invoke pip while SNYK_TOKEN is set"
     assert '--file="$target" --package-manager=pip' in body
     assert "target=pyproject.toml" in body, "a lock-less project is scanned through the file that declares it"
     assert "--all-projects --skip-unresolved=true" in body, "a repository without a lock is still discovered"
