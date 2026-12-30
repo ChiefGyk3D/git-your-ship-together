@@ -48,6 +48,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 USES = re.compile(
@@ -460,7 +461,7 @@ def _set_response_timeout(response: object, seconds: float) -> None:
 
 
 def _read_bounded_body(
-    response: object,
+    response: Any,
     *,
     limit: int,
     timeout: float,

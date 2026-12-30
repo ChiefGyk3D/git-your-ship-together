@@ -155,10 +155,11 @@ jobs:
       - name: Install test dependencies
         run: pip install --require-hashes -r requirements-dev.txt
 
-      - name: Lint the tests
+      - name: Lint and type-check
         run: |
-          ruff check tests/
-          ruff format --check tests/
+          ruff check tests/ scripts/
+          ruff format --check tests/ scripts/
+          mypy
 
       # tests/test_wait_ci.py runs the watcher's jq expression with the real jq; ubuntu-latest ships it, this keeps a
       # missing one from skipping the tests (they fail when CI is set and jq is absent).
@@ -168,12 +169,86 @@ jobs:
       # pytest-xdist (requirements-dev.txt): one worker per CPU, combined with deterministic 8-way sharding in
       # tests/conftest.py (issues #539, #547). The tests share no port, fixed path or working directory (each scenario
       # builds its own tmp_path and binds port 0), so the suite asserts the same things in a fraction of the wall time.
-      # -n is in the command, not in pyproject.toml, so a local `pytest` stays serial and unsharded.
+      # -n and --cov are in the command, not in pyproject.toml, so a local `pytest` stays serial and unsharded.
       - name: Run the tests
         env:
           GYST_SHARD_INDEX: ${{ matrix.shard }}
           GYST_SHARD_TOTAL: "8"
-        run: pytest -q -n auto
+          COVERAGE_FILE: ${{ runner.temp }}/coverage/coverage.db
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/coverage"
+          pytest -q -n auto --cov=scripts --cov-report= --cov-fail-under=0
+          shopt -s nullglob
+          suffixed=("$COVERAGE_FILE".*)
+          if [ "${#suffixed[@]}" -gt 0 ]; then
+            if [ -f "$COVERAGE_FILE" ]; then
+              coverage combine --append "${suffixed[@]}"
+            else
+              coverage combine "${suffixed[@]}"
+            fi
+          fi
+          if [ ! -s "$COVERAGE_FILE" ]; then
+            echo "::error title=Coverage::no coverage data written to $COVERAGE_FILE"
+            exit 1
+          fi
+
+      - name: Upload shard coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/coverage/coverage.db
+          include-hidden-files: false
+          if-no-files-found: error
+          retention-days: 1
+
+  # Combine the 8 shard coverage files from `test` and enforce `[tool.coverage.report] fail_under` in pyproject.toml
+  # (issue #448). Fails closed if any shard file is missing.
+  coverage:
+    name: Coverage gate
+    needs: [test]
+    runs-on: ubuntu-latest
+    # normal: ~1 min (downloads 8 shard coverage files and enforces pyproject.toml fail_under)
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+          disable-sudo: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          # No pip cache in an audit job: audit.yml (block, Doppler) restores the same key (EX-0001).
+      - name: Install test dependencies
+        run: pip install --require-hashes -r requirements-dev.txt
+      - name: Download shard coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-shard-*
+          path: ${{ runner.temp }}/coverage
+      - name: Combine shard coverage and check threshold
+        env:
+          COVERAGE_DIR: ${{ runner.temp }}/coverage
+          EXPECTED_SHARDS: "8"
+          COVERAGE_FILE: ${{ runner.temp }}/combined.coverage
+        run: |
+          set -euo pipefail
+          files=()
+          for ((i = 0; i < EXPECTED_SHARDS; i++)); do
+            f="$COVERAGE_DIR/coverage-shard-$i/coverage.db"
+            if [ ! -f "$f" ]; then
+              echo "::error title=Coverage gate::missing coverage data for shard $i ($f)"
+              exit 1
+            fi
+            files+=("$f")
+          done
+          coverage combine --keep "${files[@]}"
+          coverage report
 
   # The fixture project (fixture/README.md) through python-ci.yml at this ref.
   # The grant is what a caller gives: python-ci narrows it to contents: read
@@ -1252,7 +1327,7 @@ jobs:
   ci-green:
     name: CI green
     if: always()
-    needs: [changes, actionlint, zizmor, test, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-pages-deploy, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-node-typecheck, fixture-node-ci, fixture-pin-comments, fixture-stale-actions, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, gyst-threat-model, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
+    needs: [changes, actionlint, zizmor, test, coverage, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-pages-deploy, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-node-typecheck, fixture-node-ci, fixture-pin-comments, fixture-stale-actions, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, gyst-threat-model, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
     runs-on: ubuntu-latest
     # normal: ~1 min (p50 0.2, p95 0.4; last ~30 green runs)
     timeout-minutes: 5
@@ -1283,7 +1358,7 @@ jobs:
         uses: ./.github/actions/ci-gate # zizmor: ignore[self-repository]
         with:
           needs: ${{ toJSON(needs) }}
-          required-jobs: changes actionlint zizmor test fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-node-ci fixture-pin-comments fixture-stale-actions fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
+          required-jobs: changes actionlint zizmor test coverage fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-node-ci fixture-pin-comments fixture-stale-actions fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
           skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-node-ci fixture-pin-comments fixture-stale-actions fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
           classifier-job: changes
           fork-skippable-jobs: fixture-package fixture-artifact fixture-pages fixture-pages-deploy fixture-wiki fixture-release fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control

@@ -467,20 +467,108 @@ def test_every_reusable_job_declares_its_own_permissions(path):
 # The one checkout that keeps its credentials: the wiki's, whose stored token is
 # what lets the push happen without a credential in a shell variable.
 KEEPS_CREDENTIALS = {("wiki-publish.yml", "publish", "wiki")}
+WIKI_REPOSITORY_EXPR = "${{ github.repository }}.wiki"
+
+
+def checkout_credential_problems(name: str, doc: dict) -> tuple[list[str], set[tuple[str, str, str | None]], int]:
+    """Check every actions/checkout step in one workflow for persist-credentials hygiene."""
+    problems: list[str] = []
+    matched_exceptions: set[tuple[str, str, str | None]] = set()
+    checkouts = 0
+    for job_name, job in jobs(doc).items():
+        for step in steps_of(job):
+            if not str(step.get("uses", "")).startswith("actions/checkout@"):
+                continue
+            checkouts += 1
+            key = (name, job_name, step.get("id"))
+            with_ = step.get("with") or {}
+            if key in KEEPS_CREDENTIALS:
+                if key in matched_exceptions:
+                    problems.append(f"{name}: duplicate credential-persisting checkout for {key!r}")
+                    continue
+                matched_exceptions.add(key)
+                if with_.get("persist-credentials") is not True:
+                    problems.append(f"{name}: excepted checkout {key!r} must explicitly set persist-credentials: true")
+                if str(with_.get("repository", "")).strip() != WIKI_REPOSITORY_EXPR:
+                    problems.append(
+                        f"{name}: only the repository's own {WIKI_REPOSITORY_EXPR!r} checkout "
+                        f"may keep credentials ({key!r})"
+                    )
+                continue
+            if with_.get("persist-credentials") is not False:
+                problems.append(f"{name}: checkout in job {job_name!r} does not set persist-credentials: false")
+    return problems, matched_exceptions, checkouts
 
 
 @pytest.mark.parametrize("path", WORKFLOW_FILES, ids=lambda p: p.name)
 def test_every_checkout_refuses_to_persist_credentials(path):
-    for job_name, step in all_steps(path):
-        if not str(step.get("uses", "")).startswith("actions/checkout@"):
-            continue
-        if (path.name, job_name, step.get("id")) in KEEPS_CREDENTIALS:
-            assert (step.get("with") or {}).get("persist-credentials") is True
-            assert str(step["with"]["repository"]).endswith(".wiki"), "only the wiki checkout may keep credentials"
-            continue
-        assert (step.get("with") or {}).get("persist-credentials") is False, (
-            f"{path.name}: checkout in job {job_name!r} does not set persist-credentials: false"
+    problems, _, _ = checkout_credential_problems(path.name, load(path))
+    assert problems == [], "\n".join(problems)
+
+
+def test_credential_persistence_exception_is_exact_and_guard_bites():
+    """KEEPS_CREDENTIALS matches exactly the one documented wiki checkout, and hostile shapes fail."""
+    matched: set[tuple[str, str, str | None]] = set()
+    total_checkouts = 0
+    for path in WORKFLOW_FILES:
+        problems, found, count = checkout_credential_problems(path.name, load(path))
+        assert problems == [], "\n".join(problems)
+        matched |= found
+        total_checkouts += count
+    assert total_checkouts >= 20, f"expected >= 20 checkout steps across workflows, found {total_checkouts}"
+    assert matched == KEEPS_CREDENTIALS, f"KEEPS_CREDENTIALS mismatch: matched={matched!r}"
+
+    # Negative / bite cases: omitted persist-credentials, unauthorized true, wrong/foreign .wiki repo, duplicate id.
+    pin = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+    omitted, _, _ = checkout_credential_problems("x.yml", {"jobs": {"j": {"steps": [{"uses": pin}]}}})
+    assert omitted and "persist-credentials: false" in omitted[0]
+
+    unlisted_true, _, _ = checkout_credential_problems(
+        "x.yml", {"jobs": {"j": {"steps": [{"uses": pin, "with": {"persist-credentials": True}}]}}}
+    )
+    assert unlisted_true and "persist-credentials: false" in unlisted_true[0]
+
+    for bad_repo in ("${{ github.repository }}", "other/repo.wiki"):
+        bad, _, _ = checkout_credential_problems(
+            "wiki-publish.yml",
+            {
+                "jobs": {
+                    "publish": {
+                        "steps": [
+                            {
+                                "id": "wiki",
+                                "uses": pin,
+                                "with": {"repository": bad_repo, "persist-credentials": True},
+                            }
+                        ]
+                    }
+                }
+            },
         )
+        assert bad and WIKI_REPOSITORY_EXPR in bad[0], bad_repo
+
+    duplicate, _, _ = checkout_credential_problems(
+        "wiki-publish.yml",
+        {
+            "jobs": {
+                "publish": {
+                    "steps": [
+                        {
+                            "id": "wiki",
+                            "uses": pin,
+                            "with": {"repository": WIKI_REPOSITORY_EXPR, "persist-credentials": True},
+                        },
+                        {
+                            "id": "wiki",
+                            "uses": pin,
+                            "with": {"repository": WIKI_REPOSITORY_EXPR, "persist-credentials": True},
+                        },
+                    ]
+                }
+            }
+        },
+    )
+    assert duplicate and "duplicate" in duplicate[0]
 
 
 # Jobs of a reusable workflow that hold a token and take no egress input (tests/test_egress_policy.py FIXED_BLOCK).

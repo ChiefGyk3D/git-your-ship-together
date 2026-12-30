@@ -86,8 +86,10 @@ def score_severity(raw):
 
 
 def tags_of(rule):
-    props = rule.get("properties") if isinstance(rule.get("properties"), dict) else {}
-    tags = props.get("tags") if isinstance(props.get("tags"), list) else []
+    raw_props = rule.get("properties")
+    props = raw_props if isinstance(raw_props, dict) else {}
+    raw_tags = props.get("tags")
+    tags = raw_tags if isinstance(raw_tags, list) else []
     return props, [t.lower() for t in tags if isinstance(t, str)]
 
 
@@ -104,7 +106,7 @@ def level_of(rule, result):
 
 
 def vendor_signals_of(props):
-    out = []
+    out: list[tuple[str, str]] = []
     if not isinstance(props, dict):
         return out
     for key in VENDOR_KEYS:
@@ -200,8 +202,8 @@ def parse_bool_env(raw):
 def summarize(doc, gate_severity="", scan_failed=False, limit_sarif=None):
     """Return diagnostic lines for a parsed SARIF document."""
     totals = dict.fromkeys(SEVERITIES, 0)
-    hits = {}
-    elevated = {}
+    hits: dict[tuple[str, str, bool, str], int] = {}
+    elevated: dict[tuple[str, str, str], set[tuple[str, str]]] = {}
     selected, gate_invalid = parse_gate_severity(gate_severity)
     for run in doc.get("runs") or []:
         if not isinstance(run, dict):
