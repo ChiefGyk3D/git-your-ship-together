@@ -369,13 +369,14 @@ def test_outputs_rejects_unbound_wrapper_inline_code_and_multiple_generators(gen
     bad_abs_interp = run(gen_tree, "--generator-command", f"{fake_py} scripts/gen.py")
     assert bad_abs_interp.returncode == 1 and "outside the repository root" in bad_abs_interp.stdout
 
-    # R2-01: bare interpreter name resolving via PATH to a repo-local fake binary
+    # R2-01: bare interpreter name cannot select a repo-local fake binary via PATH (repo/relative entries are stripped)
     repo_bin = gen_tree / "fakebin"
     repo_bin.mkdir()
     path_fake = repo_bin / "python3"
     path_fake.write_text(f"#!/bin/sh\necho ran > {sentinel}\nexit 0\n")
     path_fake.chmod(0o755)
-    env_with_repo_path = {**os.environ, "PATH": f"{repo_bin}:{os.environ.get('PATH', '')}"}
+    # With PATH containing only repo-local and relative entries, interpreter lookup must fail closed
+    env_only_repo_path = {**os.environ, "PATH": f"{repo_bin}:.:./fakebin"}
     bad_path_interp = subprocess.run(
         [
             sys.executable,
@@ -392,7 +393,7 @@ def test_outputs_rejects_unbound_wrapper_inline_code_and_multiple_generators(gen
         text=True,
         timeout=30,
         stdin=subprocess.DEVNULL,
-        env=env_with_repo_path,
+        env=env_only_repo_path,
         check=False,
     )
     assert bad_path_interp.returncode == 1 and "outside the repository root" in bad_path_interp.stdout
@@ -413,6 +414,74 @@ def test_outputs_rejects_unbound_wrapper_inline_code_and_multiple_generators(gen
     )
     bad_multi = run(gen_tree, "--generator-command", f"{sys.executable} scripts/gen.py")
     assert bad_multi.returncode == 1 and "multiple distinct generators" in bad_multi.stdout
+
+
+def test_direct_shebang_generator_ignores_repo_and_relative_path_entries(gen_tree, tmp_path_factory):
+    # Copilot PR #605: a pinned direct executable with `#!/usr/bin/env python3` must never run a fake
+    # repo-local or `.`-resolved `python3` from PATH (nor a symlink outside root pointing inside root).
+    sentinel = gen_tree / "shebang_hijacked.marker"
+    fake_py = gen_tree / "python3"
+    fake_py.write_text(f"#!/bin/sh\necho hijacked > {sentinel}\nexit 0\n")
+    fake_py.chmod(0o755)
+
+    ext_dir = tmp_path_factory.mktemp("ext_path")
+    sym_to_root = ext_dir / "sym_root"
+    os.symlink(gen_tree, sym_to_root)
+
+    # Pinned generator fails --check (drift); if the fake python3 ran instead, the check would wrongly pass.
+    drift_gen_body = b"#!/usr/bin/env python3\nimport sys\nprint('stale output')\nsys.exit(1)\n"
+    gen_path = gen_tree / "scripts" / "gen.py"
+    gen_path.write_bytes(drift_gen_body)
+    gen_path.chmod(0o755)
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(generator_sha256=sha(drift_gen_body))]))
+
+    # Case 1: repo root, relative `.`, empty entry, and symlink-to-root prepended ahead of real PATH
+    poisoned_path = f":{gen_tree}:.:{sym_to_root}:{os.environ.get('PATH', '')}"
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--root",
+            str(gen_tree),
+            "--lock",
+            "vendor/tokens.lock.json",
+            "--generator-command",
+            "./scripts/gen.py",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "PATH": poisoned_path},
+        check=False,
+    )
+    assert done.returncode == 1 and "stale output" in done.stdout
+    assert not sentinel.exists(), "repo-local python3 must not be selected via PATH for #!/usr/bin/env"
+
+    # Case 2: PATH contains ONLY repo-local / relative entries -> fails closed before Popen
+    only_poisoned = f":{gen_tree}:.:{sym_to_root}"
+    done_empty = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--root",
+            str(gen_tree),
+            "--lock",
+            "vendor/tokens.lock.json",
+            "--generator-command",
+            "./scripts/gen.py",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "PATH": only_poisoned},
+        check=False,
+    )
+    assert done_empty.returncode == 1 and "outside the repository root" in done_empty.stdout
+    assert not sentinel.exists()
 
 
 def test_generator_output_exceeding_byte_cap_is_terminated_and_fails(tree):

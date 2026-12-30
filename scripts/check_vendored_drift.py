@@ -43,6 +43,7 @@ from them are printed JSON-escaped so they cannot forge a log line or a workflow
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import json
@@ -417,14 +418,26 @@ def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
-        try:
+        with contextlib.suppress(OSError):
             proc.kill()
-        except OSError:
-            pass
-    try:
+    with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
+
+
+def sanitize_path(root: Path, raw_path: str) -> str:
+    """Keep only absolute, existing directory PATH entries whose resolved path is outside root."""
+    safe: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        if not entry or not entry.startswith("/") or "\x00" in entry:
+            continue
+        try:
+            resolved = Path(entry).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_dir() or resolved.is_relative_to(root):
+            continue
+        safe.append(str(resolved))
+    return os.pathsep.join(safe)
 
 
 def check_generator(root: Path, command: str, pinned_generators: set[str]) -> list[str]:
@@ -434,9 +447,13 @@ def check_generator(root: Path, command: str, pinned_generators: set[str]) -> li
         return [f"generator command cannot be parsed ({q(str(exc))})"]
     if not argv:
         return ["generator command is empty"]
-    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")}
+    env = {k: v for k, v in os.environ.items() if k in ("HOME", "LANG", "LC_ALL", "TMPDIR")}
+    safe_path = sanitize_path(root, os.environ.get("PATH", ""))
+    if not safe_path:
+        return ["generator --check cannot run: PATH contains no directory outside the repository root"]
+    env["PATH"] = safe_path
     if pinned_generators:
-        bound_argv, bind_err = bind_generator_command(root, argv, pinned_generators, env.get("PATH", ""))
+        bound_argv, bind_err = bind_generator_command(root, argv, pinned_generators, safe_path)
         if bind_err is not None or bound_argv is None:
             return [bind_err or "generator command binding failed"]
         argv = bound_argv
@@ -453,7 +470,10 @@ def check_generator(root: Path, command: str, pinned_generators: set[str]) -> li
     except OSError as exc:
         return [f"generator --check could not start ({type(exc).__name__}: {q(str(exc))})"]
 
-    assert proc.stdout is not None
+    stdout = proc.stdout
+    if stdout is None:
+        _terminate_process(proc)
+        return ["generator --check produced no output pipe"]
     chunks: list[bytes] = []
     total = 0
     exceeded = False
@@ -462,8 +482,8 @@ def check_generator(root: Path, command: str, pinned_generators: set[str]) -> li
     sel: selectors.BaseSelector | None = None
     try:
         sel = selectors.DefaultSelector()
-        sel.register(proc.stdout, selectors.EVENT_READ)
-        fd = proc.stdout.fileno()
+        sel.register(stdout, selectors.EVENT_READ)
+        fd = stdout.fileno()
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -496,7 +516,7 @@ def check_generator(root: Path, command: str, pinned_generators: set[str]) -> li
     finally:
         if sel is not None:
             sel.close()
-        proc.stdout.close()
+        stdout.close()
         if proc.poll() is None:
             _terminate_process(proc)
 
