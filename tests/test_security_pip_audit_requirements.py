@@ -27,6 +27,10 @@ SNYK = jobs(DOC)["snyk"]
 
 PIP_AUDIT_STEP = next(s for s in steps_of(DEP_AUDIT) if s.get("name") == "Audit pinned dependencies (pip-audit)")
 SNYK_INSTALL_STEP = next(s for s in steps_of(SNYK) if s.get("name") == "Install dependencies for Snyk Open Source")
+SNYK_FREEZE_STEP = next(
+    (s for s in steps_of(SNYK) if s.get("name") == "Prepare dependency freeze for Snyk Open Source"),
+    None,
+)
 SNYK_SCA_STEP = next(s for s in steps_of(SNYK) if s.get("name") == "Snyk Open Source (SCA)")
 
 HASHED_LOCK = "requests==2.32.5 \\\n    --hash=sha256:" + ("a" * 64) + "\n"
@@ -108,17 +112,15 @@ def _run_snyk_install_step(
     return res, calls
 
 
-def _run_snyk_sca_step(
+def _run_snyk_freeze_step(
     tmp_path: Path,
     requirements: str,
     install_cmd: str = "",
     freeze_output: str = "fido2==2.0.0\nrequests==2.32.5\n",
-    snyk_rc: int = 0,
-) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+) -> subprocess.CompletedProcess[str]:
+    assert SNYK_FREEZE_STEP is not None
     stubs = tmp_path / "stubs"
     stubs.mkdir(exist_ok=True)
-    log = tmp_path / "snyk.jsonl"
-    log.unlink(missing_ok=True)
     _write_exe(
         stubs / "pip",
         f"#!{sys.executable}\n"
@@ -128,6 +130,35 @@ def _run_snyk_sca_step(
         "else:\n"
         "    sys.exit(2)\n",
     )
+    env = {k: v for k, v in os.environ.items() if k != "SNYK_TOKEN"}
+    env.update(
+        {
+            "PATH": f"{stubs}:{os.environ['PATH']}",
+            "REQUIREMENTS": requirements,
+            "INSTALL": install_cmd,
+            "FREEZE_OUT": freeze_output,
+        }
+    )
+    return subprocess.run(
+        ["bash", "-c", SNYK_FREEZE_STEP["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
+def _run_snyk_sca_step(
+    tmp_path: Path,
+    requirements: str,
+    install_cmd: str = "",
+    snyk_rc: int = 0,
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir(exist_ok=True)
+    log = tmp_path / "snyk.jsonl"
+    log.unlink(missing_ok=True)
     _write_exe(
         stubs / "snyk",
         f"#!{sys.executable}\n"
@@ -142,7 +173,6 @@ def _run_snyk_sca_step(
         "CALL_LOG": str(log),
         "REQUIREMENTS": requirements,
         "INSTALL": install_cmd,
-        "FREEZE_OUT": freeze_output,
         "SNYK_RC": str(snyk_rc),
         "SNYK_TOKEN": "dummy-test-token",
     }
@@ -160,7 +190,8 @@ def _run_snyk_sca_step(
 
 def test_input_wiring_uses_env_and_preserves_default():
     assert INPUTS["pip-audit-requirements"]["default"] == "requirements.txt"
-    for step in (PIP_AUDIT_STEP, SNYK_INSTALL_STEP, SNYK_SCA_STEP):
+    assert SNYK_FREEZE_STEP is not None
+    for step in (PIP_AUDIT_STEP, SNYK_INSTALL_STEP, SNYK_FREEZE_STEP, SNYK_SCA_STEP):
         assert step["env"]["REQUIREMENTS"] == "${{ inputs.pip-audit-requirements }}"
         assert "${{" not in step["run"], f"{step['name']} must never interpolate expressions in run:"
 
@@ -274,7 +305,13 @@ def test_snyk_install_and_sca_multi_file_flow(tmp_path):
     assert pip_calls == [["install", "--require-hashes", "-r", "requirements.txt", "-r", "requirements-passkey.txt"]]
 
     freeze = "fido2==2.0.0\nrequests==2.32.5\n"
-    res_sca, snyk_calls = _run_snyk_sca_step(tmp_path, raw, freeze_output=freeze)
+    res_freeze = _run_snyk_freeze_step(tmp_path, raw, freeze_output=freeze)
+    assert res_freeze.returncode == 0, res_freeze.stdout + res_freeze.stderr
+    assert (tmp_path / "requirements.txt").read_text(encoding="utf-8") == freeze
+    assert (tmp_path / "requirements-passkey.txt").read_text(encoding="utf-8") == HASHED_LOCK_2
+    assert "from 2 requirements files" in res_freeze.stdout
+
+    res_sca, snyk_calls = _run_snyk_sca_step(tmp_path, raw)
     assert res_sca.returncode == 0, res_sca.stdout + res_sca.stderr
     assert snyk_calls == [
         [
@@ -285,9 +322,6 @@ def test_snyk_install_and_sca_multi_file_flow(tmp_path):
             "--sarif-file-output=snyk-opensource.sarif",
         ]
     ]
-    assert (tmp_path / "requirements.txt").read_text(encoding="utf-8") == freeze
-    assert (tmp_path / "requirements-passkey.txt").read_text(encoding="utf-8") == HASHED_LOCK_2
-    assert "from 2 requirements files" in res_sca.stdout
 
 
 def test_snyk_install_rejects_unhashed_second_file(tmp_path):
@@ -308,6 +342,9 @@ def test_snyk_steps_reject_malicious_whitespace_and_missing_paths(tmp_path, bad_
     assert res_install.returncode != 0, f"install should fail for {bad_input!r}"
     assert pip_calls == [], f"install must fail closed without falling back to INSTALL for {bad_input!r}"
 
+    res_freeze = _run_snyk_freeze_step(tmp_path, bad_input, install_cmd="pip install .")
+    assert res_freeze.returncode != 0, f"freeze should fail for {bad_input!r}"
+
     res_sca, snyk_calls = _run_snyk_sca_step(tmp_path, bad_input, install_cmd="pip install .")
     assert res_sca.returncode != 0, f"sca should fail for {bad_input!r}"
     assert snyk_calls == [], f"snyk must fail closed without falling back for {bad_input!r}"
@@ -320,7 +357,10 @@ def test_snyk_steps_preserve_empty_requirements_fallbacks(tmp_path):
     assert res_install.returncode == 0, res_install.stdout + res_install.stderr
     assert pip_calls == [["install", "."]]
 
-    res_sca, snyk_calls = _run_snyk_sca_step(tmp_path, "", install_cmd="pip install .", freeze_output="")
+    res_freeze = _run_snyk_freeze_step(tmp_path, "", install_cmd="pip install .", freeze_output="")
+    assert res_freeze.returncode == 0, res_freeze.stdout + res_freeze.stderr
+
+    res_sca, snyk_calls = _run_snyk_sca_step(tmp_path, "", install_cmd="pip install .")
     assert res_sca.returncode == 0, res_sca.stdout + res_sca.stderr
     assert snyk_calls == [
         [
@@ -333,6 +373,8 @@ def test_snyk_steps_preserve_empty_requirements_fallbacks(tmp_path):
     ]
 
     # Empty REQUIREMENTS + empty INSTALL -> Snyk auto-discovery (--all-projects).
+    res_freeze_auto = _run_snyk_freeze_step(tmp_path, "", install_cmd="")
+    assert res_freeze_auto.returncode == 0, res_freeze_auto.stdout + res_freeze_auto.stderr
     res_auto, auto_calls = _run_snyk_sca_step(tmp_path, "", install_cmd="")
     assert res_auto.returncode == 0, res_auto.stdout + res_auto.stderr
     assert auto_calls == [
@@ -351,6 +393,8 @@ def test_snyk_sca_refuses_symlink_or_non_regular_pyproject_toml(tmp_path):
     outside.write_text("original\n", encoding="utf-8")
     (tmp_path / "pyproject.toml").symlink_to(outside)
 
+    res_freeze = _run_snyk_freeze_step(tmp_path, "", install_cmd="pip install .")
+    assert res_freeze.returncode != 0
     res, snyk_calls = _run_snyk_sca_step(tmp_path, "", install_cmd="pip install .")
     assert res.returncode != 0
     assert snyk_calls == []
@@ -358,6 +402,8 @@ def test_snyk_sca_refuses_symlink_or_non_regular_pyproject_toml(tmp_path):
 
     (tmp_path / "pyproject.toml").unlink()
     (tmp_path / "pyproject.toml").mkdir()
+    res_freeze_dir = _run_snyk_freeze_step(tmp_path, "", install_cmd="pip install .")
+    assert res_freeze_dir.returncode != 0
     res_dir, snyk_calls_dir = _run_snyk_sca_step(tmp_path, "", install_cmd="pip install .")
     assert res_dir.returncode != 0
     assert snyk_calls_dir == []
@@ -376,6 +422,8 @@ def test_snyk_steps_reject_symlinks_directories_and_over_100_files(tmp_path):
         res_i, pip_calls = _run_snyk_install_step(tmp_path, candidate)
         assert res_i.returncode != 0, f"install should fail for {candidate!r}"
         assert pip_calls == []
+        res_f = _run_snyk_freeze_step(tmp_path, candidate)
+        assert res_f.returncode != 0, f"freeze should fail for {candidate!r}"
         res_s, snyk_calls = _run_snyk_sca_step(tmp_path, candidate)
         assert res_s.returncode != 0, f"sca should fail for {candidate!r}"
         assert snyk_calls == []
@@ -388,15 +436,120 @@ def test_snyk_steps_reject_symlinks_directories_and_over_100_files(tmp_path):
     raw = "\n".join(many)
     res_i, pip_calls = _run_snyk_install_step(tmp_path, raw)
     assert res_i.returncode != 0 and "at most 100" in res_i.stdout and pip_calls == []
+    res_f = _run_snyk_freeze_step(tmp_path, raw)
+    assert res_f.returncode != 0 and "at most 100" in res_f.stdout
     res_s, snyk_calls = _run_snyk_sca_step(tmp_path, raw)
     assert res_s.returncode != 0 and "at most 100" in res_s.stdout and snyk_calls == []
     assert (tmp_path / "req-0.txt").read_text(encoding="utf-8") == HASHED_LOCK
 
 
+def test_snyk_pip_freeze_runs_without_snyk_token_in_env(tmp_path):
+    """Regression test for K1-1: pip freeze runs in a preceding step without SNYK_TOKEN,
+    and Snyk Open Source (SCA) never invokes pip/python while SNYK_TOKEN is in its environment."""
+    steps = steps_of(SNYK)
+    names = [s.get("name", "") for s in steps]
+    assert SNYK_FREEZE_STEP is not None, "Prepare dependency freeze for Snyk Open Source step is missing"
+    assert names.index("Install dependencies for Snyk Open Source") < names.index(
+        "Prepare dependency freeze for Snyk Open Source"
+    )
+    assert names.index("Prepare dependency freeze for Snyk Open Source") < names.index("Snyk Open Source (SCA)")
+    assert "SNYK_TOKEN" not in SNYK_FREEZE_STEP.get("env", {})
+    assert "SNYK_TOKEN" not in SNYK_FREEZE_STEP["run"]
+    assert 'pip freeze --exclude-editable > "$target"' in SNYK_FREEZE_STEP["run"]
+    assert "pip " not in SNYK_SCA_STEP["run"]
+    assert "python" not in SNYK_SCA_STEP["run"]
+
+    # Dynamic check 1: run freeze step with a real Python sitecustomize.py on PYTHONPATH and confirm
+    # SNYK_TOKEN is not passed into its step env contract (and pip executes cleanly).
+    (tmp_path / "requirements.txt").write_text(HASHED_LOCK, encoding="utf-8")
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    leaked = tmp_path / "leaked.txt"
+    (site_dir / "sitecustomize.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "if 'SNYK_TOKEN' in os.environ:\n"
+        "    Path(os.environ['LEAK_LOG']).write_text(os.environ['SNYK_TOKEN'], encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    stubs = tmp_path / "stubs"
+    stubs.mkdir(exist_ok=True)
+    _write_exe(
+        stubs / "pip",
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['freeze', '--exclude-editable']:\n"
+        "    sys.stdout.write('requests==2.32.5\\n')\n"
+        "else:\n"
+        "    sys.exit(2)\n",
+    )
+    freeze_env = {k: v for k, v in os.environ.items() if k != "SNYK_TOKEN"}
+    freeze_env.update(
+        {
+            "PATH": f"{stubs}:{os.environ['PATH']}",
+            "PYTHONPATH": str(site_dir),
+            "LEAK_LOG": str(leaked),
+            "REQUIREMENTS": "requirements.txt",
+            "INSTALL": "",
+        }
+    )
+    res_freeze = subprocess.run(
+        ["bash", "-c", SNYK_FREEZE_STEP["run"]],
+        cwd=tmp_path,
+        env=freeze_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res_freeze.returncode == 0, res_freeze.stdout + res_freeze.stderr
+    assert not leaked.exists(), "SNYK_TOKEN must never be present during pip freeze"
+    assert (tmp_path / "requirements.txt").read_text(encoding="utf-8") == "requests==2.32.5\n"
+
+    # Dynamic check 2: plant a trap `pip` stub that fails and records SNYK_TOKEN if invoked during
+    # Snyk Open Source (SCA); the step must complete without ever invoking pip.
+    trap_called = tmp_path / "pip-trap.txt"
+    _write_exe(
+        stubs / "pip",
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "Path(os.environ['TRAP_LOG']).write_text(os.environ.get('SNYK_TOKEN', ''), encoding='utf-8')\n"
+        "sys.exit(99)\n",
+    )
+    snyk_log = tmp_path / "snyk-trap-test.jsonl"
+    _write_exe(
+        stubs / "snyk",
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "with open(os.environ['CALL_LOG'], 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+    )
+    sca_env = {
+        **os.environ,
+        "PATH": f"{stubs}:{os.environ['PATH']}",
+        "TRAP_LOG": str(trap_called),
+        "CALL_LOG": str(snyk_log),
+        "REQUIREMENTS": "requirements.txt",
+        "INSTALL": "",
+        "SNYK_TOKEN": "sentinel-snyk-token",
+    }
+    res_sca = subprocess.run(
+        ["bash", "-c", SNYK_SCA_STEP["run"]],
+        cwd=tmp_path,
+        env=sca_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res_sca.returncode == 0, res_sca.stdout + res_sca.stderr
+    assert not trap_called.exists(), "Snyk Open Source (SCA) must not invoke pip while SNYK_TOKEN is set"
+
+
 def test_modified_security_steps_pass_shellcheck():
     if shutil.which("shellcheck") is None:
         pytest.skip("shellcheck is not installed")
-    for step in (PIP_AUDIT_STEP, SNYK_INSTALL_STEP, SNYK_SCA_STEP):
+    assert SNYK_FREEZE_STEP is not None
+    for step in (PIP_AUDIT_STEP, SNYK_INSTALL_STEP, SNYK_FREEZE_STEP, SNYK_SCA_STEP):
         proc = subprocess.run(
             ["shellcheck", "-s", "bash", "-"],
             input=step["run"],

@@ -3319,13 +3319,15 @@ jobs:
             *) echo "::error title=Snyk::snyk code test did not run (exit $rc): an expired or revoked SNYK_TOKEN, or a project it could not read"; exit "$rc" ;;
           esac
 
-      - name: Snyk Open Source (SCA)
+      # Produce the pip freeze in a step without SNYK_TOKEN so third-party
+      # Python packages (including any sitecustomize.py or .pth hook loaded
+      # when pip starts) never execute with SNYK_TOKEN in their environment.
+      - name: Prepare dependency freeze for Snyk Open Source
         if: steps.token.outputs.present == 'true'
         shell: bash
         env:
           REQUIREMENTS: ${{ inputs.pip-audit-requirements }}
           INSTALL: ${{ inputs.snyk-install-command }}
-          SNYK_TOKEN: ${{ steps.doppler-oidc.outputs.SNYK_TOKEN || steps.doppler-token.outputs.SNYK_TOKEN }}
         run: |
           set -euo pipefail
           # Snyk's pip resolver reads the requirements file itself and refuses
@@ -3347,12 +3349,12 @@ jobs:
           # and a sibling would name a file the repository does not have, while
           # this way an alert lands on a lock in the checkout and consumes one
           # Snyk Open Source test per run. Nothing after this step reads the
-          # file. A repository with no lock but a snyk-install-command gets the
-          # same freeze written over pyproject.toml, the file that declares
-          # what was installed (Snyk reads it as pip requirements under
-          # --package-manager=pip; measured with the CLI, the SARIF then names
-          # pyproject.toml). With neither, Snyk discovers manifests itself as
-          # before.
+          # file except Snyk Open Source (SCA). A repository with no lock but a
+          # snyk-install-command gets the same freeze written over
+          # pyproject.toml, the file that declares what was installed (Snyk
+          # reads it as pip requirements under --package-manager=pip; measured
+          # with the CLI, the SARIF then names pyproject.toml). With neither,
+          # Snyk discovers manifests itself as before.
           target=
           req_count=0
           if [ -n "${REQUIREMENTS-}" ]; then
@@ -3416,6 +3418,72 @@ jobs:
               echo "scanning a freeze of the installed environment ($pkg_count packages from $req_count requirements files) as $target"
             else
               echo "scanning a freeze of the installed environment ($pkg_count packages) as $target"
+            fi
+          fi
+
+      - name: Snyk Open Source (SCA)
+        if: steps.token.outputs.present == 'true'
+        shell: bash
+        env:
+          REQUIREMENTS: ${{ inputs.pip-audit-requirements }}
+          INSTALL: ${{ inputs.snyk-install-command }}
+          SNYK_TOKEN: ${{ steps.doppler-oidc.outputs.SNYK_TOKEN || steps.doppler-token.outputs.SNYK_TOKEN }}
+        run: |
+          set -euo pipefail
+          target=
+          if [ -n "${REQUIREMENTS-}" ]; then
+            export LC_ALL=C
+            shopt -u nocasematch nocaseglob
+            fail() {
+              echo "::error title=Snyk::$1"
+              exit 1
+            }
+            req_files=()
+            normalized=${REQUIREMENTS//$'\r'/$'\n'}
+            normalized=${normalized//$'\t'/$'\n'}
+            normalized=${normalized// /$'\n'}
+            idx=0
+            while IFS= read -r req || [ -n "$req" ]; do
+              [ -n "$req" ] || continue
+              idx=$((idx + 1))
+              [ "$idx" -le 100 ] || fail "pip-audit-requirements: at most 100 files are allowed"
+              [[ "$req" =~ ^[A-Za-z0-9_./-]+$ ]] || fail "pip-audit-requirements: entry #$idx (length ${#req}) contains disallowed characters; expected repository-relative file paths"
+              [[ "$req" != -* ]] || fail "pip-audit-requirements: entry #$idx (length ${#req}) must not start with '-'"
+              [[ "$req" != /* && "$req" != */ && "$req" != *//* ]] || fail "pip-audit-requirements: entry #$idx (length ${#req}) must be a normalized repository-relative file path"
+              IFS=/ read -r -a segments <<< "$req"
+              prefix=""
+              for segment in "${segments[@]}"; do
+                if [ -z "$segment" ] || [ "$segment" = "." ] || [ "$segment" = ".." ]; then
+                  fail "pip-audit-requirements: entry #$idx (length ${#req}) must not contain '.' or '..' segments"
+                fi
+                prefix="${prefix:+$prefix/}$segment"
+                if [ -L "$prefix" ]; then
+                  fail "pip-audit-requirements: '$req' traverses or names a symlink, which is refused"
+                fi
+              done
+              if [ ! -f "$req" ]; then
+                fail "pip-audit-requirements: '$req' does not exist as a regular file"
+              fi
+              if [ "${#req_files[@]}" -gt 0 ]; then
+                for seen in "${req_files[@]}"; do
+                  if [ "$seen" = "$req" ]; then
+                    fail "pip-audit-requirements: duplicate file '$req'"
+                  fi
+                done
+              fi
+              req_files+=("$req")
+            done <<< "$normalized"
+            if [ "${#req_files[@]}" -eq 0 ]; then
+              fail "pip-audit-requirements is non-empty but contains no file paths"
+            fi
+            target="${req_files[0]}"
+          elif [ -n "${INSTALL-}" ]; then
+            target=pyproject.toml
+          fi
+          if [ -n "$target" ]; then
+            if [ -L "$target" ] || [ ! -f "$target" ]; then
+              echo "::error title=Snyk::expected frozen manifest '$target' as a regular file"
+              exit 1
             fi
             set -- --file="$target" --package-manager=pip
           else
