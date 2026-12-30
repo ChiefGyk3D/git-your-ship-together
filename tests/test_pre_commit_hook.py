@@ -5,9 +5,10 @@ scripts/new-repo.sh, so it cannot read security.yml at run time; these tests
 hold its version and sha256 equal to the `gitleaks-version` and
 `gitleaks-sha256` defaults there instead. The behavior tests run the hook in
 a scratch git repository with a planted AWS-shaped key. The ones that need the
-pinned binary download it through the hook itself into a temporary cache and
-are skipped when that download is impossible. Cache and report tests use a
-local archive and a temporary copy of the hook pinned to that archive.
+pinned binary download it through the hook itself into a temporary cache;
+download failures fail the test when CI is set and skip locally when offline.
+Cache and report tests use a local archive and a temporary copy of the hook
+pinned to that archive.
 """
 
 from __future__ import annotations
@@ -366,7 +367,10 @@ def _minimal_bin_dir(tmp_path: Path, name: str, *, include_jq: bool) -> Path:
 
 def test_jq_fallback_blocks_newline_spoofing_without_python3(offline, tmp_path):
     if shutil.which("jq") is None:
-        pytest.skip("jq is not installed")
+        message = "jq is required by tests/test_pre_commit_hook.py"
+        if os.environ.get("CI"):
+            pytest.fail(message)
+        pytest.skip(message)
     bin_dir = _minimal_bin_dir(tmp_path, "jq-only-bin", include_jq=True)
     _write_newline_spoof_report(offline.repo)
     result = offline.run(PATH=str(bin_dir))
@@ -388,17 +392,25 @@ def test_missing_json_parsers_still_refuse_commit_without_leaking(offline, tmp_p
     assert "private-content" not in result.stdout + result.stderr
 
 
-@pytest.fixture(scope="module")
-def warm_cache(tmp_path_factory) -> Path:
-    """The pinned binary, fetched and verified by the hook itself; skip when offline."""
-    cache = tmp_path_factory.mktemp("cache")
-    repo = tmp_path_factory.mktemp("warm")
-    git(repo, "init", "-q")
-    result = run_hook(repo, cache)
+def _warm_gitleaks_cache(cache: Path, repo: Path, *, hook: Path = HOOK, **env: str) -> Path:
+    """Fetch and verify the pinned gitleaks release through the hook; fail in CI or skip offline locally."""
+    result = run_hook(repo, cache, hook=hook, **env)
     if "NOT scanned" in result.stderr:
+        message = f"cannot download the pinned gitleaks release (offline): {result.stderr.strip()}"
+        if os.environ.get("CI"):
+            pytest.fail(message)
         pytest.skip("cannot download the pinned gitleaks release (offline)")
     assert result.returncode == 0, result.stderr
     return cache
+
+
+@pytest.fixture(scope="module")
+def warm_cache(tmp_path_factory) -> Path:
+    """The pinned binary, fetched and verified by the hook itself; fail in CI, skip locally when offline."""
+    cache = tmp_path_factory.mktemp("cache")
+    repo = tmp_path_factory.mktemp("warm")
+    git(repo, "init", "-q")
+    return _warm_gitleaks_cache(cache, repo)
 
 
 def test_a_planted_key_is_refused_naming_rule_and_file_but_not_the_secret(scratch, warm_cache):
