@@ -1688,11 +1688,12 @@ must not change except by a deliberate re-vendor. Each vendored file has a lock 
 The job fails when a lock is malformed (missing required keys, unknown keys, duplicate keys, a bad commit id, a control
 character in `note`, paths that escape the repository, or `outputs` entries pointing at symlinks, non-regular files or
 mismatched `generator_sha256`), when the vendored file is not a regular file inside the repository, when its SHA-256 differs
-from the pin, or, with `generator-command`, when that command with `--check` appended exits non-zero (the generated output is
-stale). If lock validation or any pinned `outputs[].generator_sha256` check fails, `generator-command` is not run. No lock
-file is a failure, not a pass. The command is split like a shell would split it but run without one, from the repository root,
-with only `PATH`, `HOME`, `LANG`, `LC_ALL` and `TMPDIR` in its environment. The script is `scripts/check_vendored_drift.py`,
-inlined in the workflow byte for byte, so you can also vendor it and run it locally.
+from the pin, when a lock declares `outputs` without a `generator-command` bound to its single pinned generator, or, with
+`generator-command`, when that command with `--check` appended exits non-zero or exceeds its output cap (the generated output
+is stale). If lock validation, any vendored pin, or any pinned `outputs[].generator_sha256` check fails, `generator-command`
+is not run. No lock file is a failure, not a pass. The command is split like a shell would split it but run without one, from
+the repository root, with only `PATH`, `HOME`, `LANG`, `LC_ALL` and `TMPDIR` in its environment. The script is
+`scripts/check_vendored_drift.py`, inlined in the workflow byte for byte, so you can also vendor it and run it locally.
 
 The workflow exposes a `result` output (`success` or `failure`, empty if the job failed before the check step ran) so callers
 can fold `drift` into their required `CI green` aggregate gate via `ci-gate.yml` (`needs: [ci, drift]`, `if: always()`,

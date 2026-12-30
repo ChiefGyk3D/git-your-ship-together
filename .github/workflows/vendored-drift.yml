@@ -24,8 +24,10 @@
 #      stay inside the repository; optional `outputs` entries pin non-symlink regular generator and output files);
 #   2. each vendored file is a regular file inside the repository whose SHA-256 equals its pin, and each
 #      declared `outputs[].generator` matches its `generator_sha256` before any generator runs;
-#   3. with `generator-command`, that command run with `--check` appended exits 0. It is split like a shell
-#      would split it but run without one, from the repository root, with a minimal environment.
+#   3. with `generator-command` (required whenever any lock declares `outputs`, and bound to the single pinned
+#      generator script), that command run with `--check` appended exits 0 with bounded output. It is split like
+#      a shell would split it but run without one, from the repository root, with a minimal environment. If any
+#      lock, vendored pin, or generator pin check fails, the generator is not run.
 #
 # The checking script is scripts/check_vendored_drift.py in this repository, inlined below byte for byte
 # (a reusable workflow cannot name the commit it runs from, so it cannot read its own repository's files);
@@ -189,11 +191,15 @@ jobs:
           For every lock the checks are, in order: the lock is well formed; the vendored file is a
           regular file inside the root and its SHA-256 equals the pin; and when `outputs` is present,
           each `generator` and `output` is a regular non-symlink file inside the root and each
-          `generator` matches its `generator_sha256`. Then, once, if every lock and generator pin
-          passed validation, the optional generator command runs from the root with `--check` appended
-          and no shell; a non-zero exit is drift. When `--output` is given, `result=success|failure`
-          is appended before exiting. Every problem is printed (one `FAIL` line each); exit 1 if there
-          is any, 2 on bad usage, else 0. Nothing is skipped silently: no lock at all is a failure.
+          `generator` matches its `generator_sha256`. Then, once, if every lock, vendored pin, and
+          generator pin passed validation, the optional generator command runs from the root with
+          `--check` appended, no shell, and bounded output capture; a non-zero exit is drift. When any
+          lock declares `outputs`, `--generator-command` is required and must directly invoke the single
+          pinned generator script (or invoke it via an allowed interpreter with safe flags). When
+          `--output` is given (must resolve to a regular non-symlink file outside `--root`),
+          `result=success|failure` is appended before exiting. Every problem is printed (one `FAIL` line
+          each); exit 1 if there is any, 2 on bad usage, else 0. Nothing is skipped silently: no lock at
+          all is a failure.
 
           The generator command is code the caller chose, run with the caller's own privileges.
           Lock files and vendored files are data: nothing in them is executed, and values taken
@@ -208,16 +214,22 @@ jobs:
           import json
           import os
           import re
+          import selectors
           import shlex
+          import signal
           import stat
           import subprocess
           import sys
+          import time
           import unicodedata
           from pathlib import Path
 
           SHA256 = re.compile(r"[0-9a-f]{64}")
           COMMIT = re.compile(r"[0-9a-f]{40}")
           REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
+          PYTHON_BIN = re.compile(r"python(?:3(?:\.\d+)?)?")
+          SIMPLE_INTERPRETERS = frozenset({"sh", "bash", "node"})
+          SAFE_PYTHON_FLAGS = frozenset({"-B", "-E", "-I", "-O", "-OO", "-P", "-S", "-q", "-s", "-u"})
           REQUIRED_LOCK_KEYS = frozenset({"vendored", "sha256", "source"})
           OPTIONAL_LOCK_KEYS = frozenset({"note", "outputs"})
           LOCK_KEYS = REQUIRED_LOCK_KEYS | OPTIONAL_LOCK_KEYS
@@ -229,6 +241,7 @@ jobs:
           MAX_NOTE_CHARS = 2000
           MAX_OUTPUTS = 100
           GENERATOR_TIMEOUT = 300
+          MAX_GENERATOR_OUTPUT_BYTES = 64 * 1024
           OUTPUT_LINES = 20
           OUTPUT_COLUMNS = 200
 
@@ -399,14 +412,15 @@ jobs:
               return []
 
 
-          def check_outputs(root: Path, name: str, value: object) -> tuple[list[str], bool]:
-              """Validate optional lock['outputs']; return (problems, block_generator)."""
+          def check_outputs(root: Path, name: str, value: object) -> tuple[list[str], bool, set[str]]:
+              """Validate optional lock['outputs']; return (problems, block_generator, pinned_generators)."""
               if not isinstance(value, list) or not value:
-                  return [f"{name}: outputs must be a non-empty list"], True
+                  return [f"{name}: outputs must be a non-empty list"], True, set()
               if len(value) > MAX_OUTPUTS:
-                  return [f"{name}: outputs has more than {MAX_OUTPUTS} entries"], True
+                  return [f"{name}: outputs has more than {MAX_OUTPUTS} entries"], True, set()
               problems: list[str] = []
               seen_outputs: set[str] = set()
+              pinned_generators: set[str] = set()
               for idx, entry in enumerate(value):
                   label = f"{name}: outputs[{idx}]"
                   if not isinstance(entry, dict):
@@ -428,6 +442,8 @@ jobs:
                           problems.append(f"{label}.generator {q(gen_rel)} {err}")
                       elif gen_pin_ok and actual != gen_pin:
                           problems.append(f"generator hash mismatch: {q(gen_rel)} is {actual}, {name} pins {gen_pin}; not run")
+                      elif gen_pin_ok:
+                          pinned_generators.add(gen_rel)
 
                   out_rel = relative(entry.get("output"))
                   if out_rel is None:
@@ -439,21 +455,23 @@ jobs:
                       _, err = open_nofollow_regular(root, out_rel, MAX_VENDORED_BYTES, compute_sha256=False)
                       if err is not None:
                           problems.append(f"{label}.output {q(out_rel)} {err}")
-              return problems, bool(problems)
+              return problems, bool(problems), pinned_generators
 
 
-          def check_lock(root: Path, lock_path: Path) -> tuple[list[str], bool]:
-              """Validate one lock file; return (problems, block_generator)."""
+          def check_lock(root: Path, lock_path: Path) -> tuple[list[str], bool, set[str], bool]:
+              """Validate one lock file; return (problems, block_generator, pinned_generators, has_outputs)."""
               name = q(str(lock_path))
               try:
                   lock = read_lock(lock_path)
               except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
-                  return [f"{name}: cannot read the lock ({type(exc).__name__}: {q(str(exc))})"], True
+                  return [f"{name}: cannot read the lock ({type(exc).__name__}: {q(str(exc))})"], True, set(), False
               if not isinstance(lock, dict):
-                  return [f"{name}: the lock must be a JSON object"], True
+                  return [f"{name}: the lock must be a JSON object"], True, set(), False
 
               problems: list[str] = []
               block_generator = False
+              pinned_generators: set[str] = set()
+              has_outputs = "outputs" in lock
               keys = set(lock)
               missing = sorted(REQUIRED_LOCK_KEYS - keys)
               extra = sorted(keys - LOCK_KEYS)
@@ -490,8 +508,8 @@ jobs:
                       problems.extend(note_problems)
                       block_generator = True
 
-              if "outputs" in lock:
-                  out_problems, out_block = check_outputs(root, name, lock["outputs"])
+              if has_outputs:
+                  out_problems, out_block, pinned_generators = check_outputs(root, name, lock["outputs"])
                   problems.extend(out_problems)
                   block_generator = block_generator or out_block
 
@@ -506,39 +524,185 @@ jobs:
                       block_generator = True
                   elif pin_ok and actual != pin:
                       problems.append(f"hash mismatch: {q(lock.get('vendored'))} is {actual}, {name} pins {pin}")
-              return problems, block_generator
+                      block_generator = True
+              return problems, block_generator, pinned_generators, has_outputs
 
 
-          def check_generator(root: Path, command: str) -> list[str]:
+          def _command_relpath(token: str) -> str | None:
+              stripped = token[2:] if token.startswith("./") else token
+              return relative(stripped)
+
+
+          def bind_generator_command(root: Path, argv: list[str], pinned_generators: set[str]) -> str | None:
+              """Ensure argv executes the single pinned generator script; return error message or None."""
+              if len(pinned_generators) != 1:
+                  return (
+                      f"outputs pin multiple distinct generators ({q(sorted(pinned_generators))}); "
+                      "one --generator-command cannot verify all of them"
+                  )
+              pinned = next(iter(pinned_generators))
+              exe = argv[0]
+              if _command_relpath(exe) == pinned:
+                  return None
+              if "\\" in exe:
+                  return f"generator command {q(exe)} does not invoke pinned generator {q(pinned)}"
+              if "/" in exe:
+                  if not exe.startswith("/"):
+                      return f"generator command {q(exe)} does not invoke pinned generator {q(pinned)}"
+                  try:
+                      if Path(exe).resolve().is_relative_to(root):
+                          return f"generator interpreter {q(exe)} must be outside the repository root"
+                  except (OSError, RuntimeError):
+                      return f"generator interpreter {q(exe)} cannot be resolved"
+              exe_name = Path(exe).name
+              if PYTHON_BIN.fullmatch(exe_name):
+                  idx = 1
+                  while idx < len(argv) and argv[idx] in SAFE_PYTHON_FLAGS:
+                      idx += 1
+                  if idx < len(argv) and _command_relpath(argv[idx]) == pinned:
+                      return None
+                  return f"generator command must invoke pinned generator {q(pinned)} (with optional safe flags only)"
+              if exe_name in SIMPLE_INTERPRETERS:
+                  if len(argv) >= 2 and _command_relpath(argv[1]) == pinned:
+                      return None
+                  return f"generator command must directly invoke pinned generator {q(pinned)}"
+              return f"generator command {q(exe)} does not invoke pinned generator {q(pinned)}"
+
+
+          def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
+              try:
+                  os.killpg(proc.pid, signal.SIGKILL)
+              except OSError:
+                  try:
+                      proc.kill()
+                  except OSError:
+                      pass
+              try:
+                  proc.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  pass
+
+
+          def check_generator(root: Path, command: str, pinned_generators: set[str]) -> list[str]:
               try:
                   argv = shlex.split(command)
               except ValueError as exc:
                   return [f"generator command cannot be parsed ({q(str(exc))})"]
               if not argv:
                   return ["generator command is empty"]
+              if pinned_generators:
+                  bind_err = bind_generator_command(root, argv, pinned_generators)
+                  if bind_err is not None:
+                      return [bind_err]
               env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")}
               try:
-                  done = subprocess.run(
+                  proc = subprocess.Popen(
                       [*argv, "--check"],
                       cwd=root,
                       env=env,
                       stdin=subprocess.DEVNULL,
-                      capture_output=True,
-                      text=True,
-                      errors="replace",
-                      timeout=GENERATOR_TIMEOUT,
-                      check=False,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      start_new_session=True,
                   )
-              except subprocess.TimeoutExpired:
-                  return [f"generator --check did not finish in {GENERATOR_TIMEOUT} seconds"]
               except OSError as exc:
                   return [f"generator --check could not start ({type(exc).__name__}: {q(str(exc))})"]
-              if done.returncode == 0:
+
+              assert proc.stdout is not None
+              chunks: list[bytes] = []
+              total = 0
+              exceeded = False
+              timed_out = False
+              deadline = time.monotonic() + GENERATOR_TIMEOUT
+              sel = selectors.DefaultSelector()
+              try:
+                  sel.register(proc.stdout, selectors.EVENT_READ)
+                  fd = proc.stdout.fileno()
+                  while True:
+                      remaining = deadline - time.monotonic()
+                      if remaining <= 0:
+                          timed_out = True
+                          break
+                      events = sel.select(timeout=remaining)
+                      if not events:
+                          timed_out = True
+                          break
+                      data = os.read(fd, 4096)
+                      if not data:
+                          break
+                      total += len(data)
+                      if total > MAX_GENERATOR_OUTPUT_BYTES:
+                          exceeded = True
+                          break
+                      chunks.append(data)
+                  if timed_out or exceeded:
+                      _terminate_process(proc)
+                  else:
+                      remaining = max(0.0, deadline - time.monotonic())
+                      try:
+                          proc.wait(timeout=remaining)
+                      except subprocess.TimeoutExpired:
+                          timed_out = True
+                          _terminate_process(proc)
+              finally:
+                  sel.close()
+                  proc.stdout.close()
+
+              if timed_out:
+                  return [f"generator --check did not finish in {GENERATOR_TIMEOUT} seconds"]
+              if exceeded:
+                  return [f"generator --check output exceeded {MAX_GENERATOR_OUTPUT_BYTES} bytes"]
+              if proc.returncode == 0:
                   return []
-              lines = (done.stdout + done.stderr).splitlines()[:OUTPUT_LINES]
+              text = b"".join(chunks).decode("utf-8", errors="replace")
+              lines = text.splitlines()[:OUTPUT_LINES]
               # Prefixed, so no generator output line can begin with `::` and act as a workflow command.
               detail = "".join(f"\n    | {line[:OUTPUT_COLUMNS]!r}" for line in lines)
-              return [f"drift: generator --check exited {done.returncode}{detail}"]
+              return [f"drift: generator --check exited {proc.returncode}{detail}"]
+
+
+          def write_result_output(root: Path, output_path: str, result: str) -> str | None:
+              """Safely append result=<value> to a regular non-symlink file outside root; return error or None."""
+              if "\x00" in output_path:
+                  return "invalid output path"
+              target = Path(output_path)
+              if not target.name or target.name in (".", ".."):
+                  return "output path must name a regular file"
+              try:
+                  resolved_parent = target.parent.resolve()
+                  resolved_target = resolved_parent / target.name
+              except (OSError, RuntimeError) as exc:
+                  return f"cannot resolve output path ({type(exc).__name__})"
+              if resolved_target.is_relative_to(root):
+                  return "output path must be outside the repository root"
+              nofollow = getattr(os, "O_NOFOLLOW", 0)
+              if not nofollow:
+                  return "cannot verify output symlinks on this platform"
+              flags = (
+                  os.O_WRONLY | os.O_APPEND | os.O_CREAT | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+              )
+              try:
+                  fd = os.open(resolved_target, flags, 0o600)
+              except OSError as exc:
+                  if exc.errno == errno.ELOOP:
+                      return "output path must not be a symbolic link"
+                  return f"cannot open output ({type(exc).__name__})"
+              try:
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode):
+                      return "output path is not a regular file"
+                  data = f"result={result}\n".encode("ascii")
+                  view = memoryview(data)
+                  while view:
+                      written = os.write(fd, view)
+                      if written <= 0:
+                          return "short write to output"
+                      view = view[written:]
+                  return None
+              except OSError as exc:
+                  return f"cannot write output ({type(exc).__name__})"
+              finally:
+                  os.close(fd)
 
 
           def run(root: Path, locks: list[Path], generator: str) -> list[str]:
@@ -547,6 +711,8 @@ jobs:
               problems: list[str] = []
               seen: set[Path] = set()
               block_generator = False
+              pinned_generators: set[str] = set()
+              any_outputs = False
               for lock in locks:
                   try:
                       resolved = (root / lock).resolve()
@@ -561,14 +727,18 @@ jobs:
                       block_generator = True
                       continue
                   seen.add(resolved)
-                  lock_problems, lock_blocks = check_lock(root, resolved)
+                  lock_problems, lock_blocks, lock_pinned, lock_has_outputs = check_lock(root, resolved)
                   problems.extend(lock_problems)
                   block_generator = block_generator or lock_blocks
-              if generator:
+                  pinned_generators.update(lock_pinned)
+                  any_outputs = any_outputs or lock_has_outputs
+              if any_outputs and not generator:
+                  problems.append("outputs declared in lock require --generator-command to verify generated files")
+              elif generator:
                   if block_generator:
-                      problems.append("generator --check skipped: lock validation or generator pin check failed")
+                      problems.append("generator --check skipped: lock validation or pin check failed")
                   else:
-                      problems.extend(check_generator(root, generator))
+                      problems.extend(check_generator(root, generator, pinned_generators))
               return problems
 
 
@@ -586,11 +756,9 @@ jobs:
               for problem in problems:
                   print(f"FAIL {problem}")
               if args.output:
-                  try:
-                      with Path(args.output).open("a", encoding="utf-8") as handle:
-                          handle.write(f"result={'failure' if problems else 'success'}\n")
-                  except OSError as exc:
-                      print(f"FAIL cannot write output {q(args.output)} ({type(exc).__name__})")
+                  out_err = write_result_output(root, args.output, "failure" if problems else "success")
+                  if out_err is not None:
+                      print(f"FAIL {out_err} ({q(args.output)})")
                       return 1
               if problems:
                   return 1

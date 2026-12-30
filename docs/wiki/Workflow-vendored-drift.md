@@ -40,10 +40,14 @@ output path that is a directory or a FIFO, and a lock larger than 1 MiB all fail
 1. A lock that is missing, unreadable or malformed. An empty `lock-files` fails too: nothing checked is not a pass.
 2. A vendored file whose SHA-256 differs from the pin, or a declared `outputs[].generator` whose SHA-256 differs from
    `generator_sha256` (or a missing/symlinked `generator` or `output`). The message prints both hashes.
-3. With `generator-command`: if any lock or generator pin check failed, the generator is **not** run. Otherwise that command
-   with `--check` appended must exit 0. It is split like a shell would split it and run **without** one, from the repository
-   root, with only `PATH`, `HOME`, `LANG`, `LC_ALL` and `TMPDIR` in its environment, so a secret in the job cannot reach it
-   and `;` or `$(...)` are plain arguments. Its output is printed prefixed and quoted, so it cannot forge a workflow command.
+3. A lock declaring `outputs` without a `generator-command`, or with multiple distinct generators, or with a
+   `generator-command` that does not directly invoke the pinned generator script (optionally through an allowed interpreter
+   with safe flags only).
+4. With `generator-command`: if any lock, vendored pin, or generator pin check failed, the generator is **not** run.
+   Otherwise that command with `--check` appended must exit 0 within its timeout and 64 KiB output cap. It is split like a
+   shell would split it and run **without** one, from the repository root, with only `PATH`, `HOME`, `LANG`, `LC_ALL` and
+   `TMPDIR` in its environment, so a secret in the job cannot reach it and `;` or `$(...)` are plain arguments. Its output is
+   printed prefixed and quoted, so it cannot forge a workflow command.
 
 Every problem is listed before the job fails, not just the first.
 

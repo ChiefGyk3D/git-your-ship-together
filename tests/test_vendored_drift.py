@@ -230,11 +230,16 @@ def test_a_generator_whose_check_fails_is_drift_and_its_output_is_shown_quoted(t
     assert all(not line.startswith("::") for line in done.stdout.splitlines())
 
 
-def test_the_pin_and_the_generator_are_both_reported(tree):
+def test_a_vendored_hash_mismatch_blocks_generator_execution(tree):
+    sentinel = tree / "ran.marker"
     (tree / "vendor" / "tokens.css").write_bytes(b"changed")
-    cmd = make_generator(tree, "import sys; sys.exit(1)")
+    cmd = make_generator(
+        tree, f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ran'); raise SystemExit(1)"
+    )
     done = run(tree, "--generator-command", cmd)
-    assert "hash mismatch" in done.stdout and "generator --check" in done.stdout
+    assert done.returncode == 1
+    assert "hash mismatch" in done.stdout and "generator --check skipped" in done.stdout
+    assert not sentinel.exists(), "a tampered vendored file must block generator execution"
 
 
 def test_the_generator_runs_without_a_shell(tree):
@@ -313,10 +318,79 @@ def test_lock_with_max_length_note_passes(tree):
     assert done.returncode == 0, done.stdout + done.stderr
 
 
-def test_lock_with_outputs_only_passes(gen_tree):
+def test_lock_with_outputs_only_requires_generator_command_and_passes_when_bound(gen_tree):
     write_lock(gen_tree, lock_doc(outputs=[output_entry()]))
-    done = run(gen_tree)
+    # F-02: omitting --generator-command when outputs is declared must fail closed
+    without_cmd = run(gen_tree)
+    assert without_cmd.returncode == 1 and "require --generator-command" in without_cmd.stdout
+    # Positive twin: passing the bound pinned generator passes
+    with_cmd = run(gen_tree, "--generator-command", f"{sys.executable} -I scripts/gen.py")
+    assert with_cmd.returncode == 0, with_cmd.stdout + with_cmd.stderr
+
+
+def test_lock_with_outputs_direct_executable_and_dot_slash_pass(gen_tree):
+    gen_path = gen_tree / "scripts" / "gen.py"
+    gen_body = f"#!{sys.executable}\n".encode() + GEN_BODY
+    gen_path.write_bytes(gen_body)
+    gen_path.chmod(0o755)
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(generator_sha256=sha(gen_body))]))
+    done = run(gen_tree, "--generator-command", "./scripts/gen.py")
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_outputs_rejects_unbound_wrapper_inline_code_and_multiple_generators(gen_tree):
+    sentinel = gen_tree / "wrapper_ran.marker"
+    (gen_tree / "scripts" / "wrapper.py").write_text(
+        f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ran'); raise SystemExit(0)\n"
+    )
+    write_lock(gen_tree, lock_doc(outputs=[output_entry()]))
+
+    # F-01: wrapper script not matching pinned generator
+    bad_wrapper = run(gen_tree, "--generator-command", f"{sys.executable} scripts/wrapper.py")
+    assert bad_wrapper.returncode == 1 and "pinned generator" in bad_wrapper.stdout
+    assert not sentinel.exists()
+
+    # F-01: inline -c code flag before pinned generator path
+    bad_inline = run(gen_tree, "--generator-command", f"{sys.executable} -c 'raise SystemExit(0)' scripts/gen.py")
+    assert bad_inline.returncode == 1 and "pinned generator" in bad_inline.stdout
+
+    # F-01: -m module flag before pinned generator path
+    bad_mod = run(gen_tree, "--generator-command", f"{sys.executable} -m site scripts/gen.py")
+    assert bad_mod.returncode == 1 and "pinned generator" in bad_mod.stdout
+
+    # F-01: relative fake interpreter inside repo
+    fake_py = gen_tree / "python3"
+    fake_py.write_text("#!/bin/sh\nexit 0\n")
+    fake_py.chmod(0o755)
+    bad_rel_interp = run(gen_tree, "--generator-command", "./python3 scripts/gen.py")
+    assert bad_rel_interp.returncode == 1 and "pinned generator" in bad_rel_interp.stdout
+
+    # F-01: absolute interpreter inside repo
+    bad_abs_interp = run(gen_tree, "--generator-command", f"{fake_py} scripts/gen.py")
+    assert bad_abs_interp.returncode == 1 and "outside the repository root" in bad_abs_interp.stdout
+
+    # Multiple distinct pinned generators cannot be verified by one --generator-command
+    gen2 = gen_tree / "scripts" / "gen2.py"
+    gen2.write_bytes(GEN_BODY)
+    (gen_tree / "dist" / "out2.css").write_bytes(OUT_BODY)
+    write_lock(
+        gen_tree,
+        lock_doc(
+            outputs=[
+                output_entry(generator="scripts/gen.py", output="dist/out.css"),
+                output_entry(generator="scripts/gen2.py", output="dist/out2.css"),
+            ]
+        ),
+    )
+    bad_multi = run(gen_tree, "--generator-command", f"{sys.executable} scripts/gen.py")
+    assert bad_multi.returncode == 1 and "multiple distinct generators" in bad_multi.stdout
+
+
+def test_generator_output_exceeding_byte_cap_is_terminated_and_fails(tree):
+    # F-05: runaway generator writing > 64 KiB is terminated promptly
+    cmd = make_generator(tree, "import sys\nfor _ in range(500): sys.stdout.write('x' * 1024)\nsys.exit(0)\n")
+    done = run(tree, "--generator-command", cmd, timeout=20)
+    assert done.returncode == 1 and "exceeded" in done.stdout
 
 
 def test_lock_with_note_and_multiple_outputs_and_generator_command_passes(gen_tree):
@@ -500,23 +574,47 @@ def test_malformed_outputs_blocks_generator_execution(gen_tree):
 # --- --output and workflow contract -----------------------------------------------------------
 
 
-def test_output_file_records_success_and_failure(tree, tmp_path):
-    out = tmp_path / "github_output"
+def test_output_file_records_success_and_failure(tree, tmp_path_factory):
+    out_dir = tmp_path_factory.mktemp("gh_out")
+    out = out_dir / "github_output"
     ok = run(tree, "--output", str(out))
-    assert ok.returncode == 0
+    assert ok.returncode == 0, ok.stdout + ok.stderr
     assert out.read_text() == "result=success\n"
 
-    out_fail = tmp_path / "github_output_fail"
+    out_fail = out_dir / "github_output_fail"
     (tree / "vendor" / "tokens.css").write_bytes(BODY + b"drift")
     bad = run(tree, "--output", str(out_fail))
     assert bad.returncode == 1
     assert out_fail.read_text() == "result=failure\n"
 
 
-def test_unwritable_output_path_fails_without_traceback(tree, tmp_path):
-    done = run(tree, "--output", str(tmp_path))  # directory, not a file
-    assert done.returncode == 1
-    assert "cannot write output" in done.stdout and "Traceback" not in done.stderr
+def test_output_refuses_paths_inside_root_symlinks_directories_and_fifos(tree, tmp_path_factory):
+    out_dir = tmp_path_factory.mktemp("gh_out")
+    lock_file = tree / "vendor" / "tokens.lock.json"
+    orig_lock = lock_file.read_text()
+
+    # F-04: output aliasing lock file inside root must fail without modifying the lock
+    inside_res = run(tree, "--output", str(lock_file))
+    assert inside_res.returncode == 1 and "outside the repository root" in inside_res.stdout
+    assert lock_file.read_text() == orig_lock
+
+    # F-04: symlink outside root pointing to lock file inside root must fail without modifying the lock
+    sym_to_lock = out_dir / "sym_lock"
+    os.symlink(lock_file, sym_to_lock)
+    sym_res = run(tree, "--output", str(sym_to_lock))
+    assert sym_res.returncode == 1 and "symbolic link" in sym_res.stdout
+    assert lock_file.read_text() == orig_lock
+
+    # Directory as output fails cleanly without traceback
+    dir_res = run(tree, "--output", str(out_dir))
+    assert dir_res.returncode == 1 and "Traceback" not in dir_res.stderr
+
+    # F-06: FIFO as output must not hang
+    if hasattr(os, "mkfifo"):
+        fifo_out = out_dir / "fifo_out"
+        os.mkfifo(fifo_out)
+        fifo_res = run(tree, "--output", str(fifo_out), timeout=15)
+        assert fifo_res.returncode == 1 and "Traceback" not in fifo_res.stderr
 
 
 def _workflow() -> dict:
