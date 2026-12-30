@@ -71,7 +71,7 @@ typed, so it cannot go stale; at a release it moves, by hand, into a dated block
   by digest so `block`-mode builds avoid Docker Hub S3 blob redirects; `.github/buildkit/Dockerfile` tracks digest bumps
   via Dependabot and `tests/test_workflows.py` enforces one approved digest (#472, #473).
 
-### v1.41.0 (2026-11-28)
+### v1.41.0 (2026-11-29)
 
 - New opt-in `node-typecheck.yml`: runs `npm ci --ignore-scripts --no-audit --no-fund` and `npx --no-install tsc -p .`
   with fixed commands, a fixed allow-list, default `block` egress, `contents: read`, and `disable-sudo` (#468, #469).
@@ -154,19 +154,19 @@ typed, so it cannot go stale; at a release it moves, by hand, into a dated block
 - Own-pipeline path-aware gating (`classify-changes` and `ci-gate`), nightly full runs for `dast-live` and `rescan-live`,
   and concurrency plus actor gates on self-callers (#307, #308, #313, #325, #362).
 
-### v1.33.0 (2026-11-07)
+### v1.33.0 (2026-11-08)
 
 - New opt-in `parallel-ci.yml` (one build, parallel caller-supplied checks with fail-closed `areas` path rules, one
   `CI green` gate) and `ci-gate.yml` (standalone `CI green` aggregator over `needs-json`) (#330, #335).
 - Fixed scanner findings from the 2026-11-02 sweep (#268).
 
-### v1.32.0 (2026-11-07)
+### v1.32.0 (2026-11-08)
 
 - Opt-in CI speed-ups: `tofu-ci.yml` `test-matrix` (one job per directory), `python-ci.yml` `xdist` and `xdist-workers`
   (hash-locked `pytest-xdist` 3.8.0), and `.github/actions/classify-changes` plus `.github/actions/ci-gate` for docs-only
   fast paths (#331, #333).
 
-### v1.31.0 (2026-11-07)
+### v1.31.0 (2026-11-08)
 
 - Breaking default for publishing `container-release.yml` callers: with `push: true`, publishing runs only on a `push` of
   a `vMAJOR.MINOR.PATCH` SemVer tag unless `allowed-publish-events` and `require-tag-ref: false` are set; splits
@@ -175,7 +175,7 @@ typed, so it cannot go stale; at a release it moves, by hand, into a dated block
   ASCII asset naming, no hidden files or case collisions, `--prerelease` on prerelease tags, and exact verification of
   existing releases (#325, #326, #327).
 
-### v1.30.0 (2026-11-06)
+### v1.30.0 (2026-11-07)
 
 - New opt-in `vendored-drift.yml` (`scripts/check_vendored_drift.py`) checks vendored files against their lock SHA-256 and
   optional generator `--check` (#296, #297).
