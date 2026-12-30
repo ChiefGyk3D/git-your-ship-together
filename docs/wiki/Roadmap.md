@@ -27,6 +27,194 @@ typed, so it cannot go stale; at a release it moves, by hand, into a dated block
 
 ## Released
 
+### v1.45.0 (2026-12-24)
+
+- `security.yml` strips in-source suppressed (`nosemgrep`) Semgrep findings before uploading SARIF so GitHub code scanning
+  does not keep suppressed alerts open (#521, #522).
+- `security.yml` replaces `snyk/actions/setup` with a pinned, SHA-256-verified Snyk CLI (`v1.1309.1`) download via
+  `fetch_release` without `sudo` (#508, #515).
+- `python-ci.yml` adds an optional `coverage-test-command` input, hardens coverage threshold bounds, and tests ban
+  `workflow_run` across `.yml` and `.yaml` workflows (#527, #528).
+- `egress-policy` defaults to `block` on measured workflows and `security-self.yml` (#511, #516).
+- Hardened Doppler secret scoping, runner guards, and `lory-audit.yml` egress and event gating (#509, #534); hardened
+  baseline audit checks and `selected-actions` policy (#512, #531); hardened `threat-model.yml` and `agent-scan.yml` and
+  added GYST's own threat model (#513, #525); hardened the pre-commit gitleaks hook cache verification and runtime
+  execution (#523, #529).
+- Added a non-secret credential rotation schedule and audit expiry reminders (#514, #524); enabled Python CodeQL and
+  strict tool-lock `pip-audit` checks in `security-self.yml` (#510, #533).
+- Bumped `filelock` across tool locks with the 7-day cooldown (#492, #493, #532) and updated dev dependencies
+  (`pytest-xdist` 3.9.0, `ruff` 0.17.7, `cyclonedx-python-lib` 11.14.0: #501, #517, #518).
+
+### v1.44.0 (2026-12-09)
+
+- `container-release.yml` adds opt-in `trivy-limit-severities-for-sarif` (default `false`) to limit SARIF uploads to
+  `trivy-severity` without changing the severity gate, and clarifies failed-scan diagnostics when counts show no findings
+  at or above the gate severity (#496, #497).
+- Documented `upstream-sync.yml` planning behavior: bounded release pagination, moved-tag hold and stale pull request
+  failure, the `build` plan output, dry-run rules, and `branch-prefix` / `seen.json` validation (#486, #487).
+- Bumped `cyclonedx-python-lib` to 11.13.0 (#488).
+
+### v1.43.0 (2026-12-06)
+
+- New opt-in `upstream-sync.yml`: tracks an upstream repository's stable releases, pins tags to full commit SHAs, holds
+  each new release for `hold-days` from first sight in `seen.json` on the `upstream-seen` branch, splits `plan`, `build`,
+  and `publish` across three jobs, and opens a pull request without merging (#484, #485).
+- Fixture Dockerfiles (`fixture/Dockerfile` and `fixture/gyst-fixture/Dockerfile`) pull base images from
+  `mirror.gcr.io/library/` by digest, guarded by `tests/test_workflows.py` without allowing the S3 blob host (#482, #483).
+- Dependency and action bumps: `alpine` 3.24 in `gyst-fixture` (#421), actions group (#481), Semgrep `opentelemetry-api`
+  and `wcmatch` pins (#478, #479), `pyyaml` 6.0.4 (#477), `ruff` 0.17.6 (#476), and Dependabot prefixes in fixture title
+  lint (#480).
+
+### v1.42.0 (2026-11-29)
+
+- `container-release.yml` and `python-ci.yml` pin BuildKit in `docker/setup-buildx-action` to `mirror.gcr.io/moby/buildkit`
+  by digest so `block`-mode builds avoid Docker Hub S3 blob redirects; `.github/buildkit/Dockerfile` tracks digest bumps
+  via Dependabot and `tests/test_workflows.py` enforces one approved digest (#472, #473).
+
+### v1.41.0 (2026-11-28)
+
+- New opt-in `node-typecheck.yml`: runs `npm ci --ignore-scripts --no-audit --no-fund` and `npx --no-install tsc -p .`
+  with fixed commands, a fixed allow-list, default `block` egress, `contents: read`, and `disable-sudo` (#468, #469).
+
+### v1.40.0 (2026-11-28)
+
+- Opt-in `skip-docs-only` (with `docs-only-patterns` and `never-skip-patterns`) added to `python-ci.yml`, `bash-ci.yml`,
+  and `tofu-ci.yml` so docs-only pull requests can skip test and distro jobs while keeping lint and security checks
+  running; callers must grant `pull-requests: read` when re-pinning (#460, #465).
+- Added `examples/dependabot-template.yml` with a 7-day cooldown, moved `examples/dependabot-gyst.yml` from 2 days to 7
+  days, and updated the weekly audit's `dependabot-config` check to parse `dependabot.yml` and require at least 7 days
+  (#445, #455).
+- Added a bounded retry to signature verification in `container-release.yml` while the registry catches up (#452, #456).
+- Re-pinned `step-security/harden-runner` to v2.23.0 and `actions/create-github-app-token` to v3.4.0 across workflows,
+  scripts, tests, and docs (#464, #466).
+
+### v1.39.0 (2026-11-26)
+
+- Added `runs-on` (JSON string) and `allow-self-hosted` (default `false`) inputs to `tofu-ci.yml`, `bash-ci.yml`,
+  `python-ci.yml`, and `container-release.yml`, running the self-hosted runner trust guard first in every job (#453).
+
+### v1.38.0 (2026-11-25)
+
+- Added a `runs-on` input (JSON string) to `security.yml` and `dast.yml` with a self-hosted runner trust guard that blocks
+  untrusted `pull_request_target` and fork pull requests on self-hosted runners (#440).
+
+### v1.37.0 (2026-11-25)
+
+- Failed gitleaks and Semgrep scans in `security.yml` print up to 100 compact, control-character-escaped finding locations
+  (rule ID, file, start line, and severity or entropy/short commit) to the job log and summary without ever printing
+  matched code or secret values, and keep redacted JSON reports (`gitleaks-findings`, `semgrep-findings`) for 5 days
+  (#433, #434, #435).
+
+### v1.36.0 (2026-11-16)
+
+- Removed the `Egress canary` step and `.github/actions/egress-canary` from every reusable workflow after EX-0001 closed;
+  `tests/test_egress_policy.py` guards against its return and pins every workflow's `egress-policy` default (#412, #413).
+- New opt-in `pr-title-lint.yml` (`scripts/check_pr_title.py`): read-only pull request title gate with bounded regex
+  matching and configurable pattern, `max-length`, and `allow-prefixes` (#393, #400, ref #358).
+- Hardened `wait-ci` (fail closed on failed protection reads, exact check names, percent-encoded slashes in branch names:
+  #404, #408) and the release-download helper and token scope around downloaded tools (#403, #407); bumped `pytest` to
+  9.2.0 (#396) and added a gitleaks ignore for identscan fixture findings (#426).
+
+### v1.35.0 (2026-11-09)
+
+- `project-sync.yml` moves to `scrum-around-and-find-out` v0.2.0, refusing fork `pull_request_target` and unlisted events
+  by default (#398, #399).
+- `wait-ci.sh` gains `--from-protection` (reading classic branch protection and rulesets), `--help`, and fail-fast exit 2
+  (`missing`) when a requested gate never reports (#378, #387).
+- `scripts/repin.sh` switches workflow input reads to GET (#374, #376), reports tracked literal copies of old pins (exit
+  11), and adds `--also-update-literals` (#380, #385); `repin.yml` hardens credential scope (`inject-env-vars: false`,
+  `disable-sudo: true`) (#370, #371).
+- New opt-in `token-drift.yml` (`scripts/check_token_drift.py`) checks a vendored file against its lock and live upstream
+  source (#342, #344).
+- `container-release.yml` summarizes failed Trivy scans by rule ID and path with a `site-packages` hint (#383, #384); all
+  14 release binary downloads move to `scripts/fetch-release.sh` with bounded retries and mandatory SHA-256 verification
+  (#372, #373); egress steps drop the `(EX-0001)` suffix (#311, #377).
+- Own-pipeline work: `main-verify.yml` (`scripts/verify_main.py`) verifies `main`'s required checks after merge (#379,
+  #389); `fleet-status.yml` (`scripts/fleet_status.py`) reports fleet pins, alerts, and branch protection (#382, #386);
+  GYST-owned `gyst-fixture` image replaces the third-party `star-daemon:latest` fixture target (#381, #388); measured
+  `timeout-minutes` caps across jobs (#247, #390); `pytest -n auto` in own tests (#306, #391); Dependabot CPython pinned
+  to 3.14 (#366, #368).
+
+### v1.34.0 (2026-11-09)
+
+- `container-release.yml` stages multi-platform indexes under a run-scoped tag and signs, attests, and verifies (including
+  Rekor 409 verification and bounded rollback) before moving release tags, serializes publishes per image, and adds
+  `signer-identity-regexp` and `allow-unsigned-publish` (#286, #288); refusal notices name only the failed predicate
+  (#329, #348); opt-in `skip-secret-scan-in-site-packages` added (#327, #340).
+- Fixed `.github/actions/ci-gate` failing to load due to an expression in its `needs` input description, adding
+  `tests/test_action_manifests.py` and live action fixture jobs (#331, #341).
+- Breaking for Python 3.10 callers of `security.yml`: dropped CPython 3.10 from the pip-audit and Semgrep locks and
+  removed the 3.10 grace entry; `audit.yml` now runs `scripts/python_support.py` (#314, #347, #350).
+- New opt-in `pin-comments.yml` (`scripts/check_pin_comments.py`) checks that `# vX.Y.Z` pin comments match their SHAs
+  (#318, #351); new `repin.yml`, `scripts/repin.sh`, and `examples/dependabot-gyst.yml` automate pin-only GYST updates
+  (#310, #334, #355).
+- `python-ci.yml` adds opt-in `pr-python-versions` for a reduced PR matrix (#309, #349); `wait-ci` exits 7 (`conflict`)
+  early on merge conflicts (#352, #361); `security.yml` reports commit-bound `.gitleaksignore` entries on `pr-commits`
+  runs (#336) and documented security-only callers gain a `ci-gate.yml` gate (#337, #353).
+- Own-pipeline path-aware gating (`classify-changes` and `ci-gate`), nightly full runs for `dast-live` and `rescan-live`,
+  and concurrency plus actor gates on self-callers (#307, #308, #313, #325, #362).
+
+### v1.33.0 (2026-11-07)
+
+- New opt-in `parallel-ci.yml` (one build, parallel caller-supplied checks with fail-closed `areas` path rules, one
+  `CI green` gate) and `ci-gate.yml` (standalone `CI green` aggregator over `needs-json`) (#330, #335).
+- Fixed scanner findings from the 2026-11-02 sweep (#268).
+
+### v1.32.0 (2026-11-07)
+
+- Opt-in CI speed-ups: `tofu-ci.yml` `test-matrix` (one job per directory), `python-ci.yml` `xdist` and `xdist-workers`
+  (hash-locked `pytest-xdist` 3.8.0), and `.github/actions/classify-changes` plus `.github/actions/ci-gate` for docs-only
+  fast paths (#331, #333).
+
+### v1.31.0 (2026-11-07)
+
+- Breaking default for publishing `container-release.yml` callers: with `push: true`, publishing runs only on a `push` of
+  a `vMAJOR.MINOR.PATCH` SemVer tag unless `allowed-publish-events` and `require-tag-ref: false` are set; splits
+  publishing and non-publishing builds and writes per-registry multi-platform indexes (#325, #327, #328).
+- `artifact-release.yml` and `python-package-release.yml` enforce `allowed-publish-events` on SemVer tag refs, strict
+  ASCII asset naming, no hidden files or case collisions, `--prerelease` on prerelease tags, and exact verification of
+  existing releases (#325, #326, #327).
+
+### v1.30.0 (2026-11-06)
+
+- New opt-in `vendored-drift.yml` (`scripts/check_vendored_drift.py`) checks vendored files against their lock SHA-256 and
+  optional generator `--check` (#296, #297).
+- New opt-in `base-image-digest.yml` (`scripts/base_image_digest.py`) checks pinned `FROM image:tag@sha256:...` digests on
+  a schedule and fails when the pinned digest has fixable HIGH or CRITICAL findings resolved in today's tag digest (#296,
+  #297).
+
+### v1.29.0 (2026-11-05)
+
+- `security.yml` switches `gitleaks-scope` default from `all-refs` to `pr-commits`, scanning `base..head` plus the
+  checked-out tree on pull requests while keeping full-history scans on pushes and schedules (#260, #291).
+- `security.yml` adds `gitleaks-hash-manifest-paths` to allowlist exact 64-character lowercase hex SHA-256 values matching
+  `discord-api-token` in declared hash manifests, failing closed on invalid paths (#290, #293).
+
+### v1.28.1 (2026-11-03)
+
+- `tofu-ci.yml` and `arduino-ci.yml` add `pypi.org:443` and `files.pythonhosted.org:443` to `allowed-endpoints` so
+  `workflow-lint` (`actionlint` installing `pyflakes`) passes under `block`; `python-ci.yml` and `bash-ci.yml` add the
+  Docker Hub S3 blob host to `distro-allowed-endpoints` (#282, #283).
+
+### v1.28.0 (2026-11-02)
+
+- Closed security exception EX-0001 after a 600-job experiment confirmed `harden-runner` v2.22.3 passes on `westus2`:
+  `egress-policy-secretless` defaults back to `block` across all 13 reusable workflows that carry it, restoring pip,
+  buildx, and Arduino package caches (#278, #279).
+- Bumped `syft` default from 1.55.0 to 1.56.0 in `python-package-release.yml` (#279).
+
+### v1.27.0 (2026-11-02)
+
+- `security.yml` adds `gitleaks-scope` (`all-refs` default, or `pr-commits`) and reads `.gitleaks.toml` and
+  `.gitleaksignore` from the base commit on pull requests in both modes; renames the history scan step to "Scan the
+  commits (gitleaks)" (#260, #261).
+- `wait-ci` requires every check run on the pinned head to complete and not be red (new exit code 6 `other-red`), adds
+  `allow-red`, `allow-red-reason`, `require-check`, and `--require-protection`, and rechecks all check runs right before
+  `--merge` (#259, #262, #263).
+- Pinned action and tool bumps: `harden-runner` v2.22.3 (fixing the `westus2` `block` DNS defect), `setup-python` 7.1.0,
+  `zizmor-action` 0.8.0, `docker/login-action` 4.7.0, `codeql-action` 4.39.1, OpenTofu 1.13.2, tflint 0.65.0, OPA 1.22.0,
+  Trivy 0.76.1, syft 1.55.0, Semgrep 1.183.0, and default `ruff` 0.17.3 (#265, #270, #271, #273).
+
 ### v1.26.0 (2026-10-30)
 
 - `security.yml` input `advanced-security` (`true` by default): a private repository without GitHub Advanced Security sets
@@ -47,6 +235,39 @@ typed, so it cannot go stale; at a release it moves, by hand, into a dated block
   a `names` allow-list (#207, #208).
 - Semgrep 1.181.0 (#240, #241); distro legs retry `apt-get update` with backoff (#228, #229); EX-0001 widened to
   `dependency-review` and the `python-ci` test job (#225, #226).
+
+### v1.25.1 (2026-10-25)
+
+- Restricted the EX-0001 egress canary step to Linux runners (`runner.os == 'Linux'`) so macOS and Windows matrix legs do
+  not fail on missing `getent` or `timeout` (#196, #197).
+
+### v1.25.0 (2026-10-25)
+
+- Security exception EX-0001 for GitHub-hosted `westus2` runners breaking `harden-runner` `block` mode: added
+  `egress-policy-secretless` (default `audit`, GitHub-hosted runners only, with caches disabled in `audit`), exact policy
+  validation, a fail-fast egress canary in `block` jobs, lower default `timeout-minutes` across six workflows, and
+  `harden-runner` v2.22.2 (#191).
+- New opt-in `threat-model.yml`: validates an OWASP Threat Dragon v2 model for AI components and requires a model update
+  or `threat-model: n/a - <reason>` when configured AI paths change on a pull request (#182, #183).
+- Relicensed the repository from MIT to Apache-2.0 (#156); added `ChiefGyk3D/quectel-usbnet` to the audited baseline
+  (#155); bumped fixture Python to `3.14-slim` (#158) and dev `ruff` to 0.17.0 (#152, #157).
+
+### v1.24.0 (2026-10-12)
+
+- `tofu-ci.yml` gains opt-in read-only `tofu test` (`test: true`) and `opa test` (`policy-directories`, with
+  SHA-256-pinned OPA 1.21.0) legs, both wired into the `CI green` gate (#151).
+
+### v1.23.0 (2026-10-10)
+
+- `security.yml` adds `gitleaks-upload-sarif` (default `true`) so private repositories without GitHub Advanced Security
+  can skip the SARIF upload while keeping the gitleaks scan and failure gate (#150).
+
+### v1.22.0 (2026-10-10)
+
+- `project-sync.yml` adds a `repositories` input (default: the calling repository) and updates to
+  `scrum-around-and-find-out` v0.1.1 so cross-account `app-owner` runs can scope installation tokens to named repositories
+  (#149).
+- Wiki: moved v1.18.0 through v1.21.0 into dated Roadmap blocks (#147).
 
 ### v1.21.0 (2026-10-09)
 
@@ -124,8 +345,9 @@ Each has a "done when" in its issue.
 
 **Scanning**
 
-- **#83** A Semgrep finding suppressed in source still becomes an open code-scanning alert (not settled; see
-  [Security scanning explained](Security-scanning-explained.md)).
+- **#83** A Semgrep finding suppressed in source still becomes an open code-scanning alert (`security.yml` now strips
+  in-source suppressed results before SARIF upload as of v1.45.0 (#521, #522); #83 stays open pending verification across
+  callers; see [Security scanning explained](Security-scanning-explained.md)).
 - **#97** A `dast.yml` workflow: OWASP ZAP against a service the caller starts (first caller:
   hammunition-hill). The baseline, full and api scans have shipped; what stays open is the first caller.
 - **#133** A live `dast.yml` test in this repository's CI occasionally fails because ZAP exits 3 and writes no
@@ -140,7 +362,8 @@ Filed 2026-10-07 after #109, as epic **#115** (nine items, in order), each to cl
 - **#118** Semgrep pack selection by content: Dockerfile, Terraform, OWASP Top Ten.
 - **#119** Licence audit of the whole dependency tree in `security.yml`.
 - **#120** Fuzz corpus persistence outside anything a pull request can write.
-- **#121** Block-mode egress for this repository's own CI jobs.
+- **#121** Block-mode egress for this repository's own CI jobs (`security-self.yml` moved to `block` in v1.45.0 (#511,
+  #516); `ci.yml` direct `harden-runner` jobs remain open).
 - **#122** OpenVEX generated from the risk register, attached to releases, consumed by Trivy.
 - **#123** Image hardening probes: `cap-drop ALL`, `no-new-privileges`, reproducible build.
 - **#124** Docs hygiene: `SECURITY.md` releases, a lychee link check, badges.
