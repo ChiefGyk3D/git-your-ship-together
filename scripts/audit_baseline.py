@@ -2406,6 +2406,16 @@ def _read_repo_pages(
                 or not isinstance(body.get(wrapped_key), list)
             ):
                 return code, pages_succeeded, items, "malformed repository listing"
+            selection = body.get("repository_selection")
+            if not isinstance(selection, str) or type(selection) is not str:
+                return code, pages_succeeded, items, "missing or invalid installation repository_selection"
+            if selection != "all":
+                return (
+                    code,
+                    pages_succeeded,
+                    items,
+                    f"installation repository_selection is {shown(selection)!r}, want 'all'",
+                )
             total_count = body["total_count"]
             if expected_total is None:
                 expected_total = total_count
@@ -2477,6 +2487,91 @@ def _verify_repo_has_branches(owner: str, name: str, fetch: Fetcher) -> tuple[bo
     return len(body) > 0, None
 
 
+def _verify_org_private_coverage(org: str, org_items: list[object], fetch: Fetcher) -> str | None:
+    """Ensure org enumeration is not silently missing private repos due to a selected-repos App or narrow PAT."""
+    audit_limit = _limits["audit"]
+    if audit_limit is not None and _clock() >= audit_limit:
+        return "the audit deadline passed while verifying organization repository scope"
+    code, body = fetch("/installation/repositories?per_page=1")
+    if code == 200:
+        if (
+            not isinstance(body, dict)
+            or type(body.get("total_count")) is not int
+            or body["total_count"] < 0
+            or not isinstance(body.get("repositories"), list)
+        ):
+            return "malformed installation repository scope response"
+        selection = body.get("repository_selection")
+        if not isinstance(selection, str) or type(selection) is not str:
+            return "missing or invalid installation repository_selection"
+        if selection != "all":
+            return f"installation repository_selection is {shown(selection)!r}, want 'all'"
+        sample_repos = body["repositories"]
+        inst_total = body["total_count"]
+        if inst_total == 0 and org_items:
+            return "installation has 0 accessible repositories for non-empty organization"
+        if inst_total > len(org_items):
+            return (
+                f"organization listing returned {len(org_items)} repo(s), "
+                f"fewer than installation total_count {inst_total}"
+            )
+        for sample in sample_repos:
+            if (
+                not isinstance(sample, dict)
+                or not isinstance(sample.get("owner"), dict)
+                or not isinstance(sample["owner"].get("login"), str)
+                or sample["owner"]["login"].lower() != org.lower()
+            ):
+                return "installation token does not belong to target organization"
+        return None
+    if code != 403:
+        return f"cannot verify installation repository scope ({unreadable(code, body)})"
+
+    audit_limit = _limits["audit"]
+    if audit_limit is not None and _clock() >= audit_limit:
+        return "the audit deadline passed while verifying organization repository scope"
+    org_code, org_body = fetch(f"/orgs/{urllib.parse.quote(org, safe='')}")
+    if org_code != 200 or not isinstance(org_body, dict):
+        return f"cannot verify organization private repository coverage ({unreadable(org_code, org_body)})"
+    total_private = org_body.get("total_private_repos")
+    if type(total_private) is not int or total_private < 0:
+        return (
+            f"cannot verify organization private repository coverage (total_private_repos missing); needs {ORG_ADMIN}"
+        )
+    private_seen = sum(1 for item in org_items if isinstance(item, dict) and item.get("private") is True)
+    if private_seen < total_private:
+        return f"organization listing returned {private_seen} private repo(s), expected at least {total_private}"
+    return None
+
+
+def _verify_user_private_coverage(owner: str, user_items: list[object], fetch: Fetcher) -> str | None:
+    """Ensure PAT /user/repos enumeration belongs to owner and covers every private repository."""
+    audit_limit = _limits["audit"]
+    if audit_limit is not None and _clock() >= audit_limit:
+        return "the audit deadline passed while verifying user repository scope"
+    code, body = fetch("/user")
+    if code != 200 or not isinstance(body, dict):
+        return f"cannot verify user private repository coverage ({unreadable(code, body)})"
+    login = body.get("login")
+    if not isinstance(login, str) or type(login) is not str or login.lower() != owner.lower():
+        return "cannot verify user private repository coverage (token does not belong to target user)"
+    total_private = body.get("total_private_repos")
+    if type(total_private) is not int or total_private < 0:
+        return "cannot verify user private repository coverage (total_private_repos missing)"
+    private_seen = sum(
+        1
+        for item in user_items
+        if isinstance(item, dict)
+        and item.get("private") is True
+        and isinstance(item.get("owner"), dict)
+        and isinstance(item["owner"].get("login"), str)
+        and item["owner"]["login"].lower() == owner.lower()
+    )
+    if private_seen < total_private:
+        return f"user listing returned {private_seen} private repo(s), expected at least {total_private}"
+    return None
+
+
 def enumerate_owner_repos(owner: str, fetch: Fetcher) -> OwnerEnumeration:
     """Enumerate all non-fork, non-archived, non-empty repositories for a user or organization."""
     if type(owner) is not str or not OWNER_SEGMENT.fullmatch(owner):
@@ -2525,6 +2620,10 @@ def enumerate_owner_repos(owner: str, fetch: Fetcher) -> OwnerEnumeration:
         )
         if org_err:
             errors.append(f"org repos: {org_err}")
+        else:
+            scope_err = _verify_org_private_coverage(canonical_owner, org_items, fetch)
+            if scope_err:
+                errors.append(f"org scope: {scope_err}")
         feeds.append((org_items, False))
     else:
         _, _, pub_items, pub_err = _read_repo_pages(
@@ -2555,6 +2654,9 @@ def enumerate_owner_repos(owner: str, fetch: Fetcher) -> OwnerEnumeration:
             )
             if user_err is None:
                 feeds.append((user_items, True))
+                scope_err = _verify_user_private_coverage(canonical_owner, user_items, fetch)
+                if scope_err:
+                    errors.append(f"private scope: {scope_err}")
             else:
                 errors.append(f"private repos: {user_err}; needs Metadata: read")
         else:

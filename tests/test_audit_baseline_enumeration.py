@@ -33,6 +33,7 @@ def _repo_item(
     size: int = 42,
     default_branch: str | None = "main",
     include_owner: bool = True,
+    private: bool = False,
 ) -> dict:
     item: dict = {
         "name": name,
@@ -41,10 +42,25 @@ def _repo_item(
         "archived": archived,
         "size": size,
         "default_branch": default_branch,
+        "private": private,
     }
     if include_owner:
         item["owner"] = {"login": owner}
     return item
+
+
+def _inst_body(repos: list[dict], *, total_count: int | None = None, selection: object = "all") -> dict:
+    return {
+        "total_count": len(repos) if total_count is None else total_count,
+        "repository_selection": selection,
+        "repositories": repos,
+    }
+
+
+def _org_scope_ok(repos: list[dict] | None = None, *, total_count: int | None = None) -> tuple[int, dict, dict]:
+    sample = [_repo_item("Hammunition", owner=ORG)] if repos is None else repos[:1]
+    total = len(sample) if total_count is None else total_count
+    return (200, _inst_body(sample, total_count=total), {})
 
 
 class _HeaderFetcher:
@@ -91,15 +107,14 @@ def test_enumerate_user_merges_public_and_installation_private_repos_and_filters
             f"/repos/{OWNER}/tiny-non-empty/branches?per_page=1": (200, [{"name": "main"}], {}),
             "/installation/repositories?per_page=100": (
                 200,
-                {
-                    "total_count": 4,
-                    "repositories": [
+                _inst_body(
+                    [
                         _repo_item("shared-repo"),
-                        _repo_item("private-ok"),
+                        _repo_item("private-ok", private=True),
                         _repo_item("an-archived", archived=True),
                         _repo_item("other-owner-repo", owner="SomeoneElse"),
-                    ],
-                },
+                    ]
+                ),
                 {},
             ),
         }
@@ -138,11 +153,12 @@ def test_enumerate_user_falls_back_to_user_repos_for_pat_when_installation_retur
                 200,
                 [
                     _repo_item("public-a"),
-                    _repo_item("private-b"),
-                    _repo_item("wrong-owner", owner="OtherUser"),
+                    _repo_item("private-b", private=True),
+                    _repo_item("wrong-owner", owner="OtherUser", private=True),
                 ],
                 {},
             ),
+            "/user": (200, {"login": OWNER, "total_private_repos": 1}, {}),
         }
     )
     enum = audit.enumerate_owner_repos(OWNER, fetch)
@@ -158,7 +174,7 @@ def test_enumerate_user_does_not_fall_back_after_mid_pagination_403_on_installat
             f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
             "/installation/repositories?per_page=100": (
                 200,
-                {"total_count": 150, "repositories": page1_items},
+                _inst_body(page1_items, total_count=150),
                 {"Link": '<https://api.github.com/installation/repositories?per_page=100&page=2>; rel="next"'},
             ),
             "/installation/repositories?per_page=100&page=2": (403, {"message": "Forbidden"}, {}),
@@ -198,6 +214,7 @@ def test_enumerate_organization_uses_orgs_repos_endpoint_and_skips_filtered():
                 {},
             ),
             f"/repos/{ORG}/empty-tool/branches?per_page=1": (200, [], {}),
+            "/installation/repositories?per_page=1": _org_scope_ok(total_count=4),
         }
     )
     enum = audit.enumerate_owner_repos(ORG, fetch)
@@ -329,6 +346,7 @@ def test_enumerate_owner_fails_closed_on_malformed_repo_entries(bad_item):
         {
             f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
             f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [bad_item], {}),
+            "/installation/repositories?per_page=1": _org_scope_ok(total_count=1),
         }
     )
     enum = audit.enumerate_owner_repos(ORG, fetch)
@@ -345,7 +363,7 @@ def test_user_feed_missing_owner_fails_closed_and_dependabot_helpers_preserve_re
                 [_repo_item("no-owner", include_owner=False)],
                 {},
             ),
-            "/installation/repositories?per_page=100": (200, {"total_count": 0, "repositories": []}, {}),
+            "/installation/repositories?per_page=100": (200, _inst_body([]), {}),
         }
     )
     enum = audit.enumerate_owner_repos(OWNER, missing_user_owner)
@@ -361,7 +379,11 @@ def test_installation_repositories_requires_owner_login_and_valid_total_count():
         {
             f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
             f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
-            "/installation/repositories?per_page=100": (200, {"total_count": True, "repositories": []}, {}),
+            "/installation/repositories?per_page=100": (
+                200,
+                {"total_count": True, "repository_selection": "all", "repositories": []},
+                {},
+            ),
         }
     )
     enum = audit.enumerate_owner_repos(OWNER, bad_wrapped)
@@ -373,13 +395,155 @@ def test_installation_repositories_requires_owner_login_and_valid_total_count():
             f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
             "/installation/repositories?per_page=100": (
                 200,
-                {"total_count": 1, "repositories": [_repo_item("no-owner", include_owner=False)]},
+                _inst_body([_repo_item("no-owner", include_owner=False)]),
                 {},
             ),
         }
     )
     enum2 = audit.enumerate_owner_repos(OWNER, missing_owner)
     assert enum2.error is not None and "malformed repository entry" in enum2.error
+
+
+def test_selected_repos_installation_and_unverified_private_scope_fail_closed():
+    # E1-01: Org App installed with "selected" instead of "all" must fail closed (UNKNOWN).
+    org_selected = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [_repo_item("public-only", owner=ORG)], {}),
+            "/installation/repositories?per_page=1": (
+                200,
+                _inst_body([_repo_item("public-only", owner=ORG)], selection="selected"),
+                {},
+            ),
+        }
+    )
+    enum_org_sel = audit.enumerate_owner_repos(ORG, org_selected)
+    assert enum_org_sel.error is not None and "repository_selection is 'selected', want 'all'" in enum_org_sel.error
+
+    # Missing or non-string repository_selection on org fails closed.
+    org_no_sel = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [_repo_item("public-only", owner=ORG)], {}),
+            "/installation/repositories?per_page=1": (
+                200,
+                {"total_count": 1, "repositories": [_repo_item("public-only", owner=ORG)]},
+                {},
+            ),
+        }
+    )
+    enum_org_nosel = audit.enumerate_owner_repos(ORG, org_no_sel)
+    assert (
+        enum_org_nosel.error is not None
+        and "missing or invalid installation repository_selection" in enum_org_nosel.error
+    )
+
+    # Wrong-owner App installation token on org fails closed.
+    org_wrong_inst = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [_repo_item("public-only", owner=ORG)], {}),
+            "/installation/repositories?per_page=1": (
+                200,
+                _inst_body([_repo_item("user-repo", owner=OWNER)], total_count=1),
+                {},
+            ),
+        }
+    )
+    enum_org_wrong = audit.enumerate_owner_repos(ORG, org_wrong_inst)
+    assert enum_org_wrong.error is not None and "does not belong to target organization" in enum_org_wrong.error
+
+    # Installation reporting fewer org repos than installation total_count fails closed.
+    org_short_inst = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [_repo_item("one", owner=ORG)], {}),
+            "/installation/repositories?per_page=1": _org_scope_ok(total_count=5),
+        }
+    )
+    enum_org_short = audit.enumerate_owner_repos(ORG, org_short_inst)
+    assert enum_org_short.error is not None and "fewer than installation total_count 5" in enum_org_short.error
+
+    # User App installed with "selected" fails closed.
+    user_selected = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [_repo_item("pub")], {}),
+            "/installation/repositories?per_page=100": (
+                200,
+                _inst_body([_repo_item("pub")], selection="selected"),
+                {},
+            ),
+        }
+    )
+    enum_user_sel = audit.enumerate_owner_repos(OWNER, user_selected)
+    assert enum_user_sel.error is not None and "repository_selection is 'selected', want 'all'" in enum_user_sel.error
+
+    # Org PAT fallback (403 on /installation/repositories) verifies total_private_repos on /orgs/{org}.
+    org_pat_ok = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (
+                200,
+                [_repo_item("pub", owner=ORG), _repo_item("priv", owner=ORG, private=True)],
+                {},
+            ),
+            "/installation/repositories?per_page=1": (403, {"message": "PAT"}, {}),
+            f"/orgs/{ORG}": (200, {"login": ORG, "total_private_repos": 1}, {}),
+        }
+    )
+    assert audit.enumerate_owner_repos(ORG, org_pat_ok).error is None
+
+    org_pat_missing_private = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [_repo_item("pub", owner=ORG)], {}),
+            "/installation/repositories?per_page=1": (403, {"message": "PAT"}, {}),
+            f"/orgs/{ORG}": (200, {"login": ORG, "total_private_repos": 2}, {}),
+        }
+    )
+    enum_pat_short = audit.enumerate_owner_repos(ORG, org_pat_missing_private)
+    assert (
+        enum_pat_short.error is not None and "returned 0 private repo(s), expected at least 2" in enum_pat_short.error
+    )
+
+    org_pat_no_count = _HeaderFetcher(
+        {
+            f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
+            f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [_repo_item("pub", owner=ORG)], {}),
+            "/installation/repositories?per_page=1": (403, {"message": "PAT"}, {}),
+            f"/orgs/{ORG}": (200, {"login": ORG}, {}),
+        }
+    )
+    enum_pat_nocount = audit.enumerate_owner_repos(ORG, org_pat_no_count)
+    assert enum_pat_nocount.error is not None and "total_private_repos missing" in enum_pat_nocount.error
+
+    # User PAT fallback fails closed when /user belongs to another user or misses private repos.
+    user_pat_wrong_user = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [_repo_item("pub")], {}),
+            "/installation/repositories?per_page=100": (403, {"message": "PAT"}, {}),
+            "/user/repos?affiliation=owner&per_page=100": (200, [], {}),
+            "/user": (200, {"login": "SomeoneElse", "total_private_repos": 0}, {}),
+        }
+    )
+    enum_user_wrong = audit.enumerate_owner_repos(OWNER, user_pat_wrong_user)
+    assert enum_user_wrong.error is not None and "does not belong to target user" in enum_user_wrong.error
+
+    user_pat_short = _HeaderFetcher(
+        {
+            f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
+            f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [_repo_item("pub")], {}),
+            "/installation/repositories?per_page=100": (403, {"message": "PAT"}, {}),
+            "/user/repos?affiliation=owner&per_page=100": (200, [_repo_item("pub")], {}),
+            "/user": (200, {"login": OWNER, "total_private_repos": 1}, {}),
+        }
+    )
+    enum_user_short = audit.enumerate_owner_repos(OWNER, user_pat_short)
+    assert (
+        enum_user_short.error is not None and "returned 0 private repo(s), expected at least 1" in enum_user_short.error
+    )
 
 
 def test_zero_size_repo_with_branch_is_audited_and_unreadable_branch_check_fails_closed():
@@ -392,6 +556,7 @@ def test_zero_size_repo_with_branch_is_audited_and_unreadable_branch_check_fails
                 {},
             ),
             f"/repos/{ORG}/tiny-live/branches?per_page=1": (200, [{"name": "main"}], {}),
+            "/installation/repositories?per_page=1": _org_scope_ok(total_count=1),
         }
     )
     enum_ok = audit.enumerate_owner_repos(ORG, non_empty)
@@ -413,6 +578,7 @@ def test_zero_size_repo_with_branch_is_audited_and_unreadable_branch_check_fails
                     {},
                 ),
                 f"/repos/{ORG}/tiny-unknown/branches?per_page=1": bad_answer,
+                "/installation/repositories?per_page=1": _org_scope_ok(total_count=1),
             }
         )
         enum_bad = audit.enumerate_owner_repos(ORG, unreadable_branch)
@@ -428,6 +594,7 @@ def test_zero_size_repo_with_branch_is_audited_and_unreadable_branch_check_fails
                 [_repo_item("corrupt-entry", owner=ORG, size=12, default_branch=None)],
                 {},
             ),
+            "/installation/repositories?per_page=1": _org_scope_ok(total_count=1),
         }
     )
     enum_corrupt = audit.enumerate_owner_repos(ORG, nonzero_missing_branch)
@@ -443,7 +610,7 @@ def test_installation_repositories_total_count_mismatch_or_drift_fails_closed():
             f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
             "/installation/repositories?per_page=100": (
                 200,
-                {"total_count": 150, "repositories": [_repo_item("one"), _repo_item("two")]},
+                _inst_body([_repo_item("one"), _repo_item("two")], total_count=150),
                 {},
             ),
         }
@@ -457,7 +624,7 @@ def test_installation_repositories_total_count_mismatch_or_drift_fails_closed():
             f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
             "/installation/repositories?per_page=100": (
                 200,
-                {"total_count": 1, "repositories": [_repo_item("one"), _repo_item("two")]},
+                _inst_body([_repo_item("one"), _repo_item("two")], total_count=1),
                 {},
             ),
         }
@@ -471,12 +638,12 @@ def test_installation_repositories_total_count_mismatch_or_drift_fails_closed():
             f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [], {}),
             "/installation/repositories?per_page=100": (
                 200,
-                {"total_count": 2, "repositories": [_repo_item("one")]},
+                _inst_body([_repo_item("one")], total_count=2),
                 {"Link": '<https://api.github.com/installation/repositories?per_page=100&page=2>; rel="next"'},
             ),
             "/installation/repositories?per_page=100&page=2": (
                 200,
-                {"total_count": 3, "repositories": [_repo_item("two")]},
+                _inst_body([_repo_item("two")], total_count=3),
                 {},
             ),
         }
@@ -505,7 +672,7 @@ def test_pagination_accepts_github_numeric_user_and_org_link_paths():
                 [_repo_item("beta")],
                 {"Link": '<https://api.github.com/user/19499446/repos?type=owner&per_page=100&page=1>; rel="prev"'},
             ),
-            "/installation/repositories?per_page=100": (200, {"total_count": 0, "repositories": []}, {}),
+            "/installation/repositories?per_page=100": (200, _inst_body([]), {}),
         }
     )
     user_enum = audit.enumerate_owner_repos(OWNER, user_fetch)
@@ -529,6 +696,7 @@ def test_pagination_accepts_github_numeric_user_and_org_link_paths():
                 [_repo_item("two", owner=ORG)],
                 {},
             ),
+            "/installation/repositories?per_page=1": _org_scope_ok(total_count=2),
         }
     )
     org_enum = audit.enumerate_owner_repos(ORG, org_fetch)
@@ -543,6 +711,7 @@ def test_full_100_item_page_without_link_header_probes_next_page():
             f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
             f"/orgs/{ORG}/repos?type=all&per_page=100": (200, page1, {}),
             f"/orgs/{ORG}/repos?type=all&per_page=100&page=2": (200, [], {}),
+            "/installation/repositories?per_page=1": _org_scope_ok(total_count=100),
         }
     )
     enum = audit.enumerate_owner_repos(ORG, fetch)
@@ -567,6 +736,7 @@ def test_full_100_item_last_page_with_valid_prev_link_does_not_probe_extra_page(
                 page2,
                 {"Link": f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=1>; rel="prev"'},
             ),
+            "/installation/repositories?per_page=1": _org_scope_ok(total_count=200),
         }
     )
     enum = audit.enumerate_owner_repos(ORG, fetch)
@@ -618,6 +788,7 @@ def test_terminal_and_contradictory_non_next_link_headers_fail_closed():
                 [_repo_item("hidden-repo", owner=ORG)],
                 {},
             ),
+            "/installation/repositories?per_page=1": _org_scope_ok(total_count=101),
         }
     )
     enum_first = audit.enumerate_owner_repos(ORG, first_only)
@@ -928,7 +1099,7 @@ def test_main_live_enumeration_isolates_owner_tokens_and_prints_diff(monkeypatch
             {},
         ),
         f"/repos/{OWNER}/brand-new-empty/branches?per_page=1": (200, [], {}),
-        "/installation/repositories?per_page=100": (200, {"total_count": 0, "repositories": []}, {}),
+        "/installation/repositories?per_page=100": (200, _inst_body([]), {}),
     }
     org_enum = {
         f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
@@ -937,6 +1108,7 @@ def test_main_live_enumeration_isolates_owner_tokens_and_prints_diff(monkeypatch
             [_repo_item(org_repo_name, owner=ORG)],
             {},
         ),
+        "/installation/repositories?per_page=1": _org_scope_ok([_repo_item(org_repo_name, owner=ORG)]),
     }
 
     seen: dict[str, list[str]] = {"me": [], "org": []}
@@ -1010,7 +1182,7 @@ def test_main_missing_owner_token_during_enumeration_exits_2_unknown(monkeypatch
     user_enum = {
         f"/users/{OWNER}": (200, {"login": OWNER, "type": "User"}, {}),
         f"/users/{OWNER}/repos?type=owner&per_page=100": (200, [_repo_item("example")], {}),
-        "/installation/repositories?per_page=100": (200, {"total_count": 0, "repositories": []}, {}),
+        "/installation/repositories?per_page=100": (200, _inst_body([]), {}),
     }
     inner = fetcher(answers)
 
@@ -1058,6 +1230,7 @@ def test_main_empty_org_enumeration_does_not_crash_and_audits_org(monkeypatch, c
     org_enum = {
         f"/users/{ORG}": (200, {"login": ORG, "type": "Organization"}, {}),
         f"/orgs/{ORG}/repos?type=all&per_page=100": (200, [], {}),
+        "/installation/repositories?per_page=1": _org_scope_ok([]),
     }
     inner = fetcher(answers)
 
@@ -1130,10 +1303,12 @@ def test_github_fetcher_exposes_link_header_to_enumeration(monkeypatch):
                 json.dumps([_repo_item("one", owner=ORG)]).encode(),
                 {"Link": f'<https://api.github.com/orgs/{ORG}/repos?type=all&per_page=100&page=2>; rel="next"'},
             )
+        if req.full_url.endswith("/installation/repositories?per_page=1"):
+            return _Resp(json.dumps(_inst_body([_repo_item("one", owner=ORG)], total_count=2)).encode())
         return _Resp(json.dumps([_repo_item("two", owner=ORG)]).encode())
 
     monkeypatch.setattr(audit._OPENER, "open", opened)
     enum = audit.enumerate_owner_repos(ORG, audit.github_fetcher("tok"))
     assert enum.error is None
     assert enum.repos == (f"{ORG}/one", f"{ORG}/two")
-    assert len(seen_urls) == 3
+    assert len(seen_urls) == 4
