@@ -434,7 +434,12 @@ jobs:
 
           ALLOWED_ANNOTATION_RE = re.compile(r"^::(?P<cmd>error|warning|notice)(?P<rest>(?:\s+(?:(?!::).)*)?::.*)$")
           CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
-          YAML_EXTENDS_RE = re.compile(r"""^\s*['"]?extends['"]?\s*:\s*(?:['"]([^'"\r\n]+)['"]|([^\s#'"\r\n]+))""")
+          YAML_EXTENDS_KEY_RE = re.compile(r"""(?:^|[{,\s])['"]?extends['"]?\s*:""")
+          YAML_EXTENDS_SCALAR_RE = re.compile(
+              r"""^\s*['"]?extends['"]?\s*:\s*(?:['"]([^'"\r\n]+)['"]|([^\s#'"\[\]{},\r\n]+))\s*(?:#.*)?$"""
+          )
+          YAML_EXTENDS_BLOCK_RE = re.compile(r"""^\s*['"]?extends['"]?\s*:\s*(?:#.*)?$""")
+          YAML_SEQ_ITEM_RE = re.compile(r"""^\s*-\s+(?:['"]([^'"\r\n]+)['"]|([^\s#'"\[\]{},\r\n]+))\s*(?:#.*)?$""")
 
 
           class LintError(Exception):
@@ -665,40 +670,209 @@ jobs:
                       os.close(fd)
 
 
-          def _extract_extends_target(rel_path: str, data: bytes) -> str | None:
-              """Return any string ``extends`` target declared inside a config file."""
+          def _strip_jsonc(text: str) -> str:
+              """Strip // and /* */ comments and trailing commas outside JSON strings."""
+              out: list[str] = []
+              i = 0
+              n = len(text)
+              in_string = False
+              while i < n:
+                  ch = text[i]
+                  if in_string:
+                      out.append(ch)
+                      if ch == "\\" and i + 1 < n:
+                          out.append(text[i + 1])
+                          i += 2
+                          continue
+                      if ch == '"':
+                          in_string = False
+                      i += 1
+                      continue
+                  if ch == '"':
+                      in_string = True
+                      out.append(ch)
+                      i += 1
+                      continue
+                  if ch == "/" and i + 1 < n and text[i + 1] == "/":
+                      i += 2
+                      while i < n and text[i] != "\n":
+                          i += 1
+                      continue
+                  if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                      end = text.find("*/", i + 2)
+                      if end == -1:
+                          raise LintError("unterminated block comment in JSONC config")
+                      i = end + 2
+                      continue
+                  out.append(ch)
+                  i += 1
+
+              # Strip trailing commas before '}' or ']' outside strings.
+              cleaned = "".join(out)
+              res: list[str] = []
+              i = 0
+              m = len(cleaned)
+              in_string = False
+              while i < m:
+                  ch = cleaned[i]
+                  if in_string:
+                      res.append(ch)
+                      if ch == "\\" and i + 1 < m:
+                          res.append(cleaned[i + 1])
+                          i += 2
+                          continue
+                      if ch == '"':
+                          in_string = False
+                      i += 1
+                      continue
+                  if ch == '"':
+                      in_string = True
+                      res.append(ch)
+                      i += 1
+                      continue
+                  if ch == ",":
+                      j = i + 1
+                      while j < m and cleaned[j] in " \t\r\n":
+                          j += 1
+                      if j < m and cleaned[j] in "}]":
+                          i += 1
+                          continue
+                  res.append(ch)
+                  i += 1
+              return "".join(res)
+
+
+          def _coerce_extends_targets(rel_path: str, raw_target: object) -> list[str]:
+              """Validate and return list of string ``extends`` targets (failing closed on unexpected types)."""
+              if raw_target is None:
+                  return []
+              if isinstance(raw_target, str):
+                  if not raw_target:
+                      raise LintError(f"config {rel_path!r} has an empty extends value")
+                  return [raw_target]
+              if isinstance(raw_target, list):
+                  targets: list[str] = []
+                  for item in raw_target:
+                      if not isinstance(item, str) or not item:
+                          raise LintError(f"config {rel_path!r} has a non-string extends entry")
+                      targets.append(item)
+                  return targets
+              raise LintError(f"config {rel_path!r} has an unsupported extends value")
+
+
+          def _strip_yaml_comment(line: str) -> str:
+              """Remove an unquoted '#' comment from one YAML line."""
+              quote: str | None = None
+              i = 0
+              while i < len(line):
+                  ch = line[i]
+                  if quote is not None:
+                      if ch == "\\" and quote == '"' and i + 1 < len(line):
+                          i += 2
+                          continue
+                      if ch == quote:
+                          quote = None
+                      i += 1
+                      continue
+                  if ch in ("'", '"'):
+                      quote = ch
+                      i += 1
+                      continue
+                  if ch == "#" and (i == 0 or line[i - 1] in " \t"):
+                      return line[:i]
+                  i += 1
+              return line
+
+
+          def _extract_yaml_extends_targets(rel_path: str, text: str) -> list[str]:
+              """Extract YAML ``extends`` targets or fail closed if an ``extends`` key cannot be validated."""
+              stripped = text.strip()
+              if stripped.startswith("{"):
+                  try:
+                      parsed = json.loads(_strip_jsonc(stripped))
+                  except (json.JSONDecodeError, LintError):
+                      parsed = None
+                  if isinstance(parsed, dict):
+                      return _coerce_extends_targets(rel_path, parsed.get("extends"))
+
+              lines = text.splitlines()
+              targets: list[str] = []
+              i = 0
+              while i < len(lines):
+                  code_line = _strip_yaml_comment(lines[i])
+                  if not YAML_EXTENDS_KEY_RE.search(code_line):
+                      i += 1
+                      continue
+                  scalar_m = YAML_EXTENDS_SCALAR_RE.match(code_line)
+                  if scalar_m:
+                      val = scalar_m.group(1) or scalar_m.group(2) or ""
+                      if val in ("null", "~"):
+                          i += 1
+                          continue
+                      if not val or val in ("true", "false"):
+                          raise LintError(f"config {rel_path!r} has an unsupported YAML extends value")
+                      targets.append(val)
+                      i += 1
+                      continue
+                  if YAML_EXTENDS_BLOCK_RE.match(code_line):
+                      base_indent = len(code_line) - len(code_line.lstrip(" "))
+                      j = i + 1
+                      block_items: list[str] = []
+                      while j < len(lines):
+                          sub = _strip_yaml_comment(lines[j])
+                          if not sub.strip():
+                              j += 1
+                              continue
+                          indent = len(sub) - len(sub.lstrip(" "))
+                          if indent < base_indent or (indent == base_indent and not sub.lstrip(" ").startswith("-")):
+                              break
+                          item_m = YAML_SEQ_ITEM_RE.match(sub)
+                          if not item_m:
+                              raise LintError(f"config {rel_path!r} has an unparseable YAML extends list entry")
+                          item_val = item_m.group(1) or item_m.group(2) or ""
+                          if not item_val:
+                              raise LintError(f"config {rel_path!r} has an empty YAML extends list entry")
+                          block_items.append(item_val)
+                          j += 1
+                      if not block_items:
+                          raise LintError(f"config {rel_path!r} has an unparseable YAML extends declaration")
+                      targets.extend(block_items)
+                      i = j
+                      continue
+                  raise LintError(f"config {rel_path!r} has an unparseable YAML extends declaration")
+              return targets
+
+
+          def _extract_extends_targets(rel_path: str, data: bytes) -> list[str]:
+              """Return all ``extends`` targets declared inside a config file, failing closed on parse errors."""
               lower = rel_path.lower()
               try:
                   text = data.decode("utf-8")
-              except UnicodeDecodeError:
-                  return None
+              except UnicodeDecodeError as exc:
+                  raise LintError(f"config {rel_path!r} is not valid UTF-8") from exc
               if lower.endswith(".toml"):
                   try:
                       parsed = tomllib.loads(text)
-                  except tomllib.TOMLDecodeError:
-                      return None
+                  except tomllib.TOMLDecodeError as exc:
+                      raise LintError(f"config {rel_path!r} is not valid TOML") from exc
                   if posixpath.basename(lower) == "pyproject.toml":
                       tool = parsed.get("tool")
                       rumdl_cfg = tool.get("rumdl") if isinstance(tool, dict) else None
-                      target = rumdl_cfg.get("extends") if isinstance(rumdl_cfg, dict) else None
+                      raw_target = rumdl_cfg.get("extends") if isinstance(rumdl_cfg, dict) else None
                   else:
-                      target = parsed.get("extends")
-                  return target if isinstance(target, str) and target else None
-              if lower.endswith(".json"):
+                      raw_target = parsed.get("extends")
+                  return _coerce_extends_targets(rel_path, raw_target)
+              if lower.endswith((".json", ".jsonc")):
                   try:
-                      obj = json.loads(text)
-                  except json.JSONDecodeError:
-                      return None
-                  target = obj.get("extends") if isinstance(obj, dict) else None
-                  return target if isinstance(target, str) and target else None
-              if lower.endswith((".yaml", ".yml", ".jsonc")):
-                  for line in text.splitlines():
-                      match = YAML_EXTENDS_RE.match(line)
-                      if match:
-                          val = (match.group(1) or match.group(2) or "").rstrip(",")
-                          if val and val not in ("null", "None", "false", "true"):
-                              return val
-              return None
+                      obj = json.loads(_strip_jsonc(text))
+                  except json.JSONDecodeError as exc:
+                      raise LintError(f"config {rel_path!r} is not valid JSON/JSONC") from exc
+                  if not isinstance(obj, dict):
+                      raise LintError(f"config {rel_path!r} must be a JSON object")
+                  return _coerce_extends_targets(rel_path, obj.get("extends"))
+              if lower.endswith((".yaml", ".yml")):
+                  return _extract_yaml_extends_targets(rel_path, text)
+              return []
 
 
           def _resolve_extends_relpath(config_rel: str, extends_target: str) -> str:
@@ -724,44 +898,47 @@ jobs:
               data: bytes,
               *,
               staged: set[str],
+              validated_configs: set[str],
               staged_bytes: list[int],
               depth: int = 0,
           ) -> None:
-              """Stage a verified config file and any confined ``extends`` chain into ``stage_dir``."""
+              """Validate and stage a confined config file and its entire ``extends`` chain."""
               if depth > MAX_EXTENDS_DEPTH:
                   raise LintError(f"config extends chain exceeds depth {MAX_EXTENDS_DEPTH}")
-              if rel_path in staged:
+              if rel_path in validated_configs:
                   return
-              staged_bytes[0] += len(data)
-              if staged_bytes[0] > MAX_TOTAL_STAGED_BYTES:
-                  raise LintError(f"total staged size exceeds {MAX_TOTAL_STAGED_BYTES} bytes")
-              _write_staged_file(stage_dir, rel_path, data)
-              staged.add(rel_path)
+              validated_configs.add(rel_path)
 
-              extends_target = _extract_extends_target(rel_path, data)
-              if extends_target is None:
-                  return
-              target_rel = _resolve_extends_relpath(rel_path, extends_target)
-              if target_rel in staged:
-                  return
-              target_data = read_confined_regular_file(
-                  root_fd,
-                  target_rel,
-                  max_bytes=MAX_CONFIG_BYTES,
-                  label="extended config",
-                  missing_ok=True,
-              )
-              if target_data is None:
-                  return
-              _stage_config_with_extends(
-                  root_fd,
-                  stage_dir,
-                  target_rel,
-                  target_data,
-                  staged=staged,
-                  staged_bytes=staged_bytes,
-                  depth=depth + 1,
-              )
+              if rel_path not in staged:
+                  staged_bytes[0] += len(data)
+                  if staged_bytes[0] > MAX_TOTAL_STAGED_BYTES:
+                      raise LintError(f"total staged size exceeds {MAX_TOTAL_STAGED_BYTES} bytes")
+                  _write_staged_file(stage_dir, rel_path, data)
+                  staged.add(rel_path)
+
+              for extends_target in _extract_extends_targets(rel_path, data):
+                  target_rel = _resolve_extends_relpath(rel_path, extends_target)
+                  if target_rel in validated_configs:
+                      continue
+                  target_data = read_confined_regular_file(
+                      root_fd,
+                      target_rel,
+                      max_bytes=MAX_CONFIG_BYTES,
+                      label="extended config",
+                      missing_ok=True,
+                  )
+                  if target_data is None:
+                      continue
+                  _stage_config_with_extends(
+                      root_fd,
+                      stage_dir,
+                      target_rel,
+                      target_data,
+                      staged=staged,
+                      validated_configs=validated_configs,
+                      staged_bytes=staged_bytes,
+                      depth=depth + 1,
+                  )
 
 
           def _ancestor_dirs_of(matched: list[str]) -> list[tuple[str, ...]]:
@@ -780,12 +957,15 @@ jobs:
               matched: list[str],
               *,
               staged: set[str],
+              validated_configs: set[str],
               staged_bytes: list[int],
           ) -> list[str]:
               """Verify and stage all confined root and per-directory rumdl config candidates."""
               discovered: list[str] = []
               for dir_parts in _ancestor_dirs_of(matched):
-                  candidates = (*DIR_CONFIG_CANDIDATES, *ROOT_ONLY_CONFIG_CANDIDATES) if not dir_parts else DIR_CONFIG_CANDIDATES
+                  candidates: tuple[str, ...] = (
+                      (*DIR_CONFIG_CANDIDATES, *ROOT_ONLY_CONFIG_CANDIDATES) if not dir_parts else DIR_CONFIG_CANDIDATES
+                  )
                   prefix = "/".join(dir_parts)
                   for name in candidates:
                       rel_cfg = f"{prefix}/{name}" if prefix else name
@@ -812,6 +992,7 @@ jobs:
                           rel_cfg,
                           data,
                           staged=staged,
+                          validated_configs=validated_configs,
                           staged_bytes=staged_bytes,
                       )
                       discovered.append(rel_cfg)
@@ -1113,6 +1294,7 @@ jobs:
                   # Empty .git directory bounds rumdl's upward config discovery to stage_dir.
                   (stage_dir / ".git").mkdir(mode=0o700)
                   staged: set[str] = set()
+                  validated_configs: set[str] = set()
                   staged_bytes = [0]
                   discovered_configs: list[str] = []
 
@@ -1132,6 +1314,7 @@ jobs:
                               explicit_config,
                               cfg_bytes,
                               staged=staged,
+                              validated_configs=validated_configs,
                               staged_bytes=staged_bytes,
                           )
                       matched = collect_and_stage_matched_files(
@@ -1147,6 +1330,7 @@ jobs:
                               stage_dir,
                               matched,
                               staged=staged,
+                              validated_configs=validated_configs,
                               staged_bytes=staged_bytes,
                           )
                   finally:

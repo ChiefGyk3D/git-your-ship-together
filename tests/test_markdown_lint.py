@@ -890,6 +890,47 @@ def test_runner_resolves_relative_rumdl_bin_before_changing_cwd(tmp_path):
     assert len(record.read_text().splitlines()) == 1
 
 
+@pytest.mark.parametrize(
+    ("cfg_name", "cfg_body"),
+    [
+        (".markdownlint.jsonc", '{"extends":"../../outside.jsonc"}'),
+        (".markdownlint.jsonc", '/* c */ {"extends": ["base.json", "../../outside.json"],}'),
+        (".markdownlint.yaml", '{extends: "../../outside.yaml"}'),
+        (".markdownlint.yaml", '{"extends": "../../outside.yaml"}'),
+        (".markdownlint.yaml", "extends:\n  - ../../outside.yaml\n"),
+        (".markdownlint.yaml", "extends: [../../outside.yaml]\n"),
+        (".markdownlint.jsonc", "{ invalid jsonc"),
+    ],
+)
+def test_runner_rejects_compact_jsonc_and_yaml_escaping_extends_before_rumdl(tmp_path, cfg_name, cfg_body):
+    """Daybreak finding 1: compact JSONC, inline flow YAML, block lists, and invalid configs fail closed."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Root\n")
+    (repo / cfg_name).write_text(cfg_body)
+
+    record = tmp_path / "should-not-run.jsonl"
+    stub = _make_stub_rumdl(tmp_path / "rumdl", exit_code=0, record_file=record)
+    res = _run_script(root=repo, rumdl_bin=stub, files="README.md", config="")
+    assert res.returncode == 2
+    assert not record.exists(), "rumdl must never execute when config extends validation fails"
+
+
+def test_runner_validates_extends_even_when_broad_glob_stages_config_first(tmp_path):
+    """Daybreak finding 2: broad MD_FILES matching .rumdl.toml must not bypass extends validation."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Root\n")
+    (repo / ".rumdl.toml").write_text('extends = "../../outside.toml"\n')
+
+    record = tmp_path / "broad-should-not-run.jsonl"
+    stub = _make_stub_rumdl(tmp_path / "rumdl", exit_code=0, record_file=record)
+    res = _run_script(root=repo, rumdl_bin=stub, files="*", config="")
+    assert res.returncode == 2
+    assert "escapes the repository" in res.stdout
+    assert not record.exists(), "rumdl must never execute when a broad glob matches an escaping config"
+
+
 def test_fixture_markdown_and_workflow_are_never_skipped_as_docs_only():
     """Daybreak 394-3: fixture/markdown/sample.md is outside ci.yml docs-only-patterns."""
     cc_spec = importlib.util.spec_from_file_location("classify_changes", REPO / "scripts" / "classify_changes.py")
