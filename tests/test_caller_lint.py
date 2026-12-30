@@ -561,3 +561,9 @@ def test_check_workflows_hardens_listing_errors_and_comment_only_shared_prefix()
     )
     results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(answers))
     assert by_check(results)["uses-shared-workflows"][0] == audit.PASS
+
+    # A non-workflow path under the shared repository prefix does not satisfy uses-shared-workflows.
+    non_workflow = f"on: [push]\njobs:\n  ci:\n    uses: {audit.SHARED_REPO}/README.md@{PIN}\n"
+    answers[f"{LOCAL_WORKFLOWS}/ci.yml"] = (200, encoded(non_workflow))
+    results, _, _, _ = audit.check_workflows(REPO_NAME, fetcher(answers))
+    assert by_check(results)["uses-shared-workflows"][0] == audit.FAIL

@@ -1143,7 +1143,11 @@ def _calls_shared_workflow(text: str) -> bool:
             continue
         uses = job.get("uses")
         if type(uses) is str and uses.strip().lower().startswith(prefix):
-            return True
+            try:
+                if _callee(uses.strip(), SHARED_REPO) is not None:
+                    return True
+            except UnsafeYaml:
+                continue
     return False
 
 
