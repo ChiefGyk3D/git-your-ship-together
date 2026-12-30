@@ -8,7 +8,7 @@ page is the reference for calling it.
 
 **Why it exists.** The threat is a secret or a compromise leaving a CI job, and the ways in differ, so there is one scan per
 class. Only one job is Python-shaped, and only by default: the dependency audit runs pip-audit when
-`pip-audit-requirements` names a file and whatever `audit-command` names otherwise. A shell-only repository therefore calls
+`pip-audit-requirements` names one or more files and whatever `audit-command` names otherwise. A shell-only repository therefore calls
 it with `codeql-languages: actions` and `pip-audit-requirements: ""` and changes nothing else.
 
 ## Jobs and trust boundaries
@@ -156,7 +156,7 @@ jobs:
   carried inside the workflow (source: `.github/requirements/`, copied in by `scripts/tool_locks.py`), because Scorecard flags
   an unhashed `pip install` (issue #87). The Semgrep version is therefore the lock's. `semgrep-version` is **deprecated and
   will be removed**: empty or equal to the locked version is accepted, anything else fails the install step naming the locked
-  version. A Snyk `pip-audit-requirements` file with no hashes now fails rather than installing unchecked.
+  version. Every Snyk `pip-audit-requirements` file is validated as a plain relative regular file and must carry hashes, failing closed rather than installing unchecked.
 - **Private repositories without Advanced Security: set `advanced-security: false` (issue #248).** Without it the run fails, even on a clean scan.
   Observed on 2026-10-30 on a private repository without Advanced Security: dependency review fails with "Dependency review is not supported on this repository. Please ensure that Dependency graph is enabled along with GitHub Advanced Security";
   CodeQL, Semgrep and the gitleaks SARIF upload each fail with "Resource not accessible by integration" (the failing call is the SARIF upload; the same text also
