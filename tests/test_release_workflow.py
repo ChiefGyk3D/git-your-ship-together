@@ -2,7 +2,7 @@
 
 Held still here:
 - `.github/workflows/release.yml` is a non-reusable, tag-triggered self-release workflow
-  (`push: tags: ['v[0-9]+.[0-9]+.[0-9]+']`) with top-level `permissions: {}`, separated `verify` (read-only) and
+  (`push: tags: ['v*.*.*']`) with top-level `permissions: {}`, separated `verify` (read-only) and
   `publish` (`contents: write`, no checkout) jobs, `harden-runner` in `block` mode with `disable-sudo: true` and
   sorted `host:port` allow-lists, SHA-pinned actions with `# vX.Y.Z` comments, zero `${{ }}` interpolation in `run:`,
   `shell: bash`, and clean `shellcheck -s bash`.
@@ -18,6 +18,7 @@ Held still here:
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import http.server
 import importlib.util
@@ -196,7 +197,18 @@ def test_release_workflow_is_collected_and_not_reusable():
     assert isinstance(triggers, dict)
     assert "workflow_call" not in triggers
     assert set(triggers) == {"push"}
-    assert triggers["push"] == {"tags": ["v[0-9]+.[0-9]+.[0-9]+"]}
+    assert triggers["push"] == {"tags": ["v*.*.*"]}
+
+    # GitHub Actions tag filters are globs, never regexes: verify with fnmatch that real
+    # SemVer tags match and literal '+' regex quantifiers cannot slip back in.
+    patterns = triggers["push"]["tags"]
+    assert all("+" not in p for p in patterns)
+    for valid_tag in ("v0.1.0", "v1.2.3", "v1.46.0", "v10.20.30"):
+        assert any(fnmatch.fnmatchcase(valid_tag, p) for p in patterns), valid_tag
+    for non_matching in ("v1.2", "1.2.3", "release-1.0.0"):
+        assert not any(fnmatch.fnmatchcase(non_matching, p) for p in patterns), non_matching
+    # Negative proof: regex '+' quantifier fails under glob semantics.
+    assert not fnmatch.fnmatchcase("v1.46.0", "v[0-9]+.[0-9]+.[0-9]+")
 
 
 def test_release_workflow_security_properties():

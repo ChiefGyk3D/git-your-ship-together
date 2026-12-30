@@ -35,7 +35,9 @@ name: Release
 on:
   push:
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+      # GitHub Actions tag filters use glob syntax (not regex); scripts/check_release_tag.py
+      # and the publish job enforce strict vMAJOR.MINOR.PATCH SemVer validation.
+      - 'v*.*.*'
 
 permissions: {}
 
