@@ -480,3 +480,30 @@ def test_composite_actions_refuses_non_composite_action_manifest(tmp_path):
         gen.composite_actions(act_dir)
     with pytest.raises(gen.WikiError, match="not a composite action"):
         gen.readme_drift_errors(README.read_text(), workflows_dir=wf_dir, actions_dir=act_dir)
+
+
+def test_gen_wiki_check_out_refuses_dangling_symlink_symlink_dir_and_file(tmp_path):
+    """Daybreak R2-1 (Medium/F1): --check --out fails closed on dangling symlink, symlink dir, or file."""
+    dangling = tmp_path / "dangling-out"
+    dangling.symlink_to(tmp_path / "does-not-exist")
+    res_dangling = _run_gen_wiki("--check", "--out", str(dangling))
+    assert res_dangling.returncode == 1, res_dangling.stdout + res_dangling.stderr
+    assert "symlinked" in res_dangling.stderr
+
+    real_dir = tmp_path / "real-out"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link-out"
+    link_dir.symlink_to(real_dir, target_is_directory=True)
+    res_link_dir = _run_gen_wiki("--check", "--out", str(link_dir))
+    assert res_link_dir.returncode == 1, res_link_dir.stdout + res_link_dir.stderr
+    assert "symlinked" in res_link_dir.stderr
+
+    reg_file = tmp_path / "not-a-dir"
+    reg_file.write_text("plain file\n")
+    res_file = _run_gen_wiki("--check", "--out", str(reg_file))
+    assert res_file.returncode == 1, res_file.stdout + res_file.stderr
+    assert "not a directory" in res_file.stderr
+
+    # A nonexistent plain path (not a symlink) remains allowed for --check --out.
+    res_missing = _run_gen_wiki("--check", "--out", str(tmp_path / "absent-out"))
+    assert res_missing.returncode == 0, res_missing.stdout + res_missing.stderr

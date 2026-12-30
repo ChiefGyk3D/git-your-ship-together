@@ -1059,23 +1059,35 @@ def main() -> int:
         return 1
 
     if args.check:
-        if args.out is not None and args.out.is_dir():
+        if args.out is not None:
+            have: dict[str, str] | None = None
             try:
-                _reject_symlink_ancestors(args.out)
-                have = {p.name: _read_regular_text(p) for p in args.out.glob("*.md")}
+                anchored_out = _reject_symlink_ancestors(args.out)
+                if anchored_out.exists():
+                    if not anchored_out.is_dir():
+                        raise WikiError(f"--out path is not a directory: {args.out}")
+                    have = {p.name: _read_regular_text(p) for p in anchored_out.glob("*.md")}
             except WikiError as e:
                 print(f"gen_wiki: {e}", file=sys.stderr)
                 return 1
-            if have != files:
+            if have is not None and have != files:
                 diff = sorted((set(have) ^ set(files)) | {f for f in files if have.get(f) != files[f]})
                 print(f"{args.out} is out of date ({', '.join(diff[:8])}); run scripts/gen_wiki.py --out {args.out}")
                 return 1
         print(f"wiki and README are up to date ({len(files)} pages generate cleanly)")
         return 0
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    for name, content in files.items():
-        (args.out / name).write_text(content)
+    try:
+        anchored_out = _reject_symlink_ancestors(args.out)
+        if anchored_out.exists() and not anchored_out.is_dir():
+            raise WikiError(f"--out path is not a directory: {args.out}")
+        anchored_out.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            dest = _reject_symlink_ancestors(anchored_out / name)
+            dest.write_text(content, encoding="utf-8")
+    except (WikiError, OSError) as e:
+        print(f"gen_wiki: {e}", file=sys.stderr)
+        return 1
     print(f"wrote {len(files)} wiki pages to {args.out}")
     return 0
 
