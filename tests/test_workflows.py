@@ -424,7 +424,7 @@ ALLOWED_WRITES = {
     ("main-verify.yml", "dispatch", "actions"),
     # Tag-triggered self-release (release.yml, not a reusable workflow): the checkout-free `publish` job alone holds
     # `contents: write` to create the GitHub Release after `verify` (read-only) validates the signed annotated tag,
-    # default-branch reachability, green CI check run, and CHANGELOG.md notes (issue #317).
+    # `main` reachability (--branch main), green CI check run, and CHANGELOG.md notes (issue #317).
     ("release.yml", "publish", "contents"),
     # And both on the fixture, whose callers pass deploy/publish: false.
     ("ci.yml", "fixture-dast", "security-events"),  # dast.yml's SARIF upload, which does run on the fixture
