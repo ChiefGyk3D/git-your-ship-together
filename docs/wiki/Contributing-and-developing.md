@@ -53,7 +53,10 @@ python scripts/gen_wiki.py --check                       # the wiki generates cl
 
 ## Releasing a version of this repository
 
-Callers' Dependabot follows the **tags**, so a tag is the release.
+Callers' Dependabot follows the **tags**, so a tag is the release. Follow the
+[Versioning and deprecation](Versioning-and-deprecation.md) policy when choosing
+a patch, minor, or major version number and recording `### Deprecated` or
+`### Breaking` entries in [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ```sh
 git fetch --tags && git tag -l | sort -V | tail -3   # see what exists BEFORE choosing a number
