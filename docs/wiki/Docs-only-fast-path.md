@@ -1,7 +1,8 @@
 # Docs-only fast path and parallel CI
 
-**What it does.** Three opt-in pieces that make a caller's CI faster without making `CI green` easier to pass. Each is off by
-default, so a caller that sets nothing sees no change after it re-pins.
+**What it does.** Three pieces that make a caller's CI faster without making `CI green` easier to pass. `test-matrix` and
+the docs-only fast path are opt-in (`false` by default); `xdist` in `python-ci.yml` is on by default (`true`) so test suites
+parallelize automatically unless a caller opts out with a reason.
 
 1. `tofu-ci.yml` input **`test-matrix`**: `tofu test` runs as one job per directory instead of every directory one after
    another in one job.
@@ -32,8 +33,12 @@ many stacks and modules.
 
 ## `xdist` in python-ci
 
-With `xdist: true` the `test` job installs `pytest-xdist` after `install-command` and sets
-`PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step. `PYTEST_ADDOPTS` is read by pytest itself, so:
+`xdist` defaults to `true` (with `xdist-workers: auto`). With `xdist: true` the `test` job installs `pytest-xdist` after
+`install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step. Set `xdist: false` (with a
+comment stating the reason) for a suite that cannot run in parallel (for example, shared fixed ports, global state, or an
+unactivated custom virtualenv). Pair `test-command: pytest` with `coverage-test-command: pytest --cov=src --cov-report=xml`
+so coverage instrumentation runs only on the leg that checks `coverage-threshold` and uploads coverage. `PYTEST_ADDOPTS` is
+read by pytest itself, so:
 
 - the caller's `test-command` runs exactly as written: a command that chains scripts and gates before `pytest` keeps its
   semantics, and the `-n` reaches every `pytest` in it (`pytest`, `python -m pytest`, `python -I -m pytest`) and no other program;

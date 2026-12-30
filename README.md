@@ -265,7 +265,8 @@ jobs:
       install-command: |
         python -m pip install --upgrade pip
         pip install --require-hashes -r requirements-dev.txt
-      test-command: pytest --cov=src --cov-report=xml
+      test-command: pytest
+      coverage-test-command: pytest --cov=src --cov-report=xml
       lint-install-command: pip install "$(grep -E '^ruff==' requirements-dev.in)"
       lint-command: ruff check src/ tests/
       smoke-command: typo-sniper --version
@@ -313,7 +314,7 @@ Inputs of `python-ci.yml`:
 | `install-command` | upgrade pip, `pip install -r requirements.txt` | Run before tests on every leg |
 | `test-command` | `pytest` | The test suite |
 | `coverage-test-command` | `""` (off) | Run instead of `test-command` on the coverage leg only (`coverage-python-version`, first runner), so other legs skip coverage overhead. Empty runs `test-command` on every leg, so a caller that sets nothing sees no change. Reaches the shell through `env:`, never interpolated |
-| `xdist` | `false` | Run the `test` job's pytest in parallel: installs `pytest-xdist` after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step only. The command runs as written, so a command that chains scripts before `pytest` is unchanged and every `pytest` in it is parallel. The `distro` job does not use it. Tests must not share state (a port, a file) to run under it, and test ids must be the same on every worker (no memory addresses in a parametrize id). See [Docs-only fast path and parallel CI](docs/wiki/Docs-only-fast-path.md) |
+| `xdist` | `true` | Run the `test` job's pytest in parallel by default: installs hash-locked `pytest-xdist` after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step only. Opt out with `xdist: false` and a comment stating the reason for suites that cannot run in parallel (shared fixed ports, global state, or an unactivated custom virtualenv). The command runs as written, so a command that chains scripts before `pytest` is unchanged and every `pytest` in it is parallel. The `distro` job does not use it. Tests must not share state (a port, a file) to run under it, and test ids must be the same on every worker (no memory addresses in a parametrize id). See [Docs-only fast path and parallel CI](docs/wiki/Docs-only-fast-path.md) |
 | `xdist-workers` | `auto` | With `xdist`: `auto`, `logical` or a whole number of workers; anything else fails the job |
 | `non-group-writable-python` | `false` | Run the `test` job with a Python interpreter whose full directory chain (including symlink targets and `sys.base_prefix`) has no group-writable or world-writable components, working under `disable-sudo: true`. Copies a group-writable toolcache installation into a `0700` directory under `$HOME`, builds a clean virtual environment, verifies every path component and the live interpreter, and fails closed on Windows or misconfigured permissions |
 | `coverage-file` | `coverage.xml` | Uploaded as an artifact when present |

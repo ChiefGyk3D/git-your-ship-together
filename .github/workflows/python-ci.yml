@@ -12,7 +12,8 @@
 #         id-token: write        # OIDC: the Codecov upload
 #       with:
 #         python-versions: '["3.12", "3.13", "3.14", "3.15"]'
-#         test-command: pytest --cov=my_pkg --cov-report=xml
+#         test-command: pytest
+#         coverage-test-command: pytest --cov=my_pkg --cov-report=xml
 #
 # Every input has a default that matches the most common shape across the
 # ChiefGyk3D repositories; a caller overrides only what differs. The `ci-green`
@@ -132,9 +133,16 @@ on:
         type: string
         default: ""
       xdist:
-        description: Run the test job's pytest in parallel with pytest-xdist. Installs `pytest-xdist` (the one version locked with hashes in this workflow, with `execnet`; no input changes it) after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for the `test-command` step, so it reaches every `pytest` in the command and nothing else, whatever else the command chains (scripts, checks) and however pytest is spelled (`pytest`, `python -m pytest`, `python -I -m pytest`). Only the test job; the distro job runs the command as written. Off by default, so a caller that sets nothing is unchanged. Tests must not share state (a fixed port, one file path) to run under it.
+        description: >-
+          Run the test job's pytest in parallel with pytest-xdist. On by default (`true`) so test suites parallelize automatically;
+          set `xdist: false` with a comment naming the reason for a suite that cannot run in parallel (such as shared fixed ports,
+          global state, or an unactivated custom virtualenv). Installs `pytest-xdist` (the one version locked with hashes in this
+          workflow, with `execnet`; no input changes it) after `install-command` and sets `PYTEST_ADDOPTS=-n <xdist-workers>` for
+          the `test-command` step, so it reaches every `pytest` in the command and nothing else, whatever else the command chains
+          (scripts, checks) and however pytest is spelled (`pytest`, `python -m pytest`, `python -I -m pytest`). Only the test job;
+          the distro job runs the command as written. Tests must not share state (a fixed port, one file path) to run under it.
         type: boolean
-        default: false
+        default: true
       xdist-workers:
         description: Worker count with `xdist` - `auto` (one per CPU), `logical` (one per logical CPU) or a whole number. Anything else fails the job.
         type: string

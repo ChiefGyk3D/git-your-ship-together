@@ -38,7 +38,8 @@ jobs:
       id-token: write   # the coverage job declares it; without this the run is a startup_failure with no check
     with:
       python-versions: '["3.12", "3.13"]'   # omit it to test every supported CPython (see below)
-      test-command: pytest --cov=src --cov-report=xml
+      test-command: pytest
+      coverage-test-command: pytest --cov=src --cov-report=xml
       egress-policy: block
 ```
 
@@ -97,6 +98,13 @@ row, and a test checks that the example grants every permission the workflow dec
   descriptors), ensures `/etc/passwd` and `/etc/group` entries exist, and drops privileges irreversibly before creating the
   virtual environment and running `install-command` and `test-command`. Empty (the default) preserves root execution for
   backwards compatibility; `0` or any malformed value fails closed before `docker run`.
+- **Parallel tests by default (`xdist`) and single-leg coverage (`coverage-test-command`).** `xdist` defaults to `true`
+  (with `xdist-workers: auto`) so every caller's `test` job runs pytest in parallel using the hash-locked `pytest-xdist`
+  and `execnet` wheels. A suite that cannot run in parallel (for example, shared fixed ports, global state, or an
+  unactivated custom virtualenv) opts out explicitly with `xdist: false` and a comment stating the reason. To avoid paying
+  coverage instrumentation overhead on non-coverage legs, keep `test-command` free of `--cov` flags and pass the coverage
+  command in `coverage-test-command`, which runs only on the leg that checks `coverage-threshold` and uploads coverage
+  (`coverage-python-version` on the first runner in `runners`).
 - **Non-group-writable Python path (`non-group-writable-python`).** Hosted runner toolcache directories can sit under a
   group-writable parent, which causes strict child-process path checks to refuse the interpreter. Set
   `non-group-writable-python: true` (off by default) to prepare a verified interpreter and virtual environment under a `0700`

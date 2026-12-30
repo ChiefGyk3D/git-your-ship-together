@@ -241,7 +241,8 @@ def test_the_coverage_threshold_is_checked_on_the_leg_that_uploads_the_report():
 
 def test_the_fixture_produces_a_report_and_meets_a_threshold_below_what_it_measures():
     with_ = jobs(load(WORKFLOWS / "ci.yml"))["fixture-ci"]["with"]
-    assert "--cov-report=xml" in with_["test-command"], "the threshold reads the XML the tests write"
+    assert "--cov" not in with_["test-command"], "non-coverage legs should skip coverage overhead"
+    assert "--cov-report=xml" in with_["coverage-test-command"], "the threshold reads the XML the coverage leg writes"
     threshold = float(with_["coverage-threshold"])
     assert 0 < threshold < 76.4, "measured 76.47% line coverage on 2026-10-02; keep a few points of slack"
     assert "pytest-cov==" in (WORKFLOWS.parent.parent / "fixture" / "requirements.in").read_text()
