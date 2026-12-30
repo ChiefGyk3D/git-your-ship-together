@@ -114,6 +114,7 @@ project before any caller pins them:
 | `.github/workflows/fixture-upstream-sync.yml` | Runs `upstream-sync.yml` at this ref as a dry run against `fixture/upstream-sync/upstream.json` on pushes to `main` that change upstream-sync files or on manual runs; validates inputs and prints the plan without writing branches or pull requests. Not reusable |
 | `.github/workflows/dependabot-auto-merge-self.yml` | `dependabot-auto-merge.yml` called the same way, so this repository's own bumps exercise it |
 | `.github/workflows/main-verify.yml` | After a push to `main`, every six hours and by hand: read the head commit's required checks; none reported after 10 minutes, start `ci.yml` by `workflow_dispatch` (`actions: write` on that one job) and wait, bounded; fail when a required check is red or never completes. Logic in `scripts/verify_main.py`. See [Verify main](docs/wiki/Verify-main.md) |
+| `.github/workflows/release.yml` | Tag-triggered self-release (`push` of `v*.*.*`): read-only `verify` job runs `scripts/check_release_tag.py` to require a strict `vMAJOR.MINOR.PATCH` signed annotated tag reachable from `main`, green `CI green` on that exact SHA, no existing release, and a non-empty `## vX.Y.Z (YYYY-MM-DD)` entry in `CHANGELOG.md`; checkout-free `publish` job (`contents: write`) verifies the notes SHA-256 and draft absence, then creates the GitHub Release without ever overwriting an existing one. Not reusable |
 | `.github/workflows/wiki.yml` | `wiki-publish.yml` called the same way for this repository's own wiki: `docs/wiki/` is the source and `scripts/gen_wiki.py` the generator, which renders every reusable workflow's inputs table from its YAML. Publishes from `main` only. See [`docs/wiki/Maintaining-this-wiki.md`](docs/wiki/Maintaining-this-wiki.md) |
 | `.github/workflows/audit.yml` | The weekly audit: `scripts/audit_baseline.py` auto-enumerating every non-fork, non-archived, non-empty repository across both owners on Monday 07:00 UTC (logging the diff against `baseline/repos.txt`), with GitHub App installation tokens (one per owner) minted from a key in its own Doppler project; and an issue here for each risk-register entry about to expire. Not reusable; see [The weekly audit](#the-weekly-audit) |
 | `.github/workflows/fleet-status.yml` | The fleet report: `scripts/fleet_status.py` on Monday 06:37 UTC and on demand, one table in the job summary and a JSON artifact: GYST pins against the latest release, open Dependabot alert counts by severity, default-branch protection and required check names, and the newest push result, for the non-archived, non-fork repositories of the owner. Counts only; `contents: read`, no secret, so what the job token cannot read is `n/a`. Not reusable; the script also runs by hand with your own token |
@@ -188,7 +189,7 @@ every third-party action is held to here, and Dependabot moves the pin (see
 SemVer rules, breaking-change criteria, and deprecation windows):
 
 ```yaml
-uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.3.1
+uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # vX.Y.Z
 ```
 
 Resolve a tag with `git ls-remote --tags <repo> 'refs/tags/vX.Y.Z*'` and take
@@ -257,7 +258,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.3.1
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # vX.Y.Z
     permissions:
       contents: read
       pull-requests: read   # the skip-docs-only classify job lists the changed files
@@ -2813,7 +2814,7 @@ permissions:
 
 jobs:
   security:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@<sha> # v1.3.1
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@<sha> # vX.Y.Z
     permissions:
       contents: read
       security-events: write
@@ -3009,7 +3010,7 @@ permissions:
 
 jobs:
   auto-merge:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.4.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@<sha> # vX.Y.Z
     permissions:
       contents: write        # enable auto-merge on the pull request
       pull-requests: write   # read its Dependabot metadata
