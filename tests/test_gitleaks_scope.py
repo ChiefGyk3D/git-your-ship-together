@@ -14,10 +14,13 @@ import hashlib
 import io
 import json
 import os
+import re
+import selectors
+import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
-from urllib.request import Request, urlopen
 
 import pytest
 from test_workflows import README, REPO, WORKFLOWS, jobs, load, steps_of, triggers
@@ -393,46 +396,108 @@ def test_canary_and_real_scans_use_the_one_argument_list_built_in_the_resolve_st
 
 MAX_GITLEAKS_ARCHIVE_BYTES = 64 * 1024 * 1024
 GITLEAKS_DOWNLOAD_DEADLINE_SECONDS = 120.0
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
-def _read_bounded(
-    resp,
+def _gitleaks_curl_cmd(url: str, deadline_seconds: float) -> list[str]:
+    curl = shutil.which("curl")
+    if curl is None:
+        raise OSError("curl is not installed")
+    max_time = max(1, int(deadline_seconds))
+    return [
+        curl,
+        "-q",
+        "-sSfL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        str(max_time),
+        "--",
+        url,
+    ]
+
+
+def _run_bounded_fetch(
+    cmd: list[str],
+    *,
+    max_bytes: int = MAX_GITLEAKS_ARCHIVE_BYTES,
+    deadline_seconds: float = GITLEAKS_DOWNLOAD_DEADLINE_SECONDS,
+) -> bytes:
+    """Run a download command enforcing both a hard byte cap and a wall-clock deadline."""
+    deadline = time.monotonic() + deadline_seconds
+    chunks: list[bytes] = []
+    total = 0
+    with tempfile.TemporaryFile() as stderr_file:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr_file)
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+                if not sel.select(timeout=remaining):
+                    raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+                try:
+                    chunk = os.read(fd, min(65536, max_bytes - total + 1))
+                except BlockingIOError:
+                    continue
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"download exceeded {max_bytes} byte limit")
+                chunks.append(chunk)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline")
+            try:
+                rc = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired as err:
+                raise TimeoutError(f"download exceeded {deadline_seconds:.1f}s total deadline") from err
+            if rc != 0:
+                stderr_file.seek(0)
+                detail = _CONTROL_CHARS.sub(" ", stderr_file.read(512).decode("utf-8", errors="replace")).strip()
+                raise OSError(f"download exited {rc}: {detail}" if detail else f"download exited {rc}")
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            raise
+        finally:
+            sel.close()
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+    return b"".join(chunks)
+
+
+def _download_gitleaks(
+    version: str,
+    sha: str,
     *,
     max_bytes: int | None = None,
     deadline_seconds: float | None = None,
 ) -> bytes:
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version), f"invalid gitleaks version: {version!r}"
+    assert re.fullmatch(r"[0-9a-f]{64}", sha), f"invalid gitleaks sha256: {sha!r}"
     limit = MAX_GITLEAKS_ARCHIVE_BYTES if max_bytes is None else max_bytes
     budget = GITLEAKS_DOWNLOAD_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
-    deadline = time.monotonic() + budget
-    read_fn = getattr(resp, "read1", resp.read)
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"download exceeded {budget:.0f}s total deadline")
-        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-        if sock is not None and hasattr(sock, "settimeout"):
-            fileno = getattr(sock, "fileno", None)
-            if not callable(fileno) or fileno() != -1:
-                sock.settimeout(remaining)
-        chunk = read_fn(min(65536, limit - total + 1))
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"download exceeded {budget:.0f}s total deadline")
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            raise ValueError(f"download exceeded {limit} byte limit")
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def _download_gitleaks(version: str, sha: str, *, max_bytes: int | None = None) -> bytes:
     url = f"https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_x64.tar.gz"
     try:
-        with urlopen(Request(url), timeout=60) as resp:
-            data = _read_bounded(resp, max_bytes=max_bytes)
+        cmd = _gitleaks_curl_cmd(url, budget)
+        data = _run_bounded_fetch(cmd, max_bytes=limit, deadline_seconds=budget)
     except OSError as err:
         message = f"cannot download pinned gitleaks v{version} ({url}): {err}"
         if os.environ.get("CI"):

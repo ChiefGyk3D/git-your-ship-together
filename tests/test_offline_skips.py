@@ -8,11 +8,12 @@ pyproject.toml and .github/workflows/ci.yml keeps skip reasons visible in test l
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shlex
 import shutil
+import sys
 import tomllib
-from urllib.error import URLError
 
 import pytest
 import test_gitleaks_scope
@@ -24,8 +25,8 @@ CI_YML = WORKFLOWS / "ci.yml"
 PYPROJECT = REPO / "pyproject.toml"
 
 
-def _fail_urlopen(*_args, **_kwargs):
-    raise URLError("simulated offline network error")
+def _fail_fetch(*_args, **_kwargs):
+    raise OSError("simulated offline network error")
 
 
 # --- tests/test_gitleaks_scope.py --------------------------------------------
@@ -34,7 +35,7 @@ def _fail_urlopen(*_args, **_kwargs):
 @pytest.mark.parametrize("ci_value", ["true", "1"])
 def test_gitleaks_scope_download_error_fails_in_ci(monkeypatch, ci_value):
     monkeypatch.setenv("CI", ci_value)
-    monkeypatch.setattr(test_gitleaks_scope, "urlopen", _fail_urlopen)
+    monkeypatch.setattr(test_gitleaks_scope, "_run_bounded_fetch", _fail_fetch)
     with pytest.raises(pytest.fail.Exception, match="cannot download pinned gitleaks"):
         test_gitleaks_scope._download_gitleaks("8.30.1", "0" * 64)
 
@@ -45,7 +46,7 @@ def test_gitleaks_scope_download_error_skips_locally(monkeypatch, ci_value):
         monkeypatch.delenv("CI", raising=False)
     else:
         monkeypatch.setenv("CI", ci_value)
-    monkeypatch.setattr(test_gitleaks_scope, "urlopen", _fail_urlopen)
+    monkeypatch.setattr(test_gitleaks_scope, "_run_bounded_fetch", _fail_fetch)
     with pytest.raises(pytest.skip.Exception, match="no network:"):
         test_gitleaks_scope._download_gitleaks("8.30.1", "0" * 64)
 
@@ -56,7 +57,7 @@ def test_gitleaks_scope_download_error_skips_locally(monkeypatch, ci_value):
 @pytest.mark.parametrize("ci_value", ["true", "1"])
 def test_security_jobs_gitleaks_download_error_fails_in_ci(monkeypatch, tmp_path, ci_value):
     monkeypatch.setenv("CI", ci_value)
-    monkeypatch.setattr(test_security_jobs, "urlopen", _fail_urlopen)
+    monkeypatch.setattr(test_gitleaks_scope, "_run_bounded_fetch", _fail_fetch)
     with pytest.raises(pytest.fail.Exception, match="cannot download pinned gitleaks"):
         test_security_jobs.test_gitleaks_pinned_release_catches_a_planted_key(tmp_path)
 
@@ -67,7 +68,7 @@ def test_security_jobs_gitleaks_download_error_skips_locally(monkeypatch, tmp_pa
         monkeypatch.delenv("CI", raising=False)
     else:
         monkeypatch.setenv("CI", ci_value)
-    monkeypatch.setattr(test_security_jobs, "urlopen", _fail_urlopen)
+    monkeypatch.setattr(test_gitleaks_scope, "_run_bounded_fetch", _fail_fetch)
     with pytest.raises(pytest.skip.Exception, match="no network:"):
         test_security_jobs.test_gitleaks_pinned_release_catches_a_planted_key(tmp_path)
 
@@ -188,149 +189,68 @@ def test_pytest_rs_guard_bites():
     assert _pytest_lines_without_rs("pytest -r s tests/test_sbom.py") == []
 
 
-# --- bounded archive downloads (Daybreak B1/X1 finding) ----------------------
+# --- bounded archive download helper (size cap, deadline, curl flags) --------
 
 
-class _FakeStream:
-    def __init__(self, chunk: bytes, *, count: int, fp: object = None) -> None:
-        self._chunk = chunk
-        self._remaining = count
-        self.fp = fp
-        self.reads = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        return False
-
-    def read(self, n: int = -1) -> bytes:
-        self.reads += 1
-        if self._remaining <= 0:
-            return b""
-        self._remaining -= 1
-        return self._chunk if n < 0 else self._chunk[:n]
+def test_bounded_fetch_returns_exact_bytes_when_within_limits():
+    cmd = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'hello-gitleaks')"]
+    data = test_gitleaks_scope._run_bounded_fetch(cmd, max_bytes=1024, deadline_seconds=10.0)
+    assert data == b"hello-gitleaks"
 
 
-@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
-def test_bounded_download_rejects_oversized_response_without_reading_unbounded(mod):
-    stream = _FakeStream(b"x" * 1024, count=100)
-    with pytest.raises(ValueError, match="byte limit"):
-        mod._read_bounded(stream, max_bytes=2048, deadline_seconds=60.0)
-    assert stream.reads <= 4, f"read too many chunks past limit: {stream.reads}"
-
-
-@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
-def test_bounded_download_enforces_total_deadline(monkeypatch, mod):
-    ticks = iter([0.0, 5.0, 10.0, 125.0])
-    monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
-    stream = _FakeStream(b"x" * 16, count=10)
-    with pytest.raises(TimeoutError, match="total deadline"):
-        mod._read_bounded(stream, max_bytes=1024, deadline_seconds=120.0)
-
-
-@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
-def test_bounded_download_rejects_late_eof_past_deadline(monkeypatch, mod):
-    # Read begins at 119s (1s before deadline) and returns EOF at 125s: must still raise TimeoutError.
-    ticks = iter([0.0, 119.0, 125.0])
-    monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
-    stream = _FakeStream(b"x" * 16, count=0)
-    with pytest.raises(TimeoutError, match="total deadline"):
-        mod._read_bounded(stream, max_bytes=1024, deadline_seconds=120.0)
-
-
-@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
-def test_bounded_download_tightens_socket_timeout_to_remaining_deadline(monkeypatch, mod):
-    timeouts: list[float] = []
-
-    class _FakeSock:
-        def settimeout(self, value: float) -> None:
-            timeouts.append(value)
-
-    class _FakeRaw:
-        _sock = _FakeSock()
-
-    class _FakeFP:
-        raw = _FakeRaw()
-
-    stream = _FakeStream(b"ok", count=2, fp=_FakeFP())
-    ticks = iter([100.0, 110.0, 120.0, 150.0, 160.0, 200.0, 205.0])
-    monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
-    data = mod._read_bounded(stream, max_bytes=1024, deadline_seconds=120.0)
-    assert data == b"okok"
-    assert timeouts == [110.0, 70.0, 20.0]
-
-
-@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
-def test_bounded_download_handles_closed_socket_before_eof_read(monkeypatch, mod):
-    """HTTPResponse closes fp/_sock on the final Content-Length chunk before the EOF read."""
-
-    class _ClosingSock:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def fileno(self) -> int:
-            return -1 if self.closed else 5
-
-        def settimeout(self, _value: float) -> None:
-            if self.closed:
-                raise OSError(9, "Bad file descriptor")
-
-    sock = _ClosingSock()
-
-    class _Raw:
-        _sock = sock
-
-    class _FP:
-        raw = _Raw()
-
-    class _AutoClosingStream(_FakeStream):
-        def read(self, n: int = -1) -> bytes:
-            chunk = super().read(n)
-            if self._remaining == 0:
-                sock.closed = True
-                self.fp = None
-            return chunk
-
-    stream = _AutoClosingStream(b"done", count=1, fp=_FP())
-    data = mod._read_bounded(stream, max_bytes=1024, deadline_seconds=120.0)
-    assert data == b"done"
-
-
-@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
-def test_bounded_download_uses_read1_to_interrupt_slow_trickle(monkeypatch, mod):
-    """Prefer read1() over read() so a byte-by-byte trickle cannot stall inside a single 64 KiB read."""
-
-    class _TrickleStream:
-        def __init__(self) -> None:
-            self.read1_calls = 0
-
-        def read(self, _n: int = -1) -> bytes:
-            raise AssertionError("must call read1() when available rather than blocking in read()")
-
-        def read1(self, _n: int = -1) -> bytes:
-            self.read1_calls += 1
-            return b"a"
-
-    ticks = iter([0.0, 1.0, 60.0, 60.0, 121.0])
-    monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
-    stream = _TrickleStream()
-    with pytest.raises(TimeoutError, match="total deadline"):
-        mod._read_bounded(stream, max_bytes=65536, deadline_seconds=120.0)
-    assert stream.read1_calls == 2
-
-
-def test_security_jobs_oversized_download_fails_closed_even_locally(monkeypatch, tmp_path):
-    monkeypatch.delenv("CI", raising=False)
-    monkeypatch.setattr(test_security_jobs, "MAX_GITLEAKS_ARCHIVE_BYTES", 64)
-    monkeypatch.setattr(test_security_jobs, "urlopen", lambda *_a, **_kw: _FakeStream(b"a" * 32, count=10))
-    with pytest.raises(ValueError, match="byte limit"):
-        test_security_jobs.test_gitleaks_pinned_release_catches_a_planted_key(tmp_path)
-
-
-def test_gitleaks_scope_oversized_download_fails_closed_even_locally(monkeypatch):
+def test_bounded_fetch_kills_oversized_stream_and_fails_closed_even_locally(monkeypatch):
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.setattr(test_gitleaks_scope, "MAX_GITLEAKS_ARCHIVE_BYTES", 64)
-    monkeypatch.setattr(test_gitleaks_scope, "urlopen", lambda *_a, **_kw: _FakeStream(b"a" * 32, count=10))
+    cmd = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'a' * 100000)"]
+    monkeypatch.setattr(test_gitleaks_scope, "_gitleaks_curl_cmd", lambda _url, _budget: cmd)
     with pytest.raises(ValueError, match="byte limit"):
         test_gitleaks_scope._download_gitleaks("8.30.1", "0" * 64)
+
+
+def test_bounded_fetch_enforces_hard_deadline_on_stalled_or_trickling_process():
+    # Trickles one byte every 0.05s indefinitely; must be killed at the 0.3s total deadline.
+    trickle = (
+        "import sys, time\n"
+        "for _ in range(100):\n"
+        "    sys.stdout.buffer.write(b'x')\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    time.sleep(0.05)\n"
+    )
+    cmd = [sys.executable, "-c", trickle]
+    with pytest.raises(TimeoutError, match="total deadline"):
+        test_gitleaks_scope._run_bounded_fetch(cmd, max_bytes=65536, deadline_seconds=0.3)
+
+
+def test_bounded_fetch_enforces_hard_deadline_on_silent_stall():
+    cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+    with pytest.raises(TimeoutError, match="total deadline"):
+        test_gitleaks_scope._run_bounded_fetch(cmd, max_bytes=65536, deadline_seconds=0.2)
+
+
+def test_bounded_fetch_non_zero_exit_raises_oserror_with_sanitized_stderr():
+    cmd = [sys.executable, "-c", "import sys; sys.stderr.write('err\\x1b[31m\\nline2'); sys.exit(22)"]
+    with pytest.raises(OSError, match="download exited 22:") as exc_info:
+        test_gitleaks_scope._run_bounded_fetch(cmd, max_bytes=1024, deadline_seconds=10.0)
+    assert "\x1b" not in str(exc_info.value)
+
+
+def test_download_gitleaks_verifies_sha256_and_passes_hardened_curl_flags(monkeypatch):
+    payload = b"verified-archive-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    cmd = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({payload!r})"]
+    monkeypatch.setattr(test_gitleaks_scope, "_gitleaks_curl_cmd", lambda _url, _budget: cmd)
+    assert test_gitleaks_scope._download_gitleaks("8.30.1", digest) == payload
+    with pytest.raises(AssertionError, match="pinned sha256"):
+        test_gitleaks_scope._download_gitleaks("8.30.1", "0" * 64)
+
+
+def test_gitleaks_curl_cmd_enforces_https_tls_and_max_time():
+    cmd = test_gitleaks_scope._gitleaks_curl_cmd(
+        "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/a.tar.gz", 120.0
+    )
+    assert cmd[1] == "-q"
+    assert "--proto" in cmd and "=https" in cmd
+    assert "--proto-redir" in cmd
+    assert "--tlsv1.2" in cmd
+    assert "--max-time" in cmd and "120" in cmd
+    assert cmd[-2] == "--"

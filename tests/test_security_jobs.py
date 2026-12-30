@@ -13,10 +13,10 @@ import os
 import re
 import subprocess
 import sys
-import time
 from urllib.request import Request, urlopen
 
 import pytest
+import test_gitleaks_scope
 import yaml
 from test_workflows import README, WORKFLOWS, jobs, load, steps_of, triggers, without_runner_check
 
@@ -706,62 +706,15 @@ def test_gitleaks_canary_is_wired_before_the_scan():
     assert '"$status" -ne 1' in run
 
 
-MAX_GITLEAKS_ARCHIVE_BYTES = 64 * 1024 * 1024
-GITLEAKS_DOWNLOAD_DEADLINE_SECONDS = 120.0
-
-
-def _read_bounded(
-    resp,
-    *,
-    max_bytes: int | None = None,
-    deadline_seconds: float | None = None,
-) -> bytes:
-    limit = MAX_GITLEAKS_ARCHIVE_BYTES if max_bytes is None else max_bytes
-    budget = GITLEAKS_DOWNLOAD_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
-    deadline = time.monotonic() + budget
-    read_fn = getattr(resp, "read1", resp.read)
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"download exceeded {budget:.0f}s total deadline")
-        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-        if sock is not None and hasattr(sock, "settimeout"):
-            fileno = getattr(sock, "fileno", None)
-            if not callable(fileno) or fileno() != -1:
-                sock.settimeout(remaining)
-        chunk = read_fn(min(65536, limit - total + 1))
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"download exceeded {budget:.0f}s total deadline")
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            raise ValueError(f"download exceeded {limit} byte limit")
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
 def test_gitleaks_pinned_release_catches_a_planted_key(tmp_path):
     """Falsifiability, run for real: the pinned archive is fetched, checked
     against the pinned hash, and the canary step's own script must exit 0 (it
     exits 1 when the planted key is NOT caught). Fails in CI if the download
     fails; skips locally when offline."""
-    import hashlib
+    import tarfile
 
     version, sha = INPUTS["gitleaks-version"]["default"], INPUTS["gitleaks-sha256"]["default"]
-    url = f"https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_x64.tar.gz"
-    try:
-        with urlopen(Request(url), timeout=60) as resp:
-            data = _read_bounded(resp)
-    except OSError as err:
-        message = f"cannot download pinned gitleaks v{version} ({url}): {err}"
-        if os.environ.get("CI"):
-            pytest.fail(message)
-        pytest.skip(f"no network: {err}")
-    assert hashlib.sha256(data).hexdigest() == sha, "the pinned sha256 does not match the release asset"
-    import tarfile
+    data = test_gitleaks_scope._download_gitleaks(version, sha)
 
     bindir = tmp_path / "bin"
     bindir.mkdir()
