@@ -17,7 +17,7 @@ docs/wiki/*.md ──▶ scripts/gen_wiki.py ──▶ wiki-out/ ──▶ wiki-
 - **`scripts/gen_wiki.py`**: rewrites links (a link to nothing is an error; a link to anything else in the
   repository becomes a link to that file on `main`), writes `_Footer.md` naming the commit, and **renders the inputs,
   secrets and outputs tables of every reusable workflow from its `workflow_call` block**. `--check` writes nothing and
-  exits 1 if the tree it is pointed at is stale.
+  exits 1 if the wiki tree is stale or if `README.md` drifts from the live workflows, composite actions, or caller inputs.
 - **`.github/workflows/wiki.yml`**: calls the repository's own [`wiki-publish.yml`](Workflow-wiki-publish.md) on every push to `main`.
 - **`tests/test_wiki.py`**: the guard, below.
 
