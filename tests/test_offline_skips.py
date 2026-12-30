@@ -192,9 +192,10 @@ def test_pytest_rs_guard_bites():
 
 
 class _FakeStream:
-    def __init__(self, chunk: bytes, *, count: int) -> None:
+    def __init__(self, chunk: bytes, *, count: int, fp: object = None) -> None:
         self._chunk = chunk
         self._remaining = count
+        self.fp = fp
         self.reads = 0
 
     def __enter__(self):
@@ -221,11 +222,79 @@ def test_bounded_download_rejects_oversized_response_without_reading_unbounded(m
 
 @pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
 def test_bounded_download_enforces_total_deadline(monkeypatch, mod):
-    ticks = iter([0.0, 5.0, 125.0])
+    ticks = iter([0.0, 5.0, 10.0, 125.0])
     monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
     stream = _FakeStream(b"x" * 16, count=10)
     with pytest.raises(TimeoutError, match="total deadline"):
         mod._read_bounded(stream, max_bytes=1024, deadline_seconds=120.0)
+
+
+@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
+def test_bounded_download_rejects_late_eof_past_deadline(monkeypatch, mod):
+    # Read begins at 119s (1s before deadline) and returns EOF at 125s: must still raise TimeoutError.
+    ticks = iter([0.0, 119.0, 125.0])
+    monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
+    stream = _FakeStream(b"x" * 16, count=0)
+    with pytest.raises(TimeoutError, match="total deadline"):
+        mod._read_bounded(stream, max_bytes=1024, deadline_seconds=120.0)
+
+
+@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
+def test_bounded_download_tightens_socket_timeout_to_remaining_deadline(monkeypatch, mod):
+    timeouts: list[float] = []
+
+    class _FakeSock:
+        def settimeout(self, value: float) -> None:
+            timeouts.append(value)
+
+    class _FakeRaw:
+        _sock = _FakeSock()
+
+    class _FakeFP:
+        raw = _FakeRaw()
+
+    stream = _FakeStream(b"ok", count=2, fp=_FakeFP())
+    ticks = iter([100.0, 110.0, 120.0, 150.0, 160.0, 200.0, 205.0])
+    monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
+    data = mod._read_bounded(stream, max_bytes=1024, deadline_seconds=120.0)
+    assert data == b"okok"
+    assert timeouts == [110.0, 70.0, 20.0]
+
+
+@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
+def test_bounded_download_handles_closed_socket_before_eof_read(monkeypatch, mod):
+    """HTTPResponse closes fp/_sock on the final Content-Length chunk before the EOF read."""
+
+    class _ClosingSock:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def fileno(self) -> int:
+            return -1 if self.closed else 5
+
+        def settimeout(self, _value: float) -> None:
+            if self.closed:
+                raise OSError(9, "Bad file descriptor")
+
+    sock = _ClosingSock()
+
+    class _Raw:
+        _sock = sock
+
+    class _FP:
+        raw = _Raw()
+
+    class _AutoClosingStream(_FakeStream):
+        def read(self, n: int = -1) -> bytes:
+            chunk = super().read(n)
+            if self._remaining == 0:
+                sock.closed = True
+                self.fp = None
+            return chunk
+
+    stream = _AutoClosingStream(b"done", count=1, fp=_FP())
+    data = mod._read_bounded(stream, max_bytes=1024, deadline_seconds=120.0)
+    assert data == b"done"
 
 
 def test_security_jobs_oversized_download_fails_closed_even_locally(monkeypatch, tmp_path):

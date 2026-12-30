@@ -722,9 +722,17 @@ def _read_bounded(
     chunks: list[bytes] = []
     total = 0
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"download exceeded {budget:.0f}s total deadline")
+        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            fileno = getattr(sock, "fileno", None)
+            if not callable(fileno) or fileno() != -1:
+                sock.settimeout(remaining)
+        chunk = resp.read(min(65536, limit - total + 1))
         if time.monotonic() > deadline:
             raise TimeoutError(f"download exceeded {budget:.0f}s total deadline")
-        chunk = resp.read(min(65536, limit - total + 1))
         if not chunk:
             break
         total += len(chunk)
