@@ -396,3 +396,87 @@ def test_check_readme_fails_closed_on_symlinks_fifo_and_oversized_files(tmp_path
     big.write_bytes(b"a" * (gen.MAX_FILE_BYTES + 1))
     with pytest.raises(gen.WikiError, match="exceeds size limit"):
         gen.check_readme(big, workflows_dir=wf_dir, actions_dir=act_dir)
+
+
+# --- Daybreak Round 1 regression tests ---------------------------------------
+
+
+def test_render_refuses_symlinked_wiki_source_file(tmp_path, monkeypatch):
+    """Daybreak R1 #1 (High/F1): docs/wiki/*.md symlink pointing outside the repo fails closed."""
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("# Secret\nshould never be copied into wiki\n")
+    wiki_src = tmp_path / "wiki-src"
+    wiki_src.mkdir()
+    for page in sorted((REPO / "docs" / "wiki").glob("*.md")):
+        shutil.copy2(page, wiki_src / page.name)
+    (wiki_src / "Home.md").unlink()
+    (wiki_src / "Home.md").symlink_to(outside)
+
+    monkeypatch.setattr(gen, "SOURCE", wiki_src)
+    with pytest.raises(gen.WikiError, match="symlinked wiki source"):
+        gen.render("0" * 40)
+
+
+def test_fenced_tables_and_fenced_count_heading_are_ignored():
+    """Daybreak R1 #2 (Medium/P1): tables or count headings inside fenced code blocks do not count."""
+    readme = README.read_text()
+    before, sep, rest = readme.partition("## What is in the repository\n")
+    assert sep
+    section, sep2, after = rest.partition("\n## Design rules\n")
+    assert sep2
+    fenced_readme = f"{before}{sep}\n```markdown\n{section}\n```\n{sep2}{after}"
+    errors = gen.readme_drift_errors(fenced_readme)
+    assert any("has no workflows/actions table" in e for e in errors), errors
+
+
+def test_spaced_fence_info_string_and_mixed_case_repo_owner_are_checked():
+    """Daybreak R1 #3 & #4 (Medium/P1, G1): '``` yaml' and case-insensitive owner/repo are validated."""
+    readme = README.read_text()
+    spaced_yaml = (
+        "\n``` yaml\n"
+        "jobs:\n"
+        "  ci:\n"
+        "    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.0.0\n"
+        "    with:\n"
+        "      spaced-fence-bogus: true\n"
+        "```\n"
+    )
+    spaced_errors = gen.readme_drift_errors(readme + spaced_yaml)
+    assert any("python-ci.yml" in e and "unknown input 'spaced-fence-bogus'" in e for e in spaced_errors), spaced_errors
+
+    lowercase_owner = (
+        "\n```yaml\n"
+        "jobs:\n"
+        "  ci:\n"
+        "    uses: chiefgyk3d/git-your-ship-together/.github/workflows/python-ci.yml@<sha> # v1.0.0\n"
+        "    with:\n"
+        "      lowercase-owner-bogus: true\n"
+        "```\n"
+    )
+    lower_errors = gen.readme_drift_errors(readme + lowercase_owner)
+    assert any("python-ci.yml" in e and "unknown input 'lowercase-owner-bogus'" in e for e in lower_errors), (
+        lower_errors
+    )
+
+    lowercase_action = (
+        "\n```yaml\n"
+        "steps:\n"
+        "  - uses: CHIEFGYK3D/GIT-YOUR-SHIP-TOGETHER/.github/actions/ci-gate@<sha> # v1.0.0\n"
+        "    with:\n"
+        "      bad-act-input: true\n"
+        "```\n"
+    )
+    act_errors = gen.readme_drift_errors(readme + lowercase_action)
+    assert any("action 'ci-gate'" in e and "unknown input 'bad-act-input'" in e for e in act_errors), act_errors
+
+
+def test_composite_actions_refuses_non_composite_action_manifest(tmp_path):
+    """Daybreak R1 #5 (Medium/O1): an action.yml with runs.using != 'composite' fails closed."""
+    wf_dir, act_dir = _copy_workflows_and_actions(tmp_path)
+    node_act = act_dir / "node-helper"
+    node_act.mkdir()
+    (node_act / "action.yml").write_text("name: Node helper\nruns:\n  using: node20\n  main: index.js\n")
+    with pytest.raises(gen.WikiError, match="not a composite action"):
+        gen.composite_actions(act_dir)
+    with pytest.raises(gen.WikiError, match="not a composite action"):
+        gen.readme_drift_errors(README.read_text(), workflows_dir=wf_dir, actions_dir=act_dir)

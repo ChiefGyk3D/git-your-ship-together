@@ -83,7 +83,7 @@ PAGE_PREFIX = "Workflow-"
 RESERVED = {"_footer"}
 
 FENCE = re.compile(r"^\s*(```|~~~)")
-FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})([^\s`~]*).*$")
+FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})[ \t]*([^\s`~]*)(.*)$")
 FENCE_CLOSE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
 INLINE = re.compile(r"(\]\()([^)\s]+)((?:\s+\"[^\"]*\")?\))")
 REFDEF = re.compile(r"^(\s{0,3}\[[^\]]+\]:\s*)(\S+)(.*)$")
@@ -92,10 +92,12 @@ COUNT_HEADING_RE = re.compile(r"^[A-Za-z0-9 -]+\s+reusable workflows?\s+and\s+[A
 TABLE_SEP_RE = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
 BACKTICK_RE = re.compile(r"`([^`]+)`")
 GYST_WORKFLOW_USES_RE = re.compile(
-    r"^(?:ChiefGyk3D/git-your-ship-together|\.)/\.github/workflows/([^\s@]+)(?:@[^\s#]+)?$"
+    r"^(?:(?i:ChiefGyk3D/git-your-ship-together)|\.)/\.github/workflows/([^\s@]+)(?:@[^\s#]+)?$"
 )
-GYST_ACTION_USES_RE = re.compile(r"^(?:ChiefGyk3D/git-your-ship-together|\.)/\.github/actions/([^\s@]+)(?:@[^\s#]+)?$")
-GYST_REPO_PREFIX_RE = re.compile(r"^(?:ChiefGyk3D/git-your-ship-together/|\./\.github/)")
+GYST_ACTION_USES_RE = re.compile(
+    r"^(?:(?i:ChiefGyk3D/git-your-ship-together)|\.)/\.github/actions/([^\s@]+)(?:@[^\s#]+)?$"
+)
+GYST_REPO_PREFIX_RE = re.compile(r"^(?:(?i:ChiefGyk3D/git-your-ship-together/)|\./\.github/)")
 
 _ONES = (
     "zero",
@@ -418,12 +420,17 @@ def composite_actions(actions_dir: Path | None = None) -> dict[str, dict[str, An
     base = ACTIONS if actions_dir is None else actions_dir
     out: dict[str, dict[str, Any]] = {}
     for path in _collect_action_paths(base):
+        rel = path.relative_to(base)
         rel_dir = path.parent.relative_to(base).as_posix()
         if rel_dir in out:
             raise WikiError(f"duplicate action manifests in .github/actions/{rel_dir}")
-        doc = _load_yaml_strict(_read_regular_text(path), str(path.relative_to(base)))
+        doc = _load_yaml_strict(_read_regular_text(path), str(rel))
         if not isinstance(doc, dict):
-            raise WikiError(f"{path.relative_to(base)} is not a YAML mapping")
+            raise WikiError(f"{rel} is not a YAML mapping")
+        runs = doc.get("runs")
+        using = runs.get("using") if isinstance(runs, dict) else None
+        if using != "composite":
+            raise WikiError(f"{rel} is not a composite action (runs.using={using!r}, expected 'composite')")
         out[rel_dir] = doc
     return out
 
@@ -578,7 +585,22 @@ def footer(commit: str) -> str:
 
 def render(commit: str = "unknown") -> dict[str, str]:
     """Every wiki file, name -> content. Raises WikiError on a tree it cannot map."""
-    sources = sorted(SOURCE.glob("*.md"))
+    anchored_source = _reject_symlink_ancestors(SOURCE)
+    if not anchored_source.exists() or not anchored_source.is_dir():
+        raise WikiError(f"docs/wiki directory does not exist: {SOURCE}")
+    sources: list[Path] = []
+    for entry in sorted(anchored_source.iterdir(), key=lambda p: p.name):
+        if entry.suffix != ".md":
+            continue
+        try:
+            lstat = os.lstat(entry)
+        except OSError as e:
+            raise WikiError(f"cannot stat wiki source {entry}: {e}") from e
+        if stat.S_ISLNK(lstat.st_mode):
+            raise WikiError(f"refusing symlinked wiki source: {entry}")
+        if not stat.S_ISREG(lstat.st_mode):
+            raise WikiError(f"refusing non-regular wiki source: {entry}")
+        sources.append(SOURCE / entry.name)
     if not sources:
         raise WikiError("docs/wiki/ holds no pages")
     pages = {p.stem for p in sources}
@@ -608,7 +630,7 @@ def render(commit: str = "unknown") -> dict[str, str]:
     facts = release_facts()
     files: dict[str, str] = {}
     for path in sources:
-        text = fill_placeholders(path.read_text(), facts)
+        text = fill_placeholders(_read_regular_text(path), facts)
         if text.count(MARKER) > 1:
             raise WikiError(f"{path.name} holds the {MARKER} marker more than once")
         stem = path.stem.removeprefix(PAGE_PREFIX)
@@ -658,6 +680,23 @@ def expected_count_heading(workflow_count: int, action_count: int) -> str:
     return f"{wf_word} {wf_noun} and {act_word} {act_noun}:"
 
 
+def _match_fence_open(line: str) -> tuple[str, int, str] | None:
+    """Return (fence_char, fence_len, lang) if `line` opens a CommonMark fenced code block."""
+    opened = FENCE_OPEN.match(line)
+    if opened is None:
+        return None
+    marker, lang, rest = opened.group(1), opened.group(2), opened.group(3)
+    fence_char = marker[0]
+    if fence_char == "`" and "`" in rest:
+        return None
+    return fence_char, len(marker), lang
+
+
+def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+    closed = FENCE_CLOSE.match(line)
+    return closed is not None and closed.group(1)[0] == fence_char and len(closed.group(1)) >= fence_len
+
+
 def _iter_fenced_blocks(markdown: str) -> tuple[list[tuple[int, str, str]], int | None]:
     """Return ([(start_line, lang, dedented_body), ...], unclosed_fence_start_line)."""
     blocks: list[tuple[int, str, str]] = []
@@ -669,17 +708,14 @@ def _iter_fenced_blocks(markdown: str) -> tuple[list[tuple[int, str, str]], int 
     buf: list[str] = []
     for lineno, line in enumerate(markdown.splitlines(), 1):
         if not in_fence:
-            opened = FENCE_OPEN.match(line)
-            if opened:
+            opened = _match_fence_open(line)
+            if opened is not None:
                 in_fence = True
-                fence_char = opened.group(1)[0]
-                fence_len = len(opened.group(1))
-                fence_lang = opened.group(2)
+                fence_char, fence_len, fence_lang = opened
                 fence_start = lineno
                 buf = []
         else:
-            closed = FENCE_CLOSE.match(line)
-            if closed and closed.group(1)[0] == fence_char and len(closed.group(1)) >= fence_len:
+            if _is_fence_close(line, fence_char, fence_len):
                 blocks.append((fence_start, fence_lang, textwrap.dedent("\n".join(buf))))
                 in_fence = False
             else:
@@ -698,17 +734,15 @@ def _extract_h2_section(markdown: str, heading: str) -> list[str] | None:
     captured: list[str] = []
     for line in markdown.splitlines():
         if not in_fence:
-            opened = FENCE_OPEN.match(line)
-            if opened:
+            opened = _match_fence_open(line)
+            if opened is not None:
                 in_fence = True
-                fence_char = opened.group(1)[0]
-                fence_len = len(opened.group(1))
+                fence_char, fence_len, _ = opened
                 if capturing:
                     captured.append(line)
                 continue
         else:
-            closed = FENCE_CLOSE.match(line)
-            if closed and closed.group(1)[0] == fence_char and len(closed.group(1)) >= fence_len:
+            if _is_fence_close(line, fence_char, fence_len):
                 in_fence = False
             if capturing:
                 captured.append(line)
@@ -729,13 +763,49 @@ def _extract_h2_section(markdown: str, heading: str) -> list[str] | None:
     return captured
 
 
+def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Return [(index, line), ...] for lines outside fenced code blocks."""
+    out: list[tuple[int, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for idx, line in enumerate(lines):
+        if not in_fence:
+            opened = _match_fence_open(line)
+            if opened is not None:
+                in_fence = True
+                fence_char, fence_len, _ = opened
+                continue
+            out.append((idx, line))
+        elif _is_fence_close(line, fence_char, fence_len):
+            in_fence = False
+    return out
+
+
 def _parse_markdown_tables(lines: list[str]) -> list[tuple[int, list[str]]]:
-    """Return [(start_index_in_lines, data_rows), ...] for each Markdown table in `lines`."""
+    """Return [(start_index_in_lines, data_rows), ...] for each Markdown table outside fences."""
     tables: list[tuple[int, list[str]]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
     idx = 0
     total = len(lines)
     while idx < total:
-        if lines[idx].startswith("|") and idx + 1 < total and TABLE_SEP_RE.match(lines[idx + 1]):
+        line = lines[idx]
+        if not in_fence:
+            opened = _match_fence_open(line)
+            if opened is not None:
+                in_fence = True
+                fence_char, fence_len, _ = opened
+                idx += 1
+                continue
+        else:
+            if _is_fence_close(line, fence_char, fence_len):
+                in_fence = False
+            idx += 1
+            continue
+
+        if line.startswith("|") and idx + 1 < total and TABLE_SEP_RE.match(lines[idx + 1]):
             start = idx
             idx += 2
             rows: list[str] = []
@@ -859,7 +929,7 @@ def readme_drift_errors(
             errors.append("README.md '## What is in the repository' has no workflows/actions table")
         else:
             t0_start, t0_rows = tables[0]
-            preamble = [line.strip() for line in section_lines[:t0_start] if line.strip()]
+            preamble = [line.strip() for _, line in _unfenced_lines(section_lines[:t0_start]) if line.strip()]
             count_lines = [line for line in preamble if COUNT_HEADING_RE.match(line)]
             if not count_lines:
                 errors.append(
@@ -990,7 +1060,12 @@ def main() -> int:
 
     if args.check:
         if args.out is not None and args.out.is_dir():
-            have = {p.name: p.read_text() for p in args.out.glob("*.md")}
+            try:
+                _reject_symlink_ancestors(args.out)
+                have = {p.name: _read_regular_text(p) for p in args.out.glob("*.md")}
+            except WikiError as e:
+                print(f"gen_wiki: {e}", file=sys.stderr)
+                return 1
             if have != files:
                 diff = sorted((set(have) ^ set(files)) | {f for f in files if have.get(f) != files[f]})
                 print(f"{args.out} is out of date ({', '.join(diff[:8])}); run scripts/gen_wiki.py --out {args.out}")
