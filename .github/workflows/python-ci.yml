@@ -183,6 +183,18 @@ on:
         description: Shell that lints. A non-zero exit fails the job unless `lint-continue-on-error` is set.
         type: string
         default: ruff check .
+      ruff-config:
+        description: >-
+          Optional repository-relative path to a shared Ruff TOML configuration file (for example
+          `vendor/gyst/ruff.toml`, vendored from `baseline/ruff.toml` and checked with
+          `vendored-drift.yml`). Empty, the default, leaves existing callers unchanged. Supported
+          on POSIX runners (Linux or macOS) only; non-POSIX/Windows runners fail closed when set.
+          When set, the path is validated inside the workspace (rejecting whitespace-only values,
+          leading `-`, `=`, `..`, absolute paths, control characters, symlinks, non-regular files
+          and malformed TOML or invalid Ruff config schemas) and passed via `--config` to `ruff check`
+          and `ruff format` invocations inside `lint-command` (and exported as `RUFF_CONFIG`).
+        type: string
+        default: ""
       lint-continue-on-error:
         description: Report lint failures without failing CI. A migration aid, not a resting state.
         type: boolean
@@ -782,11 +794,371 @@ jobs:
           COMMAND: ${{ inputs.lint-install-command }}
         run: bash -eo pipefail -c "$COMMAND"
 
+      - name: Validate ruff-config
+        if: inputs.ruff-config != ''
+        timeout-minutes: 1
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          RUNNER_OS_NAME: ${{ runner.os }}
+          RUFF_CONFIG_INPUT: ${{ inputs.ruff-config }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import sys
+          import tomllib
+          import unicodedata
+          from pathlib import Path
+
+          MAX_BYTES = 1 << 20
+
+
+          def fail(msg: str) -> None:
+              print(f"::error title=ruff-config::{msg}")
+              sys.exit(1)
+
+
+          def validate(raw: str, workspace: Path) -> Path:
+              runner_os = os.environ.get("RUNNER_OS_NAME", "").strip().lower()
+              if os.name != "posix" or runner_os == "windows":
+                  fail("ruff-config is only supported on POSIX runners (Linux or macOS)")
+              if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+                  fail("ruff-config requires a POSIX runner supporting dir_fd, O_NOFOLLOW and O_DIRECTORY")
+              if not raw or not raw.strip() or raw != raw.strip():
+                  fail("ruff-config must be a non-empty relative path with no leading or trailing whitespace")
+              if len(raw) > 1000:
+                  fail("ruff-config path exceeds 1000 characters")
+              if any(unicodedata.category(ch).startswith("C") for ch in raw):
+                  fail("ruff-config must not contain control or format characters")
+              if raw.startswith("-"):
+                  fail("ruff-config must not start with '-'")
+              if "=" in raw:
+                  fail("ruff-config must be a file path, not a key=value override containing '='")
+              if "\\" in raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+                  fail("ruff-config must be a POSIX-style repository-relative path")
+              parts = raw.split("/")
+              if any(part in ("", ".", "..") for part in parts):
+                  fail("ruff-config must not contain empty, '.' or '..' path segments")
+
+              ws_resolved = workspace.resolve(strict=True)
+              nofollow = os.O_NOFOLLOW
+              o_dir = os.O_DIRECTORY
+              o_nonblock = getattr(os, "O_NONBLOCK", 0)
+
+              cur_fd = -1
+              try:
+                  cur_fd = os.open(ws_resolved, os.O_RDONLY | o_dir)
+                  for part in parts[:-1]:
+                      try:
+                          nxt = os.open(part, os.O_RDONLY | o_dir | nofollow, dir_fd=cur_fd)
+                      except OSError:
+                          fail(
+                              f"ruff-config parent directory {json.dumps(part[:80], ensure_ascii=True)} "
+                              "is missing, not a directory or a symlink"
+                          )
+                      os.close(cur_fd)
+                      cur_fd = nxt
+                  try:
+                      leaf_fd = os.open(parts[-1], os.O_RDONLY | nofollow | o_nonblock, dir_fd=cur_fd)
+                  except OSError:
+                      fail("ruff-config target is missing, unreadable or a symlink")
+                  try:
+                      st = os.fstat(leaf_fd)
+                      if not stat.S_ISREG(st.st_mode):
+                          fail("ruff-config target must be a regular file")
+                      if st.st_size > MAX_BYTES:
+                          fail(f"ruff-config exceeds maximum size of {MAX_BYTES} bytes")
+                      chunks = []
+                      total = 0
+                      while True:
+                          chunk = os.read(leaf_fd, 65536)
+                          if not chunk:
+                              break
+                          total += len(chunk)
+                          if total > MAX_BYTES:
+                              fail(f"ruff-config exceeds maximum size of {MAX_BYTES} bytes")
+                          chunks.append(chunk)
+                      data = b"".join(chunks)
+                      leaf_stat = st
+                  finally:
+                      os.close(leaf_fd)
+              finally:
+                  if cur_fd >= 0:
+                      os.close(cur_fd)
+
+              candidate = (ws_resolved / raw).resolve(strict=True)
+              if not candidate.is_relative_to(ws_resolved):
+                  fail("ruff-config escapes the repository workspace")
+              if not os.path.samestat(leaf_stat, os.stat(candidate)):
+                  fail("ruff-config changed while being validated")
+              try:
+                  parsed = tomllib.loads(data.decode("utf-8"))
+              except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+                  fail("ruff-config must be a valid UTF-8 TOML file")
+              if not isinstance(parsed, dict):
+                  fail("ruff-config must parse to a TOML table")
+              return candidate
+
+
+          ws = Path(os.environ.get("GITHUB_WORKSPACE") or os.getcwd())
+          cfg = validate(os.environ.get("RUFF_CONFIG_INPUT", ""), ws)
+          real_ruff = shutil.which("ruff")
+          if not real_ruff or not os.path.isfile(real_ruff) or not os.access(real_ruff, os.X_OK):
+              fail("ruff-config is set but 'ruff' is not available on PATH")
+          real_ruff = os.path.abspath(real_ruff)
+          try:
+              probe = subprocess.run(
+                  [
+                      real_ruff,
+                      "check",
+                      "--no-cache",
+                      "--config",
+                      str(cfg),
+                      "--ignore",
+                      "ALL",
+                      "--stdin-filename",
+                      "_gyst_validate.py",
+                      "-",
+                  ],
+                  cwd=ws,
+                  input="",
+                  capture_output=True,
+                  text=True,
+                  timeout=30,
+                  check=False,
+              )
+          except (OSError, subprocess.SubprocessError):
+              fail("failed to run ruff to validate ruff-config")
+          if probe.returncode != 0:
+              first_err = next((ln.strip() for ln in (probe.stderr or probe.stdout).splitlines() if ln.strip()), "")
+              detail = f": {json.dumps(first_err[:160], ensure_ascii=True)}" if first_err else ""
+              fail(f"ruff rejected the configuration file (exit {probe.returncode}){detail}")
+          PY
+
       - name: Lint
         continue-on-error: ${{ inputs.lint-continue-on-error }}
+        shell: bash
+        working-directory: ${{ github.workspace }}
         env:
           COMMAND: ${{ inputs.lint-command }}
-        run: bash -eo pipefail -c "$COMMAND"
+          RUNNER_OS_NAME: ${{ runner.os }}
+          RUFF_CONFIG_INPUT: ${{ inputs.ruff-config }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RUFF_CONFIG_INPUT" ]; then
+            bash -eo pipefail -c "$COMMAND"
+            exit $?
+          fi
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import shlex
+          import shutil
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          import textwrap
+          import tomllib
+          import unicodedata
+          from pathlib import Path
+
+          MAX_BYTES = 1 << 20
+
+
+          def fail(msg: str) -> None:
+              print(f"::error title=ruff-config::{msg}")
+              sys.exit(1)
+
+
+          def validate(raw: str, workspace: Path) -> Path:
+              runner_os = os.environ.get("RUNNER_OS_NAME", "").strip().lower()
+              if os.name != "posix" or runner_os == "windows":
+                  fail("ruff-config is only supported on POSIX runners (Linux or macOS)")
+              if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+                  fail("ruff-config requires a POSIX runner supporting dir_fd, O_NOFOLLOW and O_DIRECTORY")
+              if not raw or not raw.strip() or raw != raw.strip():
+                  fail("ruff-config must be a non-empty relative path with no leading or trailing whitespace")
+              if len(raw) > 1000:
+                  fail("ruff-config path exceeds 1000 characters")
+              if any(unicodedata.category(ch).startswith("C") for ch in raw):
+                  fail("ruff-config must not contain control or format characters")
+              if raw.startswith("-"):
+                  fail("ruff-config must not start with '-'")
+              if "=" in raw:
+                  fail("ruff-config must be a file path, not a key=value override containing '='")
+              if "\\" in raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+                  fail("ruff-config must be a POSIX-style repository-relative path")
+              parts = raw.split("/")
+              if any(part in ("", ".", "..") for part in parts):
+                  fail("ruff-config must not contain empty, '.' or '..' path segments")
+
+              ws_resolved = workspace.resolve(strict=True)
+              nofollow = os.O_NOFOLLOW
+              o_dir = os.O_DIRECTORY
+              o_nonblock = getattr(os, "O_NONBLOCK", 0)
+
+              cur_fd = -1
+              try:
+                  cur_fd = os.open(ws_resolved, os.O_RDONLY | o_dir)
+                  for part in parts[:-1]:
+                      try:
+                          nxt = os.open(part, os.O_RDONLY | o_dir | nofollow, dir_fd=cur_fd)
+                      except OSError:
+                          fail(
+                              f"ruff-config parent directory {json.dumps(part[:80], ensure_ascii=True)} "
+                              "is missing, not a directory or a symlink"
+                          )
+                      os.close(cur_fd)
+                      cur_fd = nxt
+                  try:
+                      leaf_fd = os.open(parts[-1], os.O_RDONLY | nofollow | o_nonblock, dir_fd=cur_fd)
+                  except OSError:
+                      fail("ruff-config target is missing, unreadable or a symlink")
+                  try:
+                      st = os.fstat(leaf_fd)
+                      if not stat.S_ISREG(st.st_mode):
+                          fail("ruff-config target must be a regular file")
+                      if st.st_size > MAX_BYTES:
+                          fail(f"ruff-config exceeds maximum size of {MAX_BYTES} bytes")
+                      chunks = []
+                      total = 0
+                      while True:
+                          chunk = os.read(leaf_fd, 65536)
+                          if not chunk:
+                              break
+                          total += len(chunk)
+                          if total > MAX_BYTES:
+                              fail(f"ruff-config exceeds maximum size of {MAX_BYTES} bytes")
+                          chunks.append(chunk)
+                      data = b"".join(chunks)
+                      leaf_stat = st
+                  finally:
+                      os.close(leaf_fd)
+              finally:
+                  if cur_fd >= 0:
+                      os.close(cur_fd)
+
+              candidate = (ws_resolved / raw).resolve(strict=True)
+              if not candidate.is_relative_to(ws_resolved):
+                  fail("ruff-config escapes the repository workspace")
+              if not os.path.samestat(leaf_stat, os.stat(candidate)):
+                  fail("ruff-config changed while being validated")
+              try:
+                  parsed = tomllib.loads(data.decode("utf-8"))
+              except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+                  fail("ruff-config must be a valid UTF-8 TOML file")
+              if not isinstance(parsed, dict):
+                  fail("ruff-config must parse to a TOML table")
+              return candidate
+
+
+          raw = os.environ.get("RUFF_CONFIG_INPUT", "")
+          ws = Path(os.environ.get("GITHUB_WORKSPACE") or os.getcwd())
+          cfg = validate(raw, ws)
+          real_ruff = shutil.which("ruff")
+          if not real_ruff or not os.path.isfile(real_ruff) or not os.access(real_ruff, os.X_OK):
+              fail("ruff-config is set but 'ruff' is not available on PATH")
+          real_ruff = os.path.abspath(real_ruff)
+
+          shim_code = textwrap.dedent(
+              f"""\
+              import os
+              import sys
+
+              REAL_RUFF = {json.dumps(real_ruff)}
+              CONFIG_PATH = {json.dumps(str(cfg))}
+              args = sys.argv[1:]
+
+
+              def has_file_config_or_isolated(rest: list[str]) -> bool:
+                  i = 0
+                  while i < len(rest):
+                      tok = rest[i]
+                      if tok == "--":
+                          break
+                      if tok == "--isolated":
+                          return True
+                      if tok == "--config":
+                          if i + 1 < len(rest) and "=" not in rest[i + 1]:
+                              return True
+                          i += 2
+                          continue
+                      if tok.startswith("--config="):
+                          if "=" not in tok[len("--config="):]:
+                              return True
+                      i += 1
+                  return False
+
+
+              before_dd = args[:args.index("--")] if "--" in args else args
+              sub_idx = None
+              idx = 0
+              while idx < len(before_dd):
+                  tok = before_dd[idx]
+                  if tok in ("--config", "--color"):
+                      idx += 2
+                      continue
+                  if tok.startswith("-"):
+                      idx += 1
+                      continue
+                  sub_idx = idx
+                  break
+
+              if (
+                  sub_idx is not None
+                  and args[sub_idx] in ("check", "format")
+                  and "-h" not in before_dd
+                  and "--help" not in before_dd
+                  and not has_file_config_or_isolated(args)
+              ):
+                  has_global_config = any(
+                      tok == "--config" or tok.startswith("--config=")
+                      for tok in before_dd[:sub_idx]
+                  )
+                  if has_global_config:
+                      args = ["--config", CONFIG_PATH, *args]
+                  else:
+                      args = [*args[:sub_idx + 1], "--config", CONFIG_PATH, *args[sub_idx + 1:]]
+
+              os.execv(REAL_RUFF, [REAL_RUFF, *args])
+              """
+          )
+
+          shim_dir = Path(tempfile.mkdtemp(prefix="gyst-ruff-config-"))
+          try:
+              os.chmod(shim_dir, 0o700)
+              shim_py = shim_dir / "ruff_shim.py"
+              fd_py = os.open(shim_py, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+              with os.fdopen(fd_py, "w", encoding="utf-8") as fh:
+                  fh.write(shim_code)
+              wrapper = shim_dir / "ruff"
+              fd_sh = os.open(wrapper, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700)
+              with os.fdopen(fd_sh, "w", encoding="utf-8") as fh:
+                  fh.write(
+                      "#!/bin/sh\n"
+                      f"exec {shlex.quote(sys.executable)} -I {shlex.quote(str(shim_py))} \"$@\"\n"
+                  )
+              env = dict(os.environ)
+              env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+              env["RUFF_CONFIG"] = raw
+              done = subprocess.run(
+                  ["bash", "-eo", "pipefail", "-c", env.get("COMMAND", "")],
+                  cwd=ws,
+                  env=env,
+                  check=False,
+              )
+              sys.exit(done.returncode)
+          finally:
+              shutil.rmtree(shim_dir, ignore_errors=True)
+          PY
 
   typecheck:
     name: Type check

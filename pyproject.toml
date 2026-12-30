@@ -1,11 +1,40 @@
 [tool.ruff]
+extend = "baseline/ruff.toml"
+# GYST keeps 120-character lines for its workflow scripts and contract tests;
+# baseline/ruff.toml defaults new repositories to 100.
 line-length = 120
-# scripts/ and inlined workflow Python run on ubuntu-24.04 system python3 (CPython 3.12)
-# in workflows that do not call setup-python.
-target-version = "py312"
 
-[tool.ruff.lint]
-select = ["E", "F", "B", "I", "UP"]
+[tool.ruff.lint.extend-per-file-ignores]
+# Audited CLI/API scripts (many inlined byte-for-byte into workflows) and fixture
+# harnesses carry explicit, narrow exclusions from the S, SIM and RUF baseline rules.
+"scripts/audit_baseline.py" = ["RUF100", "S310", "S607", "SIM117", "SIM905"]
+"scripts/audit_locks.py" = ["S603", "S607"]
+"scripts/changelog_fragments.py" = ["S101", "S603", "SIM105"]
+"scripts/check_pin_comments.py" = ["RUF100", "S310"]
+"scripts/check_token_drift.py" = ["S310"]
+"scripts/check_vendored_drift.py" = ["S603"]
+"scripts/ci_gate.py" = ["SIM102"]
+"scripts/classify_changes.py" = ["S603", "S607"]
+"scripts/credential_schedule.py" = ["S603", "S607"]
+"scripts/fleet_status.py" = ["S310", "SIM105"]
+"scripts/gen_wiki.py" = ["S603", "S607", "SIM108"]
+"scripts/parallel_ci_plan.py" = ["S101"]
+"scripts/run_markdown_lint.py" = ["S101", "S603", "SIM105"]
+"scripts/stale_actions.py" = ["RUF100", "S101", "S110", "S310", "SIM103", "SIM105"]
+"scripts/tool_locks.py" = ["S603"]
+"scripts/upstream_sync.py" = ["S310", "S603", "S607"]
+"scripts/verify_main.py" = ["S310"]
+"fixture/dast/server.py" = ["RUF100", "S105", "S603", "S607", "SIM105"]
+"fixture/fuzz/fuzz_greeting.py" = ["S101"]
+# Existing test suite exercises subprocess runners, fake credentials, temp files and
+# hostile YAML/XML inputs; baseline/ruff.toml ignores S101 on test_*.py/conftest.py
+# while helper modules under tests/ (for example tests/workflow_files.py) need S101 here
+# because Ruff anchors slash-containing globs in extended configs to baseline/.
+"tests/**" = [
+  "RUF001", "RUF005", "RUF012", "RUF015", "RUF043", "RUF059", "RUF100",
+  "S101", "S102", "S105", "S106", "S108", "S310", "S314", "S506", "S603", "S607",
+  "SIM102", "SIM103", "SIM105", "SIM110", "SIM114", "SIM115", "SIM117", "SIM201", "SIM300",
+]
 
 [tool.mypy]
 python_version = "3.12"
