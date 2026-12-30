@@ -1459,9 +1459,15 @@ jobs:
             if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "active=false" >> "$GITHUB_OUTPUT"; fi
             exit 0
           fi
-          COMBINED_CMD="${TEST_COMMAND:-}
+          _xdist_isolated=false
+          while IFS= read -r _line || [ -n "$_line" ]; do
+            if [[ "$_line" =~ (^|[;&|])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:];&|]*[[:space:]]+)*(([^[:space:];&|]*(/|\\)(bin|Scripts|scripts)(/|\\)(pytest|python([0-9]+(\.[0-9]+)*)?)(\.exe)?)|((\.|source)[[:space:]]+[^[:space:];&|]*(/|\\)(bin|Scripts|scripts)(/|\\)activate)|(uv|poetry|pipenv|pdm|hatch))([[:space:];&|]|$) ]]; then
+              _xdist_isolated=true
+              break
+            fi
+          done <<< "${TEST_COMMAND:-}
           ${COVERAGE_TEST_COMMAND:-}"
-          if [[ "$COMBINED_CMD" =~ ((/|\\)(bin|Scripts|scripts)(/|\\)(pytest|python([0-9]+(\.[0-9]+)*)?)(\.exe)?|(/|\\)(bin|Scripts|scripts)(/|\\)activate|(^|[[:space:];&|])(uv|poetry|pipenv|pdm|hatch)[[:space:]]+run)([[:space:];&|]|$) ]]; then
+          if [ "$_xdist_isolated" = true ]; then
             echo "::notice title=xdist::test command invokes an isolated or path-qualified Python environment; skipping pytest-xdist (add its bin directory to GITHUB_PATH and invoke pytest directly, or set xdist: false)"
             if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "active=false" >> "$GITHUB_OUTPUT"; fi
             exit 0

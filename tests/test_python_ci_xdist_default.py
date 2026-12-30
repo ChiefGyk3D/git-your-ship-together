@@ -187,15 +187,19 @@ def test_xdist_install_skips_cleanly_when_plugin_autoload_disabled(tmp_path):
     "isolated_cmd",
     [
         ".venv/bin/python -m pytest",
-        ".venv/bin/pytest tests/",
+        "FOO=1 .venv/bin/python -m pytest",
+        "true && .venv/bin/pytest tests/",
         ".venv\\Scripts\\python.exe -m pytest",
         "source .venv/bin/activate && pytest",
+        ". .venv/bin/activate && pytest",
         "poetry run pytest",
+        "poetry --directory sub run pytest",
         "uv run pytest --cov=pkg",
+        "uv --offline run pytest",
     ],
 )
 def test_xdist_install_skips_when_command_uses_isolated_venv_even_if_path_has_pytest(tmp_path, isolated_cmd):
-    """Even if PATH Python also has pytest, a command invoking .venv/bin/... or poetry/uv run skips xdist."""
+    """Even if PATH Python also has pytest, a command invoking .venv/bin/... or poetry/uv skips xdist."""
     done, gh_out = _exec_xdist_install(
         tmp_path,
         has_pytest_in_path_python=True,
@@ -207,7 +211,14 @@ def test_xdist_install_skips_when_command_uses_isolated_venv_even_if_path_has_py
     assert not (tmp_path / "record.txt").exists()
 
 
-@pytest.mark.parametrize("normal_cmd", ["pytest tests/python", "python3 -m pytest tests/pytest/test_a.py"])
+@pytest.mark.parametrize(
+    "normal_cmd",
+    [
+        "pytest tests/python",
+        "pytest tests/bin/python",
+        "python3 -m pytest tests/pytest/test_a.py",
+    ],
+)
 def test_xdist_install_still_activates_for_test_dirs_named_python_or_pytest(tmp_path, normal_cmd):
     done, gh_out = _exec_xdist_install(
         tmp_path,
