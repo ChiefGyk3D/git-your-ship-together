@@ -369,6 +369,35 @@ def test_outputs_rejects_unbound_wrapper_inline_code_and_multiple_generators(gen
     bad_abs_interp = run(gen_tree, "--generator-command", f"{fake_py} scripts/gen.py")
     assert bad_abs_interp.returncode == 1 and "outside the repository root" in bad_abs_interp.stdout
 
+    # R2-01: bare interpreter name resolving via PATH to a repo-local fake binary
+    repo_bin = gen_tree / "fakebin"
+    repo_bin.mkdir()
+    path_fake = repo_bin / "python3"
+    path_fake.write_text(f"#!/bin/sh\necho ran > {sentinel}\nexit 0\n")
+    path_fake.chmod(0o755)
+    env_with_repo_path = {**os.environ, "PATH": f"{repo_bin}:{os.environ.get('PATH', '')}"}
+    bad_path_interp = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--root",
+            str(gen_tree),
+            "--lock",
+            "vendor/tokens.lock.json",
+            "--generator-command",
+            "python3 scripts/gen.py",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        stdin=subprocess.DEVNULL,
+        env=env_with_repo_path,
+        check=False,
+    )
+    assert bad_path_interp.returncode == 1 and "outside the repository root" in bad_path_interp.stdout
+    assert not sentinel.exists()
+
     # Multiple distinct pinned generators cannot be verified by one --generator-command
     gen2 = gen_tree / "scripts" / "gen2.py"
     gen2.write_bytes(GEN_BODY)
@@ -472,9 +501,12 @@ BAD_OUTPUTS = {
 @pytest.mark.parametrize("bad_outputs", BAD_OUTPUTS.values(), ids=BAD_OUTPUTS.keys())
 def test_bad_outputs_is_refused_without_traceback(gen_tree, bad_outputs):
     write_lock(gen_tree, lock_doc(outputs=bad_outputs))
-    done = run(gen_tree)
+    # Pass --generator-command so every case proves its outputs-validation error independently of F-02.
+    done = run(gen_tree, "--generator-command", f"{sys.executable} scripts/gen.py")
     assert done.returncode == 1, done.stdout + done.stderr
     assert "FAIL" in done.stdout and "Traceback" not in done.stderr
+    assert "require --generator-command" not in done.stdout
+    assert "outputs" in done.stdout
 
 
 @pytest.mark.parametrize("bad_key", ["notes", "output", "extra", "sha265"])
@@ -603,6 +635,13 @@ def test_output_refuses_paths_inside_root_symlinks_directories_and_fifos(tree, t
     os.symlink(lock_file, sym_to_lock)
     sym_res = run(tree, "--output", str(sym_to_lock))
     assert sym_res.returncode == 1 and "symbolic link" in sym_res.stdout
+    assert lock_file.read_text() == orig_lock
+
+    # R2-02: hardlink outside root pointing to lock file inside root must fail without modifying the lock
+    hard_to_lock = out_dir / "hard_lock"
+    os.link(lock_file, hard_to_lock)
+    hard_res = run(tree, "--output", str(hard_to_lock))
+    assert hard_res.returncode == 1 and "hard-linked" in hard_res.stdout
     assert lock_file.read_text() == orig_lock
 
     # Directory as output fails cleanly without traceback

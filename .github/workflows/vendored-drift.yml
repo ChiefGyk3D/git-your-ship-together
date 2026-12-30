@@ -195,9 +195,9 @@ jobs:
           generator pin passed validation, the optional generator command runs from the root with
           `--check` appended, no shell, and bounded output capture; a non-zero exit is drift. When any
           lock declares `outputs`, `--generator-command` is required and must directly invoke the single
-          pinned generator script (or invoke it via an allowed interpreter with safe flags). When
-          `--output` is given (must resolve to a regular non-symlink file outside `--root`),
-          `result=success|failure` is appended before exiting. Every problem is printed (one `FAIL` line
+          pinned generator script (or invoke it via an allowed interpreter resolved outside `--root` with
+          safe flags). When `--output` is given (must resolve to a regular non-symlink, non-hardlinked
+          file outside `--root`), `result=success|failure` is appended before exiting. Every problem is printed (one `FAIL` line
           each); exit 1 if there is any, 2 on bad usage, else 0. Nothing is skipped silently: no lock at
           all is a failure.
 
@@ -216,6 +216,7 @@ jobs:
           import re
           import selectors
           import shlex
+          import shutil
           import signal
           import stat
           import subprocess
@@ -533,40 +534,49 @@ jobs:
               return relative(stripped)
 
 
-          def bind_generator_command(root: Path, argv: list[str], pinned_generators: set[str]) -> str | None:
-              """Ensure argv executes the single pinned generator script; return error message or None."""
+          def bind_generator_command(
+              root: Path, argv: list[str], pinned_generators: set[str], search_path: str
+          ) -> tuple[list[str] | None, str | None]:
+              """Ensure argv executes the single pinned generator script via a trusted executable; return (argv, error)."""
               if len(pinned_generators) != 1:
-                  return (
+                  return None, (
                       f"outputs pin multiple distinct generators ({q(sorted(pinned_generators))}); "
                       "one --generator-command cannot verify all of them"
                   )
               pinned = next(iter(pinned_generators))
               exe = argv[0]
               if _command_relpath(exe) == pinned:
-                  return None
+                  return argv, None
               if "\\" in exe:
-                  return f"generator command {q(exe)} does not invoke pinned generator {q(pinned)}"
+                  return None, f"generator command {q(exe)} does not invoke pinned generator {q(pinned)}"
               if "/" in exe:
                   if not exe.startswith("/"):
-                      return f"generator command {q(exe)} does not invoke pinned generator {q(pinned)}"
-                  try:
-                      if Path(exe).resolve().is_relative_to(root):
-                          return f"generator interpreter {q(exe)} must be outside the repository root"
-                  except (OSError, RuntimeError):
-                      return f"generator interpreter {q(exe)} cannot be resolved"
+                      return None, f"generator command {q(exe)} does not invoke pinned generator {q(pinned)}"
+                  resolved_exe = exe
+              else:
+                  found = shutil.which(exe, path=search_path)
+                  if found is None:
+                      return None, f"generator interpreter {q(exe)} could not be resolved"
+                  resolved_exe = found
+              try:
+                  resolved_path = Path(resolved_exe).resolve()
+              except (OSError, RuntimeError):
+                  return None, f"generator interpreter {q(exe)} cannot be resolved"
+              if resolved_path.is_relative_to(root):
+                  return None, f"generator interpreter {q(exe)} must be outside the repository root"
               exe_name = Path(exe).name
               if PYTHON_BIN.fullmatch(exe_name):
                   idx = 1
                   while idx < len(argv) and argv[idx] in SAFE_PYTHON_FLAGS:
                       idx += 1
                   if idx < len(argv) and _command_relpath(argv[idx]) == pinned:
-                      return None
-                  return f"generator command must invoke pinned generator {q(pinned)} (with optional safe flags only)"
+                      return [str(resolved_path), *argv[1:]], None
+                  return None, f"generator command must invoke pinned generator {q(pinned)} (with optional safe flags only)"
               if exe_name in SIMPLE_INTERPRETERS:
                   if len(argv) >= 2 and _command_relpath(argv[1]) == pinned:
-                      return None
-                  return f"generator command must directly invoke pinned generator {q(pinned)}"
-              return f"generator command {q(exe)} does not invoke pinned generator {q(pinned)}"
+                      return [str(resolved_path), *argv[1:]], None
+                  return None, f"generator command must directly invoke pinned generator {q(pinned)}"
+              return None, f"generator command {q(exe)} does not invoke pinned generator {q(pinned)}"
 
 
           def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
@@ -590,11 +600,12 @@ jobs:
                   return [f"generator command cannot be parsed ({q(str(exc))})"]
               if not argv:
                   return ["generator command is empty"]
-              if pinned_generators:
-                  bind_err = bind_generator_command(root, argv, pinned_generators)
-                  if bind_err is not None:
-                      return [bind_err]
               env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")}
+              if pinned_generators:
+                  bound_argv, bind_err = bind_generator_command(root, argv, pinned_generators, env.get("PATH", ""))
+                  if bind_err is not None or bound_argv is None:
+                      return [bind_err or "generator command binding failed"]
+                  argv = bound_argv
               try:
                   proc = subprocess.Popen(
                       [*argv, "--check"],
@@ -614,8 +625,9 @@ jobs:
               exceeded = False
               timed_out = False
               deadline = time.monotonic() + GENERATOR_TIMEOUT
-              sel = selectors.DefaultSelector()
+              sel: selectors.BaseSelector | None = None
               try:
+                  sel = selectors.DefaultSelector()
                   sel.register(proc.stdout, selectors.EVENT_READ)
                   fd = proc.stdout.fileno()
                   while True:
@@ -644,9 +656,15 @@ jobs:
                       except subprocess.TimeoutExpired:
                           timed_out = True
                           _terminate_process(proc)
+              except BaseException:
+                  _terminate_process(proc)
+                  raise
               finally:
-                  sel.close()
+                  if sel is not None:
+                      sel.close()
                   proc.stdout.close()
+                  if proc.poll() is None:
+                      _terminate_process(proc)
 
               if timed_out:
                   return [f"generator --check did not finish in {GENERATOR_TIMEOUT} seconds"]
@@ -662,7 +680,7 @@ jobs:
 
 
           def write_result_output(root: Path, output_path: str, result: str) -> str | None:
-              """Safely append result=<value> to a regular non-symlink file outside root; return error or None."""
+              """Safely append result=<value> to a regular non-symlink, non-hardlinked file outside root."""
               if "\x00" in output_path:
                   return "invalid output path"
               target = Path(output_path)
@@ -691,6 +709,8 @@ jobs:
                   st = os.fstat(fd)
                   if not stat.S_ISREG(st.st_mode):
                       return "output path is not a regular file"
+                  if st.st_nlink != 1:
+                      return "output path must not be hard-linked"
                   data = f"result={result}\n".encode("ascii")
                   view = memoryview(data)
                   while view:
