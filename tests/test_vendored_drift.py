@@ -12,16 +12,22 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "check_vendored_drift.py"
+WORKFLOW = REPO / ".github" / "workflows" / "vendored-drift.yml"
+GATE_SCRIPT = REPO / "scripts" / "parallel_ci_gate.py"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 BODY = b"--brand: #123456;\n"
+GEN_BODY = b"import sys\nsys.exit(0 if sys.argv[1:] == ['--check'] else 9)\n"
+OUT_BODY = b"--generated: #123456;\n"
 
 
 def sha(data: bytes = BODY) -> str:
@@ -224,11 +230,16 @@ def test_a_generator_whose_check_fails_is_drift_and_its_output_is_shown_quoted(t
     assert all(not line.startswith("::") for line in done.stdout.splitlines())
 
 
-def test_the_pin_and_the_generator_are_both_reported(tree):
+def test_a_vendored_hash_mismatch_blocks_generator_execution(tree):
+    sentinel = tree / "ran.marker"
     (tree / "vendor" / "tokens.css").write_bytes(b"changed")
-    cmd = make_generator(tree, "import sys; sys.exit(1)")
+    cmd = make_generator(
+        tree, f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ran'); raise SystemExit(1)"
+    )
     done = run(tree, "--generator-command", cmd)
-    assert "hash mismatch" in done.stdout and "generator --check" in done.stdout
+    assert done.returncode == 1
+    assert "hash mismatch" in done.stdout and "generator --check skipped" in done.stdout
+    assert not sentinel.exists(), "a tampered vendored file must block generator execution"
 
 
 def test_the_generator_runs_without_a_shell(tree):
@@ -270,3 +281,506 @@ def test_a_bad_root_is_a_usage_error(tmp_path):
         check=False,
     )
     assert done.returncode == 2
+
+
+# --- optional note and outputs ----------------------------------------------------------------
+
+
+@pytest.fixture
+def gen_tree(tree: Path) -> Path:
+    """Tree with a regular pinned generator and regular generated output file."""
+    (tree / "scripts").mkdir()
+    (tree / "dist").mkdir()
+    (tree / "scripts" / "gen.py").write_bytes(GEN_BODY)
+    (tree / "dist" / "out.css").write_bytes(OUT_BODY)
+    return tree
+
+
+def output_entry(**over):
+    entry = {
+        "generator": "scripts/gen.py",
+        "generator_sha256": sha(GEN_BODY),
+        "output": "dist/out.css",
+    }
+    entry.update(over)
+    return entry
+
+
+def test_lock_with_note_only_passes(tree):
+    write_lock(tree, lock_doc(note="Pin for vendored brand tokens. Refresh via scripts/gen.py."))
+    done = run(tree)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_lock_with_max_length_note_passes(tree):
+    write_lock(tree, lock_doc(note="a" * 2000))
+    done = run(tree)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_lock_with_outputs_only_requires_generator_command_and_passes_when_bound(gen_tree):
+    write_lock(gen_tree, lock_doc(outputs=[output_entry()]))
+    # F-02: omitting --generator-command when outputs is declared must fail closed
+    without_cmd = run(gen_tree)
+    assert without_cmd.returncode == 1 and "require --generator-command" in without_cmd.stdout
+    # Positive twin: passing the bound pinned generator passes
+    with_cmd = run(gen_tree, "--generator-command", f"{sys.executable} -I scripts/gen.py")
+    assert with_cmd.returncode == 0, with_cmd.stdout + with_cmd.stderr
+
+
+def test_lock_with_outputs_direct_executable_and_dot_slash_pass(gen_tree):
+    gen_path = gen_tree / "scripts" / "gen.py"
+    gen_body = f"#!{sys.executable}\n".encode() + GEN_BODY
+    gen_path.write_bytes(gen_body)
+    gen_path.chmod(0o755)
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(generator_sha256=sha(gen_body))]))
+    done = run(gen_tree, "--generator-command", "./scripts/gen.py")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_outputs_rejects_unbound_wrapper_inline_code_and_multiple_generators(gen_tree):
+    sentinel = gen_tree / "wrapper_ran.marker"
+    (gen_tree / "scripts" / "wrapper.py").write_text(
+        f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ran'); raise SystemExit(0)\n"
+    )
+    write_lock(gen_tree, lock_doc(outputs=[output_entry()]))
+
+    # F-01: wrapper script not matching pinned generator
+    bad_wrapper = run(gen_tree, "--generator-command", f"{sys.executable} scripts/wrapper.py")
+    assert bad_wrapper.returncode == 1 and "pinned generator" in bad_wrapper.stdout
+    assert not sentinel.exists()
+
+    # F-01: inline -c code flag before pinned generator path
+    bad_inline = run(gen_tree, "--generator-command", f"{sys.executable} -c 'raise SystemExit(0)' scripts/gen.py")
+    assert bad_inline.returncode == 1 and "pinned generator" in bad_inline.stdout
+
+    # F-01: -m module flag before pinned generator path
+    bad_mod = run(gen_tree, "--generator-command", f"{sys.executable} -m site scripts/gen.py")
+    assert bad_mod.returncode == 1 and "pinned generator" in bad_mod.stdout
+
+    # F-01: relative fake interpreter inside repo
+    fake_py = gen_tree / "python3"
+    fake_py.write_text("#!/bin/sh\nexit 0\n")
+    fake_py.chmod(0o755)
+    bad_rel_interp = run(gen_tree, "--generator-command", "./python3 scripts/gen.py")
+    assert bad_rel_interp.returncode == 1 and "pinned generator" in bad_rel_interp.stdout
+
+    # F-01: absolute interpreter inside repo
+    bad_abs_interp = run(gen_tree, "--generator-command", f"{fake_py} scripts/gen.py")
+    assert bad_abs_interp.returncode == 1 and "outside the repository root" in bad_abs_interp.stdout
+
+    # R2-01: bare interpreter name cannot select a repo-local fake binary via PATH (repo/relative entries are stripped)
+    repo_bin = gen_tree / "fakebin"
+    repo_bin.mkdir()
+    path_fake = repo_bin / "python3"
+    path_fake.write_text(f"#!/bin/sh\necho ran > {sentinel}\nexit 0\n")
+    path_fake.chmod(0o755)
+    # With PATH containing only repo-local and relative entries, interpreter lookup must fail closed
+    env_only_repo_path = {**os.environ, "PATH": f"{repo_bin}:.:./fakebin"}
+    bad_path_interp = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--root",
+            str(gen_tree),
+            "--lock",
+            "vendor/tokens.lock.json",
+            "--generator-command",
+            "python3 scripts/gen.py",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        stdin=subprocess.DEVNULL,
+        env=env_only_repo_path,
+        check=False,
+    )
+    assert bad_path_interp.returncode == 1 and "outside the repository root" in bad_path_interp.stdout
+    assert not sentinel.exists()
+
+    # Multiple distinct pinned generators cannot be verified by one --generator-command
+    gen2 = gen_tree / "scripts" / "gen2.py"
+    gen2.write_bytes(GEN_BODY)
+    (gen_tree / "dist" / "out2.css").write_bytes(OUT_BODY)
+    write_lock(
+        gen_tree,
+        lock_doc(
+            outputs=[
+                output_entry(generator="scripts/gen.py", output="dist/out.css"),
+                output_entry(generator="scripts/gen2.py", output="dist/out2.css"),
+            ]
+        ),
+    )
+    bad_multi = run(gen_tree, "--generator-command", f"{sys.executable} scripts/gen.py")
+    assert bad_multi.returncode == 1 and "multiple distinct generators" in bad_multi.stdout
+
+
+def test_direct_shebang_generator_ignores_repo_and_relative_path_entries(gen_tree, tmp_path_factory):
+    # Copilot PR #605: a pinned direct executable with `#!/usr/bin/env python3` must never run a fake
+    # repo-local or `.`-resolved `python3` from PATH (nor a symlink outside root pointing inside root).
+    sentinel = gen_tree / "shebang_hijacked.marker"
+    fake_py = gen_tree / "python3"
+    fake_py.write_text(f"#!/bin/sh\necho hijacked > {sentinel}\nexit 0\n")
+    fake_py.chmod(0o755)
+
+    ext_dir = tmp_path_factory.mktemp("ext_path")
+    sym_to_root = ext_dir / "sym_root"
+    os.symlink(gen_tree, sym_to_root)
+
+    # Pinned generator fails --check (drift); if the fake python3 ran instead, the check would wrongly pass.
+    drift_gen_body = b"#!/usr/bin/env python3\nimport sys\nprint('stale output')\nsys.exit(1)\n"
+    gen_path = gen_tree / "scripts" / "gen.py"
+    gen_path.write_bytes(drift_gen_body)
+    gen_path.chmod(0o755)
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(generator_sha256=sha(drift_gen_body))]))
+
+    # Case 1: repo root, relative `.`, empty entry, and symlink-to-root prepended ahead of real PATH
+    poisoned_path = f":{gen_tree}:.:{sym_to_root}:{os.environ.get('PATH', '')}"
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--root",
+            str(gen_tree),
+            "--lock",
+            "vendor/tokens.lock.json",
+            "--generator-command",
+            "./scripts/gen.py",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "PATH": poisoned_path},
+        check=False,
+    )
+    assert done.returncode == 1 and "stale output" in done.stdout
+    assert not sentinel.exists(), "repo-local python3 must not be selected via PATH for #!/usr/bin/env"
+
+    # Case 2: PATH contains ONLY repo-local / relative entries -> fails closed before Popen
+    only_poisoned = f":{gen_tree}:.:{sym_to_root}"
+    done_empty = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--root",
+            str(gen_tree),
+            "--lock",
+            "vendor/tokens.lock.json",
+            "--generator-command",
+            "./scripts/gen.py",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "PATH": only_poisoned},
+        check=False,
+    )
+    assert done_empty.returncode == 1 and "outside the repository root" in done_empty.stdout
+    assert not sentinel.exists()
+
+
+def test_generator_output_exceeding_byte_cap_is_terminated_and_fails(tree):
+    # F-05: runaway generator writing > 64 KiB is terminated promptly
+    cmd = make_generator(tree, "import sys\nfor _ in range(500): sys.stdout.write('x' * 1024)\nsys.exit(0)\n")
+    done = run(tree, "--generator-command", cmd, timeout=20)
+    assert done.returncode == 1 and "exceeded" in done.stdout
+
+
+def test_lock_with_note_and_multiple_outputs_and_generator_command_passes(gen_tree):
+    (gen_tree / "dist" / "out2.css").write_bytes(OUT_BODY)
+    write_lock(
+        gen_tree,
+        lock_doc(
+            note="Pin for brand tokens. Refresh and re-run generator.",
+            outputs=[
+                output_entry(output="dist/out.css"),
+                output_entry(output="dist/out2.css"),
+            ],
+        ),
+    )
+    done = run(gen_tree, "--generator-command", f"{sys.executable} scripts/gen.py")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "generator" in done.stdout
+
+
+BAD_NOTES = {
+    "empty": "",
+    "whitespace only": "   ",
+    "not a string (int)": 42,
+    "not a string (list)": ["note"],
+    "not a string (null)": None,
+    "not a string (bool)": True,
+    "too long": "a" * 2001,
+    "newline injection": "line1\n::error::forged",
+    "carriage return": "line1\rline2",
+    "tab": "a\tb",
+    "NUL byte": "a\x00b",
+    "ANSI escape": "a\x1b[31mb",
+    "BiDi override": "a\u202eb",
+    "unicode line separator": "a\u2028b",
+}
+
+
+@pytest.mark.parametrize("bad_note", BAD_NOTES.values(), ids=BAD_NOTES.keys())
+def test_bad_note_is_refused_without_traceback(tree, bad_note):
+    write_lock(tree, lock_doc(note=bad_note))
+    done = run(tree)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "FAIL" in done.stdout and "Traceback" not in done.stderr
+    assert all(not line.startswith("::") for line in done.stdout.splitlines())
+
+
+BAD_OUTPUTS = {
+    "empty list": [],
+    "dict instead of list": {"generator": "scripts/gen.py"},
+    "string instead of list": "dist/out.css",
+    "null": None,
+    "entry not an object": ["dist/out.css"],
+    "entry missing generator": [{"generator_sha256": sha(GEN_BODY), "output": "dist/out.css"}],
+    "entry missing generator_sha256": [{"generator": "scripts/gen.py", "output": "dist/out.css"}],
+    "entry missing output": [{"generator": "scripts/gen.py", "generator_sha256": sha(GEN_BODY)}],
+    "entry extra key": [output_entry(extra="nope")],
+    "bad generator_sha256 uppercase": [output_entry(generator_sha256=sha(GEN_BODY).upper())],
+    "bad generator_sha256 short": [output_entry(generator_sha256=sha(GEN_BODY)[:63])],
+    "bad generator_sha256 non-string": [output_entry(generator_sha256=123)],
+    "generator traversal": [output_entry(generator="../gen.py")],
+    "generator nested traversal": [output_entry(generator="scripts/../../gen.py")],
+    "generator absolute": [output_entry(generator="/etc/passwd")],
+    "generator backslash": [output_entry(generator="scripts\\gen.py")],
+    "generator NUL": [output_entry(generator="scripts/gen.py\x00.txt")],
+    "generator missing": [output_entry(generator="scripts/missing.py")],
+    "generator directory": [output_entry(generator="scripts")],
+    "output traversal": [output_entry(output="../out.css")],
+    "output nested traversal": [output_entry(output="dist/../../out.css")],
+    "output absolute": [output_entry(output="/etc/passwd")],
+    "output backslash": [output_entry(output="dist\\out.css")],
+    "output NUL": [output_entry(output="dist/out.css\x00.txt")],
+    "output missing": [output_entry(output="dist/missing.css")],
+    "output directory": [output_entry(output="dist")],
+    "duplicate output path": [output_entry(), output_entry()],
+    "too many outputs": [output_entry(output=f"dist/o{i}.css") for i in range(101)],
+}
+
+
+@pytest.mark.parametrize("bad_outputs", BAD_OUTPUTS.values(), ids=BAD_OUTPUTS.keys())
+def test_bad_outputs_is_refused_without_traceback(gen_tree, bad_outputs):
+    write_lock(gen_tree, lock_doc(outputs=bad_outputs))
+    # Pass --generator-command so every case proves its outputs-validation error independently of F-02.
+    done = run(gen_tree, "--generator-command", f"{sys.executable} scripts/gen.py")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "FAIL" in done.stdout and "Traceback" not in done.stderr
+    assert "require --generator-command" not in done.stdout
+    assert "outputs" in done.stdout
+
+
+@pytest.mark.parametrize("bad_key", ["notes", "output", "extra", "sha265"])
+def test_unknown_top_level_key_still_fails(gen_tree, bad_key):
+    write_lock(gen_tree, lock_doc(**{bad_key: "x"}))
+    done = run(gen_tree)
+    assert done.returncode == 1 and "unknown keys" in done.stdout
+
+
+def test_outputs_rejects_symlinks_internal_external_and_parent_dir(gen_tree, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "ext.py").write_bytes(GEN_BODY)
+    (outside / "ext.css").write_bytes(OUT_BODY)
+
+    # Internal symlink as generator
+    os.symlink(gen_tree / "scripts" / "gen.py", gen_tree / "scripts" / "link.py")
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(generator="scripts/link.py")]))
+    done = run(gen_tree)
+    assert done.returncode == 1 and "symbolic link" in done.stdout
+
+    # External symlink as generator
+    os.symlink(outside / "ext.py", gen_tree / "scripts" / "extlink.py")
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(generator="scripts/extlink.py")]))
+    done = run(gen_tree)
+    assert done.returncode == 1 and "symbolic link" in done.stdout
+
+    # Internal symlink as output
+    os.symlink(gen_tree / "dist" / "out.css", gen_tree / "dist" / "link.css")
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(output="dist/link.css")]))
+    done = run(gen_tree)
+    assert done.returncode == 1 and "symbolic link" in done.stdout
+
+    # External symlink as output
+    os.symlink(outside / "ext.css", gen_tree / "dist" / "extlink.css")
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(output="dist/extlink.css")]))
+    done = run(gen_tree)
+    assert done.returncode == 1 and "symbolic link" in done.stdout
+
+    # Symlinked parent directory for generator and output
+    os.symlink(gen_tree / "scripts", gen_tree / "scripts_link")
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(generator="scripts_link/gen.py")]))
+    done = run(gen_tree)
+    assert done.returncode == 1 and "symbolic link" in done.stdout
+
+    os.symlink(gen_tree / "dist", gen_tree / "dist_link")
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(output="dist_link/out.css")]))
+    done = run(gen_tree)
+    assert done.returncode == 1 and "symbolic link" in done.stdout
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
+def test_fifo_in_lock_or_outputs_does_not_hang(gen_tree):
+    # FIFO lock
+    os.mkfifo(gen_tree / "vendor" / "fifo.lock.json")
+    done = run(gen_tree, locks=("vendor/fifo.lock.json",), timeout=20)
+    assert done.returncode == 1 and "not a regular file" in done.stdout
+
+    # FIFO generator
+    os.mkfifo(gen_tree / "scripts" / "fifo.py")
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(generator="scripts/fifo.py")]))
+    done = run(gen_tree, timeout=20)
+    assert done.returncode == 1 and "not a regular file" in done.stdout
+
+    # FIFO output
+    os.mkfifo(gen_tree / "dist" / "fifo.css")
+    write_lock(gen_tree, lock_doc(outputs=[output_entry(output="dist/fifo.css")]))
+    done = run(gen_tree, timeout=20)
+    assert done.returncode == 1 and "not a regular file" in done.stdout
+
+
+def test_changed_pinned_generator_fails_and_is_not_executed(gen_tree):
+    sentinel = gen_tree / "ran.marker"
+    (gen_tree / "scripts" / "gen.py").write_text(
+        f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ran'); raise SystemExit(0)\n"
+    )
+    # Lock still pins original GEN_BODY hash
+    write_lock(gen_tree, lock_doc(outputs=[output_entry()]))
+    done = run(gen_tree, "--generator-command", f"{sys.executable} scripts/gen.py")
+    assert done.returncode == 1
+    assert "generator hash mismatch" in done.stdout
+    assert "skipped" in done.stdout
+    assert not sentinel.exists(), "a tampered pinned generator must never be executed"
+
+
+def test_malformed_outputs_blocks_generator_execution(gen_tree):
+    sentinel = gen_tree / "ran.marker"
+    (gen_tree / "scripts" / "gen.py").write_text(
+        f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ran'); raise SystemExit(0)\n"
+    )
+    write_lock(gen_tree, lock_doc(outputs=[]))
+    done = run(gen_tree, "--generator-command", f"{sys.executable} scripts/gen.py")
+    assert done.returncode == 1
+    assert "skipped" in done.stdout
+    assert not sentinel.exists()
+
+
+# --- --output and workflow contract -----------------------------------------------------------
+
+
+def test_output_file_records_success_and_failure(tree, tmp_path_factory):
+    out_dir = tmp_path_factory.mktemp("gh_out")
+    out = out_dir / "github_output"
+    ok = run(tree, "--output", str(out))
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert out.read_text() == "result=success\n"
+
+    out_fail = out_dir / "github_output_fail"
+    (tree / "vendor" / "tokens.css").write_bytes(BODY + b"drift")
+    bad = run(tree, "--output", str(out_fail))
+    assert bad.returncode == 1
+    assert out_fail.read_text() == "result=failure\n"
+
+
+def test_output_refuses_paths_inside_root_symlinks_directories_and_fifos(tree, tmp_path_factory):
+    out_dir = tmp_path_factory.mktemp("gh_out")
+    lock_file = tree / "vendor" / "tokens.lock.json"
+    orig_lock = lock_file.read_text()
+
+    # F-04: output aliasing lock file inside root must fail without modifying the lock
+    inside_res = run(tree, "--output", str(lock_file))
+    assert inside_res.returncode == 1 and "outside the repository root" in inside_res.stdout
+    assert lock_file.read_text() == orig_lock
+
+    # F-04: symlink outside root pointing to lock file inside root must fail without modifying the lock
+    sym_to_lock = out_dir / "sym_lock"
+    os.symlink(lock_file, sym_to_lock)
+    sym_res = run(tree, "--output", str(sym_to_lock))
+    assert sym_res.returncode == 1 and "symbolic link" in sym_res.stdout
+    assert lock_file.read_text() == orig_lock
+
+    # R2-02: hardlink outside root pointing to lock file inside root must fail without modifying the lock
+    hard_to_lock = out_dir / "hard_lock"
+    os.link(lock_file, hard_to_lock)
+    hard_res = run(tree, "--output", str(hard_to_lock))
+    assert hard_res.returncode == 1 and "hard-linked" in hard_res.stdout
+    assert lock_file.read_text() == orig_lock
+
+    # Directory as output fails cleanly without traceback
+    dir_res = run(tree, "--output", str(out_dir))
+    assert dir_res.returncode == 1 and "Traceback" not in dir_res.stderr
+
+    # F-06: FIFO as output must not hang
+    if hasattr(os, "mkfifo"):
+        fifo_out = out_dir / "fifo_out"
+        os.mkfifo(fifo_out)
+        fifo_res = run(tree, "--output", str(fifo_out), timeout=15)
+        assert fifo_res.returncode == 1 and "Traceback" not in fifo_res.stderr
+
+
+def _workflow() -> dict:
+    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def _inlined_script() -> str:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    match = re.search(r"<<'PY'\n(.*?)\n\s*PY\n", text, re.S)
+    assert match, "the check step has no PY heredoc"
+    lines = match.group(1).split("\n")
+    indent = min(len(line) - len(line.lstrip()) for line in lines if line.strip())
+    return "\n".join(line[indent:] for line in lines) + "\n"
+
+
+def test_the_workflow_inlines_the_script_byte_for_byte():
+    assert _inlined_script() == SCRIPT.read_text(encoding="utf-8")
+
+
+def test_the_workflow_exposes_result_output_and_stays_read_only():
+    doc = _workflow()
+    call = doc[True]["workflow_call"]
+    assert call["outputs"]["result"]["value"] == "${{ jobs.drift.outputs.result }}"
+    assert doc["jobs"]["drift"]["outputs"]["result"] == "${{ steps.check.outputs.result }}"
+    assert doc["permissions"] == {"contents": "read"}
+    text = WORKFLOW.read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert "GITHUB_ENV" not in code and "GITHUB_PATH" not in code
+    assert "continue-on-error" not in code
+    assert "secrets." not in code
+    for job in doc["jobs"].values():
+        for step in job["steps"]:
+            assert "${{ inputs." not in step.get("run", ""), step.get("name")
+
+
+def test_ci_gate_folds_vendored_drift_result():
+    ok_needs = json.dumps(
+        {"ci": {"result": "success", "outputs": {}}, "drift": {"result": "success", "outputs": {"result": "success"}}}
+    )
+    ok = subprocess.run(
+        [sys.executable, "-I", str(GATE_SCRIPT)],
+        env={**os.environ, "NEEDS": ok_needs, "DELIBERATE": "[]"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    fail_needs = json.dumps(
+        {"ci": {"result": "success", "outputs": {}}, "drift": {"result": "failure", "outputs": {"result": "failure"}}}
+    )
+    bad = subprocess.run(
+        [sys.executable, "-I", str(GATE_SCRIPT)],
+        env={**os.environ, "NEEDS": fail_needs, "DELIBERATE": "[]"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert bad.returncode == 1, bad.stdout + bad.stderr
