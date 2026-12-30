@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import tarfile
+import time
 from urllib.request import Request, urlopen
 
 import pytest
@@ -390,11 +391,39 @@ def test_canary_and_real_scans_use_the_one_argument_list_built_in_the_resolve_st
 # --- against the real, pinned binary (needs the network) ----------------------------
 
 
-def _download_gitleaks(version: str, sha: str) -> bytes:
+MAX_GITLEAKS_ARCHIVE_BYTES = 64 * 1024 * 1024
+GITLEAKS_DOWNLOAD_DEADLINE_SECONDS = 120.0
+
+
+def _read_bounded(
+    resp,
+    *,
+    max_bytes: int | None = None,
+    deadline_seconds: float | None = None,
+) -> bytes:
+    limit = MAX_GITLEAKS_ARCHIVE_BYTES if max_bytes is None else max_bytes
+    budget = GITLEAKS_DOWNLOAD_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
+    deadline = time.monotonic() + budget
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"download exceeded {budget:.0f}s total deadline")
+        chunk = resp.read(min(65536, limit - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"download exceeded {limit} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _download_gitleaks(version: str, sha: str, *, max_bytes: int | None = None) -> bytes:
     url = f"https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_x64.tar.gz"
     try:
         with urlopen(Request(url), timeout=60) as resp:
-            data = resp.read()
+            data = _read_bounded(resp, max_bytes=max_bytes)
     except OSError as err:
         message = f"cannot download pinned gitleaks v{version} ({url}): {err}"
         if os.environ.get("CI"):

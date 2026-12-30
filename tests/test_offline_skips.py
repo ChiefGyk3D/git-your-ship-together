@@ -186,3 +186,59 @@ def test_pytest_rs_guard_bites():
     assert _pytest_lines_without_rs('pytest -vv -rs "${targets[@]}"') == []
     assert _pytest_lines_without_rs("pytest -ra tests/test_sbom.py") == []
     assert _pytest_lines_without_rs("pytest -r s tests/test_sbom.py") == []
+
+
+# --- bounded archive downloads (Daybreak B1/X1 finding) ----------------------
+
+
+class _FakeStream:
+    def __init__(self, chunk: bytes, *, count: int) -> None:
+        self._chunk = chunk
+        self._remaining = count
+        self.reads = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def read(self, n: int = -1) -> bytes:
+        self.reads += 1
+        if self._remaining <= 0:
+            return b""
+        self._remaining -= 1
+        return self._chunk if n < 0 else self._chunk[:n]
+
+
+@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
+def test_bounded_download_rejects_oversized_response_without_reading_unbounded(mod):
+    stream = _FakeStream(b"x" * 1024, count=100)
+    with pytest.raises(ValueError, match="byte limit"):
+        mod._read_bounded(stream, max_bytes=2048, deadline_seconds=60.0)
+    assert stream.reads <= 4, f"read too many chunks past limit: {stream.reads}"
+
+
+@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
+def test_bounded_download_enforces_total_deadline(monkeypatch, mod):
+    ticks = iter([0.0, 5.0, 125.0])
+    monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
+    stream = _FakeStream(b"x" * 16, count=10)
+    with pytest.raises(TimeoutError, match="total deadline"):
+        mod._read_bounded(stream, max_bytes=1024, deadline_seconds=120.0)
+
+
+def test_security_jobs_oversized_download_fails_closed_even_locally(monkeypatch, tmp_path):
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(test_security_jobs, "MAX_GITLEAKS_ARCHIVE_BYTES", 64)
+    monkeypatch.setattr(test_security_jobs, "urlopen", lambda *_a, **_kw: _FakeStream(b"a" * 32, count=10))
+    with pytest.raises(ValueError, match="byte limit"):
+        test_security_jobs.test_gitleaks_pinned_release_catches_a_planted_key(tmp_path)
+
+
+def test_gitleaks_scope_oversized_download_fails_closed_even_locally(monkeypatch):
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(test_gitleaks_scope, "MAX_GITLEAKS_ARCHIVE_BYTES", 64)
+    monkeypatch.setattr(test_gitleaks_scope, "urlopen", lambda *_a, **_kw: _FakeStream(b"a" * 32, count=10))
+    with pytest.raises(ValueError, match="byte limit"):
+        test_gitleaks_scope._download_gitleaks("8.30.1", "0" * 64)
