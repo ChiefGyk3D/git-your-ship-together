@@ -297,6 +297,29 @@ def test_bounded_download_handles_closed_socket_before_eof_read(monkeypatch, mod
     assert data == b"done"
 
 
+@pytest.mark.parametrize("mod", [test_gitleaks_scope, test_security_jobs])
+def test_bounded_download_uses_read1_to_interrupt_slow_trickle(monkeypatch, mod):
+    """Prefer read1() over read() so a byte-by-byte trickle cannot stall inside a single 64 KiB read."""
+
+    class _TrickleStream:
+        def __init__(self) -> None:
+            self.read1_calls = 0
+
+        def read(self, _n: int = -1) -> bytes:
+            raise AssertionError("must call read1() when available rather than blocking in read()")
+
+        def read1(self, _n: int = -1) -> bytes:
+            self.read1_calls += 1
+            return b"a"
+
+    ticks = iter([0.0, 1.0, 60.0, 60.0, 121.0])
+    monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
+    stream = _TrickleStream()
+    with pytest.raises(TimeoutError, match="total deadline"):
+        mod._read_bounded(stream, max_bytes=65536, deadline_seconds=120.0)
+    assert stream.read1_calls == 2
+
+
 def test_security_jobs_oversized_download_fails_closed_even_locally(monkeypatch, tmp_path):
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.setattr(test_security_jobs, "MAX_GITLEAKS_ARCHIVE_BYTES", 64)

@@ -404,6 +404,7 @@ def _read_bounded(
     limit = MAX_GITLEAKS_ARCHIVE_BYTES if max_bytes is None else max_bytes
     budget = GITLEAKS_DOWNLOAD_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
     deadline = time.monotonic() + budget
+    read_fn = getattr(resp, "read1", resp.read)
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -415,7 +416,7 @@ def _read_bounded(
             fileno = getattr(sock, "fileno", None)
             if not callable(fileno) or fileno() != -1:
                 sock.settimeout(remaining)
-        chunk = resp.read(min(65536, limit - total + 1))
+        chunk = read_fn(min(65536, limit - total + 1))
         if time.monotonic() > deadline:
             raise TimeoutError(f"download exceeded {budget:.0f}s total deadline")
         if not chunk:
