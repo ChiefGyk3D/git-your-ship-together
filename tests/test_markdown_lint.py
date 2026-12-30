@@ -895,15 +895,21 @@ def test_runner_resolves_relative_rumdl_bin_before_changing_cwd(tmp_path):
     [
         (".markdownlint.jsonc", '{"extends":"../../outside.jsonc"}'),
         (".markdownlint.jsonc", '/* c */ {"extends": ["base.json", "../../outside.json"],}'),
+        (".markdownlint.jsonc", '{"\\u0065xtends": "../../outside.json"}'),
+        (".markdownlint-cli2.jsonc", '{"config": {"extends": "../../outside.json"}}'),
         (".markdownlint.yaml", '{extends: "../../outside.yaml"}'),
         (".markdownlint.yaml", '{"extends": "../../outside.yaml"}'),
         (".markdownlint.yaml", "extends:\n  - ../../outside.yaml\n"),
         (".markdownlint.yaml", "extends: [../../outside.yaml]\n"),
+        (".markdownlint.yaml", "? extends\n: ../../outside.yaml\n"),
+        (".markdownlint.yaml", '"\\u0065xtends": "../../outside.yaml"\n'),
+        (".markdownlint.yaml", 'config: {extends: "../../outside.yaml"}\n'),
+        (".markdownlint.yaml", "extends: |\n  ../../outside.yaml\n"),
         (".markdownlint.jsonc", "{ invalid jsonc"),
     ],
 )
 def test_runner_rejects_compact_jsonc_and_yaml_escaping_extends_before_rumdl(tmp_path, cfg_name, cfg_body):
-    """Daybreak finding 1: compact JSONC, inline flow YAML, block lists, and invalid configs fail closed."""
+    """Daybreak findings 1 & 394-R5-1: exotic YAML, compact JSONC, and nested extends fail closed."""
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "README.md").write_text("# Root\n")
@@ -914,6 +920,39 @@ def test_runner_rejects_compact_jsonc_and_yaml_escaping_extends_before_rumdl(tmp
     res = _run_script(root=repo, rumdl_bin=stub, files="README.md", config="")
     assert res.returncode == 2
     assert not record.exists(), "rumdl must never execute when config extends validation fails"
+
+
+def test_runner_accepts_normal_block_yaml_config_and_stages_relative_extends(tmp_path):
+    """Positive twin: normal block-style .markdownlint.yaml with relative extends stages cleanly."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Root\n")
+    (repo / "base.yaml").write_text("default: true\n")
+    (repo / ".markdownlint.yaml").write_text(
+        "# normal config\n"
+        "default: true\n"
+        "MD013:\n"
+        "  line_length: 120\n"
+        "MD033:\n"
+        "  allowed_elements:\n"
+        "    - br\n"
+        "extends: ./base.yaml\n"
+    )
+    inspect_out = tmp_path / "yaml-ok.json"
+    stub = _make_stub_rumdl(
+        tmp_path / "rumdl",
+        exit_code=0,
+        extra_body=(
+            "import pathlib\n"
+            "cwd = pathlib.Path.cwd()\n"
+            f"pathlib.Path({str(inspect_out)!r}).write_text(json.dumps("
+            "sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob('*'))))\n"
+        ),
+    )
+    res = _run_script(root=repo, rumdl_bin=stub, files="README.md", config="")
+    assert res.returncode == 0, res.stdout + res.stderr
+    entries = json.loads(inspect_out.read_text())
+    assert ".markdownlint.yaml" in entries and "base.yaml" in entries
 
 
 def test_runner_validates_extends_even_when_broad_glob_stages_config_first(tmp_path):

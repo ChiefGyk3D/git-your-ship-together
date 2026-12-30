@@ -92,12 +92,15 @@ ROOT_ONLY_CONFIG_CANDIDATES = (".config/rumdl.toml",)
 
 ALLOWED_ANNOTATION_RE = re.compile(r"^::(?P<cmd>error|warning|notice)(?P<rest>(?:\s+(?:(?!::).)*)?::.*)$")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
-YAML_EXTENDS_KEY_RE = re.compile(r"""(?:^|[{,\s])['"]?extends['"]?\s*:""")
-YAML_EXTENDS_SCALAR_RE = re.compile(
-    r"""^\s*['"]?extends['"]?\s*:\s*(?:['"]([^'"\r\n]+)['"]|([^\s#'"\[\]{},\r\n]+))\s*(?:#.*)?$"""
+YAML_DOC_MARKER_RE = re.compile(r"^\s*(?:---|\.\.\.)\s*$")
+YAML_MAPPING_LINE_RE = re.compile(
+    r"""^(?P<indent>[ ]*)(?P<key>[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:(?:[ \t]+(?P<val>.*?))?\s*$"""
 )
-YAML_EXTENDS_BLOCK_RE = re.compile(r"""^\s*['"]?extends['"]?\s*:\s*(?:#.*)?$""")
-YAML_SEQ_ITEM_RE = re.compile(r"""^\s*-\s+(?:['"]([^'"\r\n]+)['"]|([^\s#'"\[\]{},\r\n]+))\s*(?:#.*)?$""")
+YAML_SEQ_LINE_RE = re.compile(r"""^(?P<indent>[ ]*)-[ \t]+(?P<val>.+?)\s*$""")
+YAML_SIMPLE_SCALAR_RE = re.compile(r"""^(?:'[^'\r\n]*'|"[^"\\\r\n]*"|[^\s#'"\[\]{}:,&*!?|>\\,\r\n]+)$""")
+YAML_SCALAR_LIST_RE = re.compile(
+    r"""^\[\s*(?:(?:'[^'\r\n]*'|"[^"\\\r\n]*"|[^\s#'"\[\]{}:,&*!?|>\\,\r\n]+)(?:\s*,\s*(?:'[^'\r\n]*'|"[^"\\\r\n]*"|[^\s#'"\[\]{}:,&*!?|>\\,\r\n]+))*)?\s*\]$"""
+)
 
 
 class LintError(Exception):
@@ -442,62 +445,112 @@ def _strip_yaml_comment(line: str) -> str:
     return line
 
 
+def _collect_nested_extends(rel_path: str, obj: object, *, depth: int = 0) -> list[str]:
+    """Recursively collect every ``extends`` value in a parsed JSON/JSONC/TOML mapping."""
+    if depth > 16:
+        raise LintError(f"config {rel_path!r} nesting exceeds depth 16")
+    found: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "extends":
+                found.extend(_coerce_extends_targets(rel_path, v))
+            else:
+                found.extend(_collect_nested_extends(rel_path, v, depth=depth + 1))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(_collect_nested_extends(rel_path, item, depth=depth + 1))
+    return found
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    """Unquote a validated simple YAML scalar (already verified escape-free)."""
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        return raw[1:-1]
+    return raw
+
+
 def _extract_yaml_extends_targets(rel_path: str, text: str) -> list[str]:
-    """Extract YAML ``extends`` targets or fail closed if an ``extends`` key cannot be validated."""
+    """Validate a YAML config under a strict line-shape whitelist and return all ``extends`` targets.
+
+    Accepts either a strict JSON object (which resolves JSON Unicode escapes natively) or a
+    plain block-style YAML subset (ASCII identifier keys, simple scalars, and simple lists;
+    no explicit '?' keys, anchors, aliases, tags, flow mappings, or backslash-escaped keys).
+    Any YAML line outside this whitelist fails closed so exotic syntax cannot hide ``extends``.
+    """
     stripped = text.strip()
     if stripped.startswith("{"):
         try:
             parsed = json.loads(_strip_jsonc(stripped))
-        except (json.JSONDecodeError, LintError):
-            parsed = None
-        if isinstance(parsed, dict):
-            return _coerce_extends_targets(rel_path, parsed.get("extends"))
+        except (json.JSONDecodeError, LintError) as exc:
+            raise LintError(f"config {rel_path!r} uses unsupported flow YAML syntax") from exc
+        if not isinstance(parsed, dict):
+            raise LintError(f"config {rel_path!r} must be a YAML mapping")
+        return _collect_nested_extends(rel_path, parsed)
 
     lines = text.splitlines()
     targets: list[str] = []
     i = 0
     while i < len(lines):
         code_line = _strip_yaml_comment(lines[i])
-        if not YAML_EXTENDS_KEY_RE.search(code_line):
+        if not code_line.strip() or YAML_DOC_MARKER_RE.match(code_line):
             i += 1
             continue
-        scalar_m = YAML_EXTENDS_SCALAR_RE.match(code_line)
-        if scalar_m:
-            val = scalar_m.group(1) or scalar_m.group(2) or ""
-            if val in ("null", "~"):
-                i += 1
-                continue
-            if not val or val in ("true", "false"):
-                raise LintError(f"config {rel_path!r} has an unsupported YAML extends value")
-            targets.append(val)
-            i += 1
-            continue
-        if YAML_EXTENDS_BLOCK_RE.match(code_line):
-            base_indent = len(code_line) - len(code_line.lstrip(" "))
-            j = i + 1
-            block_items: list[str] = []
-            while j < len(lines):
-                sub = _strip_yaml_comment(lines[j])
-                if not sub.strip():
-                    j += 1
+        if "\t" in code_line[: len(code_line) - len(code_line.lstrip(" \t"))]:
+            raise LintError(f"config {rel_path!r} contains tab indentation in YAML")
+
+        map_m = YAML_MAPPING_LINE_RE.match(code_line)
+        if map_m:
+            raw_key = map_m.group("key")
+            key = _unquote_yaml_scalar(raw_key)
+            val = (map_m.group("val") or "").strip()
+            if key == "extends":
+                if val:
+                    if not YAML_SIMPLE_SCALAR_RE.match(val):
+                        raise LintError(f"config {rel_path!r} has an unsupported YAML extends value")
+                    unquoted = _unquote_yaml_scalar(val)
+                    if unquoted in ("null", "~"):
+                        i += 1
+                        continue
+                    if not unquoted or unquoted in ("true", "false"):
+                        raise LintError(f"config {rel_path!r} has an unsupported YAML extends value")
+                    targets.append(unquoted)
+                    i += 1
                     continue
-                indent = len(sub) - len(sub.lstrip(" "))
-                if indent < base_indent or (indent == base_indent and not sub.lstrip(" ").startswith("-")):
-                    break
-                item_m = YAML_SEQ_ITEM_RE.match(sub)
-                if not item_m:
-                    raise LintError(f"config {rel_path!r} has an unparseable YAML extends list entry")
-                item_val = item_m.group(1) or item_m.group(2) or ""
-                if not item_val:
-                    raise LintError(f"config {rel_path!r} has an empty YAML extends list entry")
-                block_items.append(item_val)
-                j += 1
-            if not block_items:
-                raise LintError(f"config {rel_path!r} has an unparseable YAML extends declaration")
-            targets.extend(block_items)
-            i = j
+                base_indent = len(map_m.group("indent"))
+                j = i + 1
+                block_items: list[str] = []
+                while j < len(lines):
+                    sub = _strip_yaml_comment(lines[j])
+                    if not sub.strip():
+                        j += 1
+                        continue
+                    sub_indent = len(sub) - len(sub.lstrip(" "))
+                    if sub_indent < base_indent or (sub_indent == base_indent and not sub.lstrip(" ").startswith("-")):
+                        break
+                    seq_m = YAML_SEQ_LINE_RE.match(sub)
+                    if not seq_m or not YAML_SIMPLE_SCALAR_RE.match(seq_m.group("val")):
+                        raise LintError(f"config {rel_path!r} has an unsupported YAML extends list entry")
+                    item_val = _unquote_yaml_scalar(seq_m.group("val"))
+                    if not item_val:
+                        raise LintError(f"config {rel_path!r} has an empty YAML extends list entry")
+                    block_items.append(item_val)
+                    j += 1
+                if not block_items:
+                    raise LintError(f"config {rel_path!r} has an empty YAML extends declaration")
+                targets.extend(block_items)
+                i = j
+                continue
+            if val and not (YAML_SIMPLE_SCALAR_RE.match(val) or YAML_SCALAR_LIST_RE.match(val)):
+                raise LintError(f"config {rel_path!r} has an unsupported YAML value for key {key!r}")
+            i += 1
             continue
-        raise LintError(f"config {rel_path!r} has an unparseable YAML extends declaration")
+
+        seq_m = YAML_SEQ_LINE_RE.match(code_line)
+        if seq_m and YAML_SIMPLE_SCALAR_RE.match(seq_m.group("val")):
+            i += 1
+            continue
+
+        raise LintError(f"config {rel_path!r} contains unsupported YAML syntax")
     return targets
 
 
@@ -516,10 +569,8 @@ def _extract_extends_targets(rel_path: str, data: bytes) -> list[str]:
         if posixpath.basename(lower) == "pyproject.toml":
             tool = parsed.get("tool")
             rumdl_cfg = tool.get("rumdl") if isinstance(tool, dict) else None
-            raw_target = rumdl_cfg.get("extends") if isinstance(rumdl_cfg, dict) else None
-        else:
-            raw_target = parsed.get("extends")
-        return _coerce_extends_targets(rel_path, raw_target)
+            return _collect_nested_extends(rel_path, rumdl_cfg) if isinstance(rumdl_cfg, dict) else []
+        return _collect_nested_extends(rel_path, parsed)
     if lower.endswith((".json", ".jsonc")):
         try:
             obj = json.loads(_strip_jsonc(text))
@@ -527,7 +578,7 @@ def _extract_extends_targets(rel_path: str, data: bytes) -> list[str]:
             raise LintError(f"config {rel_path!r} is not valid JSON/JSONC") from exc
         if not isinstance(obj, dict):
             raise LintError(f"config {rel_path!r} must be a JSON object")
-        return _coerce_extends_targets(rel_path, obj.get("extends"))
+        return _collect_nested_extends(rel_path, obj)
     if lower.endswith((".yaml", ".yml")):
         return _extract_yaml_extends_targets(rel_path, text)
     return []
