@@ -68,8 +68,10 @@ git push origin vX.Y.Z
 Pushing a `vMAJOR.MINOR.PATCH` tag triggers [`.github/workflows/release.yml`](../../.github/workflows/release.yml),
 which runs `scripts/check_release_tag.py` to verify the signed annotated tag, confirm the tagged commit is
 reachable from `main` with a passing `CI green` check run, extract the non-empty `## vX.Y.Z (YYYY-MM-DD)` section
-from `CHANGELOG.md`, and create the GitHub Release from a separate checkout-free job (refusing to overwrite any
-existing or draft release).
+from `CHANGELOG.md`, and create the GitHub Release from a separate checkout-free job (re-verifying the live tag
+and refusing to overwrite any existing or draft release). Because GitHub loads a `push`-triggered workflow from
+the tagged commit, this workflow is a guardrail for authorized maintainer releases alongside branch protection
+on `main`, immutable `v*` tag rulesets, and `BASELINE.md`'s zero-outside-collaborator policy.
 
 **Fetch first.** Another session once cut v1.3.0 while this one believed the latest was v1.2.0; the v1.2.1 that followed would have
 moved every caller's pin *backwards*, and was deleted and re-cut. Version tags are immutable (a ruleset forbids deleting or moving them),

@@ -993,6 +993,24 @@ def test_publish_step_daybreak_r1_refuses_moved_tag_two_doc_json_and_unbounded_p
     assert "failed signature or target verification" in proc_unsigned.stdout
     assert not any(c[:2] == ["release", "create"] for c in calls_unsigned)
 
+    p_lightweight = tmp_path / "lightweight"
+    p_lightweight.mkdir()
+    lightweight_ref = json.dumps({"ref": f"refs/tags/{GOOD_TAG}", "object": {"sha": GOOD_COMMIT_SHA, "type": "commit"}})
+    proc_lw, calls_lw = _run_publish_step(p_lightweight, live_ref_json=lightweight_ref)
+    assert proc_lw.returncode == 1
+    assert "not a valid annotated tag" in proc_lw.stdout
+    assert not any(c[:2] == ["release", "create"] for c in calls_lw)
+
+    # Oversized live ref response (> 1 MiB) fails closed.
+    p_oversize = tmp_path / "oversize"
+    p_oversize.mkdir()
+    oversized_ref = json.dumps(
+        {"ref": f"refs/tags/{GOOD_TAG}", "object": {"sha": GOOD_TAG_SHA, "type": "tag"}, "pad": "x" * 1_100_000}
+    )
+    proc_big, calls_big = _run_publish_step(p_oversize, live_ref_json=oversized_ref)
+    assert proc_big.returncode == 1
+    assert not any(c[:2] == ["release", "create"] for c in calls_big)
+
     # Daybreak R1 #2 (Medium/O1): two JSON documents (first holding a draft for this tag, second empty) fail closed.
     p_twodoc = tmp_path / "twodoc"
     p_twodoc.mkdir()

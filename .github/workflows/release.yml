@@ -16,8 +16,19 @@
 #      It uploads the extracted notes as a 1-day artifact together with its SHA-256.
 #   2. `publish` (`contents: write` only, no checkout) downloads the verified notes
 #      artifact, verifies its SHA-256 digest and tag/SHA identity, refuses if a
-#      published or draft release already exists for the tag, and creates the GitHub
-#      Release with the extracted CHANGELOG notes.
+#      published or draft release already exists for the tag, re-verifies the live
+#      signed annotated tag target immediately before creation, and creates the
+#      GitHub Release with the extracted CHANGELOG notes.
+#
+# Trust boundary and limits:
+#   - On a `push` tag event, GitHub loads `.github/workflows/release.yml` from the
+#     tagged commit. This workflow is a release-integrity guardrail for authorized
+#     maintainers (preventing accidental unsigned, off-main, un-CI'd, or
+#     undocumented releases), not a control against an actor who already holds
+#     direct repository write access and a verified signing key (who can already
+#     create releases directly via the API). `BASELINE.md` enforces zero outside
+#     write collaborators, branch protection on `main`, and immutable `v*` tag
+#     rulesets as the platform controls.
 name: Release
 
 on:
