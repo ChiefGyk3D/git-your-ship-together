@@ -28,6 +28,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -408,8 +409,57 @@ def test_every_reusable_workflow_stays_below_github_file_size_ceiling() -> None:
     )
 
 
+def _is_trusted_system_interpreter(path: Path, *, caller_root: Path) -> bool:
+    """Return True only for a non-user-writable, non-group/world-writable system interpreter outside `caller_root`.
+
+    Resolves symlinks via `os.path.realpath` and verifies the resolved binary and every ancestor
+    directory of both `path` and its resolved target cannot be modified by an unprivileged caller
+    step running as the current non-root UID (or by any non-root user when running as root).
+    """
+    if not path.is_absolute():
+        return False
+    real_path = Path(os.path.realpath(path))
+    if real_path.is_relative_to(caller_root.resolve()):
+        return False
+    try:
+        st = os.stat(real_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111) or (st.st_mode & 0o022):
+        return False
+    euid = os.geteuid()
+    if euid == 0:
+        if st.st_uid != 0:
+            return False
+    elif st.st_uid == euid or os.access(real_path, os.W_OK):
+        return False
+
+    seen_dirs: set[Path] = set()
+    for ancestor in (*real_path.parents, *path.parents):
+        if ancestor in seen_dirs:
+            continue
+        seen_dirs.add(ancestor)
+        try:
+            dir_st = os.stat(ancestor)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(dir_st.st_mode):
+            return False
+        if dir_st.st_mode & 0o022:
+            return False
+        if euid == 0:
+            if dir_st.st_uid != 0:
+                return False
+        else:
+            if os.access(ancestor, os.W_OK):
+                return False
+            if ancestor != ancestor.parent and dir_st.st_uid == euid:
+                return False
+    return True
+
+
 def test_python_isolated_mode_and_trusted_interpreter_block_workspace_and_path_hijacks(tmp_path: Path) -> None:
-    """Live subprocess proof: trusted absolute Python + `-I` blocks CWD shadowing AND poisoned `PATH`."""
+    """Live subprocess proof: verified system `/usr/bin/python3 -I` blocks CWD shadowing AND poisoned `PATH`."""
     workspace = tmp_path / "caller-workspace"
     workspace.mkdir()
     poison_bin = tmp_path / "caller-github-path"
@@ -430,8 +480,23 @@ def test_python_isolated_mode_and_trusted_interpreter_block_workspace_and_path_h
     )
     fake_python.chmod(0o755)
 
-    trusted_python = Path(sys.executable).resolve()
-    assert not trusted_python.is_relative_to(tmp_path), "trusted interpreter must live outside caller workspace"
+    # A user-writable decoy interpreter outside `workspace` (e.g., under $RUNNER_TEMP) must be rejected.
+    assert _is_trusted_system_interpreter(fake_python, caller_root=workspace) is False
+
+    system_python = Path("/usr/bin/python3")
+    if sys.platform.startswith("linux") and system_python.exists():
+        assert _is_trusted_system_interpreter(system_python, caller_root=workspace) is True, (
+            "/usr/bin/python3 (resolved via realpath) must be non-user-writable and non-group/world-writable"
+        )
+        # Even a symlink to /usr/bin/python3 inside a user-writable directory must be rejected.
+        sym_python = poison_bin / "sym-python3"
+        sym_python.symlink_to(system_python)
+        assert _is_trusted_system_interpreter(sym_python, caller_root=workspace) is False
+        trusted_python = Path(os.path.realpath(system_python))
+    else:
+        trusted_python = Path(os.path.realpath(sys.executable))
+        assert not trusted_python.is_relative_to(tmp_path), "trusted interpreter must live outside caller workspace"
+
     poisoned_env = {
         **os.environ,
         "PYTHONPATH": str(workspace),
@@ -439,7 +504,7 @@ def test_python_isolated_mode_and_trusted_interpreter_block_workspace_and_path_h
     }
     payload = "import json\nprint(json.dumps({'ok': True}))\n"
 
-    # Positive control: trusted absolute interpreter + -I defeats BOTH poisoned PATH and CWD json.py.
+    # Positive control: verified system interpreter + -I defeats BOTH poisoned PATH and CWD json.py.
     isolated = subprocess.run(
         [str(trusted_python), "-I", "-"],
         input=payload,
@@ -453,7 +518,7 @@ def test_python_isolated_mode_and_trusted_interpreter_block_workspace_and_path_h
     assert isolated.returncode == 0, isolated.stdout + isolated.stderr
     assert isolated.stdout.strip() == '{"ok": true}'
     assert not cwd_sentinel.exists(), "trusted Python -I must never import caller-workspace json.py"
-    assert not path_sentinel.exists(), "trusted absolute Python must never execute poisoned PATH python3"
+    assert not path_sentinel.exists(), "trusted system Python must never execute poisoned PATH python3"
 
     # Negative control 1: without -I, Python imports the caller's planted json.py.
     unisolated = subprocess.run(
@@ -514,8 +579,13 @@ def test_single_quoted_py_heredoc_blocks_shell_expansion(tmp_path: Path) -> None
     assert not sentinel.exists(), "single-quoted <<'PY' must never allow shell command substitution"
 
 
-def test_inline_heredoc_parity_extractor_matches_canonical_script_and_catches_mutation() -> None:
-    """Proof: mutating the raw workflow YAML heredoc and re-running the extractor catches drift."""
+def test_reference_inline_heredoc_parity_extractor_catches_workflow_mutation() -> None:
+    """Reference pattern proof for #176: existing `vendored-drift.yml` vs `scripts/check_vendored_drift.py`.
+
+    Issue #166 is the decision spike; #176 wires `scripts/wiki_build.py` into `wiki-publish.yml`
+    using this exact heredoc parity pattern. Mutating the raw workflow YAML heredoc and re-running
+    the extractor must detect 1-byte drift, and a missing heredoc must fail closed.
+    """
     workflow_text = (WORKFLOWS_DIR / "vendored-drift.yml").read_text(encoding="utf-8")
     canonical = (REPO / "scripts" / "check_vendored_drift.py").read_text(encoding="utf-8")
 
