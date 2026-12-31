@@ -30,6 +30,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -335,6 +336,7 @@ def test_composite_action_exec_check_catches_comment_only_bypass(tmp_path: Path)
     assert _composite_action_executes_script(extra_step_doc, "scripts/ci_gate.py", tmp_path / "extra-step") is False
 
     # Background child inheriting open pipe FDs must never block the non-blocking pipe drain or leak processes.
+    bg_pid_file = tmp_path / "bg-child.pid"
     bg_doc = {
         "runs": {
             "using": "composite",
@@ -344,6 +346,7 @@ def test_composite_action_exec_check_catches_comment_only_bypass(tmp_path: Path)
                     "run": (
                         "set -euo pipefail\n"
                         "sleep 60 >/dev/null 2>&1 &\n"
+                        f"echo $! > '{bg_pid_file}'\n"
                         "python3 -I ./scripts/ci_gate.py\n"
                         'exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
                     ),
@@ -352,6 +355,26 @@ def test_composite_action_exec_check_catches_comment_only_bypass(tmp_path: Path)
         }
     }
     assert _composite_action_executes_script(bg_doc, "scripts/ci_gate.py", tmp_path / "bg-child") is False
+    bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
+
+    def _pid_is_dead(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.is_file():
+            try:
+                tail = stat_path.read_text(encoding="utf-8").rsplit(")", 1)[1].lstrip()
+                return tail.startswith(("Z", "X"))
+            except OSError:
+                return True
+        return False
+
+    deadline = time.monotonic() + 2.0
+    while not _pid_is_dead(bg_pid):
+        assert time.monotonic() < deadline, f"background child {bg_pid} survived process-group kill"
+        time.sleep(0.02)
 
 
 def test_every_reusable_workflow_stays_below_github_file_size_ceiling() -> None:
