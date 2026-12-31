@@ -47,7 +47,8 @@ PURL_RE = re.compile(r"^pkg:[a-z][a-z0-9.+-]*/[^\s\x00-\x1f]{1,500}$")
 ISO_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$")
 REVIEW_BY_RE = re.compile(r"\breview_by:\s*(\d{4}-\d{2}-\d{2})\b")
 HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$")
-URN_URI_RE = re.compile(r"^urn:[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9()+,\-.:=@;$_!*'%/?#]+$")
+URN_URI_RE = re.compile(r"^urn:[a-z0-9][a-z0-9-]{0,31}:(?:[A-Za-z0-9()+,\-.:=@;$_!*'?/#]|%[0-9A-Fa-f]{2})+$")
+HTTPS_PART_RE = re.compile(r"^(?:[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})*$")
 MAX_URI_LEN = 512
 
 MAX_VEX_BYTES = 1_048_576
@@ -421,7 +422,10 @@ def _validate_document_id(value: Any, context: str) -> str:
         raise OpenVEXError(f"{context}: '@id' must be a non-empty URI of at most {MAX_URI_LEN} characters")
     if _has_disallowed_control(value) or any(ch.isspace() for ch in value):
         raise OpenVEXError(f"{context}: '@id' must not contain whitespace or control characters")
-    parsed = urllib.parse.urlsplit(value)
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError as exc:
+        raise OpenVEXError(f"{context}: '@id' is not a valid URI: {_sanitize_for_error(value)}") from exc
     if parsed.scheme == "https":
         if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
             raise OpenVEXError(f"{context}: '@id' https URI must not contain userinfo")
@@ -438,6 +442,12 @@ def _validate_document_id(value: Any, context: str) -> str:
             raise OpenVEXError(f"{context}: '@id' https URI must include an absolute path")
         if any(seg in (".", "..") for seg in parsed.path.split("/")):
             raise OpenVEXError(f"{context}: '@id' https URI path must not contain dot segments")
+        for part in (parsed.path, parsed.query, parsed.fragment):
+            if not HTTPS_PART_RE.fullmatch(part):
+                raise OpenVEXError(
+                    f"{context}: '@id' https URI contains invalid characters or percent encoding: "
+                    f"{_sanitize_for_error(value)}"
+                )
         return value
     if parsed.scheme == "urn":
         if not URN_URI_RE.fullmatch(value):
