@@ -498,6 +498,11 @@ def test_lockfile_bypasses_are_rejected():
         extra_tree=[blob_entry("uv.lock", b"")],
     )
     assert res_empty_with_req.status == audit.UNKNOWN and "empty lockfile" in res_empty_with_req.detail
+    res_empty_req_lock = run_check(
+        {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["requests==2.32.3"]\n'},
+        extra_tree=[blob_entry("requirements-lock.txt", b"")],
+    )
+    assert res_empty_req_lock.status == audit.UNKNOWN and "empty lockfile" in res_empty_req_lock.detail
     # Mutable direct URL or unpinned VCS ref in pyproject.toml FAILS even beside a valid lockfile
     url_toml = '[project]\nname = "a"\ndependencies = ["requests @ https://example.com/mutable.whl"]\n'
     res_url = run_check({"pyproject.toml": url_toml, "uv.lock": UV_LOCK_VALID})
@@ -621,6 +626,11 @@ def test_local_paths_pointing_at_or_through_repository_symlinks_fail():
         extra_tree=symlink_vendor,
     )
     assert res_pkg_nested.status == audit.FAIL
+    res_pkg_dotdot = run_check(
+        {"package.json": json.dumps({"dependencies": {"x": "file:vendor/../safe"}})},
+        extra_tree=symlink_vendor,
+    )
+    assert res_pkg_dotdot.status == audit.FAIL
     res_req = run_check({"requirements.txt": "-e ./vendor\n"}, extra_tree=symlink_vendor)
     assert res_req.status == audit.FAIL
     res_req_local = run_check({"requirements.txt": "./vendor/pkg\n"}, extra_tree=symlink_vendor)

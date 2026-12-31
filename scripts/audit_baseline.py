@@ -48,7 +48,6 @@ import io
 import json
 import math
 import os
-import posixpath
 import re
 import signal
 import stat
@@ -2690,22 +2689,31 @@ def _resolve_repo_relative(
     allow_root: bool = False,
     non_regular_paths: set[str] | None = None,
 ) -> str | None:
-    """Resolve a relative path from `base_file` inside the repository; return None if it escapes or crosses symlinks."""
+    """Resolve a relative path step-by-step from `base_file`; return None if it escapes or crosses symlinks."""
     if not target or target.startswith("/") or "\\" in target or "\x00" in target or "://" in target:
         return None
+    blocked = non_regular_paths or set()
     parent = base_file.rpartition("/")[0]
-    joined = f"{parent}/{target}" if parent else target
-    norm = posixpath.normpath(joined)
-    if norm == ".":
-        return "." if allow_root else None
-    if norm in {"", ".."} or norm.startswith("../"):
-        return None
-    if non_regular_paths:
-        parts = norm.split("/")
-        for idx in range(1, len(parts) + 1):
-            if "/".join(parts[:idx]) in non_regular_paths:
+    stack: list[str] = []
+    if parent:
+        for part in parent.split("/"):
+            stack.append(part)
+            if "/".join(stack) in blocked:
                 return None
-    return norm
+    for part in target.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not stack:
+                return None
+            stack.pop()
+            continue
+        stack.append(part)
+        if "/".join(stack) in blocked:
+            return None
+    if not stack:
+        return "." if allow_root else None
+    return "/".join(stack)
 
 
 def _is_confined_local_editable(
@@ -3453,6 +3461,9 @@ def check_dependencies_pinned(
             continue
         if not is_regular:
             unread.add(f"{shown(path)}: manifest is not a regular file")
+            continue
+        if basename.lower() == "requirements-lock.txt" and size == 0:
+            unread.add(f"{shown(path)}: empty lockfile")
             continue
         if size > MAX_MANIFEST_BYTES:
             unread.add(f"{shown(path)}: manifest exceeds {MAX_MANIFEST_BYTES} bytes")
