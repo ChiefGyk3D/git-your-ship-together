@@ -242,10 +242,14 @@ def test_least_privilege_separation_between_fuzz_and_persist_corpus():
     persist_hr = next(s for s in persist["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
     persist_eps = persist_hr["with"]["allowed-endpoints"]
     assert "${{" not in persist_eps
-    assert "pypi.org" not in persist_eps
-    assert "files.pythonhosted.org" not in persist_eps
-    assert "uploads.github.com:443" in persist_eps.split()
-    assert "api.github.com:443" in persist_eps.split()
+    assert sorted(persist_eps.split()) == [
+        "api.github.com:443",
+        "github.com:443",
+        "objects.githubusercontent.com:443",
+        "release-assets.githubusercontent.com:443",
+        "results-receiver.actions.githubusercontent.com:443",
+        "uploads.github.com:443",
+    ]
 
     stage_upload = _step_by_name(fuzz, "Upload staged fuzz corpus artifact")
     assert stage_upload["with"]["retention-days"] == 1
