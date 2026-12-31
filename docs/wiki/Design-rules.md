@@ -116,13 +116,19 @@ so a cache can save a download and never lower the bar. **Held by.**
 
 ## The workflows never reference this repository by branch
 
-**Why.** A reusable workflow cannot name the commit it runs from, so the Doppler
-steps are inlined into each workflow instead of calling the composite action as
-`@main`. Pointing at `@main` would let a push here change every caller's
-pipeline with no pin, no review and no Dependabot pull request. **Held by.**
-`test_reusable_workflows_never_reference_this_repository_by_branch` and
+**Why.** `steps[*].uses` forbids `${{ }}` expressions at parse time, and a
+commit cannot contain its own SHA, so a reusable workflow cannot pin a composite
+action in this repository to the called workflow's own commit. Pointing at
+`@main` would let a push here change every caller's pipeline with no pin, no
+review and no Dependabot pull request. Reusable workflows therefore inline their
+canonical `scripts/` copies byte for byte under `python3 -I` rather than calling
+composite actions or adding a runtime `job.workflow_sha` checkout; see
+[Called-workflow script delivery](Called-workflow-script-delivery.md) for the
+full spike proof and size-ceiling threshold. **Held by.**
+`test_reusable_workflows_never_reference_this_repository_by_branch`,
 `test_the_inlined_doppler_script_matches_the_composite_action`, which holds the
-four copies byte-identical to `.github/actions/doppler-secrets`.
+four copies byte-identical to `.github/actions/doppler-secrets`, and
+`test_no_reusable_workflow_calls_gyst_or_local_composite_actions`.
 
 ## No `pull_request_target` in the shared workflows
 
