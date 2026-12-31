@@ -33,7 +33,9 @@ jobs:
 ```
 
 A core from another index adds its hosts to `extra-allowed-endpoints`; the ESP32 core's hosts were added on the first
-block-mode run, which is how a new index announces itself.
+block-mode run, which is how a new index announces itself. Right after checkout, the always-required `compile` job runs an
+inlined byte-for-byte copy of `scripts/check-claude-gitlinks.sh` (`claude-gitlink-check: true` by default; set
+`require-claude-worktrees-ignore: true` to also require `.claude/worktrees/` in a repository `.gitignore`).
 
 <!-- inputs -->
 

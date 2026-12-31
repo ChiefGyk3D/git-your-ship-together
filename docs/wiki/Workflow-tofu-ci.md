@@ -51,7 +51,9 @@ jobs:
 `binary: terraform` uses the Terraform the runner image ships instead of downloading OpenTofu. A provider registry or a
 cloud API your plan reaches goes in `extra-allowed-endpoints`. A plan that needs a credential means the Doppler `ci`
 config (or your own) holds a read-only role for it; the maintainer's first consumer still needed that role in Doppler
-before `plan-command` was set.
+before `plan-command` was set. Right after checkout, the always-required `fmt` job runs an inlined byte-for-byte copy
+of `scripts/check-claude-gitlinks.sh` (`claude-gitlink-check: true` by default; set `require-claude-worktrees-ignore: true`
+to also require `.claude/worktrees/` in a repository `.gitignore`).
 
 <!-- inputs -->
 

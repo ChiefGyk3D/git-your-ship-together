@@ -43,7 +43,10 @@ also sets `codeql-languages: actions` and `pip-audit-requirements: ""` on [secur
 job's egress list (`mirror.gcr.io` first with bounded pull retries; default `block` egress guarantees pulls via `mirror.gcr.io`
 or `production.cloudfront.docker.com` and intentionally excludes the shared S3 virtual host; using `ghcr.io` in `distro`
 requires adding `ghcr.io:443 pkg-containers.githubusercontent.com:443` via `extra-allowed-endpoints`), its Kali and Parrot
-pinning and the Fedora caveat are described on the [python-ci](Workflow-python-ci.md) page.
+pinning and the Fedora caveat are described on the [python-ci](Workflow-python-ci.md) page. Right after checkout, the
+always-required `shellcheck` job runs an inlined byte-for-byte copy of `scripts/check-claude-gitlinks.sh`
+(`claude-gitlink-check: true` by default; `require-claude-worktrees-ignore: true` also requires `.claude/worktrees/` in
+a repository `.gitignore`).
 
 <!-- inputs -->
 
