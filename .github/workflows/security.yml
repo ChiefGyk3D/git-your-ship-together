@@ -187,7 +187,7 @@ on:
         type: boolean
         default: true
       semgrep-config:
-        description: Space-separated Semgrep configs, each passed as `--config` (registry packs or repository paths). Empty selects `p/github-actions p/secrets`, adding `p/python` when tracked Python files exist.
+        description: Space-separated Semgrep configs, each passed as `--config` (registry packs or repository paths). Empty selects `p/github-actions p/secrets`, adding `p/python` when tracked Python files (`*.py`) exist, `p/dockerfile` when tracked Dockerfiles (`Dockerfile`, `Dockerfile.*`, `*.dockerfile`) exist, and `p/terraform` when tracked Terraform/OpenTofu files (`*.tf`) exist. Services can opt in to `p/owasp-top-ten` by passing it here alongside the desired packs (a nonempty value replaces the defaults).
         type: string
         default: ""
       semgrep-version:
@@ -2589,19 +2589,39 @@ jobs:
       # SARIF carries them. Metrics are off: nothing about the repository is
       # sent anywhere but the rule download.
       - name: Scan (Semgrep)
+        shell: bash
         env:
           CONFIGS: ${{ inputs.semgrep-config }}
           CONTINUE: ${{ inputs.semgrep-continue-on-error }}
         run: |
           set -euo pipefail
-          if [ -z "$CONFIGS" ]; then
-            CONFIGS="p/github-actions p/secrets"
-            if [ -n "$(git ls-files -- '*.py')" ]; then
-              CONFIGS="p/python $CONFIGS"
+          selected_configs=()
+          if [ -n "$CONFIGS" ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+              if read -r -a line_configs <<< "$line"; then
+                if [ "${#line_configs[@]}" -gt 0 ]; then
+                  selected_configs+=("${line_configs[@]}")
+                fi
+              fi
+            done <<< "$CONFIGS"
+          fi
+          if [ "${#selected_configs[@]}" -eq 0 ]; then
+            py_files=$(git ls-files -- ':(glob)**/*.py')
+            if [ -n "$py_files" ]; then
+              selected_configs+=(p/python)
             fi
+            dockerfile_files=$(git ls-files -- ':(glob)**/Dockerfile' ':(glob)**/Dockerfile.*' ':(glob)**/*.dockerfile')
+            if [ -n "$dockerfile_files" ]; then
+              selected_configs+=(p/dockerfile)
+            fi
+            tf_files=$(git ls-files -- ':(glob)**/*.tf')
+            if [ -n "$tf_files" ]; then
+              selected_configs+=(p/terraform)
+            fi
+            selected_configs+=(p/github-actions p/secrets)
           fi
           args=()
-          for config in $CONFIGS; do args+=(--config "$config"); done
+          for config in "${selected_configs[@]}"; do args+=(--config "$config"); done
           if [ "$CONTINUE" != "true" ]; then args+=(--error); fi
           semgrep scan --metrics=off --sarif --output semgrep.sarif "${args[@]}" .
 

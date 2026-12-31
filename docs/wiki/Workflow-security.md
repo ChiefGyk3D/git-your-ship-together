@@ -150,8 +150,15 @@ jobs:
   for other Pythons), and Snyk exits 2 with "Missing required packages". `--skip-unresolved=true` changed nothing, measured on
   four repositories on 2026-10-03. The workflow therefore scans a `pip freeze` of the environment the lock installed. A
   repository with no lock names its install in `snyk-install-command`.
-- **Semgrep for shell.** No `p/bash` or `p/shell` registry pack exists (the earlier default 404'd, issue #66), so shell-only
-  repositories use `p/github-actions` and `p/secrets`, and [bash-ci](Workflow-bash-ci.md)'s ShellCheck covers the shell.
+- **Semgrep packs follow tracked content, and `p/owasp-top-ten` is opt-in for services.** When `semgrep-config` is empty,
+  the job always runs `p/github-actions` and `p/secrets`, and adds `p/python` when tracked `*.py` files exist,
+  `p/dockerfile` when tracked Dockerfiles (`Dockerfile`, `Dockerfile.*`, `*.dockerfile`) exist, and `p/terraform` when
+  tracked `*.tf` files exist. No `p/bash` or `p/shell` registry pack exists (the earlier default 404'd, issue #66), so
+  shell-only repositories use the two base packs and [bash-ci](Workflow-bash-ci.md)'s ShellCheck covers the shell.
+  Web and API services can opt in to `p/owasp-top-ten` through `semgrep-config` (a nonempty value replaces the
+  auto-detected defaults, so list every pack you want, for example
+  `semgrep-config: "p/python p/dockerfile p/owasp-top-ten p/github-actions p/secrets"`). It stays opt-in so non-service
+  CLI, library and infrastructure repositories do not inherit web-framework noise.
 - **pip-audit and Semgrep are hash-locked.** Both install under `--require-hashes --no-deps --only-binary=:all:` from locks
   carried inside the workflow (source: `.github/requirements/`, copied in by `scripts/tool_locks.py`), because Scorecard flags
   an unhashed `pip install` (issue #87). The Semgrep version is therefore the lock's. `semgrep-version` is **deprecated and
