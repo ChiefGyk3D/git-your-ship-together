@@ -1932,10 +1932,82 @@ if n:
 PY
 }
 
+# Ensure `.claude/worktrees/` is ignored in `.gitignore` so agent worktrees are
+# never committed as mode-160000 gitlinks. Symlinks, non-regular files and files
+# that already ignore `.claude/worktrees/` are left alone.
+write_gitignore() {
+  python3 - "$path/.gitignore" "$out/.gitignore" <<'PY'
+import os
+import stat
+import sys
+
+src, dst = sys.argv[1:3]
+MAX_BYTES = 1024 * 1024
+ENTRY = "# Agent worktrees (prevent accidental gitlinks under .claude/)\n.claude/worktrees/\n"
+COVERING = {
+    ".claude/worktrees/",
+    ".claude/worktrees",
+    "/.claude/worktrees/",
+    "/.claude/worktrees",
+    ".claude/",
+    ".claude",
+    "/.claude/",
+    "/.claude",
+    "**/.claude/worktrees/",
+    "**/.claude/",
+}
+
+if os.path.lexists(dst) and os.path.islink(dst):
+    print("left alone:   destination .gitignore is a symlink; add '.claude/worktrees/' by hand", file=sys.stderr)
+    sys.exit(0)
+
+if not os.path.lexists(src):
+    with open(dst, "w", encoding="utf-8") as fh:
+        fh.write(ENTRY)
+    sys.exit(0)
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(src, flags)
+except OSError:
+    print("left alone:   .gitignore is not a readable regular file; add '.claude/worktrees/' by hand", file=sys.stderr)
+    sys.exit(0)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
+        print("left alone:   .gitignore is not a regular file within 1 MiB; add '.claude/worktrees/' by hand", file=sys.stderr)
+        sys.exit(0)
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        print("left alone:   .gitignore exceeds 1 MiB; add '.claude/worktrees/' by hand", file=sys.stderr)
+        sys.exit(0)
+    text = raw.decode("utf-8")
+except (OSError, UnicodeDecodeError):
+    print("left alone:   .gitignore could not be decoded as UTF-8; add '.claude/worktrees/' by hand", file=sys.stderr)
+    sys.exit(0)
+finally:
+    if fd >= 0:
+        os.close(fd)
+
+lines = [line.strip() for line in text.splitlines()]
+has_cover = any(line in COVERING for line in lines)
+has_negation = any(line.startswith("!") and ".claude" in line for line in lines)
+if has_cover and not has_negation:
+    sys.exit(0)
+
+sep = "" if not text else ("\n" if text.endswith("\n") else "\n\n")
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(text + sep + ENTRY)
+PY
+}
+
 write_files() {
   mkdir -p "$out/.github/workflows"
   write_hook
   write_readme_hook_line
+  write_gitignore
   write_ci
   write_security
   write_release
@@ -2024,6 +2096,9 @@ prepare_branch() {
 commit_and_pr() {
   git -C "$path" add .github .githooks
   [ -f "$path/README.md" ] && git -C "$path" add README.md
+  if [ -f "$path/.gitignore" ] && [ ! -L "$path/.gitignore" ]; then
+    git -C "$path" add -- .gitignore
+  fi
   if git -C "$path" diff --cached --quiet; then
     echo "nothing to commit: the caller files are already in place"
     return 0
@@ -2210,7 +2285,13 @@ if $dry_run; then
   write_files
   echo
   echo "wrote:"
-  (cd "$out" && find .github .githooks -type f 2>/dev/null | sort)
+  (
+    cd "$out"
+    find .github .githooks -type f 2>/dev/null | sort
+    if [ -f .gitignore ] && [ ! -L .gitignore ]; then
+      echo ".gitignore"
+    fi
+  )
   echo
   echo "would apply:"
   settings_plan
