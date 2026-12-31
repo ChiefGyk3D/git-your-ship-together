@@ -740,6 +740,16 @@ def test_ownership_record_protects_foreign_edited_tampered_and_symlinked_outputs
         wb.generate(make_config(repo))
     assert (repo / "wiki-out" / "Home.md").exists()
 
+    # Deleting every generated page while leaving the ownership record also stops regeneration (Daybreak W2 R2).
+    emptied_repo = make_repo(tmp_path / "emptied")
+    run_build(emptied_repo)
+    for page in (emptied_repo / "wiki-out").iterdir():
+        page.unlink()
+    assert (emptied_repo / ".wiki-out.wiki_build").is_file()
+    with pytest.raises(wb.WikiError, match="ownership record already exists"):
+        wb.generate(make_config(emptied_repo))
+    assert list((emptied_repo / "wiki-out").iterdir()) == []
+
     # Restore exact content, then tamper with record.
     (repo / "wiki-out" / "Zed.md").write_text(got["Zed.md"], encoding="utf-8")
     record = repo / ".wiki-out.wiki_build"
@@ -1113,14 +1123,25 @@ def test_pathological_20k_lines_finish_in_linear_time(tmp_path: Path) -> None:
 
 
 def test_multiline_html_attribute_at_column_zero_is_checked_and_rewritten(tmp_path: Path) -> None:
-    """Daybreak W3: href=/src= at column 0 on a continuation line cannot bypass link checks."""
+    """Daybreak W3: href=/src= at column 0 or split across lines cannot bypass link checks."""
     evil = home_with(tmp_path / "evil", '<a\nhref="javascript:alert(1)">x</a>')
     with pytest.raises(wb.WikiError, match="disallowed URL scheme"):
         wb.render(make_config(evil))
 
+    split_evil = home_with(tmp_path / "split", '<a\nhref\n="javascript:alert(1)">x</a>')
+    with pytest.raises(wb.WikiError, match="multi-line HTML attribute"):
+        wb.render(make_config(split_evil))
+
+    split_blank = home_with(tmp_path / "split_blank", '<a\nhref\n\n  = "javascript:alert(1)">x</a>')
+    with pytest.raises(wb.WikiError, match="multi-line HTML attribute"):
+        wb.render(make_config(split_blank))
+
     ok = home_with(tmp_path / "ok", '<a\nhref="alpha.md#sec">x</a>')
     out = run_build(ok)["Home.md"]
     assert '<a\nhref="Alpha#sec">x</a>' in out
+
+    setext = home_with(tmp_path / "setext", "Take action\n===========\n\nBody.\n")
+    assert "Take action\n===========" in run_build(setext)["Home.md"]
 
 
 def test_symlink_walk_bounds_non_markdown_entries(tmp_path: Path) -> None:
