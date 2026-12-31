@@ -340,7 +340,7 @@ def path_exists_confined(root_fd: int, rel_path: str) -> bool:
             os.close(dfd)
 
 
-def ensure_parent_dirs_confined(root_fd: int, rel_path: str) -> None:
+def ensure_parent_dirs_confined(root_fd: int, rel_path: str, *, created_dirs: list[str] | None = None) -> None:
     """Create parent directories for rel_path component-by-component under root_fd with O_NOFOLLOW."""
     validate_relpath(rel_path, label="destination")
     parts = rel_path.split("/")[:-1]
@@ -350,15 +350,19 @@ def ensure_parent_dirs_confined(root_fd: int, rel_path: str) -> None:
     opened_dirs: list[int] = []
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        for seg in parts:
+        for idx, seg in enumerate(parts):
+            created_here = False
             try:
                 os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                created_here = True
             except FileExistsError:
                 pass
             except OSError as exc:
                 raise DocMoveError(
                     f"cannot create directory {q(seg)} for {q(rel_path)}: {exc.strerror or exc}"
                 ) from exc
+            if created_here and created_dirs is not None:
+                created_dirs.append("/".join(parts[: idx + 1]))
             try:
                 next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
@@ -372,13 +376,26 @@ def ensure_parent_dirs_confined(root_fd: int, rel_path: str) -> None:
             os.close(dfd)
 
 
-def atomic_write_confined(root_fd: int, rel_path: str, data: bytes, *, mode: int = 0o644) -> None:
-    """Atomically write data to rel_path under root_fd using dir_fd, O_NOFOLLOW, fsync, and replace."""
+def atomic_write_confined(
+    root_fd: int,
+    rel_path: str,
+    data: bytes,
+    *,
+    mode: int = 0o644,
+    exclusive: bool = False,
+    created_dirs: list[str] | None = None,
+    mutated_paths: list[str] | None = None,
+) -> None:
+    """Atomically write data to rel_path under root_fd using dir_fd, O_NOFOLLOW, fsync, and replace/link.
+
+    When ``exclusive`` is True, publishes the temp file via ``os.link`` so a concurrently created
+    target fails closed with ``DocMoveError`` instead of overwriting it.
+    """
     validate_relpath(rel_path, label="write target")
     if len(data) > MAX_FILE_BYTES:
         raise DocMoveError(f"output {q(rel_path)} exceeds size limit ({MAX_FILE_BYTES} bytes)")
     safe_mode = mode & 0o777
-    ensure_parent_dirs_confined(root_fd, rel_path)
+    ensure_parent_dirs_confined(root_fd, rel_path, created_dirs=created_dirs)
     parts = rel_path.split("/")
     cur_fd = root_fd
     opened_dirs: list[int] = []
@@ -396,15 +413,18 @@ def atomic_write_confined(root_fd: int, rel_path: str, data: bytes, *, mode: int
             opened_dirs.append(next_fd)
             cur_fd = next_fd
         final_name = parts[-1]
-        # Refuse to replace an existing symlink, directory, FIFO, or device.
+        # Refuse to replace an existing symlink, directory, FIFO, or device (or any file if exclusive).
         try:
             existing = os.lstat(final_name, dir_fd=cur_fd)
         except FileNotFoundError:
             existing = None
         except OSError as exc:
             raise DocMoveError(f"cannot inspect target {q(rel_path)}: {exc.strerror or exc}") from exc
-        if existing is not None and not stat.S_ISREG(existing.st_mode):
-            raise DocMoveError(f"refusing to overwrite non-regular file or symlink at {q(rel_path)}")
+        if existing is not None:
+            if exclusive:
+                raise DocMoveError(f"refusing to overwrite existing path {q(rel_path)}")
+            if not stat.S_ISREG(existing.st_mode):
+                raise DocMoveError(f"refusing to overwrite non-regular file or symlink at {q(rel_path)}")
 
         tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         for _ in range(8):
@@ -430,8 +450,21 @@ def atomic_write_confined(root_fd: int, rel_path: str, data: bytes, *, mode: int
         os.close(tmp_fd)
         tmp_fd = None
 
-        os.replace(tmp_name, final_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
-        tmp_name = None
+        if exclusive:
+            try:
+                os.link(tmp_name, final_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+            except FileExistsError as exc:
+                raise DocMoveError(f"refusing to overwrite existing path {q(rel_path)}") from exc
+            if mutated_paths is not None:
+                mutated_paths.append(rel_path)
+            os.unlink(tmp_name, dir_fd=cur_fd)
+            tmp_name = None
+        else:
+            os.replace(tmp_name, final_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+            tmp_name = None
+            if mutated_paths is not None:
+                mutated_paths.append(rel_path)
+
         try:
             os.fsync(cur_fd)
         except OSError as exc:
@@ -2202,24 +2235,23 @@ def _build_stub_content(stub_path: str, target_path: str) -> str:
     return f"Moved to [{escape_md_link_label(label)}]({safe_target}).\n"
 
 
-def _rmdir_empty_parents_confined(root_fd: int, rel_path: str) -> None:
-    """Best-effort removal of empty newly-created parent directories under root_fd with O_NOFOLLOW."""
-    parts = rel_path.split("/")[:-1]
+def _rmdir_confined(root_fd: int, dir_rel_path: str) -> None:
+    """Best-effort removal of one empty directory created by this run under root_fd with O_NOFOLLOW."""
+    parts = dir_rel_path.split("/")
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-    for depth in range(len(parts), 0, -1):
-        cur_fd = root_fd
-        opened_dirs: list[int] = []
-        try:
-            for seg in parts[: depth - 1]:
-                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
-                opened_dirs.append(next_fd)
-                cur_fd = next_fd
-            os.rmdir(parts[depth - 1], dir_fd=cur_fd)
-        except OSError:
-            break
-        finally:
-            for dfd in reversed(opened_dirs):
-                os.close(dfd)
+    cur_fd = root_fd
+    opened_dirs: list[int] = []
+    try:
+        for seg in parts[:-1]:
+            next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            opened_dirs.append(next_fd)
+            cur_fd = next_fd
+        os.rmdir(parts[-1], dir_fd=cur_fd)
+    except OSError:
+        return
+    finally:
+        for dfd in reversed(opened_dirs):
+            os.close(dfd)
 
 
 def _rollback_mutations(
@@ -2228,25 +2260,23 @@ def _rollback_mutations(
     git_bin: str,
     repo: Path,
     written_paths: list[str],
+    created_dirs: list[str],
     unlinked_paths: list[str],
     prior_files: dict[str, tuple[bytes, int]],
     index_updated: bool,
     index_touched: set[str],
     prior_index: dict[str, tuple[str, str]],
 ) -> list[str]:
-    """Restore working-tree files and git index to pre-run state after a mid-migration failure."""
+    """Restore working-tree files, newly created directories, and git index after a mid-migration failure."""
     warnings: list[str] = []
-    newly_created: list[str] = []
 
     for rel_path in reversed(written_paths):
         try:
             if rel_path in prior_files:
                 orig_bytes, orig_mode = prior_files[rel_path]
                 atomic_write_confined(root_fd, rel_path, orig_bytes, mode=orig_mode)
-            else:
-                newly_created.append(rel_path)
-                if path_exists_confined(root_fd, rel_path):
-                    unlink_confined(root_fd, rel_path)
+            elif path_exists_confined(root_fd, rel_path):
+                unlink_confined(root_fd, rel_path)
         except DocMoveError as exc:
             warnings.append(f"restore {q(rel_path)}: {exc}")
 
@@ -2258,8 +2288,8 @@ def _rollback_mutations(
         except DocMoveError as exc:
             warnings.append(f"restore unlinked {q(rel_path)}: {exc}")
 
-    for rel_path in newly_created:
-        _rmdir_empty_parents_confined(root_fd, rel_path)
+    for dir_rel_path in reversed(created_dirs):
+        _rmdir_confined(root_fd, dir_rel_path)
 
     if index_updated:
         restore_removals: list[str] = []
@@ -2436,25 +2466,25 @@ def execute_docmove(
 
         # Step 3a: Pre-hash all staged blobs (destinations, stubs, and report) before mutating
         # the working tree or git index, so any git object-db error fails with zero tree changes.
-        staged_writes: list[tuple[str, bytes, int]] = []
+        staged_writes: list[tuple[str, bytes, int, bool]] = []
         index_additions: list[tuple[str, str, str]] = []
         for dst, (content, mode) in sorted(dest_contents.items()):
             encoded = content.encode("utf-8")
             blob_sha = hash_object_bytes(git_bin, repo, encoded)
             git_mode = "100755" if (mode & 0o111) else "100644"
-            staged_writes.append((dst, encoded, mode))
+            staged_writes.append((dst, encoded, mode, False))
             index_additions.append((git_mode, blob_sha, dst))
 
         for stub_src, content in sorted(stub_contents.items()):
             encoded = content.encode("utf-8")
             blob_sha = hash_object_bytes(git_bin, repo, encoded)
-            staged_writes.append((stub_src, encoded, 0o644))
+            staged_writes.append((stub_src, encoded, 0o644, False))
             index_additions.append(("100644", blob_sha, stub_src))
 
         if clean_report is not None and report_content is not None:
             encoded = report_content.encode("utf-8")
             blob_sha = hash_object_bytes(git_bin, repo, encoded)
-            staged_writes.append((clean_report, encoded, 0o644))
+            staged_writes.append((clean_report, encoded, 0o644, True))
             index_additions.append(("100644", blob_sha, clean_report))
 
         # Only remove/unlink moving sources that are not reused as a destination or redirect stub.
@@ -2463,20 +2493,40 @@ def execute_docmove(
 
         # Step 3b: Apply working-tree mutations and git index update with full rollback on error.
         written_paths: list[str] = []
+        created_dirs: list[str] = []
         unlinked_paths: list[str] = []
         index_updated = False
         try:
-            for rel_path, encoded, mode in staged_writes:
-                atomic_write_confined(root_fd, rel_path, encoded, mode=mode)
-                written_paths.append(rel_path)
+            for rel_path, encoded, mode, exclusive in staged_writes:
+                atomic_write_confined(
+                    root_fd,
+                    rel_path,
+                    encoded,
+                    mode=mode,
+                    exclusive=exclusive,
+                    created_dirs=created_dirs,
+                    mutated_paths=written_paths,
+                )
 
             for rel_path, (content, mode) in sorted(rewritten_unmoved_md.items()):
-                atomic_write_confined(root_fd, rel_path, content.encode("utf-8"), mode=mode)
-                written_paths.append(rel_path)
+                atomic_write_confined(
+                    root_fd,
+                    rel_path,
+                    content.encode("utf-8"),
+                    mode=mode,
+                    created_dirs=created_dirs,
+                    mutated_paths=written_paths,
+                )
 
             for rel_path, (content, mode) in sorted(rewritten_non_md.items()):
-                atomic_write_confined(root_fd, rel_path, content.encode("utf-8"), mode=mode)
-                written_paths.append(rel_path)
+                atomic_write_confined(
+                    root_fd,
+                    rel_path,
+                    content.encode("utf-8"),
+                    mode=mode,
+                    created_dirs=created_dirs,
+                    mutated_paths=written_paths,
+                )
 
             update_git_index(git_bin, repo, removals=removed_sources, additions=index_additions)
             index_updated = True
@@ -2496,6 +2546,7 @@ def execute_docmove(
                 git_bin=git_bin,
                 repo=repo,
                 written_paths=written_paths,
+                created_dirs=created_dirs,
                 unlinked_paths=unlinked_paths,
                 prior_files=prior_files,
                 index_updated=index_updated,

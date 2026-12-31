@@ -915,6 +915,82 @@ def test_rollback_restores_working_tree_and_git_index_on_mid_migration_failure(
     assert not (repo_b / "wiki/Page-A.md").exists()
     assert not (repo_b / "wiki/Page-B.md").exists()
     assert _git(repo_b, "status", "--porcelain").stdout == ""
+    monkeypatch.undo()
+
+    # Case C: Pre-existing empty wiki/ directory is preserved on rollback (never deleted).
+    repo_c = _init_repo(tmp_path / "case_c", {"docs/a.md": "# A\n"})
+    (repo_c / "wiki").mkdir()
+    reg_c = tmp_path / "reg_c.csv"
+    reg_c.write_text("repo_path,page,action,order\ndocs/a.md,Page-A,move,\n", encoding="utf-8")
+    monkeypatch.setattr(docmove, "update_git_index", _boom_index)
+    with pytest.raises(docmove.DocMoveError, match="simulated index write error"):
+        docmove.execute_docmove(repo_c, str(reg_c))
+    assert (repo_c / "wiki").is_dir()
+    assert not (repo_c / "wiki/Page-A.md").exists()
+    monkeypatch.undo()
+
+    # Case D: Directory fsync error AFTER os.replace still rolls back the replaced destination.
+    repo_d = _init_repo(tmp_path / "case_d", {"docs/a.md": "# A\n"})
+    reg_d = tmp_path / "reg_d.csv"
+    reg_d.write_text("repo_path,page,action,order\ndocs/a.md,Page-A,move,\n", encoding="utf-8")
+    real_fsync = os.fsync
+    fsync_calls = {"count": 0}
+
+    def _fail_dir_fsync(fd: int) -> None:
+        fsync_calls["count"] += 1
+        # Call 1 is the temp file fsync; call 2 is the parent directory fsync after os.replace.
+        if fsync_calls["count"] == 2:
+            raise OSError(5, "simulated dir fsync I/O error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _fail_dir_fsync)
+    with pytest.raises(docmove.DocMoveError, match="simulated dir fsync I/O error"):
+        docmove.execute_docmove(repo_d, str(reg_d))
+    assert not (repo_d / "wiki/Page-A.md").exists()
+    assert not (repo_d / "wiki").exists()
+    assert (repo_d / "docs/a.md").read_text(encoding="utf-8") == "# A\n"
+    monkeypatch.undo()
+
+
+def test_exclusive_report_write_refuses_concurrently_created_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path, {"docs/a.md": "# A\n"})
+    reg = tmp_path / "registry.csv"
+    reg.write_text("repo_path,page,action,order\ndocs/a.md,Page-A,move,\n", encoding="utf-8")
+
+    real_write = docmove.atomic_write_confined
+
+    def _plant_concurrent_report(
+        root_fd: int,
+        rel_path: str,
+        data: bytes,
+        *,
+        mode: int = 0o644,
+        exclusive: bool = False,
+        created_dirs: list[str] | None = None,
+        mutated_paths: list[str] | None = None,
+    ) -> None:
+        if rel_path == "where-did-it-go.md":
+            (repo / "where-did-it-go.md").write_text("# Concurrent External File\n", encoding="utf-8")
+        real_write(
+            root_fd,
+            rel_path,
+            data,
+            mode=mode,
+            exclusive=exclusive,
+            created_dirs=created_dirs,
+            mutated_paths=mutated_paths,
+        )
+
+    monkeypatch.setattr(docmove, "atomic_write_confined", _plant_concurrent_report)
+    with pytest.raises(docmove.DocMoveError, match="refusing to overwrite existing path"):
+        docmove.execute_docmove(repo, str(reg), report_path="where-did-it-go.md")
+
+    # External report file stays completely intact and the earlier move was rolled back cleanly!
+    assert (repo / "where-did-it-go.md").read_text(encoding="utf-8") == "# Concurrent External File\n"
+    assert not (repo / "wiki/Page-A.md").exists()
+    assert (repo / "docs/a.md").read_text(encoding="utf-8") == "# A\n"
 
 
 def test_lossless_check_rejects_unbalanced_paren_ref_dest_masking() -> None:
