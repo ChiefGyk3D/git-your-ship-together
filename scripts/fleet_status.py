@@ -99,7 +99,7 @@ EXCEPTION_FILE = re.compile(r"^(EX-\d{4})(?:-[A-Za-z0-9._-]+)?\.md$")
 GYST_USES = re.compile(
     r"^\s*(?:-\s*)?uses:\s*" + re.escape(SHARED_REPO) + r"/\.github/(?:workflows|actions)/[^@\s]+@\S+(?P<rest>.*)$"
 )
-USES_KEY_LINE = re.compile(r"""^\s*(?:-\s*)?(?:uses|'uses'|"uses")\s*:(?P<after>.*)$""")
+USES_KEY_LINE = re.compile(r"""^\s*(?:-\s+)*(?:uses|'uses'|"uses")\s*:(?P<after>.*)$""")
 USES_VALUE = re.compile(r"""^(?:\s*(?P<q>['"])(?P<quoted>[^'"\s]+)(?P=q)|\s+(?P<bare>[^\s#]+))(?P<rest>.*)$""")
 FLOW_MAP_START = re.compile(
     r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)?\{(?P<rest>.*)$"""
@@ -113,7 +113,7 @@ YAML_COMPLEX_CONSTRUCT = re.compile(
 )
 ESCAPED_QUOTED_KEY = re.compile(r"""^\s*(?:-\s*)?"[^"]*\\[^"]*"\s*:""")
 FLOW_USES_ENTRY = re.compile(
-    r"""(?:^|[\s,{])(?:uses|'uses'|"uses")\s*:(?:\s*(?P<q>['"])(?P<quoted>[^'"\s,}]+)(?P=q)|\s+(?P<bare>[^\s#,}]+))"""
+    r"""(?:^|[\s,{\[])(?:uses|'uses'|"uses")\s*:(?:\s*(?P<q>['"])(?P<quoted>[^'"\s,}\]]+)(?P=q)|\s+(?P<bare>[^\s#,}\]]+))"""
 )
 ACTION_REF = re.compile(
     r"^(?P<owner>[A-Za-z0-9][A-Za-z0-9._-]{0,99})/(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]{0,99})"
@@ -424,7 +424,7 @@ def _parse_uses_target(target: str, rest: str, *, strict: bool) -> tuple[str, st
 
 
 def _flow_seq_unsafe(rest: str) -> bool:
-    """Return True if a flow sequence after `[` contains an unquoted `{` or is not closed on this line."""
+    """Return True if a flow sequence contains mapping/complex syntax (`{`, `:`, `?`, `&`, `*`, `!`) or is unclosed."""
     in_single = False
     in_double = False
     depth = 1
@@ -451,14 +451,15 @@ def _flow_seq_unsafe(rest: str) -> bool:
                 in_double = True
             elif ch == "#" and (i == 0 or rest[i - 1].isspace()):
                 break
-            elif ch == "{":
+            elif ch in "{:?&*!":
                 return True
             elif ch == "[":
                 depth += 1
             elif ch == "]":
                 depth -= 1
                 if depth == 0:
-                    return False
+                    tail = rest[i + 1 :].lstrip(" \t")
+                    return bool(tail) and not tail.startswith("#")
         i += 1
     return depth != 0 or in_single or in_double
 

@@ -2047,8 +2047,18 @@ def test_daybreak_f06_yaml_uses_key_variants_cannot_bypass_pin_checks(tmp_path, 
         "    steps: [{ uses: step-security/harden-runner@v2.24.1 }]\n",
         "    steps:\n      [{ uses: step-security/harden-runner@v2.24.1 }]\n",
         '    steps:\n      [\n        "a", { uses: step-security/harden-runner@v2.24.1 }\n      ]\n',
+        "    steps: [uses: step-security/harden-runner@v2.24.1]\n",
+        "    steps:\n      [uses: step-security/harden-runner@v2.24.1]\n",
+        "    steps: ['uses': step-security/harden-runner@v2.24.1]\n",
     ],
-    ids=["inline-flow-seq", "continuation-flow-seq", "multiline-flow-seq"],
+    ids=[
+        "inline-flow-seq",
+        "continuation-flow-seq",
+        "multiline-flow-seq",
+        "inline-flow-pair",
+        "continuation-flow-pair",
+        "quoted-key-flow-pair",
+    ],
 )
 def test_daybreak_f06_flow_sequence_of_mappings_cannot_bypass_strict_canonical_loader(tmp_path, steps_block):
     wf_dir = tmp_path / "flow-seq-wf"
