@@ -345,3 +345,44 @@ jobs:
             rebase) timeout -k 5 60 gh pr merge --auto --rebase --match-head-commit "$HEAD_SHA" "$PR_URL" ;;
             *) echo "::error title=Auto-merge::merge-method must be squash, merge or rebase, not '$safe_method'"; exit 1 ;;
           esac
+
+      - name: Disable auto-merge when this pull request no longer qualifies
+        id: disable
+        if: (success() || failure()) && steps.metadata.outcome != 'skipped' && (steps.decide.outputs.merge != 'true' || steps.app.outcome == 'failure')
+        timeout-minutes: 2
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [[ ! "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error title=Auto-merge::unexpected repository identifier"
+            exit 1
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Auto-merge::unexpected pull request number"
+            exit 1
+          fi
+          if [[ ! "$PR_URL" =~ ^https://[^[:space:]]+/pull/[0-9]+$ ]]; then
+            echo "::error title=Auto-merge::unexpected pull request URL"
+            exit 1
+          fi
+          # If an earlier Dependabot commit queued auto-merge and a later push
+          # (for example, a non-Dependabot commit by a user with write access,
+          # or a major bump) made the pull request ineligible, turn auto-merge
+          # back off so the new head cannot ride the previous authorization.
+          auto_merge_enabled=$(
+            timeout -k 5 60 gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
+              --jq 'if type != "object" then error("expected pull request object") else (.auto_merge != null) end'
+          )
+          if [ "$auto_merge_enabled" = "true" ]; then
+            echo "::notice title=Auto-merge::disabling previously queued auto-merge on ineligible pull request"
+            timeout -k 5 60 gh pr merge --disable-auto "$PR_URL"
+          elif [ "$auto_merge_enabled" != "false" ]; then
+            echo "::error title=Auto-merge::unexpected auto-merge status while checking pull request"
+            exit 1
+          fi

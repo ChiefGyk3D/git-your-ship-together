@@ -286,6 +286,18 @@ def test_app_mint_step_is_pinned_scoped_and_only_used_for_workflow_updates():
     assert merge_step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert "does not merge now" not in merge_step["run"]
 
+    disable_step = _step("disable")
+    assert (
+        disable_step["if"] == "(success() || failure()) && steps.metadata.outcome != 'skipped' "
+        "&& (steps.decide.outputs.merge != 'true' || steps.app.outcome == 'failure')"
+    )
+    assert disable_step["env"] == {
+        "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+        "REPO": "${{ github.repository }}",
+        "PR_NUMBER": "${{ github.event.pull_request.number }}",
+        "PR_URL": "${{ github.event.pull_request.html_url }}",
+    }
+
 
 def test_private_key_is_never_exposed_outside_app_mint_and_zero_template_interpolation_in_run():
     steps = _load()["jobs"]["auto-merge"]["steps"]
@@ -627,4 +639,83 @@ def test_merge_step_rejects_bad_pr_url_head_sha_or_method(tmp_path, pr_url, head
     )
     assert proc.returncode != 0
     assert all(not line.lstrip().startswith("::warning::") for line in proc.stdout.splitlines())
+    assert calls == []
+
+
+# --- disable auto-merge step behavior under bash ----------------------------
+
+
+def _disable_env(**overrides: str) -> dict[str, str]:
+    base = {
+        "GH_TOKEN": "ghs_default_github_token",
+        "REPO": "ChiefGyk3D/typo-sniper",
+        "PR_NUMBER": "73",
+        "PR_URL": "https://github.com/ChiefGyk3D/typo-sniper/pull/73",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_disable_step_turns_off_queued_auto_merge_when_enabled(tmp_path):
+    proc, _, calls = _run_step(
+        "disable",
+        tmp_path,
+        _disable_env(),
+        pr_json=json.dumps({"auto_merge": {"merge_method": "squash"}}),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(calls) == 2
+    assert "repos/ChiefGyk3D/typo-sniper/pulls/73 " in calls[0]
+    assert (
+        calls[1]
+        == "TOKEN=ghs_default_github_token ARGS=pr merge --disable-auto https://github.com/ChiefGyk3D/typo-sniper/pull/73"
+    )
+
+
+def test_disable_step_is_noop_when_auto_merge_is_not_enabled(tmp_path):
+    proc, _, calls = _run_step(
+        "disable",
+        tmp_path,
+        _disable_env(),
+        pr_json=json.dumps({"auto_merge": None}),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert len(calls) == 1
+    assert "pr merge --disable-auto" not in calls[0]
+
+
+def test_disable_step_fails_closed_on_api_or_disable_error(tmp_path):
+    p_api, _, _ = _run_step("disable", tmp_path / "api", _disable_env(), pr_api_exit=1)
+    assert p_api.returncode != 0
+
+    p_bad, _, _ = _run_step("disable", tmp_path / "bad", _disable_env(), pr_json="[]")
+    assert p_bad.returncode != 0
+
+    p_dis, _, _ = _run_step(
+        "disable",
+        tmp_path / "dis",
+        _disable_env(),
+        pr_json=json.dumps({"auto_merge": {"merge_method": "squash"}}),
+        merge_exit=1,
+    )
+    assert p_dis.returncode != 0
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [
+        {"REPO": "owner/repo/../../evil"},
+        {"PR_NUMBER": "73/files"},
+        {"PR_URL": "--admin"},
+        {"PR_URL": "http://github.com/ChiefGyk3D/typo-sniper/pull/73"},
+    ],
+)
+def test_disable_step_rejects_hostile_inputs_fail_closed(tmp_path, bad_env):
+    proc, _, calls = _run_step(
+        "disable",
+        tmp_path,
+        _disable_env(**bad_env),
+        pr_json=json.dumps({"auto_merge": {"merge_method": "squash"}}),
+    )
+    assert proc.returncode != 0
     assert calls == []

@@ -17,7 +17,9 @@ same-repository head, and GitHub gives a fork's pull request a read-only token a
 No `pull_request_target`, no checkout, no code.
 
 A major bump, or a pull request whose update type Dependabot did not report, is left open with a notice. The decision **fails closed**:
-an update type the workflow does not recognise is never merged.
+an update type the workflow does not recognise is never merged, `gh pr merge --auto` pins the verified head commit with
+`--match-head-commit`, and if a subsequent push makes a pull request ineligible (or fails metadata/token checks), any previously
+queued auto-merge is turned back off with `--disable-auto`.
 
 **Optional GitHub App for workflow updates.** When a Dependabot pull request touches `.github/workflows/` and falls behind the
 base branch, GitHub refuses `enablePullRequestAutoMerge` with `GITHUB_TOKEN` because `GITHUB_TOKEN` cannot hold the `workflows`
