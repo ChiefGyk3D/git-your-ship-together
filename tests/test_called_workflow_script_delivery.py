@@ -484,7 +484,8 @@ def test_python_isolated_mode_and_trusted_interpreter_block_workspace_and_path_h
     assert _is_trusted_system_interpreter(fake_python, caller_root=workspace) is False
 
     system_python = Path("/usr/bin/python3")
-    if sys.platform.startswith("linux") and system_python.exists():
+    if sys.platform.startswith("linux"):
+        assert system_python.exists(), "/usr/bin/python3 must exist on Linux runners"
         assert _is_trusted_system_interpreter(system_python, caller_root=workspace) is True, (
             "/usr/bin/python3 (resolved via realpath) must be non-user-writable and non-group/world-writable"
         )
@@ -494,8 +495,11 @@ def test_python_isolated_mode_and_trusted_interpreter_block_workspace_and_path_h
         assert _is_trusted_system_interpreter(sym_python, caller_root=workspace) is False
         trusted_python = Path(os.path.realpath(system_python))
     else:
-        trusted_python = Path(os.path.realpath(sys.executable))
-        assert not trusted_python.is_relative_to(tmp_path), "trusted interpreter must live outside caller workspace"
+        candidate = Path(sys.executable)
+        assert _is_trusted_system_interpreter(candidate, caller_root=workspace) is True, (
+            f"no trusted non-user-writable system interpreter found (checked {candidate})"
+        )
+        trusted_python = Path(os.path.realpath(candidate))
 
     poisoned_env = {
         **os.environ,
