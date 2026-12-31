@@ -381,7 +381,7 @@ Two baseline follow-ups filed with it:
 
 Tracked under epic **#165** (shared docs-to-wiki builder, publish-side tree gate, and identifier-class leak scan):
 
-- **#166** Called-workflow script delivery decision. Complete (`docs/wiki/Called-workflow-script-delivery.md`).
+- **#166** Called-workflow script delivery decision. Complete ([Called-workflow script delivery](Called-workflow-script-delivery.md), `tests/test_called_workflow_script_delivery.py`).
 - **#167** `scripts/wiki_build.py` stdlib-only core builder lifted from SAFO. Complete (#625).
 - **#168** `wiki.toml`: strict config loading and `as-is`, `capitalize`, and `map` page-name rules. Complete.
 - **#169** Recursive source folders and linear-time exclude list with descriptor-relative traversal. Complete.
