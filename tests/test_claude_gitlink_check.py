@@ -295,13 +295,30 @@ def test_fail_closed_on_malformed_ls_files_or_check_ignore_fatal(tmp_path):
     real_git = shutil.which("git")
     assert real_git is not None
 
-    # Fake git returning a malformed ls-files line (missing tab) -> exit 2
+    # Fake git returning malformed ls-files entries (missing tab, bogus header, empty path,
+    # bad stage, trailing newline in header, or non-NUL-terminated tail) -> all exit 2
+    sha40 = "a" * 40
+    sha64 = "b" * 64
+    malformed_payloads = [
+        ("missing-tab", b"160000 " + sha40.encode() + b" 0 no-tab-here\0"),
+        ("bogus-header", b"bogus\t.claude/link\0"),
+        ("empty-path", b"160000 " + sha40.encode() + b" 0\t\0"),
+        ("bad-stage", b"160000 " + sha40.encode() + b" 4\t.claude/link\0"),
+        ("header-newline", b"160000 " + sha40.encode() + b" 0\n\t.claude/link\0"),
+        ("bad-oid-len", b"160000 " + (b"c" * 50) + b" 0\t.claude/link\0"),
+        ("unterminated-tail", b"160000 " + sha40.encode() + b" 0\t.claude/link"),
+        (
+            "valid-then-unterminated-tail",
+            b"100644 " + sha40.encode() + b" 0\tREADME.md\0" + b"160000 " + sha40.encode() + b" 0\t.claude/link",
+        ),
+    ]
+    payload_file = tmp_path / "ls-files.bin"
     fake_git = fake_bin / "git"
     fake_git.write_text(
         f"""#!/usr/bin/env bash
 for a in "$@"; do
   if [ "$a" = "ls-files" ]; then
-    printf '160000 deadbeef 0 no-tab-here\\0'
+    cat {str(payload_file)!r}
     exit 0
   fi
 done
@@ -310,9 +327,22 @@ exec {real_git!r} "$@"
         encoding="utf-8",
     )
     fake_git.chmod(0o700)
-    res_malformed = _run_script(repo, env={"PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"})
-    assert res_malformed.returncode == 2
-    assert "malformed git ls-files entry" in res_malformed.stderr
+    fake_env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+
+    for label, data in malformed_payloads:
+        payload_file.write_bytes(data)
+        res_malformed = _run_script(repo, env=fake_env)
+        assert res_malformed.returncode == 2, f"{label}: expected exit 2, got {res_malformed.returncode}"
+        assert "malformed git ls-files" in res_malformed.stderr, label
+
+    # Positive control: valid SHA-256 (64-hex) normal entry passes, SHA-256 .claude/ gitlink fails with exit 1
+    payload_file.write_bytes(b"100644 " + sha64.encode() + b" 0\tREADME.md\0")
+    res_sha256_ok = _run_script(repo, env=fake_env)
+    assert res_sha256_ok.returncode == 0, res_sha256_ok.stdout + res_sha256_ok.stderr
+
+    payload_file.write_bytes(b"160000 " + sha64.encode() + b" 0\t.claude/worktrees/wt\0")
+    res_sha256_fail = _run_script(repo, env=fake_env)
+    assert res_sha256_fail.returncode == 1, res_sha256_fail.stdout + res_sha256_fail.stderr
 
     # Fake git returning 128 on check-ignore -> exit 2
     fake_git.write_text(

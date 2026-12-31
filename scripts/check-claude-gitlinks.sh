@@ -80,7 +80,14 @@ git --no-optional-locks ls-files -s -z >"$entries" || {
   exit 2
 }
 
+valid_header() {
+  local LC_ALL=C
+  local re='^[0-7]{6} ([0-9a-f]{40}|[0-9a-f]{64}) [0-3]$'
+  [[ $1 =~ $re ]]
+}
+
 status=0
+entry=""
 # -z: NUL-separated, so a path with spaces or newlines is named whole. Format: "<mode> <sha> <stage>\t<path>".
 while IFS= read -r -d '' entry; do
   case $entry in
@@ -90,8 +97,13 @@ while IFS= read -r -d '' entry; do
       exit 2
       ;;
   esac
-  mode=${entry%% *}
+  header=${entry%%$'\t'*}
   path=${entry#*$'\t'}
+  if [ -z "$path" ] || ! valid_header "$header"; then
+    echo "error: malformed git ls-files entry; cannot tell" >&2
+    exit 2
+  fi
+  mode=${header%% *}
   if [ "$mode" = "160000" ]; then
     case $path in
       .claude | .claude/* | */.claude | */.claude/*)
@@ -101,6 +113,10 @@ while IFS= read -r -d '' entry; do
     esac
   fi
 done <"$entries"
+if [ -n "$entry" ]; then
+  echo "error: malformed git ls-files output (unterminated trailing record); cannot tell" >&2
+  exit 2
+fi
 
 is_repo_ignored() {
   local target=$1 rc=0 src="" pat=""
