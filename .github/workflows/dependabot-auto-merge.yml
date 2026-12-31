@@ -173,12 +173,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           export LC_ALL=C
+          safe_text() {
+            local s="${1-}"
+            s="${s//$'\r'/ }"
+            s="${s//$'\n'/ }"
+            printf '%s' "$s"
+          }
+          safe_names=$(safe_text "${NAMES:-this pull request}")
+          safe_update_type=$(safe_text "${UPDATE_TYPE:-none reported}")
+          safe_short_type=$(safe_text "${UPDATE_TYPE#version-update:semver-}")
+          safe_max=$(safe_text "$MAX")
+          safe_method=$(safe_text "$METHOD")
           case "$METHOD" in
             squash|merge|rebase) ;;
-            *) echo "::error title=Auto-merge::merge-method must be squash, merge or rebase, not '$METHOD'"; exit 1 ;;
+            *) echo "::error title=Auto-merge::merge-method must be squash, merge or rebase, not '$safe_method'"; exit 1 ;;
           esac
           if [ -n "$CLIENT_ID" ]; then
             if [ "${#CLIENT_ID}" -gt 128 ] || [[ ! "$CLIENT_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -196,19 +208,19 @@ jobs:
           }
           max=$(rank "$MAX")
           if [ "$max" -eq 0 ]; then
-            echo "::error title=Auto-merge::max-update-type must be patch, minor or major, not '$MAX'"
+            echo "::error title=Auto-merge::max-update-type must be patch, minor or major, not '$safe_max'"
             exit 1
           fi
           # An update type this workflow does not recognise, or none at all,
           # is a reason to stop rather than to guess.
           level=$(rank "${UPDATE_TYPE#version-update:semver-}")
           if [ "$level" -eq 0 ]; then
-            echo "::notice title=Auto-merge::update type '${UPDATE_TYPE:-none reported}' is not a semver bump; leaving ${NAMES:-this pull request} for a human"
+            echo "::notice title=Auto-merge::update type '$safe_update_type' is not a semver bump; leaving $safe_names for a human"
             echo "merge=false" >> "$GITHUB_OUTPUT"
             echo "mint-app-token=false" >> "$GITHUB_OUTPUT"
             exit 0
           elif [ "$level" -gt "$max" ]; then
-            echo "::notice title=Auto-merge::${UPDATE_TYPE#version-update:semver-} is larger than max-update-type=$MAX; leaving ${NAMES:-this pull request} for a human"
+            echo "::notice title=Auto-merge::$safe_short_type is larger than max-update-type=$safe_max; leaving $safe_names for a human"
             echo "merge=false" >> "$GITHUB_OUTPUT"
             echo "mint-app-token=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -222,6 +234,18 @@ jobs:
             fi
             if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
               echo "::error title=Auto-merge::unexpected pull request number"
+              exit 1
+            fi
+            if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error title=Auto-merge::unexpected pull request head SHA"
+              exit 1
+            fi
+            live_head_sha=$(
+              timeout -k 5 60 gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
+                --jq 'if type != "object" then error("expected pull request object") else (.head.sha // "") end'
+            )
+            if [ "$live_head_sha" != "$HEAD_SHA" ]; then
+              echo "::error title=Auto-merge::pull request head moved since this workflow started; refusing to mint an App token or merge an unverified commit"
               exit 1
             fi
             page_results=$(
@@ -262,7 +286,7 @@ jobs:
 
           echo "merge=true" >> "$GITHUB_OUTPUT"
           echo "mint-app-token=$mint_app_token" >> "$GITHUB_OUTPUT"
-          echo "auto-merging ${NAMES:-this pull request} (${UPDATE_TYPE#version-update:semver-}) once the required checks pass"
+          echo "auto-merging $safe_names ($safe_short_type) once the required checks pass"
 
       - name: Mint a one-hour installation token for workflow updates
         id: app
@@ -286,10 +310,17 @@ jobs:
           MINT_APP_TOKEN: ${{ steps.decide.outputs.mint-app-token }}
           APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
           PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           METHOD: ${{ inputs.merge-method }}
         run: |
           set -euo pipefail
           export LC_ALL=C
+          safe_text() {
+            local s="${1-}"
+            s="${s//$'\r'/ }"
+            s="${s//$'\n'/ }"
+            printf '%s' "$s"
+          }
           if [ "$MINT_APP_TOKEN" = "true" ] && [ "$APP_TOKEN_SET" != "true" ]; then
             echo "::error title=Auto-merge::expected a GitHub App installation token for a workflow-touching pull request, but none was minted"
             exit 1
@@ -298,11 +329,19 @@ jobs:
             echo "::error title=Auto-merge::unexpected pull request URL"
             exit 1
           fi
-          # --auto queues the merge behind branch protection; it does not
-          # merge now, and a red check leaves the pull request open.
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=Auto-merge::unexpected pull request head SHA"
+            exit 1
+          fi
+          # --auto enables auto-merge behind branch protection (merging once all
+          # required checks and rules pass, or immediately if already satisfied);
+          # a red required check leaves the pull request open.
+          # --match-head-commit pins the merge to the verified head commit so a
+          # push after metadata inspection cannot sneak through.
+          safe_method=$(safe_text "$METHOD")
           case "$METHOD" in
-            squash) timeout -k 5 60 gh pr merge --auto --squash "$PR_URL" ;;
-            merge) timeout -k 5 60 gh pr merge --auto --merge "$PR_URL" ;;
-            rebase) timeout -k 5 60 gh pr merge --auto --rebase "$PR_URL" ;;
-            *) echo "::error title=Auto-merge::merge-method must be squash, merge or rebase, not '$METHOD'"; exit 1 ;;
+            squash) timeout -k 5 60 gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL" ;;
+            merge) timeout -k 5 60 gh pr merge --auto --merge --match-head-commit "$HEAD_SHA" "$PR_URL" ;;
+            rebase) timeout -k 5 60 gh pr merge --auto --rebase --match-head-commit "$HEAD_SHA" "$PR_URL" ;;
+            *) echo "::error title=Auto-merge::merge-method must be squash, merge or rebase, not '$safe_method'"; exit 1 ;;
           esac

@@ -8,18 +8,20 @@ Held still here:
   touches `.github/workflows/`.
 - Default behavior without the App is unchanged: `GITHUB_TOKEN` is used with zero extra API calls
   and `dependabot/fetch-metadata` never sees the App key or App token.
-- Job gate requires `dependabot[bot]` and a same-repository head; no checkout; `harden-runner`
-  stays in place; zero `${{ }}` template interpolation inside `run:`; every `run:` step passes
-  `shellcheck -s bash`.
+- Job gate requires `dependabot[bot]` and a same-repository head; head SHA is verified live before
+  minting and pinned with `--match-head-commit` on `gh pr merge --auto`; logged metadata/inputs are
+  sanitized against workflow-command newline injection; no checkout; `harden-runner` stays in place;
+  zero `${{ }}` template interpolation inside `run:`; every `run:` step passes `shellcheck -s bash`.
 - Both bash steps (`decide` and `Merge it when the required checks pass`) are executed under bash
   against a stub `gh` (backed by real `jq`) covering normal bumps, workflow-touching bumps,
   multi-page file listings, renames, mixed case, look-alike paths, half-configured App warnings,
-  API failures, empty/non-array/3000-file truncation responses, missing minted token fail-closed,
-  and hostile inputs.
+  moved-head refusals, API failures, empty/non-array/3000-file truncation responses, missing minted
+  token fail-closed, workflow-command injection, and hostile inputs.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -34,6 +36,8 @@ from workflow_files import WORKFLOWS_DIR
 WORKFLOW = WORKFLOWS_DIR / "dependabot-auto-merge.yml"
 REPIN = WORKFLOWS_DIR / "repin.yml"
 AUDIT = WORKFLOWS_DIR / "audit.yml"
+SAMPLE_HEAD_SHA = "a" * 40
+OTHER_HEAD_SHA = "b" * 40
 
 
 def _load(path: Path = WORKFLOW) -> dict:
@@ -57,6 +61,8 @@ def _make_stub_gh(
     *,
     api_pages: list[str] | None = None,
     api_exit: int = 0,
+    pr_json: str | None = None,
+    pr_api_exit: int = 0,
     merge_exit: int = 0,
     raw_api_stdout: str | None = None,
 ) -> tuple[Path, Path]:
@@ -69,6 +75,12 @@ def _make_stub_gh(
     if api_pages is not None:
         for idx, page in enumerate(api_pages):
             (pages_dir / f"page_{idx:03d}.json").write_text(page, encoding="utf-8")
+
+    pr_file = tmp_path / "pr.json"
+    pr_file.write_text(
+        pr_json if pr_json is not None else json.dumps({"head": {"sha": SAMPLE_HEAD_SHA}}),
+        encoding="utf-8",
+    )
 
     jq_bin = shutil.which("jq")
     assert jq_bin is not None, "jq must be installed to test the dependabot-auto-merge jq filter"
@@ -86,6 +98,7 @@ cmd="${{1-}}"
 shift || true
 if [ "$cmd" = "api" ]; then
   jq_expr=""
+  endpoint=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --jq)
@@ -96,27 +109,44 @@ if [ "$cmd" = "api" ]; then
         shift
         ;;
       *)
+        endpoint="$1"
         shift
         ;;
     esac
   done
-  if [ "{api_exit}" -ne 0 ]; then
-    echo "stub gh api failure" >&2
-    exit "{api_exit}"
-  fi
-  if [ -f {str(raw_file)!r} ]; then
-    cat {str(raw_file)!r}
-    exit 0
-  fi
-  for page in {str(pages_dir)!r}/page_*.json; do
-    [ -e "$page" ] || continue
-    if [ -n "$jq_expr" ]; then
-      {jq_bin!r} -r "$jq_expr" "$page"
-    else
-      cat "$page"
-    fi
-  done
-  exit 0
+  case "$endpoint" in
+    */files*)
+      if [ "{api_exit}" -ne 0 ]; then
+        echo "stub gh api files failure" >&2
+        exit "{api_exit}"
+      fi
+      if [ -f {str(raw_file)!r} ]; then
+        cat {str(raw_file)!r}
+        exit 0
+      fi
+      for page in {str(pages_dir)!r}/page_*.json; do
+        [ -e "$page" ] || continue
+        if [ -n "$jq_expr" ]; then
+          {jq_bin!r} -r "$jq_expr" "$page"
+        else
+          cat "$page"
+        fi
+      done
+      exit 0
+      ;;
+    *)
+      if [ "{pr_api_exit}" -ne 0 ]; then
+        echo "stub gh api pr failure" >&2
+        exit "{pr_api_exit}"
+      fi
+      if [ -n "$jq_expr" ]; then
+        {jq_bin!r} -r "$jq_expr" {str(pr_file)!r}
+      else
+        cat {str(pr_file)!r}
+      fi
+      exit 0
+      ;;
+  esac
 elif [ "$cmd" = "pr" ]; then
   exit "{merge_exit}"
 fi
@@ -136,6 +166,8 @@ def _run_step(
     *,
     api_pages: list[str] | None = None,
     api_exit: int = 0,
+    pr_json: str | None = None,
+    pr_api_exit: int = 0,
     merge_exit: int = 0,
     raw_api_stdout: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[str]]:
@@ -143,6 +175,8 @@ def _run_step(
         tmp_path,
         api_pages=api_pages,
         api_exit=api_exit,
+        pr_json=pr_json,
+        pr_api_exit=pr_api_exit,
         merge_exit=merge_exit,
         raw_api_stdout=raw_api_stdout,
     )
@@ -215,6 +249,9 @@ def test_app_mint_step_is_pinned_scoped_and_only_used_for_workflow_updates():
     fetch_step = _step("metadata")
     assert fetch_step["with"] == {"github-token": "${{ secrets.GITHUB_TOKEN }}"}
 
+    decide_step = _step("decide")
+    assert decide_step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+
     app_step = _step("app")
     assert app_step["if"] == "steps.decide.outputs.merge == 'true' && steps.decide.outputs.mint-app-token == 'true'"
     assert re.fullmatch(r"actions/create-github-app-token@[0-9a-f]{40}", app_step["uses"])
@@ -246,6 +283,8 @@ def test_app_mint_step_is_pinned_scoped_and_only_used_for_workflow_updates():
     assert merge_step["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}"
     assert merge_step["env"]["MINT_APP_TOKEN"] == "${{ steps.decide.outputs.mint-app-token }}"
     assert merge_step["env"]["APP_TOKEN_SET"] == "${{ steps.app.outputs.token != '' }}"
+    assert merge_step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert "does not merge now" not in merge_step["run"]
 
 
 def test_private_key_is_never_exposed_outside_app_mint_and_zero_template_interpolation_in_run():
@@ -304,6 +343,7 @@ def _decide_env(**overrides: str) -> dict[str, str]:
         "GH_TOKEN": "ghs_default_github_token",
         "REPO": "ChiefGyk3D/typo-sniper",
         "PR_NUMBER": "73",
+        "HEAD_SHA": SAMPLE_HEAD_SHA,
     }
     base.update(overrides)
     return base
@@ -361,9 +401,11 @@ def test_decide_mints_app_token_when_app_configured_and_pr_touches_workflows(tmp
     )
     assert proc.returncode == 0, proc.stderr
     assert outputs == {"merge": "true", "mint-app-token": "true"}
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert calls[0].startswith("TOKEN=ghs_default_github_token ")
-    assert "repos/ChiefGyk3D/typo-sniper/pulls/73/files?per_page=100" in calls[0]
+    assert "repos/ChiefGyk3D/typo-sniper/pulls/73 " in calls[0]
+    assert calls[1].startswith("TOKEN=ghs_default_github_token ")
+    assert "repos/ChiefGyk3D/typo-sniper/pulls/73/files?per_page=100" in calls[1]
 
 
 @pytest.mark.parametrize(
@@ -385,7 +427,23 @@ def test_decide_skips_app_token_when_pr_does_not_touch_workflows(tmp_path, pages
     )
     assert proc.returncode == 0, proc.stderr
     assert outputs == {"merge": "true", "mint-app-token": "false"}
+    assert len(calls) == 2
+
+
+def test_decide_refuses_when_pr_head_moved_before_mint(tmp_path):
+    proc, outputs, calls = _run_step(
+        "decide",
+        tmp_path,
+        _decide_env(CLIENT_ID="Iv1.1234567890abcdef", APP_KEY_SET="true"),
+        pr_json=json.dumps({"head": {"sha": OTHER_HEAD_SHA}}),
+        api_pages=['[{"filename": ".github/workflows/release.yml"}]'],
+    )
+    assert proc.returncode != 0
+    assert "pull request head moved" in proc.stdout
+    assert outputs == {}
+    # Must stop after the PR head check without even listing files.
     assert len(calls) == 1
+    assert "/files" not in calls[0]
 
 
 def test_decide_warns_and_falls_back_when_app_is_half_configured(tmp_path):
@@ -403,6 +461,38 @@ def test_decide_warns_and_falls_back_when_app_is_half_configured(tmp_path):
     assert calls2 == []
 
 
+def test_decide_sanitizes_newlines_in_logged_metadata_and_inputs(tmp_path):
+    forged = "pkg\n::warning::forged\r\n::error::forged2"
+
+    # Approved bump path
+    p_ok, out_ok, _ = _run_step("decide", tmp_path / "ok", _decide_env(NAMES=forged))
+    assert p_ok.returncode == 0, p_ok.stderr
+    assert out_ok == {"merge": "true", "mint-app-token": "false"}
+    assert all(not line.lstrip().startswith("::warning::") for line in p_ok.stdout.splitlines())
+    assert all(not line.lstrip().startswith("::error::") for line in p_ok.stdout.splitlines())
+
+    # Rejected bump notice path
+    p_maj, out_maj, _ = _run_step(
+        "decide", tmp_path / "maj", _decide_env(UPDATE_TYPE="version-update:semver-major", NAMES=forged)
+    )
+    assert p_maj.returncode == 0, p_maj.stderr
+    assert out_maj == {"merge": "false", "mint-app-token": "false"}
+    assert all(not line.lstrip().startswith("::warning::") for line in p_maj.stdout.splitlines())
+    assert all(not line.lstrip().startswith("::error::") for line in p_maj.stdout.splitlines())
+
+    # Unknown update-type notice path
+    p_unk, _, _ = _run_step("decide", tmp_path / "unk", _decide_env(UPDATE_TYPE=forged, NAMES=forged))
+    assert p_unk.returncode == 0, p_unk.stderr
+    assert all(not line.lstrip().startswith("::warning::") for line in p_unk.stdout.splitlines())
+    assert all(not line.lstrip().startswith("::error::") for line in p_unk.stdout.splitlines())
+
+    # Invalid method error path
+    p_meth, _, _ = _run_step("decide", tmp_path / "meth", _decide_env(METHOD=forged))
+    assert p_meth.returncode != 0
+    assert all(not line.lstrip().startswith("::warning::") for line in p_meth.stdout.splitlines())
+    assert len([line for line in p_meth.stdout.splitlines() if line.lstrip().startswith("::error")]) == 1
+
+
 @pytest.mark.parametrize(
     "bad_env",
     [
@@ -414,6 +504,8 @@ def test_decide_warns_and_falls_back_when_app_is_half_configured(tmp_path):
         {"CLIENT_ID": "a" * 129},
         {"CLIENT_ID": "Iv1.ok", "APP_KEY_SET": "true", "REPO": "owner/repo/../../evil"},
         {"CLIENT_ID": "Iv1.ok", "APP_KEY_SET": "true", "PR_NUMBER": "73/commits"},
+        {"CLIENT_ID": "Iv1.ok", "APP_KEY_SET": "true", "HEAD_SHA": "not-a-sha"},
+        {"CLIENT_ID": "Iv1.ok", "APP_KEY_SET": "true", "HEAD_SHA": "A" * 40},
     ],
 )
 def test_decide_rejects_invalid_or_hostile_inputs_fail_closed(tmp_path, bad_env):
@@ -430,7 +522,15 @@ def test_decide_rejects_invalid_or_hostile_inputs_fail_closed(tmp_path, bad_env)
 def test_decide_fails_closed_on_api_error_empty_list_malformed_json_or_truncation(tmp_path):
     env = _decide_env(CLIENT_ID="Iv1.1234567890abcdef", APP_KEY_SET="true")
 
-    # API error
+    # PR head API error
+    p_pr_err, _, _ = _run_step("decide", tmp_path / "pr_err", env, pr_api_exit=1)
+    assert p_pr_err.returncode != 0
+
+    # PR head non-object JSON
+    p_pr_bad, _, _ = _run_step("decide", tmp_path / "pr_bad", env, pr_json="[]")
+    assert p_pr_bad.returncode != 0
+
+    # Files API error
     p_err, _, _ = _run_step("decide", tmp_path / "err", env, api_exit=1)
     assert p_err.returncode != 0
 
@@ -461,7 +561,7 @@ def test_decide_fails_closed_on_api_error_empty_list_malformed_json_or_truncatio
 
 
 @pytest.mark.parametrize("method", ["squash", "merge", "rebase"])
-def test_merge_step_runs_gh_pr_merge_with_selected_token(tmp_path, method):
+def test_merge_step_runs_gh_pr_merge_with_selected_token_and_pinned_head_sha(tmp_path, method):
     proc, _, calls = _run_step(
         "Merge it when the required checks pass",
         tmp_path,
@@ -470,12 +570,14 @@ def test_merge_step_runs_gh_pr_merge_with_selected_token(tmp_path, method):
             "MINT_APP_TOKEN": "true",
             "APP_TOKEN_SET": "true",
             "PR_URL": "https://github.com/ChiefGyk3D/typo-sniper/pull/73",
+            "HEAD_SHA": SAMPLE_HEAD_SHA,
             "METHOD": method,
         },
     )
     assert proc.returncode == 0, proc.stderr
     assert calls == [
-        f"TOKEN=ghs_minted_app_token ARGS=pr merge --auto --{method} https://github.com/ChiefGyk3D/typo-sniper/pull/73"
+        f"TOKEN=ghs_minted_app_token ARGS=pr merge --auto --{method} --match-head-commit {SAMPLE_HEAD_SHA} "
+        "https://github.com/ChiefGyk3D/typo-sniper/pull/73"
     ]
 
 
@@ -488,6 +590,7 @@ def test_merge_step_fails_closed_when_app_token_expected_but_missing(tmp_path):
             "MINT_APP_TOKEN": "true",
             "APP_TOKEN_SET": "false",
             "PR_URL": "https://github.com/ChiefGyk3D/typo-sniper/pull/73",
+            "HEAD_SHA": SAMPLE_HEAD_SHA,
             "METHOD": "squash",
         },
     )
@@ -497,16 +600,19 @@ def test_merge_step_fails_closed_when_app_token_expected_but_missing(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("pr_url", "method"),
+    ("pr_url", "head_sha", "method"),
     [
-        ("--delete-branch", "squash"),
-        ("http://github.com/ChiefGyk3D/typo-sniper/pull/73", "squash"),
-        ("https://github.com/ChiefGyk3D/typo-sniper/issues/73", "squash"),
-        ("https://github.com/ChiefGyk3D/typo-sniper/pull/73 --admin", "squash"),
-        ("https://github.com/ChiefGyk3D/typo-sniper/pull/73", "invalid"),
+        ("--delete-branch", SAMPLE_HEAD_SHA, "squash"),
+        ("http://github.com/ChiefGyk3D/typo-sniper/pull/73", SAMPLE_HEAD_SHA, "squash"),
+        ("https://github.com/ChiefGyk3D/typo-sniper/issues/73", SAMPLE_HEAD_SHA, "squash"),
+        ("https://github.com/ChiefGyk3D/typo-sniper/pull/73 --admin", SAMPLE_HEAD_SHA, "squash"),
+        ("https://github.com/ChiefGyk3D/typo-sniper/pull/73", "", "squash"),
+        ("https://github.com/ChiefGyk3D/typo-sniper/pull/73", "deadbeef", "squash"),
+        ("https://github.com/ChiefGyk3D/typo-sniper/pull/73", "A" * 40, "squash"),
+        ("https://github.com/ChiefGyk3D/typo-sniper/pull/73", SAMPLE_HEAD_SHA, "invalid\n::warning::forged"),
     ],
 )
-def test_merge_step_rejects_bad_pr_url_or_method(tmp_path, pr_url, method):
+def test_merge_step_rejects_bad_pr_url_head_sha_or_method(tmp_path, pr_url, head_sha, method):
     proc, _, calls = _run_step(
         "Merge it when the required checks pass",
         tmp_path,
@@ -515,8 +621,10 @@ def test_merge_step_rejects_bad_pr_url_or_method(tmp_path, pr_url, method):
             "MINT_APP_TOKEN": "false",
             "APP_TOKEN_SET": "false",
             "PR_URL": pr_url,
+            "HEAD_SHA": head_sha,
             "METHOD": method,
         },
     )
     assert proc.returncode != 0
+    assert all(not line.lstrip().startswith("::warning::") for line in proc.stdout.splitlines())
     assert calls == []
