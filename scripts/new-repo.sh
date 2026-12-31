@@ -446,27 +446,76 @@ detect_doppler() {
     use_doppler=true
     return 0
   fi
-  if [ ! -L "$path/.github" ] && [ ! -L "$path/.github/workflows" ] && [ -d "$path/.github/workflows" ]; then
-    local f
-    for f in "$path"/.github/workflows/*.yml "$path"/.github/workflows/*.yaml; do
-      if [ -L "$f" ] || [ ! -f "$f" ]; then
-        continue
-      fi
-      if head -c 262144 -- "$f" | grep -Ev '^[[:space:]]*#' | grep -Eq 'DOPPLER_IDENTITY_ID|DOPPLER_TOKEN|doppler-project|dopplerhq/'; then
-        use_doppler=true
-        return 0
-      fi
-    done
+  local found
+  found=$(
+    python3 - "$path" <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve(strict=True)
+MAX_BYTES = 262144
+MAX_FILES = 50
+PAT = re.compile(r"DOPPLER_IDENTITY_ID|DOPPLER_TOKEN|doppler-project|dopplerhq/")
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+odir = getattr(os, "O_DIRECTORY", 0)
+
+cur_fd = -1
+try:
+    cur_fd = os.open(root, os.O_RDONLY | odir)
+    for seg in (".github", "workflows"):
+        nxt = os.open(seg, os.O_RDONLY | nofollow | odir, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt
+except OSError:
+    if cur_fd >= 0:
+        os.close(cur_fd)
+    print("false")
+    sys.exit(0)
+
+try:
+    names = sorted(n for n in os.listdir(cur_fd) if n.endswith((".yml", ".yaml")))[:MAX_FILES]
+    for name in names:
+        fd = -1
+        try:
+            fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=cur_fd)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(MAX_BYTES)
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        text = raw.decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            if PAT.search(line):
+                print("true")
+                sys.exit(0)
+finally:
+    os.close(cur_fd)
+
+print("false")
+PY
+  ) || die "failed to inspect workflows for Doppler references"
+  if [ "$found" = "true" ]; then
+    use_doppler=true
   fi
 }
 
 detect_dropped_checks() {
   dropped_checks=()
   [ ${#old_workflows[@]} -gt 0 ] || return 0
-  local line
-  while IFS= read -r -d '' line; do
-    dropped_checks+=("$line")
-  done < <(
+  local line py_pid
+  exec 3< <(
     python3 - "$path" "${old_workflows[@]}" <<'PY'
 import os
 import re
@@ -485,6 +534,22 @@ names = sys.argv[2:22]  # cap at 20 replaced workflows
 MAX_BYTES = 262144
 MAX_ITEMS = 50
 MAX_LEN = 160
+
+SECRET_PAT = re.compile(
+    r"(?i)("
+    r"authorization\s*:|"
+    r"\bbearer\s+\S+|"
+    r"\bbasic\s+[A-Za-z0-9+/=]{8,}|"
+    r"\bx-api-key\s*:|"
+    r"https?://[^/\s:@]+:[^/\s@]+@|"
+    r"(?:^|\s)(?:-u|--user|-H|--header|--token|--password|--passwd|--secret|--api-key)(?:=|\s|$)|"
+    r"\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret[_-]?key|token)\s*=|"
+    r"\b[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASS|PASSWORD|CRED|AUTH)[A-Z0-9_]*\s*=\s*\S+|"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|"
+    r"dp\.(?:st|pt|sa)\.[A-Za-z0-9._-]{8,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{20,})|"
+    r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----"
+    r")"
+)
 
 
 def sanitize(text: str) -> str:
@@ -540,23 +605,24 @@ seen: set[str] = set()
 truncated = 0
 
 for name in names:
+    safe_name = sanitize(name)
     raw = read_safe(root, [".github", "workflows", name])
     if raw is None or len(raw) > MAX_BYTES:
-        entry = f"{sanitize(name)}: (skipped: unreadable or oversized; inspect manually)"
+        entry = f"{safe_name}: (skipped: unreadable or oversized; inspect manually)"
         if entry not in seen:
             seen.add(entry)
             results.append(entry)
         continue
     if yaml is None:
-        entry = f"{sanitize(name)}: (PyYAML not installed; inspect manually)"
+        entry = f"{safe_name}: (PyYAML not installed; inspect manually)"
         if entry not in seen:
             seen.add(entry)
             results.append(entry)
         continue
     try:
         doc = yaml.safe_load(raw.decode("utf-8", errors="replace"))
-    except yaml.YAMLError:
-        entry = f"{sanitize(name)}: (could not parse YAML; inspect manually)"
+    except Exception:
+        entry = f"{safe_name}: (could not parse YAML; inspect manually)"
         if entry not in seen:
             seen.add(entry)
             results.append(entry)
@@ -578,10 +644,16 @@ for name in names:
             run_val = step.get("run")
             if not isinstance(run_val, str) or not run_val.strip():
                 continue
-            label = sanitize(str(job_id))
+            safe_job = sanitize(str(job_id))
+            if SECRET_PAT.search(safe_job):
+                safe_job = "redacted-job"
+            label = safe_job
             step_name = step.get("name")
             if isinstance(step_name, str) and step_name.strip():
-                label = f"{label}/{sanitize(step_name)}"
+                safe_step = sanitize(step_name)
+                if SECRET_PAT.search(safe_step):
+                    safe_step = "redacted-step"
+                label = f"{safe_job}/{safe_step}"
             for raw_line in run_val.splitlines():
                 stripped = raw_line.strip()
                 if not stripped or stripped.startswith("#"):
@@ -589,7 +661,9 @@ for name in names:
                 cmd = sanitize(stripped)
                 if not cmd:
                     continue
-                entry = f"{sanitize(name)} ({label}): {cmd}"
+                if SECRET_PAT.search(stripped) or SECRET_PAT.search(cmd):
+                    cmd = "(redacted: possible credential in command; inspect manually)"
+                entry = f"{safe_name} ({label}): {cmd}"
                 if entry in seen:
                     continue
                 seen.add(entry)
@@ -606,6 +680,12 @@ for item in results:
     out.write(item.encode("utf-8") + b"\0")
 PY
   )
+  py_pid=$!
+  while IFS= read -r -d '' -u 3 line; do
+    dropped_checks+=("$line")
+  done
+  exec 3<&-
+  wait "$py_pid" || die "failed to inspect replaced workflows"
 }
 
 detect_python() {
@@ -698,6 +778,8 @@ py_versions = ""
 declares_pkg = False
 flat_layout_ambiguous = False
 has_dev_extra = False
+dev_extra_has_ruff = False
+dev_extra_has_mypy = False
 has_mypy_pp = False
 smoke_script = ""
 uses_pytest = False
@@ -706,6 +788,8 @@ req_hashed = False
 req_dev_hashed = False
 req_has_pytest = False
 req_dev_has_pytest = False
+req_dev_has_ruff = False
+req_dev_has_mypy = False
 
 if has_pp:
     raw_pp = read_regular("pyproject.toml", MAX_MANIFEST_BYTES)
@@ -742,6 +826,13 @@ if has_pp:
 
     opt_deps = project.get("optional-dependencies") if isinstance(project.get("optional-dependencies"), dict) else {}
     has_dev_extra = "dev" in opt_deps
+    dev_deps = opt_deps.get("dev") if isinstance(opt_deps.get("dev"), list) else []
+    dev_extra_has_ruff = any(
+        isinstance(dep, str) and re.match(r"^\s*ruff(?:[^A-Za-z0-9_-]|$)", dep, re.I) for dep in dev_deps
+    )
+    dev_extra_has_mypy = any(
+        isinstance(dep, str) and re.match(r"^\s*mypy(?:[^A-Za-z0-9_-]|$)", dep, re.I) for dep in dev_deps
+    )
     has_mypy_pp = "mypy" in tool
     if "pytest" in tool:
         uses_pytest = True
@@ -796,24 +887,49 @@ if has_pp:
                 flat_layout_ambiguous = True
 
 
-def scan_req(rel: str) -> tuple[bool, bool]:
+def parse_req_entries(text: str) -> list[str]:
+    entries: list[str] = []
+    buf = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            if buf:
+                entries.append(buf.strip())
+                buf = ""
+            continue
+        line = re.sub(r"\s+#.*$", "", line).strip()
+        if not line:
+            continue
+        if line.endswith("\\"):
+            buf += line[:-1] + " "
+        else:
+            entries.append((buf + line).strip())
+            buf = ""
+    if buf.strip():
+        entries.append(buf.strip())
+    return entries
+
+
+def scan_req(rel: str) -> tuple[bool, bool, bool, bool]:
     raw = read_regular(rel, MAX_MANIFEST_BYTES)
     if raw is None:
-        return False, False
+        return False, False, False, False
     text = raw.decode("utf-8", errors="replace")
-    hashed = "--hash=sha256:" in text
-    has_pt = any(
-        re.match(r"^\s*pytest(?:[^A-Za-z0-9_-]|$)", line, re.I)
-        for line in text.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
+    entries = parse_req_entries(text)
+    active_reqs = [e for e in entries if e and not e.startswith("-")]
+    hashed = bool(active_reqs) and all(
+        re.search(r"--hash=sha(?:256|384|512):[0-9a-fA-F]+", e) is not None for e in active_reqs
     )
-    return hashed, has_pt
+    has_pt = any(re.match(r"^\s*pytest(?:[^A-Za-z0-9_-]|$)", e, re.I) for e in active_reqs)
+    has_rf = any(re.match(r"^\s*ruff(?:[^A-Za-z0-9_-]|$)", e, re.I) for e in active_reqs)
+    has_mp = any(re.match(r"^\s*mypy(?:[^A-Za-z0-9_-]|$)", e, re.I) for e in active_reqs)
+    return hashed, has_pt, has_rf, has_mp
 
 
 if has_req:
-    req_hashed, req_has_pytest = scan_req("requirements.txt")
+    req_hashed, req_has_pytest, _, _ = scan_req("requirements.txt")
 if has_req_dev:
-    req_dev_hashed, req_dev_has_pytest = scan_req("requirements-dev.txt")
+    req_dev_hashed, req_dev_has_pytest, req_dev_has_ruff, req_dev_has_mypy = scan_req("requirements-dev.txt")
 if req_has_pytest or req_dev_has_pytest:
     uses_pytest = True
 
@@ -857,6 +973,8 @@ for k, v in (
     ("declares_pkg", "true" if declares_pkg else "false"),
     ("flat_layout_ambiguous", "true" if flat_layout_ambiguous else "false"),
     ("has_dev_extra", "true" if has_dev_extra else "false"),
+    ("dev_extra_has_ruff", "true" if dev_extra_has_ruff else "false"),
+    ("dev_extra_has_mypy", "true" if dev_extra_has_mypy else "false"),
     ("has_mypy_pp", "true" if has_mypy_pp else "false"),
     ("smoke_script", smoke_script),
     ("test_runner", test_runner),
@@ -864,6 +982,8 @@ for k, v in (
     ("req_hashed", "true" if req_hashed else "false"),
     ("req_dev_hashed", "true" if req_dev_hashed else "false"),
     ("req_has_pytest", "true" if req_has_pytest else "false"),
+    ("req_dev_has_ruff", "true" if req_dev_has_ruff else "false"),
+    ("req_dev_has_mypy", "true" if req_dev_has_mypy else "false"),
 ):
     print(f"{k}={v}")
 PY
@@ -876,9 +996,11 @@ PY
   ) || exit 1
 
   local declares_pkg=false flat_layout_ambiguous=false has_dev_extra=false
+  local dev_extra_has_ruff=false dev_extra_has_mypy=false
   local has_mypy_pp=false smoke_script=""
   local test_runner="pytest" unittest_dir=""
   local req_hashed=false req_dev_hashed=false req_has_pytest=false
+  local req_dev_has_ruff=false req_dev_has_mypy=false
   local k v
   while IFS='=' read -r k v; do
     case $k in
@@ -886,6 +1008,8 @@ PY
       declares_pkg) declares_pkg=$v ;;
       flat_layout_ambiguous) flat_layout_ambiguous=$v ;;
       has_dev_extra) has_dev_extra=$v ;;
+      dev_extra_has_ruff) dev_extra_has_ruff=$v ;;
+      dev_extra_has_mypy) dev_extra_has_mypy=$v ;;
       has_mypy_pp) has_mypy_pp=$v ;;
       smoke_script) smoke_script=$v ;;
       test_runner) test_runner=$v ;;
@@ -893,6 +1017,8 @@ PY
       req_hashed) req_hashed=$v ;;
       req_dev_hashed) req_dev_hashed=$v ;;
       req_has_pytest) req_has_pytest=$v ;;
+      req_dev_has_ruff) req_dev_has_ruff=$v ;;
+      req_dev_has_mypy) req_dev_has_mypy=$v ;;
     esac
   done <<<"$info"
 
@@ -970,12 +1096,26 @@ PY
   fi
 
   # Lint: enforce ruff check and ruff format strictly (no advisory fallback);
-  # add mypy where configured.
+  # add mypy where configured, ensuring every invoked tool is installed.
   local mypy=false
   if is_safe_file mypy.ini || $has_mypy_pp; then mypy=true; fi
   if $mypy; then
-    if $has_req_dev || { $installable && $has_dev_extra; }; then
+    if $has_req_dev; then
       lint_install="$install_cmd"
+      if ! $req_dev_has_ruff; then
+        lint_install="$lint_install"$'\n''pip install "ruff==0.17.3"'
+      fi
+      if ! $req_dev_has_mypy; then
+        lint_install="$lint_install"$'\n''pip install mypy'
+      fi
+    elif $installable && $has_dev_extra; then
+      lint_install="$install_cmd"
+      if ! $dev_extra_has_ruff; then
+        lint_install="$lint_install"$'\n''pip install "ruff==0.17.3"'
+      fi
+      if ! $dev_extra_has_mypy; then
+        lint_install="$lint_install"$'\n''pip install mypy'
+      fi
     else
       lint_install='pip install "ruff==0.17.3" mypy'
     fi
@@ -1801,6 +1941,37 @@ detected_languages_display() {
   printf '%s' "${out_langs[*]}"
 }
 
+format_workflow_names() {
+  # Sanitize workflow filenames for single-line stdout or inline Markdown.
+  local mode=$1
+  shift
+  [ $# -gt 0 ] || return 0
+  python3 - "$mode" "$@" <<'PY'
+import re
+import sys
+import unicodedata
+
+mode = sys.argv[1]
+items = []
+for raw in sys.argv[2:]:
+    cleaned = []
+    for ch in raw:
+        if ch in ("\r", "\n", "\t", "\u0085", "\u2028", "\u2029"):
+            cleaned.append(" ")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            continue
+        else:
+            cleaned.append(ch)
+    s = re.sub(r"\s+", " ", "".join(cleaned)).strip()
+    if mode == "markdown":
+        s = s.replace("`", "'")
+        items.append(f"`{s}`")
+    else:
+        items.append(s)
+print(", ".join(items) if mode == "markdown" else " ".join(items))
+PY
+}
+
 pr_body() {
   local dc safe_dc
   cat <<EOF
@@ -1813,8 +1984,8 @@ What it found and wrote:
 - Package release: $($package && echo "yes (PyPI: $pypi)" || echo no)
 - Doppler: $($use_doppler && echo "yes" || echo "no")
 - Required checks: $(required_checks | paste -sd, | sed 's/,/, /g')
-$(if [ ${#old_workflows[@]} -gt 0 ]; then echo "- Replaced: ${old_workflows[*]}"; fi)
-$(if [ ${#kept_workflows[@]} -gt 0 ]; then echo "- Left alone: ${kept_workflows[*]}"; fi)
+$(if [ ${#old_workflows[@]} -gt 0 ]; then echo "- Replaced: $(format_workflow_names markdown "${old_workflows[@]}")"; fi)
+$(if [ ${#kept_workflows[@]} -gt 0 ]; then echo "- Left alone: $(format_workflow_names markdown "${kept_workflows[@]}")"; fi)
 EOF
   if [ ${#dropped_checks[@]} -gt 0 ]; then
     echo
@@ -1891,8 +2062,16 @@ echo "package:      $package (pypi: $pypi)"
 if $flat_layout_skipped; then echo "editable:     skipped (ambiguous flat layout with multiple top-level dirs)"; fi
 echo "doppler:      $use_doppler"
 echo "config lint:  ${config_cmd:-no}"
-echo "replaces:     ${old_workflows[*]:-nothing}"
-echo "leaves alone: ${kept_workflows[*]:-nothing}"
+if [ ${#old_workflows[@]} -gt 0 ]; then
+  echo "replaces:     $(format_workflow_names plain "${old_workflows[@]}")"
+else
+  echo "replaces:     nothing"
+fi
+if [ ${#kept_workflows[@]} -gt 0 ]; then
+  echo "leaves alone: $(format_workflow_names plain "${kept_workflows[@]}")"
+else
+  echo "leaves alone: nothing"
+fi
 if [ ${#dropped_checks[@]} -gt 0 ]; then
   echo "dropped checks:"
   for dc in "${dropped_checks[@]}"; do

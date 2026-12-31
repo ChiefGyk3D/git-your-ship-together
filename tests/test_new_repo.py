@@ -1109,3 +1109,119 @@ def test_baseline_repos_txt_is_never_mutated_and_prints_exact_followup_when_unli
     assert "repos.txt:    already listed" in res2.stdout
     assert "git checkout -b baseline/add-" not in res2.stdout
     assert repos_file.read_bytes() == before
+
+
+def test_replaced_workflow_secret_bearing_commands_are_redacted(tmp_path):
+    secret_wf = {
+        **STDLIB_NON_PACKAGE,
+        ".github/workflows/ci.yml": (
+            "name: CI\n"
+            "on: push\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - name: Call API\n"
+            "        run: |\n"
+            "          curl -H 'Authorization: Bearer literal-secret-value' https://api.example.com\n"
+            "          python3 scripts/validate.py\n"
+        ),
+    }
+    out = tmp_path / "out"
+    stdout = adopt(write(tmp_path / "tree", secret_wf), out)
+    ci_text = caller_text(out, "ci.yml")
+    assert "literal-secret-value" not in stdout
+    assert "literal-secret-value" not in ci_text
+    assert "redacted: possible credential in command" in stdout
+    assert "redacted: possible credential in command" in ci_text
+    assert "python3 scripts/validate.py" in stdout
+    assert "python3 scripts/validate.py" in ci_text
+    _assert_matches_live_contracts(out)
+
+
+def test_deeply_nested_replaced_workflow_yaml_emits_manual_inspection_warning(tmp_path):
+    nested_wf = {
+        **STDLIB_NON_PACKAGE,
+        ".github/workflows/ci.yml": "[" * 2500 + "]" * 2500 + "\n",
+    }
+    out = tmp_path / "out"
+    stdout = adopt(write(tmp_path / "tree", nested_wf), out)
+    assert "could not parse YAML; inspect manually" in stdout
+    assert "could not parse YAML; inspect manually" in caller_text(out, "ci.yml")
+    _assert_matches_live_contracts(out)
+
+
+def test_commented_or_partial_hash_in_requirements_does_not_enable_require_hashes(tmp_path):
+    commented = {
+        "requirements.txt": "# --hash=sha256:example\nrequests==2.0\n",
+        "tests/test_u.py": "import unittest\n",
+    }
+    out1 = tmp_path / "out1"
+    adopt(write(tmp_path / "t1", commented), out1)
+    assert "--require-hashes" not in workflow(out1, "ci.yml")["jobs"]["ci"]["with"]["install-command"]
+
+    mixed = {
+        "requirements.txt": "requests==2.0 --hash=sha256:abc123\npyyaml==6.0\n",
+        "tests/test_u.py": "import unittest\n",
+    }
+    out2 = tmp_path / "out2"
+    adopt(write(tmp_path / "t2", mixed), out2)
+    assert "--require-hashes" not in workflow(out2, "ci.yml")["jobs"]["ci"]["with"]["install-command"]
+
+    continued = {
+        "requirements.txt": "requests==2.0 \\\n    --hash=sha256:abc123\n",
+        "tests/test_u.py": "import unittest\n",
+    }
+    out3 = tmp_path / "out3"
+    adopt(write(tmp_path / "t3", continued), out3)
+    assert "--require-hashes" in workflow(out3, "ci.yml")["jobs"]["ci"]["with"]["install-command"]
+
+
+def test_lint_install_adds_missing_ruff_and_mypy_when_dev_lock_omits_them(tmp_path):
+    missing_tools = {
+        "pyproject.toml": "[tool.ruff]\nline-length = 100\n",
+        "mypy.ini": "[mypy]\nstrict = True\n",
+        "requirements-dev.txt": "pytest==9.0\n",
+        "tests/test_x.py": "import pytest\n",
+    }
+    out1 = tmp_path / "out1"
+    adopt(write(tmp_path / "t1", missing_tools), out1)
+    lint_install = workflow(out1, "ci.yml")["jobs"]["ci"]["with"]["lint-install-command"]
+    assert 'pip install "ruff==0.17.3"' in lint_install
+    assert "pip install mypy" in lint_install
+
+    has_tools = {
+        "pyproject.toml": "[tool.ruff]\nline-length = 100\n",
+        "mypy.ini": "[mypy]\nstrict = True\n",
+        "requirements-dev.txt": "pytest==9.0\nruff==0.17.3\nmypy==1.15.0\n",
+        "tests/test_x.py": "import pytest\n",
+    }
+    out2 = tmp_path / "out2"
+    adopt(write(tmp_path / "t2", has_tools), out2)
+    lint_install2 = workflow(out2, "ci.yml")["jobs"]["ci"]["with"]["lint-install-command"]
+    assert 'pip install "ruff==0.17.3"' not in lint_install2
+    assert "pip install mypy" not in lint_install2
+
+
+def test_kept_workflow_filename_with_newline_is_sanitized_in_stdout(tmp_path):
+    evil_name = ".github/workflows/extra\n## Forged heading\n.yml"
+    tree = write(tmp_path / "tree", {**STDLIB_NON_PACKAGE, evil_name: "name: Extra\non: push\njobs: {}\n"})
+    out = tmp_path / "out"
+    stdout = adopt(tree, out)
+    assert not any(line.startswith("## Forged heading") for line in stdout.splitlines())
+    assert "leaves alone: extra ## Forged heading .yml" in stdout
+
+
+def test_large_workflow_with_early_doppler_reference_still_detects_doppler(tmp_path):
+    padding = "# " + ("x" * 100 + "\n") * 2000
+    large_wf = {
+        **STDLIB_NON_PACKAGE,
+        ".github/workflows/ci.yml": (
+            "name: CI\non: push\njobs:\n  j:\n    with:\n"
+            "      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}\n" + padding
+        ),
+    }
+    out = tmp_path / "out"
+    stdout = adopt(write(tmp_path / "tree", large_wf), out)
+    assert "doppler:      true" in stdout
+    assert workflow(out, "security.yml")["jobs"]["security"]["with"]["doppler-project"] == "ci"
