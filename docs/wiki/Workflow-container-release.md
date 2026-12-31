@@ -101,6 +101,19 @@ jobs:
 - **A red Trivy scan names what tripped it.** When the scan step fails, a following `Summarize a failed Trivy scan` step (`inputs.trivy && failure()`, 2 minutes at most, no network) prints, from the SARIF the scan already wrote, the totals by SARIF severity, a warning when the gate failed with zero findings matching the gate severity in the SARIF counts (naming whether `trivy-limit-severities-for-sarif` is enabled and highlighting any findings whose `security-severity`, SARIF level, or vendor severity metadata is higher than the SARIF severity), and one row per rule id and file path with its count, secret rules first. It never prints the matched text, a message or a snippet, refuses symlinks and non-regular files, and always exits 0, so it never changes pass or fail. When every secret hit is under `site-packages`, it adds one line pointing at `skip-secret-scan-in-site-packages: true` (opt-in, left off by default; CVE scanning stays on). Source and tests: `scripts/trivy_sarif_summary.py`, `tests/test_trivy_sarif_summary.py`.
 - **Trivy's setuptools finding may be pip's.** pip vendors its own setuptools and msgpack under `pip/_vendor`, so upgrading
   setuptools in the image clears nothing; `pip uninstall -y pip` as the last build step does.
+- **OpenVEX from the risk register (`#122`).** Generate a deterministic OpenVEX v0.2.0 document from `baseline/risk-register.yaml`
+  with `scripts/gen_openvex.py` (defaulting `--where` to `trivy` so `pip-audit`/`dependency-review`-only entries do not suppress
+  Trivy scans unless `--where all` is passed explicitly, deriving `@id` from caller `--repo`/`--document-id` or a neutral
+  `urn:openvex:sha256:...` URI, writing mode `0600`, and rejecting anchors/aliases, merge keys, duplicate keys, invalid URIs,
+  invalid statuses, missing `not_affected` justifications, and expired `review_by` dates) and pass its repository-relative path in
+  `vex-file` (default empty, leaving existing callers unchanged). Both `build` and `build-local` run the stdlib-only validator
+  inlined byte for byte from `scripts/gen_openvex.py` (`python3 -I`, repository-confined descriptor-relative `O_NOFOLLOW`/`O_NONBLOCK`
+  reads, independent outside-workspace `$RUNNER_TEMP` atomic `0600` writes, duplicate-key/depth/`NaN` rejection, strict URI and
+  expiry checks), and export `TRIVY_VEX` so Trivy consumes it without altering the action inputs. On publishing runs, `build`
+  uploads `openvex.json` as a workflow artifact and records its SHA-256 (`vex-sha256`), and the checkout-free `merge` job downloads
+  the artifact, verifies its SHA-256 against `needs.build.outputs.vex-sha256`, attaches it as a keyless cosign OpenVEX attestation
+  (`cosign attest --type openvex`) beside the SPDX SBOM, and verifies that attestation before moving any release tags. Source and
+  tests: `scripts/gen_openvex.py`, `tests/test_openvex.py`.
 - **Registry mirror and bounded pull retry (`#428`).** Both `build` and `build-local` configure BuildKit with
   `[registry."docker.io"] mirrors = ["mirror.gcr.io"]` so Docker Hub base images route through `mirror.gcr.io` without adding
   the shared S3 virtual host to `allowed-endpoints`. The `build` job's `docker pull` of the pushed platform digest retries

@@ -161,7 +161,11 @@ will read months later, so it must cite the code, not the mood.
 4. **For an advisory that cannot be fixed yet** (the newest release is the affected one),
    use the [risk register](Baseline-and-the-weekly-audit.md): a reason, what limits the
    exposure, an owner and an expiry at most 90 days out. An ignore flag in a workflow with
-   no register entry fails the weekly audit.
+   no register entry fails the weekly audit. For Trivy container scans and post-release
+   rescans, `scripts/gen_openvex.py` generates a deterministic OpenVEX v0.2.0 document from
+   the risk register (refusing expired entries or missing justifications) for `vex-file` in
+   [container-release](Workflow-container-release.md) and `rescan-vex-file` in
+   [verify-published](Workflow-verify-published.md).
 
 CodeQL has no in-source suppression marker comparable to `nosemgrep` that this repository
 relies on; dismissal in the Security tab is the route. Whether a dismissed CodeQL alert

@@ -101,6 +101,7 @@ implementation:
 | [`scripts/upstream_sync.py`](../../scripts/upstream_sync.py) | Subcommand succeeded | `SyncError`, open PR blocking branch (`no-open-prs`), unsafe leftover branch (`leftover`), or tag moved (`recheck`) | `argparse` usage error | None |
 | [`scripts/verify_main.py`](../../scripts/verify_main.py) | Phase (`assess`, `dispatch`, `confirm`) succeeded | `Failure` or `ApiError` (red required check, missing/running check after wait, API error) | CLI usage error (`parser.error`) | None |
 | [`scripts/wait-ci.sh`](../../scripts/wait-ci.sh) | Green (and merged with `--merge`) | Red gate, control char in check name, merge blocked, unreadable head, or PR unreadable after merge | Timeout or missing required check | `3` hung, `4` head moved, `5` queued, `6` other checks red, `7` conflict (`--pr`), `64` bad usage |
+| [`scripts/wiki_build.py`](../../scripts/wiki_build.py) | Wiki built cleanly, or `--check` confirmed source docs (and `--out` when set) match with zero drift | `WikiError` (broken/disallowed link, invalid config/filename, symlink/FIFO/traversal/oversize refusal, or `--check` drift) | `argparse` CLI usage error (missing `--out` without `--check`, bad flags) | None |
 
 ## Rules for new scripts
 

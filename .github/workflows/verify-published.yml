@@ -121,6 +121,16 @@ on:
         description: Comma-separated advisory IDs (CVE-..., GHSA-...) the rescan does not fail on. Each one needs an entry for the calling repository in the shared repository's baseline/risk-register.yaml with `trivy` in `where`; the weekly audit reads this input and fails on an ID that has none, or whose review date has passed.
         type: string
         default: ""
+      rescan-vex-file:
+        description: >-
+          Path to the caller's OpenVEX v0.2.0 JSON document (for example generated
+          from baseline/risk-register.yaml with scripts/gen_openvex.py), relative to
+          the repository. Empty means none. When set on a rescan, the repository is
+          checked out read-only, the file is validated (regular file inside the
+          repository, no symlinks, valid OpenVEX v0.2.0 JSON with no expired review_by
+          metadata), and Trivy receives it via `--vex`.
+        type: string
+        default: ""
       rescan-artifact-name:
         description: Name of the workflow artifact that carries the rescan's SARIF and text reports. A caller that calls this workflow twice in one run gives each call its own name.
         type: string
@@ -737,6 +747,564 @@ jobs:
           done
           echo "ignoring $(wc -l < "$RUNNER_TEMP/rescan.trivyignore") accepted advisory ID(s)"
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.rescan-vex-file != ''
+        with:
+          persist-credentials: false
+
+      - name: Validate OpenVEX for rescan
+        if: inputs.rescan-vex-file != ''
+        shell: bash
+        env:
+          VEX_FILE: ${{ inputs.rescan-vex-file }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RUNNER_TEMP:-}" ] || [ ! -d "$RUNNER_TEMP" ] || [ -L "$RUNNER_TEMP" ]; then
+            echo "::error title=openvex::RUNNER_TEMP must be a non-symlink directory"
+            exit 1
+          fi
+          if [[ "$RUNNER_TEMP" == *$'\n'* ]] || [[ "$RUNNER_TEMP" == *$'\r'* ]]; then
+            echo "::error title=openvex::RUNNER_TEMP must not contain newlines"
+            exit 1
+          fi
+          if [ -z "${VEX_FILE:-}" ]; then
+            echo "::error title=openvex::rescan-vex-file must not be empty"
+            exit 1
+          fi
+          case "$VEX_FILE" in
+            -* | /* | */ | *//* | *\\* | . | .. | ./* | ../* | */. | */.. | */./* | */../* | *[[:cntrl:]]* | *[[:space:]]*)
+              echo "::error title=openvex::rescan-vex-file must be a repository-relative path with no traversal, leading '-', backslash, whitespace, or control characters"
+              exit 1
+              ;;
+          esac
+          runner_temp="${RUNNER_TEMP%/}"
+          [ -n "$runner_temp" ] || runner_temp="/"
+          dest="${runner_temp}/rescan.openvex.json"
+          digest="$(python3 -I - "$VEX_FILE" "$dest" <<'PY'
+          from __future__ import annotations
+          # BEGIN openvex_validate
+          import contextlib
+          import datetime as dt
+          import errno
+          import hashlib
+          import json
+          import os
+          import re
+          import stat
+          import sys
+          import urllib.parse
+          from collections.abc import Sequence
+          from pathlib import Path
+          from typing import Any
+
+          OPENVEX_CONTEXT = "https://openvex.dev/ns/v0.2.0"
+          VALID_STATUSES = frozenset({"not_affected", "under_investigation"})
+          VALID_JUSTIFICATIONS = frozenset(
+              {
+                  "component_not_present",
+                  "vulnerable_code_not_present",
+                  "vulnerable_code_not_in_execute_path",
+                  "vulnerable_code_cannot_be_controlled_by_adversary",
+                  "inline_mitigations_already_exist",
+              }
+          )
+          ADVISORY_RE = re.compile(r"^(GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|PYSEC-\d{4}-\d+|CVE-\d{4}-\d{4,})$")
+          PURL_RE = re.compile(r"^pkg:[a-z][a-z0-9.+-]*/[^\s\x00-\x1f]{1,500}$")
+          ISO_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$")
+          REVIEW_BY_RE = re.compile(r"\breview_by:\s*(\d{4}-\d{2}-\d{2})\b")
+          HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$")
+          URN_URI_RE = re.compile(r"^urn:[a-z0-9][a-z0-9-]{0,31}:(?:[A-Za-z0-9()+,\-.:=@;$_!*'?/#]|%[0-9A-Fa-f]{2})+$")
+          HTTPS_PART_RE = re.compile(r"^(?:[A-Za-z0-9._~:/?@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})*$")
+          MAX_URI_LEN = 512
+          MAX_VEX_BYTES = 1_048_576
+          MAX_VEX_DEPTH = 32
+          MAX_VEX_STATEMENTS = 1_000
+          MAX_PRODUCTS_PER_STATEMENT = 128
+          MAX_SUBCOMPONENTS_PER_PRODUCT = 128
+          MAX_ALIASES_PER_STATEMENT = 64
+          MAX_TEXT_LEN = 4_096
+
+          ALLOWED_DOC_KEYS = frozenset(
+              {"@context", "@id", "author", "timestamp", "version", "statements", "last_updated", "tooling", "role"}
+          )
+          ALLOWED_STATEMENT_KEYS = frozenset(
+              {
+                  "vulnerability",
+                  "products",
+                  "status",
+                  "justification",
+                  "impact_statement",
+                  "status_notes",
+                  "timestamp",
+                  "last_updated",
+                  "action_statement",
+                  "action_statement_timestamp",
+              }
+          )
+          ALLOWED_VULN_KEYS = frozenset(("name", "aliases", "@id", "description"))
+          ALLOWED_PRODUCT_KEYS = frozenset(("@id", "subcomponents", "identifiers", "hashes"))
+          ALLOWED_SUBCOMPONENT_KEYS = frozenset(("@id", "identifiers", "hashes"))
+          _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+          _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+          _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _NONBLOCK
+
+
+          class OpenVEXError(Exception):
+              """Raised on any unsafe path, malformed YAML/JSON, schema violation, or expired advisory."""
+
+
+          def _sanitize_for_error(value: str, limit: int = 120) -> str:
+              cleaned = json.dumps(value, allow_nan=False)[1:-1].replace("\x7f", "\\u007f")
+              return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
+
+
+          def _oserr(exc: OSError) -> str:
+              return exc.strerror or type(exc).__name__
+
+
+          def _format_unknown_keys(keys: Sequence[str]) -> str:
+              shown = ", ".join(_sanitize_for_error(str(k), limit=60) for k in keys[:16])
+              return f"{shown} (+{len(keys) - 16} more)" if len(keys) > 16 else shown
+
+
+          def _check_keys(mapping: dict[str, Any], allowed: frozenset[str], ctx: str, label: str = "unknown keys") -> None:
+              unknown = sorted(set(mapping) - allowed)
+              if unknown:
+                  raise OpenVEXError(f"{ctx}: {label}: {_format_unknown_keys(unknown)}")
+
+
+          def _reject_json_constant(token: str) -> Any:
+              raise OpenVEXError(f"non-standard JSON constant: {_sanitize_for_error(token)}")
+
+
+          def _has_disallowed_control(text: str, *, allow_newlines: bool = False) -> bool:
+              for ch in text:
+                  c = ord(ch)
+                  if c == 0x7F or 0x80 <= c <= 0x9F or (c < 0x20 and not (allow_newlines and ch in "\n\r\t")):
+                      return True
+              return False
+
+
+          def _check_path_syntax(path_str: str, *, allow_absolute: bool) -> list[str]:
+              sp = _sanitize_for_error(path_str)
+              if not path_str or _has_disallowed_control(path_str) or "\\" in path_str or path_str.startswith("-"):
+                  raise OpenVEXError(f"invalid path: {sp}")
+              is_abs = path_str.startswith("/")
+              if is_abs and not allow_absolute:
+                  raise OpenVEXError(f"path must be relative: {sp}")
+              parts: list[str] = []
+              for idx, part in enumerate(path_str.split("/")):
+                  if part == "":
+                      if idx == 0 and is_abs:
+                          continue
+                      raise OpenVEXError(f"empty path segment: {sp}")
+                  if part in (".", ".."):
+                      raise OpenVEXError(f"disallowed segment {part!r}: {sp}")
+                  parts.append(part)
+              if not parts:
+                  raise OpenVEXError(f"path names no file: {sp}")
+              return parts
+
+
+          def _open_dir_chain(base_fd: int, parts: Sequence[str], *, close_base: bool) -> int:
+              cur_fd, cur_owned = base_fd, close_base
+              try:
+                  for part in parts:
+                      next_fd = os.open(part, _DIR_FLAGS, dir_fd=cur_fd)
+                      if cur_owned:
+                          os.close(cur_fd)
+                      cur_fd, cur_owned = next_fd, True
+              except OSError as exc:
+                  is_link = exc.errno == errno.ELOOP
+                  if not is_link and exc.errno == errno.ENOTDIR:
+                      with contextlib.suppress(OSError):
+                          is_link = stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode)
+                  if cur_owned:
+                      os.close(cur_fd)
+                  if is_link:
+                      raise OpenVEXError("refusing symlinked directory component") from exc
+                  raise OpenVEXError(f"cannot open directory: {_oserr(exc)}") from exc
+              return cur_fd
+
+
+          def _open_root_dirfd(root: Path) -> int:
+              root_str = str(root)
+              if not root_str or _has_disallowed_control(root_str) or "\\" in root_str:
+                  raise OpenVEXError("invalid confinement root")
+              if not root.is_absolute():
+                  root = Path.cwd() / root
+                  root_str = str(root)
+              if ".." in root.parts:
+                  raise OpenVEXError("confinement root must not contain '..'")
+              dir_parts = [p for p in root_str.split("/") if p]
+              try:
+                  slash_fd = os.open("/", _DIR_FLAGS)
+              except OSError as exc:
+                  raise OpenVEXError(f"cannot open '/': {_oserr(exc)}") from exc
+              return _open_dir_chain(slash_fd, dir_parts, close_base=True) if dir_parts else slash_fd
+
+
+          def _resolve_open_target(path: str | Path, *, root: Path | None) -> tuple[int, str]:
+              path_str = str(path)
+              parts = _check_path_syntax(path_str, allow_absolute=root is None)
+              base_dir = root if root is not None else (Path("/") if path_str.startswith("/") else Path.cwd())
+              root_fd = _open_root_dirfd(base_dir)
+              parent_fd = _open_dir_chain(root_fd, parts[:-1], close_base=True) if len(parts) > 1 else root_fd
+              return parent_fd, parts[-1]
+
+
+          def _read_confined_bytes(path: str | Path, *, root: Path | None = None, max_bytes: int = MAX_VEX_BYTES) -> bytes:
+              sp = _sanitize_for_error(str(path))
+              parent_fd, leaf = _resolve_open_target(path, root=root)
+              fd: int | None = None
+              try:
+                  try:
+                      fd = os.open(leaf, os.O_RDONLY | _NOFOLLOW | _NONBLOCK, dir_fd=parent_fd)
+                  except OSError as exc:
+                      if exc.errno == errno.ELOOP:
+                          raise OpenVEXError(f"refusing symlink: {sp}") from exc
+                      raise OpenVEXError(f"cannot open {sp}: {_oserr(exc)}") from exc
+              finally:
+                  os.close(parent_fd)
+              handle = None
+              try:
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode):
+                      raise OpenVEXError(f"not a regular file: {sp}")
+                  if st.st_size > max_bytes:
+                      raise OpenVEXError(f"file exceeds {max_bytes} byte cap: {sp}")
+                  handle = os.fdopen(fd, "rb")
+                  fd = None
+                  raw = handle.read(max_bytes + 1)
+              except OSError as exc:
+                  raise OpenVEXError(f"cannot read {sp}: {_oserr(exc)}") from exc
+              finally:
+                  if handle is not None:
+                      handle.close()
+                  elif fd is not None:
+                      os.close(fd)
+              if len(raw) > max_bytes:
+                  raise OpenVEXError(f"file exceeds {max_bytes} byte cap: {sp}")
+              return raw
+
+
+          def _write_atomic_bytes(path: str | Path, data: bytes, *, root: Path | None = None, mode: int = 0o600) -> None:
+              sp = _sanitize_for_error(str(path))
+              parent_fd, leaf = _resolve_open_target(path, root=root)
+              tmp_name = f".{leaf}.tmp.{os.urandom(8).hex()}"
+              tmp_created = False
+              try:
+                  try:
+                      existing = os.lstat(leaf, dir_fd=parent_fd)
+                  except FileNotFoundError:
+                      existing = None
+                  except OSError as exc:
+                      raise OpenVEXError(f"cannot inspect output: {_oserr(exc)}") from exc
+                  if existing is not None:
+                      if stat.S_ISLNK(existing.st_mode):
+                          raise OpenVEXError(f"refusing to overwrite symlink: {sp}")
+                      if not stat.S_ISREG(existing.st_mode):
+                          raise OpenVEXError(f"refusing to overwrite non-regular file: {sp}")
+                  try:
+                      out_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, mode, dir_fd=parent_fd)
+                      tmp_created = True
+                  except OSError as exc:
+                      raise OpenVEXError(f"cannot create temp output: {_oserr(exc)}") from exc
+                  try:
+                      view = memoryview(data)
+                      written = 0
+                      while written < len(view):
+                          written += os.write(out_fd, view[written:])
+                      os.fsync(out_fd)
+                  finally:
+                      os.close(out_fd)
+                  try:
+                      os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                      tmp_created = False
+                  except OSError as exc:
+                      raise OpenVEXError(f"cannot replace {sp}: {_oserr(exc)}") from exc
+                  with contextlib.suppress(OSError):
+                      os.fsync(parent_fd)
+              finally:
+                  if tmp_created:
+                      with contextlib.suppress(OSError):
+                          os.unlink(tmp_name, dir_fd=parent_fd)
+                  os.close(parent_fd)
+
+
+          def _check_json_nesting_depth(text: str, max_depth: int) -> None:
+              depth, in_str, esc = 0, False, False
+              for ch in text:
+                  if in_str:
+                      if esc:
+                          esc = False
+                      elif ch == "\\":
+                          esc = True
+                      elif ch == '"':
+                          in_str = False
+                      continue
+                  if ch == '"':
+                      in_str = True
+                  elif ch in "{[":
+                      depth += 1
+                      if depth > max_depth:
+                          raise OpenVEXError(f"JSON nesting depth exceeds {max_depth}")
+                  elif ch in "}]":
+                      depth -= 1
+
+
+          def _loads_json_strict(raw: bytes) -> dict[str, Any]:
+              try:
+                  text = raw.decode("utf-8")
+              except UnicodeDecodeError as exc:
+                  raise OpenVEXError("OpenVEX document is not valid UTF-8") from exc
+              _check_json_nesting_depth(text, MAX_VEX_DEPTH)
+
+              def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                  out: dict[str, Any] = {}
+                  for k, v in pairs:
+                      if k in out:
+                          raise OpenVEXError(f"duplicate JSON key: {_sanitize_for_error(k)}")
+                      out[k] = v
+                  return out
+
+              try:
+                  parsed = json.loads(text, object_pairs_hook=_no_dups, parse_constant=_reject_json_constant)
+              except OpenVEXError:
+                  raise
+              except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+                  raise OpenVEXError(f"invalid OpenVEX JSON: {_sanitize_for_error(str(exc), limit=200)}") from exc
+              if not isinstance(parsed, dict):
+                  raise OpenVEXError("OpenVEX root must be a JSON object")
+              return parsed
+
+
+          def _require_non_empty_str(mapping: dict[str, Any], key: str, ctx: str, *, allow_newlines: bool = False) -> str:
+              val = mapping.get(key)
+              if not isinstance(val, str) or not val.strip():
+                  raise OpenVEXError(f"{ctx}: {key!r} must be a non-empty string")
+              if len(val) > MAX_TEXT_LEN or _has_disallowed_control(val, allow_newlines=allow_newlines):
+                  raise OpenVEXError(f"{ctx}: {key!r} invalid length or control characters")
+              return val
+
+
+          def _check_embedded_review_by(text: str, today: dt.date, ctx: str) -> None:
+              matches = list(REVIEW_BY_RE.finditer(text))
+              if not matches:
+                  raise OpenVEXError(f"{ctx}: missing required 'review_by: YYYY-MM-DD' expiry metadata")
+              for match in matches:
+                  try:
+                      review_by = dt.date.fromisoformat(match.group(1))
+                  except ValueError as exc:
+                      raise OpenVEXError(f"{ctx}: invalid review_by date {match.group(1)!r}") from exc
+                  if review_by < today:
+                      raise OpenVEXError(f"{ctx}: review_by {review_by.isoformat()} has expired (today is {today.isoformat()})")
+
+
+          def _validate_optional_iso_timestamp(mapping: dict[str, Any], key: str, ctx: str) -> None:
+              if key not in mapping:
+                  return
+              ts = _require_non_empty_str(mapping, key, ctx)
+              if not ISO_TIMESTAMP_RE.fullmatch(ts):
+                  raise OpenVEXError(f"{ctx}: {key!r} must be an ISO-8601 UTC timestamp")
+              try:
+                  dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+              except ValueError as exc:
+                  raise OpenVEXError(f"{ctx}: {key!r} invalid calendar timestamp") from exc
+
+
+          def _validate_optional_str_map(mapping: dict[str, Any], key: str, ctx: str) -> None:
+              if key not in mapping:
+                  return
+              val = mapping[key]
+              if not isinstance(val, dict) or len(val) > 32:
+                  raise OpenVEXError(f"{ctx}: {key!r} must be an object with at most 32 entries")
+              for k, v in val.items():
+                  if not isinstance(k, str) or not k.strip() or _has_disallowed_control(k):
+                      raise OpenVEXError(f"{ctx}.{key}: invalid key")
+                  if not isinstance(v, str) or not v.strip() or len(v) > MAX_TEXT_LEN or _has_disallowed_control(v):
+                      raise OpenVEXError(f"{ctx}.{key}: invalid value")
+
+
+          def _validate_purl(value: Any, ctx: str) -> str:
+              if not isinstance(value, str) or not PURL_RE.fullmatch(value):
+                  raise OpenVEXError(f"{ctx}: invalid Package URL (PURL): {_sanitize_for_error(str(value))}")
+              return value
+
+
+          def _validate_document_id(value: Any, ctx: str) -> str:
+              if not isinstance(value, str) or not value or len(value) > MAX_URI_LEN:
+                  raise OpenVEXError(f"{ctx}: '@id' must be a non-empty URI <= {MAX_URI_LEN} chars")
+              if _has_disallowed_control(value) or any(ch.isspace() for ch in value):
+                  raise OpenVEXError(f"{ctx}: '@id' must not contain whitespace or control chars")
+              try:
+                  parsed = urllib.parse.urlsplit(value)
+              except ValueError as exc:
+                  raise OpenVEXError(f"{ctx}: '@id' invalid URI: {_sanitize_for_error(value)}") from exc
+              if parsed.scheme == "https":
+                  if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+                      raise OpenVEXError(f"{ctx}: '@id' must not contain userinfo")
+                  if not parsed.hostname or not HOSTNAME_RE.fullmatch(parsed.hostname):
+                      raise OpenVEXError(f"{ctx}: '@id' invalid host: {_sanitize_for_error(value)}")
+                  try:
+                      port = parsed.port
+                  except ValueError as exc:
+                      raise OpenVEXError(f"{ctx}: '@id' invalid port") from exc
+                  if port is not None and not (1 <= port <= 65535):
+                      raise OpenVEXError(f"{ctx}: '@id' port out of range")
+                  if not parsed.path.startswith("/") or any(seg in (".", "..") for seg in parsed.path.split("/")):
+                      raise OpenVEXError(f"{ctx}: '@id' invalid path: {_sanitize_for_error(value)}")
+                  for part in (parsed.path, parsed.query, parsed.fragment):
+                      if not HTTPS_PART_RE.fullmatch(part):
+                          raise OpenVEXError(f"{ctx}: '@id' invalid URI chars: {_sanitize_for_error(value)}")
+                  return value
+              if parsed.scheme == "urn" and URN_URI_RE.fullmatch(value):
+                  return value
+              raise OpenVEXError(f"{ctx}: '@id' must be an https:// or urn: URI, got {_sanitize_for_error(value)}")
+
+
+          def _validate_product_obj(obj: Any, allowed: frozenset[str], ctx: str) -> dict[str, Any]:
+              if not isinstance(obj, dict):
+                  raise OpenVEXError(f"{ctx}: must be an object")
+              _check_keys(obj, allowed, ctx)
+              _validate_purl(obj.get("@id"), ctx)
+              _validate_optional_str_map(obj, "identifiers", ctx)
+              _validate_optional_str_map(obj, "hashes", ctx)
+              return obj
+
+
+          def validate_openvex_doc(doc: dict[str, Any], *, today: dt.date | None = None) -> dict[str, Any]:
+              """Validate an OpenVEX v0.2.0 JSON object, failing closed on any schema or expiry violation."""
+              eval_today = today or dt.datetime.now(dt.UTC).date()
+              _check_keys(doc, ALLOWED_DOC_KEYS, "OpenVEX document", "unknown top-level keys")
+              if doc.get("@context") != OPENVEX_CONTEXT:
+                  raise OpenVEXError(f"OpenVEX @context must be {OPENVEX_CONTEXT!r}")
+              _validate_document_id(doc.get("@id"), "OpenVEX document")
+              _require_non_empty_str(doc, "author", "OpenVEX document")
+              if "timestamp" not in doc:
+                  raise OpenVEXError("OpenVEX document: 'timestamp' must be a non-empty string")
+              _validate_optional_iso_timestamp(doc, "timestamp", "OpenVEX document")
+              _validate_optional_iso_timestamp(doc, "last_updated", "OpenVEX document")
+              for k in ("tooling", "role"):
+                  if k in doc:
+                      _require_non_empty_str(doc, k, "OpenVEX document")
+              version = doc.get("version")
+              if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                  raise OpenVEXError("OpenVEX document: 'version' must be a positive integer")
+              statements = doc.get("statements")
+              if not isinstance(statements, list) or len(statements) > MAX_VEX_STATEMENTS:
+                  raise OpenVEXError(f"OpenVEX document: 'statements' must be a list of <= {MAX_VEX_STATEMENTS}")
+              for idx, stmt in enumerate(statements):
+                  ctx = f"statement[{idx}]"
+                  if not isinstance(stmt, dict):
+                      raise OpenVEXError(f"{ctx}: must be a JSON object")
+                  _check_keys(stmt, ALLOWED_STATEMENT_KEYS, ctx)
+                  vuln = stmt.get("vulnerability")
+                  if not isinstance(vuln, dict):
+                      raise OpenVEXError(f"{ctx}: 'vulnerability' must be an object")
+                  vctx = f"{ctx}.vulnerability"
+                  _check_keys(vuln, ALLOWED_VULN_KEYS, vctx)
+                  vname = _require_non_empty_str(vuln, "name", vctx)
+                  if not ADVISORY_RE.fullmatch(vname):
+                      raise OpenVEXError(f"{vctx}: invalid advisory ID {_sanitize_for_error(vname)}")
+                  if "@id" in vuln:
+                      _validate_document_id(vuln.get("@id"), vctx)
+                  if "description" in vuln:
+                      _require_non_empty_str(vuln, "description", vctx, allow_newlines=True)
+                  if "aliases" in vuln:
+                      aliases = vuln["aliases"]
+                      if not isinstance(aliases, list) or len(aliases) > MAX_ALIASES_PER_STATEMENT:
+                          raise OpenVEXError(f"{vctx}: 'aliases' invalid list")
+                      for alias in aliases:
+                          if not isinstance(alias, str) or not ADVISORY_RE.fullmatch(alias):
+                              raise OpenVEXError(f"{vctx}: invalid alias {_sanitize_for_error(str(alias))}")
+                  products = stmt.get("products")
+                  if not isinstance(products, list) or not products or len(products) > MAX_PRODUCTS_PER_STATEMENT:
+                      raise OpenVEXError(f"{ctx}: 'products' must be a non-empty list")
+                  for pidx, prod in enumerate(products):
+                      pctx = f"{ctx}.products[{pidx}]"
+                      pobj = _validate_product_obj(prod, ALLOWED_PRODUCT_KEYS, pctx)
+                      if "subcomponents" in pobj:
+                          subs = pobj["subcomponents"]
+                          if not isinstance(subs, list) or not subs or len(subs) > MAX_SUBCOMPONENTS_PER_PRODUCT:
+                              raise OpenVEXError(f"{pctx}: 'subcomponents' invalid list")
+                          for sidx, sub in enumerate(subs):
+                              _validate_product_obj(sub, ALLOWED_SUBCOMPONENT_KEYS, f"{pctx}.subcomponents[{sidx}]")
+                  sctx = f"{ctx} ({vname})"
+                  for tk in ("timestamp", "last_updated", "action_statement_timestamp"):
+                      _validate_optional_iso_timestamp(stmt, tk, sctx)
+                  if "action_statement" in stmt:
+                      _require_non_empty_str(stmt, "action_statement", sctx, allow_newlines=True)
+                  status = stmt.get("status")
+                  if not isinstance(status, str) or status not in VALID_STATUSES:
+                      raise OpenVEXError(f"{sctx}: invalid status {_sanitize_for_error(str(status))}")
+                  if status == "not_affected":
+                      if not isinstance(stmt.get("justification"), str) or stmt["justification"] not in VALID_JUSTIFICATIONS:
+                          raise OpenVEXError(f"{sctx}: 'not_affected' requires a valid OpenVEX justification")
+                      req_k, opt_k = "impact_statement", "status_notes"
+                  else:
+                      if "justification" in stmt and stmt["justification"] is not None:
+                          raise OpenVEXError(f"{sctx}: 'justification' is only allowed for 'not_affected'")
+                      req_k, opt_k = "status_notes", "impact_statement"
+                  _check_embedded_review_by(_require_non_empty_str(stmt, req_k, sctx, allow_newlines=True), eval_today, sctx)
+                  if opt_k in stmt:
+                      _check_embedded_review_by(_require_non_empty_str(stmt, opt_k, sctx, allow_newlines=True), eval_today, sctx)
+              return doc
+
+
+          def validate_openvex_file(
+              src: str | Path,
+              *,
+              copy_to: str | Path | None = None,
+              root: Path | None = None,
+              copy_root: Path | None = None,
+              today: dt.date | None = None,
+          ) -> str:
+              """Read, strictly validate, and optionally atomically copy an OpenVEX JSON file; return its SHA-256."""
+              raw = _read_confined_bytes(src, root=root, max_bytes=MAX_VEX_BYTES)
+              doc = _loads_json_strict(raw)
+              validate_openvex_doc(doc, today=today)
+              canonical = (json.dumps(doc, indent=2, ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
+              digest = hashlib.sha256(canonical).hexdigest()
+              if copy_to is not None:
+                  _write_atomic_bytes(copy_to, canonical, root=copy_root, mode=0o600)
+              return digest
+
+
+          def _validate_cli(argv: Sequence[str]) -> int:
+              if len(argv) != 2:
+                  print("openvex-validate: expected <src> <dst>", file=sys.stderr)
+                  return 1
+              try:
+                  dst_str = argv[1]
+                  if not dst_str.startswith("/"):
+                      raise OpenVEXError("validated output destination must be an absolute path")
+                  parts = _check_path_syntax(dst_str, allow_absolute=True)
+                  if len(parts) < 2:
+                      raise OpenVEXError("validated output destination must sit inside a directory")
+                  copy_root = Path("/") / Path(*parts[:-1])
+                  fd = _open_root_dirfd(copy_root)
+                  os.close(fd)
+                  if copy_root.resolve(strict=True).is_relative_to(Path.cwd().resolve(strict=True)):
+                      raise OpenVEXError("validated output destination directory must be outside the repository workspace")
+                  digest = validate_openvex_file(argv[0], copy_to=parts[-1], root=Path.cwd(), copy_root=copy_root)
+              except OpenVEXError as exc:
+                  print(f"openvex-validate: {_sanitize_for_error(str(exc), limit=500)}", file=sys.stderr)
+                  return 1
+              print(digest)
+              return 0
+
+
+          # END openvex_validate
+          raise SystemExit(_validate_cli(sys.argv[1:]))
+          PY
+          )"
+          if ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error title=openvex::validator produced no valid SHA-256 digest"
+            exit 1
+          fi
+          echo "validated OpenVEX ${VEX_FILE} for rescan (sha256:${digest})"
+
       # One JSON report per target, converted to SARIF and to a table for the
       # log, so a failing run names what it found. Trivy's own exit code is
       # kept: a scan that errors fails as surely as one that finds something.
@@ -755,6 +1323,7 @@ jobs:
           SEVERITY: ${{ inputs.rescan-severity }}
           EXIT_CODE: ${{ inputs.rescan-exit-code }}
           IGNORE_UNFIXED: ${{ inputs.rescan-ignore-unfixed }}
+          VEX_FILE: ${{ inputs.rescan-vex-file }}
         run: |
           # No -e: a scan that finds something exits non-zero and the other half must still run.
           set -u +e
@@ -765,6 +1334,14 @@ jobs:
           mkdir -p "$out"
           common=(--quiet --skip-version-check --scanners vuln --severity "$SEVERITY" --ignorefile "$ignorefile")
           if [ "$IGNORE_UNFIXED" = "true" ]; then common+=(--ignore-unfixed); fi
+          if [ -n "${VEX_FILE:-}" ]; then
+            vexfile="${RUNNER_TEMP%/}/rescan.openvex.json"
+            if [ ! -f "$vexfile" ] || [ -L "$vexfile" ] || [ ! -s "$vexfile" ]; then
+              echo "::error title=rescan::validated OpenVEX file is missing or not a regular file"
+              exit 1
+            fi
+            common+=(--vex "$vexfile")
+          fi
           status=0
 
           # scan <name> <trivy subcommand and its target and extra flags...>
@@ -828,6 +1405,7 @@ jobs:
           path: |
             ${{ runner.temp }}/rescan/*.sarif
             ${{ runner.temp }}/rescan/*.txt
+            ${{ runner.temp }}/rescan.openvex.json
           if-no-files-found: ignore
           retention-days: 14
 

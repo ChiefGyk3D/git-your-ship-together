@@ -169,6 +169,16 @@ on:
         description: Path to the caller's .trivyignore file, relative to the repository. Empty means none. Every entry needs a reason and a review date.
         type: string
         default: ""
+      vex-file:
+        description: >-
+          Path to the caller's OpenVEX v0.2.0 JSON document (for example generated
+          from baseline/risk-register.yaml with scripts/gen_openvex.py), relative to
+          the repository. Empty means none. When set, the file is validated, passed to
+          Trivy via TRIVY_VEX (--vex), kept as an openvex.json workflow artifact on
+          publishing runs, and attached to the published image as a cosign OpenVEX
+          attestation beside the SPDX SBOM.
+        type: string
+        default: ""
       egress-policy:
         description: harden-runner egress policy - `audit` logs outbound connections, `block` allows only `allowed-endpoints`. Jobs that hold no secret follow `egress-policy-secretless` instead (EX-0001).
         type: string
@@ -281,6 +291,7 @@ jobs:
       trivy-ignore-unfixed: ${{ inputs.trivy-ignore-unfixed }}
       skip-secret-scan-in-site-packages: ${{ inputs.skip-secret-scan-in-site-packages }}
       trivyignores: ${{ inputs.trivyignores }}
+      vex-file: ${{ inputs.vex-file }}
       egress-policy: ${{ inputs.egress-policy }}
       egress-policy-secretless: ${{ inputs.egress-policy-secretless }}
       allowed-endpoints: ${{ inputs.allowed-endpoints }}

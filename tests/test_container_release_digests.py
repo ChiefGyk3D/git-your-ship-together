@@ -33,7 +33,10 @@ APPROVED_TERMS = {
     "inputs.sign",
     "inputs.sbom",
     "inputs.provenance",
+    "inputs.vex-file != ''",
+    "matrix.idx == 0",
     "(inputs.sign || inputs.sbom)",
+    "(inputs.sign || inputs.sbom || inputs.vex-file != '')",
     "inputs.dockerhub",
     "steps.names.outputs.dockerhub != ''",
     "github.event_name != 'pull_request'",
@@ -49,6 +52,7 @@ BUILD_UNGATED = {
     "Probe with all capabilities dropped",
     "Probe with no-new-privileges",
     "Probe reproducible build",
+    "Validate and configure OpenVEX for Trivy",
     "Suppress Trivy secret findings under installed Python package roots",
     "Scan the image with Trivy",
     "Summarize a failed Trivy scan",  # prints rule ids and paths from the scan's SARIF; holds no push ability
@@ -256,6 +260,7 @@ SHARED_STEPS = (
     "Probe with a read-only root filesystem",
     "Probe with all capabilities dropped",
     "Probe with no-new-privileges",
+    "Validate and configure OpenVEX for Trivy",
     "Suppress Trivy secret findings under installed Python package roots",
     "Scan the image with Trivy",
     "Upload Trivy results to the Security tab",
@@ -749,7 +754,7 @@ def test_temporary_tags_carry_the_run_id_and_attempt():
 
 def test_the_build_job_hands_each_platform_digest_to_merge_through_distinct_outputs():
     outputs = jobs(load(RELEASE))["build"]["outputs"]
-    assert sorted(outputs) == [f"d{n}" for n in range(8)]
+    assert sorted(outputs) == sorted([*[f"d{n}" for n in range(8)], "vex-sha256"])
     for key, value in outputs.items():
         assert value == f"${{{{ steps.record.outputs.{key} }}}}"
     rec = step("build", "Record this platform's digest")
