@@ -17,6 +17,7 @@ repository and the issue tracker are right and this page has a bug.
 - hadolint, a non-root check and `trivy-exit-code: "1"` by default in the container release (2026-10-03).
 - The gitleaks binary pinned by sha256 in place of the licence-gated action (#90, closed), after the
   Hammunition suite moved into an organization.
+- `scripts/docmove.py` and `scripts/splitcheck.py` (#181, part of #165): registry-driven documentation moves, ordered merges, code-safe Markdown link and literal-path rewrites, deterministic `where-did-it-go` reports, and lossless split verification.
 
 ## Unreleased
 
