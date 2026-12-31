@@ -301,11 +301,16 @@ def test_every_run_step_in_python_fuzz_passes_shellcheck():
 
 
 def test_python_fuzz_passes_zizmor_pedantic():
+    # CI enforces pedantic zizmor over every workflow (including python-fuzz.yml) in its own `zizmor` job.
+    ci_doc = yaml.safe_load((WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8"))
+    zizmor_job = ci_doc["jobs"]["zizmor"]
+    zizmor_step = next(s for s in zizmor_job["steps"] if str(s.get("uses", "")).startswith("zizmorcore/zizmor-action@"))
+    assert zizmor_step["with"]["persona"] == "pedantic"
+    assert "zizmor" in ci_doc["jobs"]["ci-green"]["needs"]
+
     zizmor = shutil.which("zizmor")
     if zizmor is None:
-        if os.environ.get("CI"):
-            pytest.fail("zizmor is required in CI")
-        pytest.skip("zizmor not installed locally")
+        pytest.skip("zizmor binary not installed on PATH; CI/zizmor enforces pedantic zizmor")
     proc = subprocess.run(
         [zizmor, "--no-online-audits", "--persona", "pedantic", str(WORKFLOW)],
         text=True,
