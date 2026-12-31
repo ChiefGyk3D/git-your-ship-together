@@ -14,10 +14,14 @@ Exit codes:
     2: CLI usage error (``argparse``).
 
 Usage:
-    scripts/wiki_build.py --out DIR [--root DIR] [--source DIR]
-        [--repo-url URL] [--branch REF] [--commit SHA] [--drop-h1]
-    scripts/wiki_build.py --check [--out DIR] [--root DIR] [--source DIR]
-        [--repo-url URL] [--branch REF] [--commit SHA] [--drop-h1]
+    scripts/wiki_build.py --out DIR [--root DIR] [--config FILE]
+        [--source DIR ...] [--recursive] [--exclude PATTERN ...]
+        [--page-names RULE] [--repo-url URL] [--branch REF] [--commit SHA]
+        [--drop-h1]
+    scripts/wiki_build.py --check [--out DIR] [--root DIR] [--config FILE]
+        [--source DIR ...] [--recursive] [--exclude PATTERN ...]
+        [--page-names RULE] [--repo-url URL] [--branch REF] [--commit SHA]
+        [--drop-h1]
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ import re
 import secrets
 import stat
 import sys
+import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,10 +45,16 @@ from urllib.parse import quote
 MAX_LINE = 20_000
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_TOTAL_BYTES = 50 * 1024 * 1024
+MAX_CONFIG_BYTES = 1 * 1024 * 1024
 MAX_FILES = 5000
 MAX_WALK_ENTRIES = 10_000
 MAX_DIR_DEPTH = 32
 MAX_FILENAME_LEN = 200
+MAX_SOURCES = 64
+MAX_EXCLUDE_PATTERNS = 500
+MAX_EXCLUDE_LEN = 256
+MAX_EXCLUDE_WILDCARDS = 8
+MAX_SLUG_PART_LEN = 100
 _RECORD_HEADER_MAX_BYTES = 128
 _RECORD_LINE_MAX_BYTES = MAX_FILENAME_LEN + 3 + 66  # max "<name>.md <64-hex>\n"
 
@@ -82,17 +93,25 @@ _BLOCK_START = re.compile(r"#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$|[=-]+[ \t]*$"
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.md$")
+_SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_PAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _OWNED_NAME = re.compile(r"^[A-Za-z0-9._-]+\.md$")
 _LABEL_META = re.compile(r"([\\\[\]<>`|*_&])")
-_SIDEBAR_ITEM = re.compile(r"^- \[([^\]\\]+)\]\(([A-Za-z0-9][A-Za-z0-9._-]*\.md)\)$")
+_SIDEBAR_ITEM = re.compile(r"^- \[([^\]\\]+)\]\(([^)\s]+)\)$")
 _FRONTMATTER_KV = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)$")
 _REPO_URL_RE = re.compile(
-    r"^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?"
-    r"(?:/[A-Za-z0-9._-]+){2}$"
+    r"^https://([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,5}))?"
+    r"/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)$"
 )
-_SERVER_URL_RE = re.compile(r"^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
-_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_SERVER_URL_RE = re.compile(r"^https://([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,5}))?$")
+_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,98}[A-Za-z0-9])?$")
+_REPO_PART_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _READING_LINK_RE = re.compile(r"\]\(([A-Za-z0-9._-]+)(?=[#\s)])")
+
+PAGE_NAME_RULES = frozenset({"as-is", "capitalize", "map"})
+_TOML_TOP_KEYS = frozenset({"sources", "recursive", "exclude", "pages"})
+_TOML_PAGES_KEYS = frozenset({"rule", "map", "drop_h1", "strip_frontmatter", "include_notice"})
+_ALLOWED_HIDDEN_CONFIG_DIRS = frozenset({".github"})
 
 
 class WikiError(Exception):
@@ -100,11 +119,30 @@ class WikiError(Exception):
 
 
 def page_name(filename: str) -> str:
-    """Default filename-to-wiki-page mapping (``home.md`` -> ``Home``, ``a-b.md`` -> ``A-b``)."""
+    """Default capitalize filename-to-wiki-page mapping (``home.md`` -> ``Home``, ``a-b.md`` -> ``A-b``)."""
     stem = filename.removesuffix(".md")
     if stem.lower() == "home":
         return "Home"
     return stem[:1].upper() + stem[1:]
+
+
+def page_name_as_is(filename: str) -> str:
+    """Keep the filename stem unchanged (``Getting-started.md`` -> ``Getting-started``)."""
+    return filename.removesuffix(".md")
+
+
+@dataclass(frozen=True)
+class WikiTomlConfig:
+    """Validated settings loaded from a strict ``wiki.toml`` file."""
+
+    sources: tuple[Path, ...]
+    recursive: bool = False
+    exclude: tuple[str, ...] = ()
+    page_name_rule: str = "capitalize"
+    page_map: tuple[tuple[str, str], ...] = ()
+    drop_h1: bool = False
+    strip_frontmatter: bool = True
+    include_notice: bool = True
 
 
 @dataclass(frozen=True)
@@ -113,6 +151,12 @@ class BuildConfig:
 
     root: Path
     source: Path = Path("docs")
+    sources: tuple[Path, ...] | None = None
+    recursive: bool = False
+    exclude: tuple[str, ...] = ()
+    page_name_rule: str = "capitalize"
+    page_map: Mapping[str, str] | tuple[tuple[str, str], ...] | None = None
+    config_path: Path | None = None
     out: Path | None = None
     commit: str | None = None
     repo_url: str | None = None
@@ -120,11 +164,12 @@ class BuildConfig:
     drop_h1: bool = False
     strip_frontmatter: bool = True
     include_notice: bool = True
-    page_namer: Callable[[str], str] = page_name
+    page_namer: Callable[[str], str] | None = None
     max_file_bytes: int = MAX_FILE_BYTES
     max_total_bytes: int = MAX_TOTAL_BYTES
     max_files: int = MAX_FILES
     max_walk_entries: int = MAX_WALK_ENTRIES
+    max_dir_depth: int = MAX_DIR_DEPTH
 
 
 def _has_ctrl(text: str) -> bool:
@@ -134,6 +179,62 @@ def _has_ctrl(text: str) -> bool:
 def _sanitize_log(text: str) -> str:
     """Neutralize control characters so untrusted input cannot inject log lines or escapes."""
     return "".join("?" if (ord(ch) < 0x20 or ord(ch) == 0x7F) else ch for ch in text)
+
+
+def _validate_port(port_str: str | None, label: str) -> None:
+    if port_str is None:
+        return
+    port = int(port_str)
+    if port < 1 or port > 65535:
+        raise WikiError(f"{label} port must be between 1 and 65535")
+
+
+def validate_owner(owner: str, label: str = "owner") -> str:
+    """Validate a repository owner slug without echoing raw values on error."""
+    if not owner or len(owner) > MAX_SLUG_PART_LEN or _has_ctrl(owner) or not _OWNER_RE.fullmatch(owner):
+        raise WikiError(f"{label} must be a valid repository owner slug")
+    return owner
+
+
+def validate_repo_name(repo: str, label: str = "repo") -> str:
+    """Validate a repository name slug without echoing raw values on error."""
+    if (
+        not repo
+        or len(repo) > MAX_SLUG_PART_LEN
+        or _has_ctrl(repo)
+        or not _REPO_PART_RE.fullmatch(repo)
+        or repo in (".", "..")
+        or ".." in repo
+        or repo.startswith(".")
+        or repo.endswith(".")
+    ):
+        raise WikiError(f"{label} must be a valid repository name")
+    return repo
+
+
+def validate_repo_slug(slug: str, label: str = "GITHUB_REPOSITORY") -> tuple[str, str]:
+    """Validate an ``owner/repo`` slug without echoing raw values on error."""
+    if not slug or len(slug) > MAX_SLUG_PART_LEN * 2 + 1 or _has_ctrl(slug):
+        raise WikiError(f"{label} must be owner/repo")
+    parts = slug.split("/")
+    if len(parts) != 2:
+        raise WikiError(f"{label} must be owner/repo")
+    try:
+        return validate_owner(parts[0], label), validate_repo_name(parts[1], label)
+    except WikiError as err:
+        raise WikiError(f"{label} must be owner/repo") from err
+
+
+def validate_server_url(server_url: str, label: str = "GITHUB_SERVER_URL") -> str:
+    """Validate an ``https://host[:port]`` server URL without echoing credentials or raw values."""
+    if not server_url or len(server_url) > MAX_REPO_URL_LEN or _has_ctrl(server_url):
+        raise WikiError(f"{label} must be a valid https://host URL")
+    cleaned = server_url.rstrip("/")
+    match = _SERVER_URL_RE.fullmatch(cleaned)
+    if not cleaned or match is None:
+        raise WikiError(f"{label} must be a valid https://host URL")
+    _validate_port(match.group(2), label)
+    return cleaned
 
 
 def validate_commit(commit: str) -> str:
@@ -148,11 +249,20 @@ def validate_repo_url(repo_url: str) -> str:
     if not repo_url or len(repo_url) > MAX_REPO_URL_LEN or _has_ctrl(repo_url):
         raise WikiError("--repo-url must be a valid https://host/owner/repo URL (no credentials, query, or fragment)")
     cleaned = repo_url.rstrip("/")
-    if not cleaned or not _REPO_URL_RE.fullmatch(cleaned):
+    match = _REPO_URL_RE.fullmatch(cleaned)
+    if not cleaned or match is None:
         raise WikiError("--repo-url must be a valid https://host/owner/repo URL (no credentials, query, or fragment)")
-    path_part = cleaned.split("://", 1)[1].split("/", 1)[1]
-    if any(seg in (".", "..") for seg in path_part.split("/")):
+    _validate_port(match.group(2), "--repo-url")
+    owner_part, repo_part = match.group(3), match.group(4)
+    if owner_part in (".", "..") or repo_part in (".", ".."):
         raise WikiError("--repo-url must not contain dot segments")
+    try:
+        validate_owner(owner_part, "--repo-url")
+        validate_repo_name(repo_part, "--repo-url")
+    except WikiError as err:
+        raise WikiError(
+            "--repo-url must be a valid https://host/owner/repo URL (no credentials, query, or fragment)"
+        ) from err
     return cleaned
 
 
@@ -170,25 +280,246 @@ def validate_branch(branch: str) -> str:
     return branch
 
 
-def validate_relative_dir(rel: Path, label: str) -> tuple[str, ...]:
+def validate_relative_dir(rel: Path, label: str, *, strict_raw: str | None = None) -> tuple[str, ...]:
     """Validate a normalized relative directory path inside the repository root."""
-    raw = str(rel)
+    raw = str(rel) if strict_raw is None else strict_raw
     if not raw or _has_ctrl(raw) or "\\" in raw or raw.startswith(("/", "-")):
         raise WikiError(f"{label} {rel} must be a normalized relative directory inside the repository")
+    if strict_raw is not None and (raw.endswith("/") or "//" in raw or raw.startswith("./")):
+        raise WikiError(f"{label} {raw!r} must be a canonical relative directory without leading './' or trailing '/'")
     if rel.is_absolute():
         raise WikiError(f"{label} {rel} must be a normalized relative directory inside the repository")
     parts = rel.parts
     if not parts:
         raise WikiError(f"{label} {rel} must be a normalized relative directory inside the repository")
+    if len(parts) > MAX_DIR_DEPTH:
+        raise WikiError(f"{label} {rel} exceeds maximum directory depth ({MAX_DIR_DEPTH})")
     for part in parts:
         if not part or part in (".", "..") or part.startswith((".", "-")) or _has_ctrl(part):
             raise WikiError(f"{label} {rel} contains a disallowed path component {part!r}")
     return parts
 
 
+def validate_exclude_pattern(pattern: str) -> tuple[str, ...]:
+    """Validate one repo-relative exclude pattern and return its path segments."""
+    if not isinstance(pattern, str) or not pattern:
+        raise WikiError("exclude patterns must be non-empty strings")
+    if len(pattern) > MAX_EXCLUDE_LEN or _has_ctrl(pattern) or "\\" in pattern:
+        raise WikiError(f"exclude pattern {pattern!r} is invalid or exceeds {MAX_EXCLUDE_LEN} characters")
+    if pattern.startswith(("/", "-")) or pattern.endswith("/") or "//" in pattern:
+        raise WikiError(f"exclude pattern {pattern!r} must be a canonical repo-relative path or glob")
+    segs = tuple(pattern.split("/"))
+    if len(segs) > MAX_DIR_DEPTH:
+        raise WikiError(f"exclude pattern {pattern!r} exceeds maximum depth ({MAX_DIR_DEPTH})")
+    wildcards = 0
+    for seg in segs:
+        if not seg or seg in (".", ".."):
+            raise WikiError(f"exclude pattern {pattern!r} contains a disallowed path segment {seg!r}")
+        if seg == "**":
+            wildcards += 1
+        else:
+            if "**" in seg:
+                raise WikiError(f"exclude pattern {pattern!r} may only use '**' as a full path segment")
+            wildcards += seg.count("*") + seg.count("?")
+        if wildcards > MAX_EXCLUDE_WILDCARDS:
+            raise WikiError(f"exclude pattern {pattern!r} exceeds maximum wildcard count ({MAX_EXCLUDE_WILDCARDS})")
+    return segs
+
+
+def _match_segment(text: str, pattern: str) -> bool:
+    """Linear-time O(N+M) glob match for one path segment (``*`` and ``?`` only)."""
+    ti = pi = 0
+    star_pi = -1
+    star_ti = 0
+    tn, pn = len(text), len(pattern)
+    while ti < tn:
+        if pi < pn and (pattern[pi] == "?" or pattern[pi] == text[ti]):
+            ti += 1
+            pi += 1
+        elif pi < pn and pattern[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        else:
+            return False
+    while pi < pn and pattern[pi] == "*":
+        pi += 1
+    return pi == pn
+
+
+def _match_segments(path_segs: tuple[str, ...], pat_segs: tuple[str, ...]) -> bool:
+    """Linear-time O(P+Q) path-segment matcher where ``**`` matches zero or more segments."""
+    si = pi = 0
+    star_pi = -1
+    star_si = 0
+    sn, pn = len(path_segs), len(pat_segs)
+    while si < sn:
+        if pi < pn and pat_segs[pi] == "**":
+            star_pi = pi
+            star_si = si
+            pi += 1
+        elif pi < pn and _match_segment(path_segs[si], pat_segs[pi]):
+            si += 1
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_si += 1
+            si = star_si
+        else:
+            return False
+    while pi < pn and pat_segs[pi] == "**":
+        pi += 1
+    return pi == pn
+
+
+def _is_excluded_path(rel_parts: tuple[str, ...], compiled_excludes: tuple[tuple[str, ...], ...]) -> bool:
+    """True when `rel_parts` or any ancestor directory prefix matches an exclude pattern."""
+    if not compiled_excludes:
+        return False
+    for pat_segs in compiled_excludes:
+        if _match_segments(rel_parts, pat_segs):
+            return True
+        # An exclude rule naming a directory path (without trailing '/**') also excludes its descendants.
+        if pat_segs[-1] != "**":
+            for end in range(1, len(rel_parts)):
+                if _match_segments(rel_parts[:end], pat_segs):
+                    return True
+    return False
+
+
+def _validate_page_name(name: str, label: str) -> str:
+    if not isinstance(name, str) or not name:
+        raise WikiError(f"{label}: page name must be a non-empty string")
+    if _has_ctrl(name) or len(name) > MAX_FILENAME_LEN - 3 or not _PAGE_NAME_RE.fullmatch(name):
+        raise WikiError(f"{label}: mapped page name {name!r} is not a valid wiki page name")
+    if name.lower().endswith(".md"):
+        raise WikiError(f"{label}: mapped page name {name!r} must not include the .md extension")
+    return name
+
+
+def _validate_map_source_path(
+    src_path: str,
+    source_parts_list: tuple[tuple[str, ...], ...],
+    *,
+    recursive: bool,
+    compiled_excludes: tuple[tuple[str, ...], ...],
+) -> str:
+    if not isinstance(src_path, str) or not src_path:
+        raise WikiError("pages.map keys must be non-empty repo-relative .md paths")
+    if _has_ctrl(src_path) or "\\" in src_path or src_path.startswith(("/", "-")) or src_path.endswith("/"):
+        raise WikiError(f"pages.map key {src_path!r} must be a canonical repo-relative path")
+    if "//" in src_path or src_path.startswith("./"):
+        raise WikiError(f"pages.map key {src_path!r} must be a canonical repo-relative path")
+    segs = tuple(src_path.split("/"))
+    if len(segs) < 2 or len(segs) > MAX_DIR_DEPTH:
+        raise WikiError(f"pages.map key {src_path!r} must be inside a configured source directory")
+    for seg in segs[:-1]:
+        if not seg or seg in (".", "..") or not _SAFE_SEGMENT.fullmatch(seg):
+            raise WikiError(f"pages.map key {src_path!r} contains a disallowed path segment {seg!r}")
+    leaf = segs[-1]
+    if len(leaf) > MAX_FILENAME_LEN or not _FILE.fullmatch(leaf):
+        raise WikiError(
+            f"pages.map key {src_path!r}: file name must match [A-Za-z0-9][A-Za-z0-9._-]*.md (max 200 chars)"
+        )
+    matched_source: tuple[str, ...] | None = None
+    for sp in source_parts_list:
+        if len(segs) > len(sp) and segs[: len(sp)] == sp:
+            matched_source = sp
+            break
+    if matched_source is None:
+        allowed = ", ".join("/".join(sp) for sp in source_parts_list)
+        raise WikiError(f"pages.map key {src_path!r} is outside configured sources ({allowed})")
+    if not recursive and len(segs) != len(matched_source) + 1:
+        raise WikiError(f"pages.map key {src_path!r} is in a subdirectory while recursive is false")
+    if _is_excluded_path(segs, compiled_excludes):
+        raise WikiError(f"pages.map key {src_path!r} is excluded by exclude rules")
+    return src_path
+
+
+def _effective_sources(config: BuildConfig) -> tuple[tuple[str, ...], ...]:
+    """Validate and return deduplicated, non-overlapping source directory component tuples."""
+    raw_sources = (config.source,) if config.sources is None else config.sources
+    if not raw_sources:
+        raise WikiError("sources must contain at least one source directory")
+    if len(raw_sources) > MAX_SOURCES:
+        raise WikiError(f"sources exceeds maximum count ({MAX_SOURCES})")
+    validated: list[tuple[str, ...]] = []
+    for src in raw_sources:
+        parts = validate_relative_dir(src, "--source" if config.sources is None else "sources")
+        validated.append(parts)
+    ordered = sorted(validated)
+    for idx in range(len(ordered)):
+        a = ordered[idx]
+        for b in ordered[idx + 1 :]:
+            if a == b:
+                raise WikiError(f"duplicate source directory {'/'.join(a)!r}")
+            if len(a) < len(b) and b[: len(a)] == a:
+                raise WikiError(f"overlapping source directories {'/'.join(a)!r} and {'/'.join(b)!r}")
+    return tuple(validated)
+
+
+def _validate_exclude_list(patterns: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
+    if len(patterns) > MAX_EXCLUDE_PATTERNS:
+        raise WikiError(f"exclude exceeds maximum pattern count ({MAX_EXCLUDE_PATTERNS})")
+    return tuple(validate_exclude_pattern(p) for p in patterns)
+
+
+def _normalize_page_map(
+    raw_map: Mapping[str, str] | tuple[tuple[str, str], ...] | None,
+    page_name_rule: str,
+    source_parts_list: tuple[tuple[str, ...], ...],
+    *,
+    recursive: bool,
+    compiled_excludes: tuple[tuple[str, ...], ...],
+) -> dict[str, str]:
+    if page_name_rule not in PAGE_NAME_RULES:
+        raise WikiError(f"page_name_rule must be one of {sorted(PAGE_NAME_RULES)} (got {page_name_rule!r})")
+    if page_name_rule != "map":
+        if raw_map:
+            raise WikiError("pages.map is only allowed when pages.rule is 'map'")
+        return {}
+    if not raw_map:
+        raise WikiError("pages.map is required and must be non-empty when pages.rule is 'map'")
+    items = list(raw_map.items()) if isinstance(raw_map, Mapping) else list(raw_map)
+    if len(items) > MAX_FILES:
+        raise WikiError(f"pages.map exceeds maximum entry count ({MAX_FILES})")
+    normalized: dict[str, str] = {}
+    seen_folded: dict[str, str] = {}
+    for src_key, target_name in items:
+        checked_src = _validate_map_source_path(
+            src_key,
+            source_parts_list,
+            recursive=recursive,
+            compiled_excludes=compiled_excludes,
+        )
+        if checked_src in normalized:
+            raise WikiError(f"pages.map contains duplicate source path {checked_src!r}")
+        checked_name = _validate_page_name(target_name, f"pages.map[{checked_src!r}]")
+        folded = checked_name.casefold()
+        if folded in seen_folded:
+            raise WikiError(
+                f"pages.map: {checked_src!r} maps to {checked_name!r}, colliding with "
+                f"{seen_folded[folded]!r} (names are compared ignoring case)"
+            )
+        seen_folded[folded] = checked_src
+        normalized[checked_src] = checked_name
+    return normalized
+
+
 def _validate_limits(config: BuildConfig) -> None:
-    if config.max_file_bytes < 1 or config.max_total_bytes < 1 or config.max_files < 1 or config.max_walk_entries < 1:
-        raise WikiError("size and file limits must be positive integers")
+    if (
+        config.max_file_bytes < 1
+        or config.max_total_bytes < 1
+        or config.max_files < 1
+        or config.max_walk_entries < 1
+        or config.max_dir_depth < 1
+        or config.max_dir_depth > MAX_DIR_DEPTH
+    ):
+        raise WikiError("size, file, and depth limits must be positive integers within bounds")
 
 
 # ---------------------------------------------------------------------------
@@ -324,62 +655,277 @@ def _write_atomic(dir_fd: int, name: str, data: bytes, mode: int = 0o600) -> Non
         raise
 
 
-def _refuse_symlinks_fd(
-    dir_fd: int,
-    prefix: str,
-    max_entries: int,
-    max_total_bytes: int,
-    state: list[int] | None = None,
-    depth: int = 0,
-) -> int:
-    """Refuse symlinks under `dir_fd` with bounded entry and total-byte traversal.
+def _resolve_config_parts(config_path: Path, root: Path, root_resolved: Path) -> tuple[str, ...]:
+    """Validate `--config` lexically inside `root_resolved` without following symlinks."""
+    raw = str(config_path)
+    if not raw or _has_ctrl(raw) or "\\" in raw:
+        raise WikiError(f"--config {config_path} must be a valid file path inside the repository {root_resolved}")
+    if ".." in config_path.parts:
+        raise WikiError(f"--config {config_path} must be a file inside the repository {root_resolved}")
 
-    Returns the byte total of regular files under `dir_fd` that are not top-level ``*.md``
-    pages, while enforcing `max_total_bytes` across every regular file encountered.
-    """
-    if depth > MAX_DIR_DEPTH:
-        raise WikiError(f"{prefix} exceeds maximum directory depth ({MAX_DIR_DEPTH})")
-    # state = [entries_seen, all_regular_bytes, non_page_regular_bytes]
-    walk_state = [0, 0, 0] if state is None else state
+    rel: Path | None = None
+    if config_path.is_absolute():
+        for base in (root_resolved, root):
+            if config_path == base:
+                raise WikiError(f"--config {config_path} must be a file inside the repository {root_resolved}")
+            if config_path.is_relative_to(base):
+                rel = config_path.relative_to(base)
+                break
+        if rel is None:
+            raise WikiError(f"--config {config_path} must be a file inside the repository {root_resolved}")
+    else:
+        rel = config_path
+
+    rel_raw = str(rel)
+    if not rel_raw or _has_ctrl(rel_raw) or "\\" in rel_raw or rel_raw.startswith(("/", "-")):
+        raise WikiError(f"--config {config_path} must be a normalized relative file inside the repository")
+    parts = rel.parts
+    if not parts or len(parts) > MAX_DIR_DEPTH:
+        raise WikiError(f"--config {config_path} has an invalid path or exceeds maximum depth ({MAX_DIR_DEPTH})")
+    for part in parts[:-1]:
+        if part in _ALLOWED_HIDDEN_CONFIG_DIRS:
+            continue
+        if not part or part in (".", "..") or part.startswith((".", "-")) or _has_ctrl(part):
+            raise WikiError(f"--config {config_path} contains a disallowed directory component {part!r}")
+    leaf = parts[-1]
+    if len(leaf) > MAX_FILENAME_LEN or not _SAFE_SEGMENT.fullmatch(leaf):
+        raise WikiError(f"--config {config_path} contains a disallowed file name {leaf!r}")
+    return parts
+
+
+def _require_bool(table: Mapping[str, object], key: str, default: bool, section: str) -> bool:
+    if key not in table:
+        return default
+    val = table[key]
+    if type(val) is not bool:
+        raise WikiError(f"{section}: {key!r} must be a boolean")
+    return val
+
+
+def load_wiki_config(
+    root: Path,
+    config_path: Path,
+    *,
+    max_bytes: int = MAX_CONFIG_BYTES,
+) -> WikiTomlConfig:
+    """Load and strictly validate a confined ``wiki.toml`` configuration file."""
+    if max_bytes < 1:
+        raise WikiError("config size limit must be a positive integer")
+    root_resolved, root_fd = _open_root(root)
+    try:
+        parts = _resolve_config_parts(config_path, root, root_resolved)
+        shown = "/".join(parts)
+        if len(parts) > 1:
+            parent_parts = parts[:-1]
+            parent_fd = _open_rel_dir(root_fd, parent_parts, f"--config {shown}")
+            parent_st = os.fstat(parent_fd)
+            parent_id = (parent_st.st_dev, parent_st.st_ino)
+        else:
+            parent_parts = ()
+            parent_fd = os.dup(root_fd)
+            parent_id = None
+        try:
+            raw = _read_bounded(parts[-1], parent_fd, max_bytes, label=f"--config {shown}")
+            if raw is None:
+                raise WikiError(f"--config {shown} does not exist")
+            if parent_parts and parent_id is not None and not _verify_rel_chain(root_resolved, parent_parts, parent_id):
+                raise WikiError(f"--config {shown} changed while wiki_build was running; refusing")
+        finally:
+            os.close(parent_fd)
+    finally:
+        os.close(root_fd)
+
+    if b"\x00" in raw:
+        raise WikiError(f"--config {shown} contains a NUL byte; refusing to parse")
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise WikiError(f"--config {shown} is not valid UTF-8") from err
+    normalized_text = decoded.replace("\r\n", "\n")
+    if "\r" in normalized_text:
+        raise WikiError(f"--config {shown} contains a bare carriage return; refusing to parse")
+
+    try:
+        doc = tomllib.loads(normalized_text)
+    except (tomllib.TOMLDecodeError, RecursionError, ValueError) as err:
+        raise WikiError(f"--config {shown}: invalid TOML ({type(err).__name__})") from err
+    if not isinstance(doc, dict):
+        raise WikiError(f"--config {shown}: root document must be a TOML table")
+
+    unknown_top = sorted(set(doc) - _TOML_TOP_KEYS)
+    if unknown_top:
+        raise WikiError(f"--config {shown}: unknown top-level key(s): {', '.join(unknown_top)}")
+
+    if "sources" not in doc:
+        raise WikiError(f"--config {shown}: 'sources' is required and must be a non-empty list of directories")
+    raw_sources = doc["sources"]
+    if not isinstance(raw_sources, list) or not raw_sources:
+        raise WikiError(f"--config {shown}: 'sources' must be a non-empty list of directory strings")
+    if len(raw_sources) > MAX_SOURCES:
+        raise WikiError(f"--config {shown}: 'sources' exceeds maximum count ({MAX_SOURCES})")
+    source_paths: list[Path] = []
+    source_parts_list: list[tuple[str, ...]] = []
+    for item in raw_sources:
+        if not isinstance(item, str) or not item:
+            raise WikiError(f"--config {shown}: every entry in 'sources' must be a non-empty string")
+        sp = validate_relative_dir(Path(item), f"--config {shown} sources", strict_raw=item)
+        source_paths.append(Path(*sp))
+        source_parts_list.append(sp)
+    ordered_sources = sorted(source_parts_list)
+    for idx in range(len(ordered_sources)):
+        a = ordered_sources[idx]
+        for b in ordered_sources[idx + 1 :]:
+            if a == b:
+                raise WikiError(f"--config {shown}: duplicate source directory {'/'.join(a)!r}")
+            if len(a) < len(b) and b[: len(a)] == a:
+                raise WikiError(f"--config {shown}: overlapping source directories {'/'.join(a)!r} and {'/'.join(b)!r}")
+
+    recursive = _require_bool(doc, "recursive", False, f"--config {shown}")
+
+    raw_exclude = doc.get("exclude", [])
+    if not isinstance(raw_exclude, list):
+        raise WikiError(f"--config {shown}: 'exclude' must be a list of strings")
+    if len(raw_exclude) > MAX_EXCLUDE_PATTERNS:
+        raise WikiError(f"--config {shown}: 'exclude' exceeds maximum pattern count ({MAX_EXCLUDE_PATTERNS})")
+    exclude_list: list[str] = []
+    for pat in raw_exclude:
+        if not isinstance(pat, str) or not pat:
+            raise WikiError(f"--config {shown}: every entry in 'exclude' must be a non-empty string")
+        validate_exclude_pattern(pat)
+        exclude_list.append(pat)
+    compiled_excludes = tuple(validate_exclude_pattern(p) for p in exclude_list)
+
+    raw_pages = doc.get("pages", {})
+    if not isinstance(raw_pages, dict):
+        raise WikiError(f"--config {shown}: [pages] must be a TOML table")
+    unknown_pages = sorted(set(raw_pages) - _TOML_PAGES_KEYS)
+    if unknown_pages:
+        raise WikiError(f"--config {shown}: unknown key(s) in [pages]: {', '.join(unknown_pages)}")
+
+    raw_rule = raw_pages.get("rule", "capitalize")
+    if not isinstance(raw_rule, str) or raw_rule not in PAGE_NAME_RULES:
+        raise WikiError(f"--config {shown}: pages.rule must be one of {sorted(PAGE_NAME_RULES)}")
+
+    raw_map_obj = raw_pages.get("map")
+    if raw_rule != "map":
+        if "map" in raw_pages:
+            raise WikiError(f"--config {shown}: [pages.map] is only allowed when pages.rule is 'map'")
+        normalized_map: dict[str, str] = {}
+    else:
+        if not isinstance(raw_map_obj, dict) or not raw_map_obj:
+            raise WikiError(f"--config {shown}: [pages.map] is required and must be a non-empty table")
+        for k, v in raw_map_obj.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise WikiError(f"--config {shown}: [pages.map] keys and values must be strings")
+        normalized_map = _normalize_page_map(
+            raw_map_obj,
+            raw_rule,
+            tuple(source_parts_list),
+            recursive=recursive,
+            compiled_excludes=compiled_excludes,
+        )
+
+    drop_h1 = _require_bool(raw_pages, "drop_h1", False, f"--config {shown} [pages]")
+    strip_frontmatter = _require_bool(raw_pages, "strip_frontmatter", True, f"--config {shown} [pages]")
+    include_notice = _require_bool(raw_pages, "include_notice", True, f"--config {shown} [pages]")
+
+    return WikiTomlConfig(
+        sources=tuple(source_paths),
+        recursive=recursive,
+        exclude=tuple(exclude_list),
+        page_name_rule=raw_rule,
+        page_map=tuple(sorted(normalized_map.items())),
+        drop_h1=drop_h1,
+        strip_frontmatter=strip_frontmatter,
+        include_notice=include_notice,
+    )
+
+
+def _walk_source_fd(
+    dir_fd: int,
+    dir_parts: tuple[str, ...],
+    config: BuildConfig,
+    compiled_excludes: tuple[tuple[str, ...], ...],
+    walk_state: list[int],
+    dir_inodes: dict[tuple[str, ...], tuple[int, int]],
+    collected: list[tuple[tuple[str, ...], str]],
+    sidebar_candidates: list[tuple[tuple[str, ...], str]],
+    depth: int = 0,
+) -> None:
+    """Descriptor-relative recursive walk enforcing symlinks, FIFOs, hidden dirs, depth, and byte caps."""
+    prefix = "/".join(dir_parts)
+    if depth > config.max_dir_depth or len(dir_parts) > config.max_dir_depth:
+        raise WikiError(f"{prefix} exceeds maximum directory depth ({config.max_dir_depth})")
+    fst = os.fstat(dir_fd)
+    if not stat.S_ISDIR(fst.st_mode):
+        raise WikiError(f"{prefix} is not a directory; refusing to traverse it")
+    dir_inodes[dir_parts] = (fst.st_dev, fst.st_ino)
+
     names: list[str] = []
     with os.scandir(dir_fd) as it:
         for entry in it:
             walk_state[0] += 1
-            if walk_state[0] > max_entries:
-                raise WikiError(f"{prefix} exceeds maximum entry count ({max_entries})")
+            if walk_state[0] > config.max_walk_entries:
+                raise WikiError(f"{prefix} exceeds maximum entry count ({config.max_walk_entries})")
             names.append(entry.name)
+
     for name in sorted(names):
-        rel = f"{prefix}/{name}"
+        entry_parts = (*dir_parts, name)
+        rel = "/".join(entry_parts)
+        if name == ".git":
+            raise WikiError(f"{rel} is a hidden .git entry; refusing to traverse it")
         found = _lstat(name, dir_fd)
         if found is None:
             continue
         if stat.S_ISLNK(found.st_mode):
             raise WikiError(f"{rel} is a symbolic link; refusing to publish through it")
-        if stat.S_ISREG(found.st_mode):
-            size = max(found.st_size, 0)
-            walk_state[1] += size
-            if walk_state[1] > max_total_bytes:
-                raise WikiError(f"{prefix} exceeds total size limit ({max_total_bytes} bytes)")
-            if depth > 0 or not name.endswith(".md"):
-                walk_state[2] += size
-        elif stat.S_ISDIR(found.st_mode):
+        if stat.S_ISDIR(found.st_mode):
+            if name.startswith("."):
+                raise WikiError(f"{rel} is a hidden directory; refusing to traverse it")
+            if name.endswith(".md"):
+                raise WikiError(f"{rel} is not a regular file; refusing to publish it")
             sub_fd = _open_dir(name, dir_fd)
             try:
-                if not stat.S_ISDIR(os.fstat(sub_fd).st_mode):
-                    raise WikiError(f"{rel} is not a directory; refusing to traverse it")
-                _refuse_symlinks_fd(sub_fd, rel, max_entries, max_total_bytes, walk_state, depth + 1)
+                _walk_source_fd(
+                    sub_fd,
+                    entry_parts,
+                    config,
+                    compiled_excludes,
+                    walk_state,
+                    dir_inodes,
+                    collected,
+                    sidebar_candidates,
+                    depth + 1,
+                )
             finally:
                 os.close(sub_fd)
-    return walk_state[2]
+        elif stat.S_ISREG(found.st_mode):
+            size = max(found.st_size, 0)
+            walk_state[1] += size
+            if walk_state[1] > config.max_total_bytes:
+                raise WikiError(f"{prefix} exceeds total size limit ({config.max_total_bytes} bytes)")
+            excluded = _is_excluded_path(entry_parts, compiled_excludes)
+            is_top_sidebar = depth == 0 and name == SIDEBAR_SOURCE and not excluded
+            should_collect = name.endswith(".md") and not excluded and (depth == 0 or config.recursive)
+            if is_top_sidebar:
+                sidebar_candidates.append((dir_parts, name))
+            elif should_collect:
+                if len(collected) >= config.max_files:
+                    raise WikiError(f"{prefix} exceeds maximum file count ({config.max_files})")
+                collected.append((dir_parts, name))
+            else:
+                walk_state[2] += size
+        else:
+            raise WikiError(f"{rel} is not a regular file; refusing to publish it")
 
 
-def _stat_confined_target(root_fd: int, joined: str, where: str) -> os.stat_result:
+def _stat_confined_target(root_fd: int, joined: str, where: str, max_dir_depth: int = MAX_DIR_DEPTH) -> os.stat_result:
     """Walk `joined` from `root_fd` with O_NOFOLLOW and lstat the leaf without following symlinks."""
     parts = joined.split("/")
     if not parts or any(not p or p in (".", "..") or "\x00" in p or "\\" in p for p in parts):
         raise WikiError(f"{where} points at an invalid repository path {joined!r}")
-    if len(parts) > MAX_DIR_DEPTH:
-        raise WikiError(f"{where} exceeds maximum repository path depth ({MAX_DIR_DEPTH})")
+    if len(parts[:-1]) > max_dir_depth:
+        raise WikiError(f"{where} exceeds maximum repository path depth ({max_dir_depth})")
     cur_fd = os.dup(root_fd)
     try:
         for part in parts[:-1]:
@@ -410,57 +956,93 @@ def _stat_confined_target(root_fd: int, joined: str, where: str) -> os.stat_resu
 def _read_source_pages(
     root_resolved: Path,
     root_fd: int,
-    source_parts: tuple[str, ...],
+    source_parts_list: tuple[tuple[str, ...], ...],
+    compiled_excludes: tuple[tuple[str, ...], ...],
     config: BuildConfig,
-) -> dict[str, str]:
-    """Read top-level ``*.md`` files from `source_parts` by descriptor, enforcing confinement and size caps."""
-    source_rel = "/".join(source_parts)
-    docs_fd = _open_rel_dir(root_fd, source_parts, f"source directory {source_rel}")
-    try:
-        non_page_bytes = _refuse_symlinks_fd(docs_fd, source_rel, config.max_walk_entries, config.max_total_bytes)
-        ident = os.fstat(docs_fd)
-        expected_id = (ident.st_dev, ident.st_ino)
-        names: list[str] = []
-        for name in sorted(os.listdir(docs_fd)):
-            found = _lstat(name, docs_fd)
-            if found is None or not name.endswith(".md"):
-                continue
-            if stat.S_ISLNK(found.st_mode):
-                raise WikiError(f"{source_rel}/{name} is a symbolic link; refusing to publish through it")
-            if not stat.S_ISREG(found.st_mode):
-                raise WikiError(f"{source_rel}/{name} is not a regular file; refusing to publish it")
-            names.append(name)
-        if not names:
-            raise WikiError(f"no {source_rel}/*.md pages in {root_resolved / source_rel}")
-        if len(names) > config.max_files:
-            raise WikiError(f"{source_rel} exceeds maximum file count ({config.max_files})")
+) -> tuple[dict[str, str], tuple[str, str] | None]:
+    """Read collected ``*.md`` pages and optional ``_sidebar.md`` across all sources by descriptor."""
+    # walk_state = [entries_seen, all_regular_bytes, non_collected_regular_bytes]
+    walk_state = [0, 0, 0]
+    dir_inodes: dict[tuple[str, ...], tuple[int, int]] = {}
+    collected: list[tuple[tuple[str, ...], str]] = []
+    sidebar_candidates: list[tuple[tuple[str, ...], str]] = []
 
-        _after_listing()
-        texts: dict[str, str] = {}
-        total_bytes = non_page_bytes
-        for name in names:
-            raw = _read_bounded(name, docs_fd, config.max_file_bytes, label=f"{source_rel}/{name}")
-            if raw is None:
-                raise WikiError(f"cannot read {source_rel}/{name}: it disappeared")
-            total_bytes += len(raw)
-            if total_bytes > config.max_total_bytes:
-                raise WikiError(f"{source_rel} exceeds total size limit ({config.max_total_bytes} bytes)")
-            if b"\x00" in raw:
-                raise WikiError(f"{source_rel}/{name} contains a NUL byte; refusing to publish it")
-            try:
-                decoded = raw.decode("utf-8")
-            except UnicodeDecodeError as err:
-                raise WikiError(f"cannot read {source_rel}/{name}: {err}") from err
-            normalized = decoded.replace("\r\n", "\n")
-            if "\r" in normalized:
-                raise WikiError(f"{source_rel}/{name} contains a bare carriage return; refusing to publish it")
-            texts[name] = normalized
+    for source_parts in source_parts_list:
+        source_rel = "/".join(source_parts)
+        docs_fd = _open_rel_dir(root_fd, source_parts, f"source directory {source_rel}")
+        try:
+            _walk_source_fd(
+                docs_fd,
+                source_parts,
+                config,
+                compiled_excludes,
+                walk_state,
+                dir_inodes,
+                collected,
+                sidebar_candidates,
+                depth=0,
+            )
+        finally:
+            os.close(docs_fd)
 
-        if not _verify_rel_chain(root_resolved, source_parts, expected_id):
-            raise WikiError(f"{root_resolved / source_rel} changed while wiki_build was running; refusing")
-        return texts
-    finally:
-        os.close(docs_fd)
+    if len(sidebar_candidates) > 1:
+        found_list = ", ".join("/".join((*d, n)) for d, n in sidebar_candidates)
+        raise WikiError(f"multiple {SIDEBAR_SOURCE} files found ({found_list}); keep at most one")
+    if not collected:
+        shown = ", ".join("/".join(sp) for sp in source_parts_list)
+        raise WikiError(f"no *.md pages in {shown}")
+
+    _after_listing()
+
+    by_dir: dict[tuple[str, ...], list[str]] = {}
+    for dparts, fname in collected:
+        by_dir.setdefault(dparts, []).append(fname)
+    for dparts, fname in sidebar_candidates:
+        by_dir.setdefault(dparts, []).append(fname)
+
+    texts: dict[str, str] = {}
+    sidebar_entry: tuple[str, str] | None = None
+    total_bytes = walk_state[2]
+    for dparts in sorted(by_dir):
+        dir_rel = "/".join(dparts)
+        expected_id = dir_inodes[dparts]
+        try:
+            cur_fd = _open_rel_dir(root_fd, dparts, f"source directory {dir_rel}")
+        except WikiError as err:
+            raise WikiError(f"{root_resolved / dir_rel} changed while wiki_build was running ({err})") from err
+        try:
+            cur_st = os.fstat(cur_fd)
+            if (cur_st.st_dev, cur_st.st_ino) != expected_id:
+                raise WikiError(f"{root_resolved / dir_rel} changed while wiki_build was running; refusing")
+            for fname in sorted(by_dir[dparts]):
+                rel_path = f"{dir_rel}/{fname}"
+                raw = _read_bounded(fname, cur_fd, config.max_file_bytes, label=rel_path)
+                if raw is None:
+                    raise WikiError(f"cannot read {rel_path}: it disappeared")
+                total_bytes += len(raw)
+                if total_bytes > config.max_total_bytes:
+                    raise WikiError(f"{dir_rel} exceeds total size limit ({config.max_total_bytes} bytes)")
+                if b"\x00" in raw:
+                    raise WikiError(f"{rel_path} contains a NUL byte; refusing to publish it")
+                try:
+                    decoded = raw.decode("utf-8")
+                except UnicodeDecodeError as err:
+                    raise WikiError(f"cannot read {rel_path}: {err}") from err
+                normalized = decoded.replace("\r\n", "\n")
+                if "\r" in normalized:
+                    raise WikiError(f"{rel_path} contains a bare carriage return; refusing to publish it")
+                if sidebar_candidates and (dparts, fname) == sidebar_candidates[0]:
+                    sidebar_entry = (rel_path, normalized)
+                else:
+                    texts[rel_path] = normalized
+        finally:
+            os.close(cur_fd)
+
+    for dparts, expected_id in dir_inodes.items():
+        if not _verify_rel_chain(root_resolved, dparts, expected_id):
+            raise WikiError(f"{root_resolved / '/'.join(dparts)} changed while wiki_build was running; refusing")
+
+    return texts, sidebar_entry
 
 
 # ---------------------------------------------------------------------------
@@ -633,16 +1215,19 @@ def _drop_first_h1(text: str) -> str:
 
 def _resolve(
     target: str,
-    source: str,
+    source_path: str,
     pages: dict[str, str],
     root_fd: int,
-    source_rel: str,
+    source_rels: tuple[str, ...],
+    compiled_excludes: tuple[tuple[str, ...], ...],
+    recursive: bool,
     repo_url: str | None,
     ref: str | None,
     image: bool,
+    max_dir_depth: int = MAX_DIR_DEPTH,
 ) -> str:
-    """Return the wiki destination for a link target written in ``<source_rel>/<source>``."""
-    where = f"{source_rel}/{source}: link '{target}'"
+    """Return the wiki destination for a link target written in repo-relative ``source_path``."""
+    where = f"{source_path}: link '{target}'"
     if target == "":
         raise WikiError(f"{where} has an empty target")
     if _has_ctrl(target):
@@ -663,32 +1248,37 @@ def _resolve(
     suffix = hash_ + frag
     if path.startswith("/"):
         raise WikiError(f"{where} uses an absolute path, which is not allowed")
-    joined = posixpath.normpath(posixpath.join(source_rel, path))
-    if joined in (".", "..", source_rel) or joined.startswith(("../", "/")):
-        raise WikiError(f"{where} leaves the repository or points at {source_rel}/ itself")
-    prefix = f"{source_rel}/"
-    name = joined[len(prefix) :] if joined.startswith(prefix) else None
-    if name is not None and "/" not in name and name in pages:
+    source_dir = posixpath.dirname(source_path)
+    joined = posixpath.normpath(posixpath.join(source_dir, path))
+    if joined in (".", "..") or joined.startswith(("../", "/")) or joined in source_rels:
+        raise WikiError(f"{where} leaves the repository or points at a source directory itself")
+    if joined in pages:
         if image:
-            raise WikiError(f"{where} is an image but points at the page {source_rel}/{name}")
-        return pages[name] + suffix
-    if joined.endswith(".md") and name is not None:
-        raise WikiError(f"{where} points at {source_rel}/{name}, which is not a wiki page")
-    if name is not None and "/" in name and not image:
-        raise WikiError(f"{where} points into {joined}, which is not published")
+            raise WikiError(f"{where} is an image but points at the page {joined}")
+        return pages[joined] + suffix
 
-    found = _stat_confined_target(root_fd, joined, where)
+    joined_parts = tuple(joined.split("/"))
+    excluded = _is_excluded_path(joined_parts, compiled_excludes)
+    containing_source = next((s for s in source_rels if joined.startswith(f"{s}/")), None)
+    if containing_source is not None and not excluded:
+        rel_in_source = joined[len(containing_source) + 1 :]
+        if joined.endswith(".md"):
+            raise WikiError(f"{where} points at {joined}, which is not a wiki page")
+        if not recursive and "/" in rel_in_source and not image:
+            raise WikiError(f"{where} points into {joined}, which is not published")
+
+    found = _stat_confined_target(root_fd, joined, where, max_dir_depth=max_dir_depth)
     is_dir = stat.S_ISDIR(found.st_mode)
     if image and is_dir:
         raise WikiError(f"{where} is an image but points at the directory {joined}")
     if repo_url is None:
         raise WikiError(
-            f"{where} points at {joined} outside {source_rel}/, which requires --repo-url "
+            f"{where} points at {joined} (a non-wiki repository path), which requires --repo-url "
             "(or GITHUB_SERVER_URL and GITHUB_REPOSITORY)"
         )
     if ref is None:
         raise WikiError(
-            f"{where} points at {joined} outside {source_rel}/, which requires --commit or --branch "
+            f"{where} points at {joined} (a non-wiki repository path), which requires --commit or --branch "
             "(or GITHUB_SHA / GITHUB_REF_NAME)"
         )
     kind = "tree" if is_dir else "blob"
@@ -699,34 +1289,43 @@ def _resolve(
 class _Ctx:
     def __init__(
         self,
-        source: str,
+        source_path: str,
         pages: dict[str, str],
         root_fd: int,
-        source_rel: str,
+        source_rels: tuple[str, ...],
+        compiled_excludes: tuple[tuple[str, ...], ...],
+        recursive: bool,
         repo_url: str | None,
         ref: str | None,
+        max_dir_depth: int = MAX_DIR_DEPTH,
     ) -> None:
-        self.source = source
+        self.source_path = source_path
         self.pages = pages
         self.root_fd = root_fd
-        self.source_rel = source_rel
+        self.source_rels = source_rels
+        self.compiled_excludes = compiled_excludes
+        self.recursive = recursive
         self.repo_url = repo_url
         self.ref = ref
+        self.max_dir_depth = max_dir_depth
 
     def fix(self, target: str, image: bool) -> str:
         return _resolve(
             target,
-            self.source,
+            self.source_path,
             self.pages,
             self.root_fd,
-            self.source_rel,
+            self.source_rels,
+            self.compiled_excludes,
+            self.recursive,
             self.repo_url,
             self.ref,
             image,
+            max_dir_depth=self.max_dir_depth,
         )
 
     def fail(self, why: str) -> WikiError:
-        return WikiError(f"{self.source_rel}/{self.source}: {why}")
+        return WikiError(f"{self.source_path}: {why}")
 
 
 def _parse_destination(line: str, start: int, ctx: _Ctx) -> tuple[int, int, str, int]:
@@ -929,17 +1528,30 @@ def _rewrite_line(line: str, ctx: _Ctx) -> str:
 
 def rewrite_links(
     text: str,
-    source: str,
+    source_path: str,
     pages: dict[str, str],
     root_fd: int,
-    source_rel: str,
+    source_rels: tuple[str, ...],
+    compiled_excludes: tuple[tuple[str, ...], ...],
+    recursive: bool,
     repo_url: str | None,
     ref: str | None,
     *,
     max_output_bytes: int = MAX_FILE_BYTES,
+    max_dir_depth: int = MAX_DIR_DEPTH,
 ) -> str:
     """Rewrite links, images, reference definitions, and href/src attributes outside code."""
-    ctx = _Ctx(source, pages, root_fd, source_rel, repo_url, ref)
+    ctx = _Ctx(
+        source_path,
+        pages,
+        root_fd,
+        source_rels,
+        compiled_excludes,
+        recursive,
+        repo_url,
+        ref,
+        max_dir_depth=max_dir_depth,
+    )
     out: list[str] = []
     out_bytes = 0
     number = 0
@@ -1000,12 +1612,13 @@ def _reading_order(home: str, names: set[str]) -> list[str]:
     return found
 
 
-def _grouped_sidebar(source: str, pages: dict[str, str], source_rel: str) -> str:
+def _grouped_sidebar(source: str, pages: dict[str, str], sidebar_path: str) -> str:
     """Build ``_Sidebar.md`` from ``_sidebar.md`` (``## Group`` headings and ``- [label](page.md)`` items)."""
+    sidebar_dir = posixpath.dirname(sidebar_path)
     groups: list[tuple[str, list[tuple[str, str]]]] = []
     seen: set[str] = set()
     for number, line in enumerate(source.split("\n"), 1):
-        where = f"{source_rel}/{SIDEBAR_SOURCE}:{number}"
+        where = f"{sidebar_path}:{number}"
         if len(line) > MAX_LINE:
             raise WikiError(f"{where}: line is longer than {MAX_LINE} characters")
         if not line.strip() or (line.startswith("<!--") and line.endswith("-->")):
@@ -1015,13 +1628,25 @@ def _grouped_sidebar(source: str, pages: dict[str, str], source_rel: str) -> str
         elif (item := _SIDEBAR_ITEM.match(line)) is not None:
             if not groups:
                 raise WikiError(f"{where}: an item before the first '## Group' heading")
-            target = item[2]
-            if target == SIDEBAR_SOURCE or target not in pages:
-                raise WikiError(f"{where}: {target} is not a docs page")
-            if target in seen:
-                raise WikiError(f"{where}: {target} is listed twice")
-            seen.add(target)
-            groups[-1][1].append((item[1], pages[target]))
+            raw_target = item[2]
+            if (
+                _has_ctrl(raw_target)
+                or "\\" in raw_target
+                or raw_target.startswith("/")
+                or not raw_target.endswith(".md")
+            ):
+                raise WikiError(f"{where}: {raw_target} is not a docs page")
+            resolved = posixpath.normpath(posixpath.join(sidebar_dir, raw_target))
+            if (
+                resolved.startswith(("../", "/"))
+                or posixpath.basename(resolved) == SIDEBAR_SOURCE
+                or resolved not in pages
+            ):
+                raise WikiError(f"{where}: {raw_target} is not a docs page")
+            if resolved in seen:
+                raise WikiError(f"{where}: {raw_target} is listed twice")
+            seen.add(resolved)
+            groups[-1][1].append((item[1], pages[resolved]))
         else:
             raise WikiError(f"{where}: only '## Group' headings and '- [label](page.md)' items are allowed")
     rest = sorted(n for f, n in pages.items() if f not in seen)
@@ -1036,8 +1661,16 @@ def _grouped_sidebar(source: str, pages: dict[str, str], source_rel: str) -> str
 def render(config: BuildConfig) -> dict[str, str]:
     """Render every wiki page and ``_Sidebar.md`` in memory with zero filesystem writes."""
     _validate_limits(config)
-    source_parts = validate_relative_dir(config.source, "--source")
-    source_rel = "/".join(source_parts)
+    source_parts_list = _effective_sources(config)
+    source_rels = tuple("/".join(sp) for sp in source_parts_list)
+    compiled_excludes = _validate_exclude_list(config.exclude)
+    page_map = _normalize_page_map(
+        config.page_map,
+        config.page_name_rule,
+        source_parts_list,
+        recursive=config.recursive,
+        compiled_excludes=compiled_excludes,
+    )
     commit = validate_commit(config.commit) if config.commit is not None else None
     repo_url = validate_repo_url(config.repo_url) if config.repo_url is not None else None
     branch = validate_branch(config.branch) if config.branch is not None else None
@@ -1046,44 +1679,64 @@ def render(config: BuildConfig) -> dict[str, str]:
 
     root_resolved, root_fd = _open_root(config.root)
     try:
-        texts = _read_source_pages(root_resolved, root_fd, source_parts, config)
-        sidebar_source = texts.pop(SIDEBAR_SOURCE, None)
+        texts, sidebar_entry = _read_source_pages(
+            root_resolved,
+            root_fd,
+            source_parts_list,
+            compiled_excludes,
+            config,
+        )
         pages: dict[str, str] = {}
-        seen_folded: set[str] = set()
-        for filename in sorted(texts):
+        seen_folded: dict[str, str] = {}
+        for source_path in sorted(texts):
+            filename = posixpath.basename(source_path)
             if len(filename) > MAX_FILENAME_LEN or not _FILE.fullmatch(filename):
                 raise WikiError(
-                    f"{source_rel}/{filename}: file name must match "
+                    f"{source_path}: file name must match "
                     "[A-Za-z0-9][A-Za-z0-9._-]*.md (max 200 chars) to become a wiki page"
                 )
-            name = config.page_namer(filename)
-            if not name or len(name) > MAX_FILENAME_LEN or not _FILE.fullmatch(f"{name}.md"):
-                raise WikiError(f"{source_rel}/{filename}: mapped page name {name!r} is not a valid wiki page name")
+            if config.page_namer is not None:
+                name = config.page_namer(filename)
+            elif config.page_name_rule == "capitalize":
+                name = page_name(filename)
+            elif config.page_name_rule == "as-is":
+                name = page_name_as_is(filename)
+            else:
+                if source_path not in page_map:
+                    raise WikiError(f"{source_path} is not listed in pages.map; add it to [pages.map] or exclude it")
+                name = page_map[source_path]
+            if not name or len(name) > MAX_FILENAME_LEN - 3 or not _FILE.fullmatch(f"{name}.md"):
+                raise WikiError(f"{source_path}: mapped page name {name!r} is not a valid wiki page name")
             folded = name.casefold()
             if folded in seen_folded:
                 raise WikiError(
-                    f"{source_rel}/{filename} maps to the page name {name}, which another file already uses "
+                    f"{source_path} maps to the page name {name}, which {seen_folded[folded]} already uses "
                     "(names are compared ignoring case)"
                 )
-            seen_folded.add(folded)
-            pages[filename] = name
+            seen_folded[folded] = source_path
+            pages[source_path] = name
+
+        if config.page_namer is None and config.page_name_rule == "map":
+            missing_mapped = sorted(set(page_map) - set(pages))
+            if missing_mapped:
+                raise WikiError(f"pages.map references missing source file(s): {', '.join(missing_mapped[:8])}")
 
         if "Home" not in pages.values():
-            raise WikiError(f"{source_rel}/home.md is missing: it becomes the wiki's Home page")
+            raise WikiError("Home page is missing: a page must map to 'Home' (for example home.md or Home.md)")
 
         result: dict[str, str] = {}
         titles: dict[str, str] = {}
         rendered_total_bytes = 0
-        for filename in sorted(pages):
-            name = pages[filename]
-            raw_text = texts[filename]
+        for source_path in sorted(pages):
+            name = pages[source_path]
+            raw_text = texts[source_path]
             meta, body_src = _split_frontmatter(raw_text) if config.strip_frontmatter else ({}, raw_text)
             fallback_title = meta.get("title") or name
             titles[name] = _title(body_src, fallback_title)
             if config.drop_h1:
                 body_src = _drop_first_h1(body_src)
             notice = (
-                f"> Generated from {source_rel}/{filename} at {short}. Edit the repository file, not the wiki.\n\n"
+                f"> Generated from {source_path} at {short}. Edit the repository file, not the wiki.\n\n"
                 if config.include_notice
                 else ""
             )
@@ -1094,13 +1747,16 @@ def render(config: BuildConfig) -> dict[str, str]:
                 raise WikiError(f"rendered output exceeds total size limit ({config.max_total_bytes} bytes)")
             body = rewrite_links(
                 body_src,
-                filename,
+                source_path,
                 pages,
                 root_fd,
-                source_rel,
+                source_rels,
+                compiled_excludes,
+                config.recursive,
                 repo_url,
                 ref,
                 max_output_bytes=page_budget,
+                max_dir_depth=config.max_dir_depth,
             )
             rendered = notice + body
             rendered_bytes = len(rendered.encode("utf-8"))
@@ -1111,8 +1767,9 @@ def render(config: BuildConfig) -> dict[str, str]:
                 raise WikiError(f"rendered output exceeds total size limit ({config.max_total_bytes} bytes)")
             result[f"{name}.md"] = rendered
 
-        if sidebar_source is not None:
-            sidebar = _grouped_sidebar(sidebar_source, pages, source_rel)
+        if sidebar_entry is not None:
+            sidebar_path, sidebar_source = sidebar_entry
+            sidebar = _grouped_sidebar(sidebar_source, pages, sidebar_path)
         else:
             ordered = ["Home", *[n for n in _reading_order(result["Home.md"], set(pages.values())) if n != "Home"]]
             ordered += sorted(n for n in pages.values() if n not in ordered)
@@ -1173,7 +1830,8 @@ def _resolve_out_parts(
     out: Path,
     root: Path,
     root_resolved: Path,
-    source_parts: tuple[str, ...],
+    source_parts_list: tuple[tuple[str, ...], ...],
+    config_parts: tuple[str, ...] | None = None,
 ) -> tuple[Path, tuple[str, ...]]:
     """Validate `--out` lexically inside `root_resolved` without following symlinks."""
     raw = str(out)
@@ -1196,8 +1854,13 @@ def _resolve_out_parts(
         rel = out
 
     parts = validate_relative_dir(rel, "--out")
-    if parts == source_parts or parts[: len(source_parts)] == source_parts or source_parts[: len(parts)] == parts:
-        raise WikiError(f"--out {out} must not overlap the source directory {'/'.join(source_parts)}")
+    for source_parts in source_parts_list:
+        if parts == source_parts or parts[: len(source_parts)] == source_parts or source_parts[: len(parts)] == parts:
+            raise WikiError(f"--out {out} must not overlap the source directory {'/'.join(source_parts)}")
+    if config_parts is not None and (
+        parts == config_parts or parts[: len(config_parts)] == config_parts or config_parts[: len(parts)] == parts
+    ):
+        raise WikiError(f"--out {out} must not overlap --config {'/'.join(config_parts)}")
     return root_resolved.joinpath(*parts), parts
 
 
@@ -1245,12 +1908,13 @@ def _open_target(
     root: Path,
     root_resolved: Path,
     root_fd: int,
-    source_parts: tuple[str, ...],
+    source_parts_list: tuple[tuple[str, ...], ...],
     *,
     create: bool,
+    config_parts: tuple[str, ...] | None = None,
 ) -> _Target:
     """Open `--out` inside `root_fd` by descriptor, creating directories only when `create=True`."""
-    _, parts = _resolve_out_parts(out, root, root_resolved, source_parts)
+    _, parts = _resolve_out_parts(out, root, root_resolved, source_parts_list, config_parts=config_parts)
     current = os.dup(root_fd)
     try:
         for part in parts[:-1]:
@@ -1327,7 +1991,7 @@ def generate(config: BuildConfig) -> list[str]:
     """Render and atomically write the wiki tree to ``config.out``."""
     if config.out is None:
         raise WikiError("--out is required for generate")
-    source_parts = validate_relative_dir(config.source, "--source")
+    source_parts_list = _effective_sources(config)
     pages = render(config)
     data = {name: text.encode("utf-8") for name, text in pages.items()}
     record_limit = _record_size_limit(config.max_files)
@@ -1336,7 +2000,20 @@ def generate(config: BuildConfig) -> list[str]:
         raise WikiError(f"ownership record exceeds the {record_limit}-byte size limit")
     root_resolved, root_fd = _open_root(config.root)
     try:
-        target = _open_target(config.out, config.root, root_resolved, root_fd, source_parts, create=True)
+        config_parts = (
+            _resolve_config_parts(config.config_path, config.root, root_resolved)
+            if config.config_path is not None
+            else None
+        )
+        target = _open_target(
+            config.out,
+            config.root,
+            root_resolved,
+            root_fd,
+            source_parts_list,
+            create=True,
+            config_parts=config_parts,
+        )
         try:
             owned = _check_clean(target, config.out, config.max_file_bytes, record_limit)
             _after_checks()
@@ -1359,7 +2036,7 @@ def generate(config: BuildConfig) -> list[str]:
 
 def check(config: BuildConfig) -> list[str]:
     """Validate source docs and, when ``config.out`` is set, verify exact bytes with zero writes."""
-    source_parts = validate_relative_dir(config.source, "--source")
+    source_parts_list = _effective_sources(config)
     pages = render(config)
     if config.out is None:
         return sorted(pages)
@@ -1368,7 +2045,20 @@ def check(config: BuildConfig) -> list[str]:
     record_limit = _record_size_limit(config.max_files)
     root_resolved, root_fd = _open_root(config.root)
     try:
-        target = _open_target(config.out, config.root, root_resolved, root_fd, source_parts, create=False)
+        config_parts = (
+            _resolve_config_parts(config.config_path, config.root, root_resolved)
+            if config.config_path is not None
+            else None
+        )
+        target = _open_target(
+            config.out,
+            config.root,
+            root_resolved,
+            root_fd,
+            source_parts_list,
+            create=False,
+            config_parts=config_parts,
+        )
         try:
             entries = sorted(os.listdir(target.out_fd))
             if len(entries) > config.max_files + 1:
@@ -1422,24 +2112,58 @@ def check(config: BuildConfig) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _repo_url_from_env(environ: Mapping[str, str]) -> str | None:
-    explicit = environ.get("WIKI_REPO_URL", "").strip()
-    if explicit:
-        return explicit
-    server = environ.get("GITHUB_SERVER_URL", "").strip()
-    repo = environ.get("GITHUB_REPOSITORY", "").strip()
-    if server and repo:
-        if len(server) > MAX_REPO_URL_LEN or _has_ctrl(server):
-            raise WikiError("GITHUB_SERVER_URL must be a valid https://host URL")
-        server_clean = server.rstrip("/")
-        if not _SERVER_URL_RE.fullmatch(server_clean):
-            raise WikiError("GITHUB_SERVER_URL must be a valid https://host URL")
-        if not _REPO_SLUG_RE.fullmatch(repo):
-            raise WikiError("GITHUB_REPOSITORY must be owner/repo")
-        owner_part, repo_part = repo.split("/", 1)
-        if owner_part in (".", "..") or repo_part in (".", ".."):
-            raise WikiError("GITHUB_REPOSITORY must be owner/repo")
-        return f"{server_clean}/{repo}"
+def _env_value(environ: Mapping[str, str], name: str) -> str | None:
+    """Read an optional env var; reject whitespace-only values when the var is non-empty."""
+    raw = environ.get(name)
+    if raw is None or raw == "":
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        raise WikiError(f"{name} must not be whitespace-only")
+    return stripped
+
+
+def _repo_url_from_env(
+    environ: Mapping[str, str],
+    *,
+    cli_repo_url: str | None = None,
+    cli_server_url: str | None = None,
+    cli_owner: str | None = None,
+    cli_repo: str | None = None,
+) -> str | None:
+    if (cli_owner is not None) != (cli_repo is not None):
+        raise WikiError("--owner and --repo must be supplied together")
+    if cli_repo_url is not None and (cli_owner is not None or cli_server_url is not None):
+        raise WikiError("--repo-url cannot be combined with --owner, --repo, or --server-url")
+    if cli_repo_url is not None:
+        return validate_repo_url(cli_repo_url)
+
+    env_explicit = _env_value(environ, "WIKI_REPO_URL")
+    if cli_owner is not None and cli_repo is not None:
+        owner = validate_owner(cli_owner, "--owner")
+        repo = validate_repo_name(cli_repo, "--repo")
+        server_raw = cli_server_url if cli_server_url is not None else _env_value(environ, "GITHUB_SERVER_URL")
+        if server_raw is None:
+            raise WikiError("--owner and --repo require --server-url or GITHUB_SERVER_URL")
+        server_clean = validate_server_url(
+            server_raw,
+            "--server-url" if cli_server_url is not None else "GITHUB_SERVER_URL",
+        )
+        return validate_repo_url(f"{server_clean}/{owner}/{repo}")
+
+    if env_explicit is not None and cli_server_url is None:
+        return validate_repo_url(env_explicit)
+
+    server_raw = cli_server_url if cli_server_url is not None else _env_value(environ, "GITHUB_SERVER_URL")
+    repo_raw = _env_value(environ, "GITHUB_REPOSITORY")
+    server_clean = (
+        validate_server_url(server_raw, "--server-url" if cli_server_url is not None else "GITHUB_SERVER_URL")
+        if server_raw is not None
+        else None
+    )
+    slug = validate_repo_slug(repo_raw, "GITHUB_REPOSITORY") if repo_raw is not None else None
+    if server_clean is not None and slug is not None:
+        return validate_repo_url(f"{server_clean}/{slug[0]}/{slug[1]}")
     return None
 
 
@@ -1449,27 +2173,70 @@ def _build_config_from_args(
     default_root: Path,
     environ: Mapping[str, str],
 ) -> BuildConfig:
-    repo_url = args.repo_url if args.repo_url is not None else _repo_url_from_env(environ)
+    root = args.root if args.root is not None else default_root
+    toml_cfg = load_wiki_config(root, args.config) if args.config is not None else None
+
+    repo_url = _repo_url_from_env(
+        environ,
+        cli_repo_url=args.repo_url,
+        cli_server_url=args.server_url,
+        cli_owner=args.owner,
+        cli_repo=args.repo,
+    )
     branch = (
         args.branch
         if args.branch is not None
-        else (environ.get("WIKI_BRANCH") or environ.get("GITHUB_REF_NAME") or None)
+        else (_env_value(environ, "WIKI_BRANCH") or _env_value(environ, "GITHUB_REF_NAME"))
     )
     commit = (
         args.commit
         if args.commit is not None
-        else (environ.get("WIKI_COMMIT") or environ.get("SOURCE_SHA") or environ.get("GITHUB_SHA") or None)
+        else (
+            _env_value(environ, "WIKI_COMMIT") or _env_value(environ, "SOURCE_SHA") or _env_value(environ, "GITHUB_SHA")
+        )
     )
+
+    if args.sources is not None:
+        sources: tuple[Path, ...] = tuple(args.sources)
+    elif toml_cfg is not None:
+        sources = toml_cfg.sources
+    else:
+        sources = (Path("docs"),)
+
+    recursive = True if args.recursive else (toml_cfg.recursive if toml_cfg is not None else False)
+    base_exclude = toml_cfg.exclude if toml_cfg is not None else ()
+    cli_exclude = tuple(args.exclude or ())
+    exclude = (*base_exclude, *cli_exclude)
+
+    page_name_rule = (
+        args.page_names
+        if args.page_names is not None
+        else (toml_cfg.page_name_rule if toml_cfg is not None else "capitalize")
+    )
+    page_map = toml_cfg.page_map if (toml_cfg is not None and page_name_rule == "map") else None
+
+    drop_h1 = True if args.drop_h1 else (toml_cfg.drop_h1 if toml_cfg is not None else False)
+    strip_frontmatter = (
+        False if args.keep_frontmatter else (toml_cfg.strip_frontmatter if toml_cfg is not None else True)
+    )
+    include_notice = False if args.no_notice else (toml_cfg.include_notice if toml_cfg is not None else True)
+
     return BuildConfig(
-        root=args.root if args.root is not None else default_root,
-        source=args.source,
+        root=root,
+        source=sources[0],
+        sources=sources,
+        recursive=recursive,
+        exclude=exclude,
+        page_name_rule=page_name_rule,
+        page_map=page_map,
+        config_path=args.config,
         out=args.out,
         commit=commit,
         repo_url=repo_url,
         branch=branch,
-        drop_h1=args.drop_h1,
-        strip_frontmatter=not args.keep_frontmatter,
-        include_notice=not args.no_notice,
+        drop_h1=drop_h1,
+        strip_frontmatter=strip_frontmatter,
+        include_notice=include_notice,
     )
 
 
@@ -1482,7 +2249,32 @@ def main(
     """CLI entry point returning 0 on success, 1 on WikiError, or 2 on usage error."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=None, help="repository root directory (default: cwd)")
-    parser.add_argument("--source", type=Path, default=Path("docs"), help="source docs dir relative to --root")
+    parser.add_argument("--config", type=Path, default=None, help="path to wiki.toml inside --root")
+    parser.add_argument(
+        "--source",
+        dest="sources",
+        action="append",
+        type=Path,
+        default=None,
+        help="source docs dir relative to --root (repeatable; defaults to docs or wiki.toml sources)",
+    )
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="recursively traverse configured source directories",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        help="repo-relative path or glob pattern to exclude (repeatable)",
+    )
+    parser.add_argument(
+        "--page-names",
+        choices=sorted(PAGE_NAME_RULES),
+        default=None,
+        help="page-name rule: as-is, capitalize, or map (requires --config with [pages.map])",
+    )
     parser.add_argument(
         "--out",
         "--output",
@@ -1492,8 +2284,17 @@ def main(
         help="output directory inside --root (required unless --check)",
     )
     parser.add_argument("--commit", default=None, help="full 40-hex commit SHA for page notices and blob links")
-    parser.add_argument("--repo-url", default=None, help="https://host/owner/repo URL for links outside --source")
-    parser.add_argument("--branch", default=None, help="branch/ref for blob links when --commit is omitted")
+    parser.add_argument("--repo-url", default=None, help="https://host/owner/repo URL for non-wiki links")
+    parser.add_argument("--server-url", default=None, help="https://host server URL paired with --owner/--repo or env")
+    parser.add_argument("--owner", default=None, help="repository owner slug (paired with --repo and server URL)")
+    parser.add_argument("--repo", default=None, help="repository name slug (paired with --owner and server URL)")
+    parser.add_argument(
+        "--branch",
+        "--ref",
+        dest="branch",
+        default=None,
+        help="branch/ref for blob links when --commit is omitted",
+    )
     parser.add_argument("--check", action="store_true", help="validate (and compare --out if set) with zero writes")
     parser.add_argument("--drop-h1", action="store_true", help="remove the first ATX H1 heading from rendered pages")
     parser.add_argument(

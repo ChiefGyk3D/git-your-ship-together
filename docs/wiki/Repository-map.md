@@ -160,7 +160,7 @@ publish).
 | `.github/requirements/` | `pip-audit` and `semgrep`: the one-line `.in` and the hash lock `security.yml` carries inline |
 | `scripts/tool_locks.py` | Resolves those locks (`--relock`, enforcing a 7-day `--exclude-newer` cooldown by default; override with `--cooldown-days` or `--exclude-newer`) and copies them into their workflows; `--check` fails on a difference |
 | `scripts/gen_wiki.py` | Builds this wiki from `docs/wiki/` and renders each workflow's inputs table from its YAML |
-| `scripts/wiki_build.py` | Generic stdlib-only hardened docs-to-wiki core builder (descriptor-confined I/O, linear-time Markdown link rewriting, front-matter/H1 handling, atomic writes, and `--check` drift detection) |
+| `scripts/wiki_build.py` | Generic stdlib-only hardened docs-to-wiki core builder (strict `wiki.toml` config with `as-is`/`capitalize`/`map` page-name rules, recursive source folders and linear-time exclude list, env-validated repo/ref/SHA URLs, descriptor-confined I/O, linear-time Markdown link rewriting, front-matter/H1 handling, atomic writes, and `--check` drift detection) |
 | `fixture/` | The smallest project that exercises every job |
 | `tests/` | The [contract](Testing-and-the-contract.md), as pytest |
 | `docs/DESIGN.md`, `docs/ROADMAP.md` | The reasoning, and what is done and next |
