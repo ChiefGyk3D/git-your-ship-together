@@ -70,6 +70,7 @@ REUSABLE = [
         "pin-comments.yml",
         "stale-actions.yml",
         "pr-title-lint.yml",
+        "require-linked-issue.yml",
         "markdown-lint.yml",
         "token-drift.yml",
         "base-image-digest.yml",
@@ -111,6 +112,7 @@ DOPPLER = [
         "pin-comments.yml",
         "stale-actions.yml",
         "pr-title-lint.yml",
+        "require-linked-issue.yml",
         "markdown-lint.yml",
         "token-drift.yml",
         "base-image-digest.yml",
@@ -180,7 +182,7 @@ def all_steps(path: Path):
 
 
 def test_there_is_something_to_check():
-    assert len(REUSABLE) == 33, "expected the thirty-three callable workflows"
+    assert len(REUSABLE) == 34, "expected the thirty-four callable workflows"
     assert len(DOPPLER) == 6, "expected six of them to fetch CI secrets"
     assert [p.name for p in LANGUAGE_CI] == [
         "arduino-ci.yml",

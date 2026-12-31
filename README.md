@@ -60,7 +60,7 @@ Read in this order. Each one is short.
 
 ## What is in the repository
 
-Thirty-three reusable workflows and five composite actions:
+Thirty-four reusable workflows and five composite actions:
 
 | File | What it does |
 |---|---|
@@ -81,6 +81,7 @@ Thirty-three reusable workflows and five composite actions:
 | `.github/workflows/token-drift.yml` | Opt-in check that a vendored file (brand tokens) still equals its pin, and with `check-live` that the pin still equals the source repository's file at one resolved commit (public source, `api.github.com` only). Read-only, no secret |
 | `.github/workflows/node-typecheck.yml` | Opt-in TypeScript type-check for a Node project with a lockfile: `npm ci --ignore-scripts --no-audit --no-fund` then `npx --no-install tsc -p .` from one directory. The commands and the egress list (`github.com`, `api.github.com`, `registry.npmjs.org`) are fixed; no secret, `contents: read` |
 | `.github/workflows/pr-title-lint.yml` | Opt-in pull request title check: a configurable Python regular expression, length ceiling and prefix bypass list. Reads only the event payload, checks out no code and holds no token |
+| `.github/workflows/require-linked-issue.yml` | Opt-in pull request issue-link check: requires a GitHub closing/reference link (`Closes #N`, `Fixes #N`, `Resolves #N`, `Refs #N`, `Part of #N`, `owner/repo#N`, or issue URL) or Jira key (`KEY-N`) in the title or body outside HTML comments and code spans, ignoring self-references, with bot-only `exempt-authors` and `exempt-repos`. Reads only the event payload, checks out no code and holds no token |
 | `.github/workflows/markdown-lint.yml` | Opt-in Markdown linter using a pinned, SHA-256-verified `rvben/rumdl` single binary installed through `fetch_release` with digest-keyed caching, configurable repository-relative globs, `block` egress, and GitHub Actions annotations. Script: `scripts/run_markdown_lint.py`. Holds no secret, `contents: read` only |
 | `.github/workflows/base-image-digest.yml` | Opt-in scheduled check of a Dockerfile's `FROM image:tag@sha256:...` pins: resolves today's digest of each tag and fails when the pinned digest has a fixable HIGH or CRITICAL finding (Trivy, container-release.yml's flags) that the current digest does not. Read-only, no secret, no issue write |
 | `.github/workflows/parallel-ci.yml` | One build, then caller-supplied checks as separate jobs that share it: a matrix over a `jobs` list, each leg downloading the one-day build artifact, with path rules that skip checks a change cannot affect (failing closed: a push, a schedule, an unmatched path or an unreadable diff runs everything), pip and tool-download caches keyed on pin files, and one `CI green` gate that counts only deliberate skips as passed. Holds no token |
@@ -138,7 +139,7 @@ And what keeps the callers honest:
 | `baseline/ruff.toml` | Canonical shared Ruff baseline configuration (`target-version = "py312"`, `line-length = 100`, unified rules `E, F, B, I, UP, S, SIM, RUF`, `S101` test ignores). Extended directly by this repository's `pyproject.toml`, or vendored by callers with `vendored-drift.yml` and passed via `python-ci.yml`'s `ruff-config` input |
 | `baseline/mypy.toml` | Canonical shared mypy baseline template (`python_version = "3.12"`, `check_untyped_defs`, `warn_redundant_casts`, `warn_unused_ignores`). Vendored by callers with `vendored-drift.yml` and passed via `mypy --config-file` in `typecheck-command`, or copied into `pyproject.toml` |
 | `scripts/audit_baseline.py` | Reads each repository's settings and workflows from the API and reports PASS, FAIL or UNKNOWN per baseline item. Exit 0 only when every check passed |
-| `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that, commits on a branch and opens the pull request, applies every BASELINE setting, appends to `baseline/repos.txt`. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
+| `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that (leaving Doppler out unless requested or detected), commits on a branch and opens the pull request, applies every BASELINE setting, and prints the follow-up command to add the repository to `baseline/repos.txt` without dirtying this checkout. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
 | `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
 | `examples/config-notes-dotfiles-caller.yml` | Minimal starter caller for config, notes, and dotfile repositories with no language build: calls `security.yml` (`codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`) plus `ci-gate.yml` to produce `gate / CI green`, with top-level `permissions: {}` and no Doppler setup required |
 | `scripts/wait-ci.sh` | The CI watcher behind `.github/actions/wait-ci`: pins the head SHA, waits for the required check and every other check on that commit, optionally squash-merges it. A second line only: the atomic guarantee is GitHub-enforced required checks or a merge queue (`--require-protection` fails when the base branch has none). Tested against a fake `gh` in `tests/test_wait_ci.py` |
@@ -1542,6 +1543,43 @@ Inputs of `pr-title-lint.yml`:
 The stdlib script checks length first and wraps `re.fullmatch` in a 0.25 second POSIX interval timer, because Python's `re`
 module has no timeout parameter. Invalid or catastrophically slow expressions fail with a clear annotation, not a traceback.
 See [the workflow page](docs/wiki/Workflow-pr-title-lint.md) for the default verbs and annotation behavior.
+
+### Require linked issue
+
+`require-linked-issue.yml` is an opt-in gate enforcing the no-hidden-work rule on pull requests. It reads the pull request
+title, body, number, author, author type and repository from the event payload through environment variables; the job checks
+out neither the base nor the head and holds no token. A call from any other event prints a notice and succeeds as a no-op.
+
+```yaml
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  linked-issue:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/require-linked-issue.yml@<sha> # vX.Y.Z
+    permissions: {}
+    with:
+      exempt-authors: "dependabot[bot]"
+```
+
+Inputs of `require-linked-issue.yml`:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `exempt-authors` | empty | Comma-separated bot logins allowed to open pull requests without an issue link (for example `dependabot[bot]`). Applies only when GitHub reports `user.type == 'Bot'`; human accounts never bypass the check |
+| `exempt-repos` | empty | Comma-separated `owner/repo` names exempt from the issue-link requirement (case-insensitive exact match against `github.repository`) |
+| `allow-jira` | `true` | Accept uppercase Jira issue keys (`KEY-N`) in addition to GitHub closing/reference keywords (`Closes`, `Fixes`, `Resolves`, `Refs`, `References`, `Part of`) with `#N`, `owner/repo#N`, or `https://github.com/owner/repo/issues/N` |
+| `egress-policy`, `egress-policy-secretless` | `block` | Standard validated harden-runner inputs; this job follows the secretless value |
+| `allowed-endpoints`, `extra-allowed-endpoints` | GitHub hosts, empty | Standard allow-list inputs; the issue-link check itself makes no network request |
+| `timeout-minutes` | `5` | Job timeout |
+
+Links inside HTML comments (`<!-- ... -->`), fenced code blocks, and inline code spans are stripped in linear time before
+matching, and self-references to the pull request itself (`#<PR_NUMBER>` in the same repository) are ignored. Oversized or
+malformed inputs fail closed with exit code `2`. See [the workflow page](docs/wiki/Workflow-require-linked-issue.md) for the
+accepted link syntax and security boundaries.
 
 ### Token drift check (the pin against its source)
 
@@ -3943,13 +3981,16 @@ regenerate its hash-pinned `requirements.txt`.
 
 Adding a repository: `scripts/new-repo.sh OWNER/NAME`. It reads the
 repository (Python, shell, OpenTofu `*.tf`, Arduino `*.ino`, Hugo `hugo.toml`,
-tool configuration, Dockerfile, the workflows already there; pass
+tool configuration, Dockerfile, test runner, the workflows already there; pass
 `--language` / `--lang` to force a language), writes the caller files from
 what it found with one CI job per language, replaces the old CI workflows and
-names them in the pull request it opens, applies every setting in BASELINE.md,
-and appends the repository to `baseline/repos.txt`. What it cannot do is
-Doppler: the service account and identity are made in the dashboard, and it
-prints those two steps and takes the UUID back through `--doppler-identity`.
+lists them (along with their `run` commands) in the pull request it opens,
+applies every setting in BASELINE.md, and prints the follow-up command to add
+the repository to `baseline/repos.txt` without leaving uncommitted edits in the
+checkout. Doppler is left out unless requested (`--doppler` /
+`--doppler-identity`), required (`pages-deploy`), or detected in the
+repository; when used, it prints the dashboard steps and takes the UUID back
+through `--doppler-identity`.
 `--dry-run --out DIR` shows the files and the settings without touching
 anything. Then run the audit until it is clean. A repository not in the list
 is not covered.
