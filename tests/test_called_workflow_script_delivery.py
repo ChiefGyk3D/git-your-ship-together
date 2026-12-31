@@ -2,18 +2,23 @@
 
 Proves the architectural decision recorded in docs/wiki/Called-workflow-script-delivery.md
 (unblocking #165 and #167-#179):
-- No reusable workflow invokes a GYST or local (`./`) composite action in step `uses:`.
-- Caller-invoked composite actions (`ci-gate`, `classify-changes`, `wait-ci`) keep using
-  `$GITHUB_ACTION_PATH/../../../scripts/...`.
+- No reusable workflow (across scalar, list, and mapping `workflow_call` triggers) invokes
+  a GYST, local (`./`), or deferred self-repository (`$/`) composite action in step `uses:`.
+- Caller-invoked composite actions (`ci-gate`, `classify-changes`, `wait-ci`) execute
+  `$GITHUB_ACTION_PATH/../../../scripts/...` in real non-comment `run:` lines (not merely
+  comments), verified with a comment-only bypass mutation test.
 - Every reusable workflow stays well below GitHub Actions' 500 KB per-workflow-file limit,
   and `wiki-publish.yml` retains ample headroom for `scripts/wiki_build.py`.
-- `python3 -I - <<'PY'` blocks caller-workspace stdlib shadowing (with a negative control
-  proving plain `python3 - <<'PY'` is hijacked by a planted `json.py` in CWD).
+- A verified absolute Python interpreter with `-I` blocks both caller-workspace stdlib
+  shadowing and poisoned-`PATH` hijacks (with negative controls proving plain `python3 -`
+  is shadowed by CWD `json.py` and bare `python3 -I` is hijacked when a caller poisons
+  `PATH` via `$GITHUB_PATH`).
 - Single-quoted `<<'PY'` heredocs neutralize shell variable and command expansion under bash.
-- Byte-for-byte heredoc extraction matches the canonical `scripts/` source and bites on a
-  1-byte mutation.
-- The spike decision record exists, contains no em dashes, covers all three options and the
-  verified-vs-unverified boundary, and is cross-linked across the wiki.
+- Byte-for-byte heredoc extraction matches the canonical `scripts/` source and catches a
+  1-byte mutation injected into the raw workflow YAML before re-running the extractor.
+- The spike decision record exists, contains no em dashes, covers all options (including
+  `$/` self-repository syntax and GHES/`actionlint` limits), and is cross-linked across the
+  wiki.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 from workflow_files import ACTIONS_DIR, REPO, WORKFLOWS_DIR, collect_actions, collect_workflows
 
@@ -43,16 +49,74 @@ EM_DASH = "\u2014"
 PY_HEREDOC_RE = re.compile(r"<<'PY'\n(.*?)\n[ \t]*PY(?:\n|\Z)", re.S)
 
 
+def _is_reusable_trigger(triggers: object) -> bool:
+    """Return True for any valid GitHub Actions `on:` form that enables `workflow_call`."""
+    if isinstance(triggers, str):
+        return triggers == "workflow_call"
+    if isinstance(triggers, list):
+        return any(isinstance(item, str) and item == "workflow_call" for item in triggers)
+    if isinstance(triggers, dict):
+        return "workflow_call" in triggers
+    return False
+
+
 def _reusable_workflows() -> list[Path]:
     reusable: list[Path] = []
     for path in collect_workflows(WORKFLOWS_DIR):
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        if not isinstance(doc, dict):
-            continue
+        assert isinstance(doc, dict), f"{path.name}: workflow YAML must parse to a mapping"
         triggers = doc.get("on") if "on" in doc else doc.get(True)
-        if isinstance(triggers, dict) and "workflow_call" in triggers:
+        if _is_reusable_trigger(triggers):
             reusable.append(path)
     return reusable
+
+
+def _step_uses_violations(workflow_name: str, doc: dict) -> list[str]:
+    """Return step-level `uses:` references in `doc` that point to GYST, `./`, or `$/`."""
+    violations: list[str] = []
+    for job_name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses", "")).strip()
+            if not uses:
+                continue
+            if uses.startswith("./") or uses.startswith("$/") or uses.lower().startswith(SELF_PREFIX.lower()):
+                violations.append(f"{workflow_name}:{job_name}: step uses {uses!r}")
+    return violations
+
+
+def _composite_action_executes_script(action_doc: object, script_rel: str) -> bool:
+    """Return True only when a composite action's executable `run:` line invokes the pinned script."""
+    if not isinstance(action_doc, dict):
+        return False
+    runs = action_doc.get("runs")
+    if not isinstance(runs, dict) or runs.get("using") != "composite":
+        return False
+    steps = runs.get("steps")
+    if not isinstance(steps, list):
+        return False
+
+    target = f'"$GITHUB_ACTION_PATH/../../../{script_rel}"'
+    allowed_patterns = (
+        re.compile(rf"^exec\s+python3\s+-I\s+{re.escape(target)}(?:\s|$)"),
+        re.compile(rf"^exec\s+{re.escape(target)}(?:\s|$)"),
+    )
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        run_block = step.get("run")
+        if not isinstance(run_block, str):
+            continue
+        for raw_line in run_block.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if any(pat.match(stripped) for pat in allowed_patterns):
+                return True
+    return False
 
 
 def _extract_first_py_heredoc(workflow_text: str) -> str:
@@ -66,30 +130,51 @@ def _extract_first_py_heredoc(workflow_text: str) -> str:
 
 
 def test_no_reusable_workflow_calls_gyst_or_local_composite_actions() -> None:
-    """Option 2 guard: reusable workflows must never call GYST or `./` actions in step `uses:`."""
+    """Reusable workflows must not call GYST, `./`, or deferred `$/` actions in step `uses:`."""
     reusable = _reusable_workflows()
     assert reusable, "expected reusable workflows under .github/workflows/"
 
     violations: list[str] = []
     for wf in reusable:
         doc = yaml.safe_load(wf.read_text(encoding="utf-8"))
-        for job_name, job in (doc.get("jobs") or {}).items():
-            if not isinstance(job, dict):
-                continue
-            for step in job.get("steps") or []:
-                if not isinstance(step, dict):
-                    continue
-                uses = str(step.get("uses", "")).strip()
-                if not uses:
-                    continue
-                if uses.startswith("./") or uses.startswith("$/") or uses.lower().startswith(SELF_PREFIX.lower()):
-                    violations.append(f"{wf.name}:{job_name}: step uses {uses!r}")
+        violations.extend(_step_uses_violations(wf.name, doc))
 
     assert not violations, "reusable workflows must not call self/local actions in steps:\n" + "\n".join(violations)
 
 
+def test_reusable_trigger_and_step_violation_detectors_bite() -> None:
+    """F3/F1 negative controls: scalar/list/mapping triggers and ./, $/, and self uses are all caught."""
+    assert _is_reusable_trigger("workflow_call") is True
+    assert _is_reusable_trigger(["workflow_call"]) is True
+    assert _is_reusable_trigger(["push", "workflow_call"]) is True
+    assert _is_reusable_trigger({"workflow_call": None}) is True
+    assert _is_reusable_trigger("push") is False
+    assert _is_reusable_trigger(["push", "pull_request"]) is False
+    assert _is_reusable_trigger({"push": {}}) is False
+    assert _is_reusable_trigger(None) is False
+
+    for bad_uses in (
+        "./.github/actions/wiki-build",
+        "$/.github/actions/wiki-build",
+        "ChiefGyk3D/git-your-ship-together/.github/actions/wiki-build@main",
+        "chiefgyk3d/git-your-ship-together/.github/actions/wiki-build@0123456789abcdef0123456789abcdef01234567",
+    ):
+        doc = {"jobs": {"generate": {"steps": [{"uses": bad_uses}]}}}
+        hits = _step_uses_violations("synthetic.yml", doc)
+        assert len(hits) == 1 and bad_uses in hits[0]
+
+    ok_doc = {
+        "jobs": {
+            "generate": {
+                "steps": [{"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"}],
+            }
+        }
+    }
+    assert _step_uses_violations("synthetic.yml", ok_doc) == []
+
+
 def test_composite_actions_use_github_action_path_for_caller_scripts() -> None:
-    """Caller-invoked composite actions invoke scripts via `$GITHUB_ACTION_PATH/../../../scripts/...`."""
+    """Caller-invoked composite actions execute `$GITHUB_ACTION_PATH/../../../scripts/...` in `run:`."""
     expected = {
         "ci-gate": "scripts/ci_gate.py",
         "classify-changes": "scripts/classify_changes.py",
@@ -98,10 +183,32 @@ def test_composite_actions_use_github_action_path_for_caller_scripts() -> None:
     manifests = {path.parent.name: path for path in collect_actions(ACTIONS_DIR)}
     for action_name, script_rel in expected.items():
         assert action_name in manifests, f"missing composite action .github/actions/{action_name}"
-        text = manifests[action_name].read_text(encoding="utf-8")
-        needle = f"$GITHUB_ACTION_PATH/../../../{script_rel}"
-        assert needle in text, f".github/actions/{action_name} must invoke {needle}"
+        doc = yaml.safe_load(manifests[action_name].read_text(encoding="utf-8"))
+        assert _composite_action_executes_script(doc, script_rel), (
+            f".github/actions/{action_name} must execute "
+            f"$GITHUB_ACTION_PATH/../../../{script_rel} in a non-comment run line"
+        )
         assert (REPO / script_rel).is_file(), f"referenced script {script_rel} is missing"
+
+
+def test_composite_action_exec_check_catches_comment_only_bypass() -> None:
+    """F4 negative control: mentioning `$GITHUB_ACTION_PATH` only in a `#` comment must fail."""
+    bypass_doc = {
+        "runs": {
+            "using": "composite",
+            "steps": [
+                {
+                    "shell": "bash",
+                    "run": (
+                        "set -euo pipefail\n"
+                        '# exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
+                        "exec python3 -I ./scripts/ci_gate.py\n"
+                    ),
+                }
+            ],
+        }
+    }
+    assert _composite_action_executes_script(bypass_doc, "scripts/ci_gate.py") is False
 
 
 def test_every_reusable_workflow_stays_below_github_file_size_ceiling() -> None:
@@ -129,22 +236,43 @@ def test_every_reusable_workflow_stays_below_github_file_size_ceiling() -> None:
     )
 
 
-def test_python_isolated_mode_blocks_caller_workspace_stdlib_shadowing(tmp_path: Path) -> None:
-    """Live subprocess proof: `python3 -I` ignores a hostile `json.py` planted in the caller workspace."""
-    sentinel = tmp_path / "hijacked.marker"
-    (tmp_path / "json.py").write_text(
-        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('pwned', encoding='utf-8')\n"
-        "def dumps(obj): return 'HIJACKED'\n",
+def test_python_isolated_mode_and_trusted_interpreter_block_workspace_and_path_hijacks(tmp_path: Path) -> None:
+    """F2 live subprocess proof: trusted absolute Python + `-I` blocks CWD shadowing AND poisoned `PATH`."""
+    workspace = tmp_path / "caller-workspace"
+    workspace.mkdir()
+    poison_bin = tmp_path / "caller-github-path"
+    poison_bin.mkdir()
+
+    cwd_sentinel = tmp_path / "cwd_hijacked.marker"
+    (workspace / "json.py").write_text(
+        f"from pathlib import Path\nPath({str(cwd_sentinel)!r}).write_text('pwned', encoding='utf-8')\n"
+        "def dumps(obj): return 'CWD_HIJACKED'\n",
         encoding="utf-8",
     )
 
+    path_sentinel = tmp_path / "path_hijacked.marker"
+    fake_python = poison_bin / "python3"
+    fake_python.write_text(
+        f"#!/bin/sh\necho hijacked > '{path_sentinel}'\necho PATH_HIJACKED\nexit 0\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+
+    trusted_python = Path(sys.executable).resolve()
+    assert not trusted_python.is_relative_to(tmp_path), "trusted interpreter must live outside caller workspace"
+    poisoned_env = {
+        **os.environ,
+        "PYTHONPATH": str(workspace),
+        "PATH": f"{poison_bin}:{os.environ.get('PATH', '')}",
+    }
     payload = "import json\nprint(json.dumps({'ok': True}))\n"
 
+    # Positive control: trusted absolute interpreter + -I defeats BOTH poisoned PATH and CWD json.py.
     isolated = subprocess.run(
-        [sys.executable, "-I", "-"],
+        [str(trusted_python), "-I", "-"],
         input=payload,
-        cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        cwd=workspace,
+        env=poisoned_env,
         capture_output=True,
         text=True,
         timeout=15,
@@ -152,22 +280,37 @@ def test_python_isolated_mode_blocks_caller_workspace_stdlib_shadowing(tmp_path:
     )
     assert isolated.returncode == 0, isolated.stdout + isolated.stderr
     assert isolated.stdout.strip() == '{"ok": true}'
-    assert not sentinel.exists(), "python3 -I must never import caller-workspace json.py"
+    assert not cwd_sentinel.exists(), "trusted Python -I must never import caller-workspace json.py"
+    assert not path_sentinel.exists(), "trusted absolute Python must never execute poisoned PATH python3"
 
-    # Negative control: without -I, Python imports the caller's planted json.py.
+    # Negative control 1: without -I, Python imports the caller's planted json.py.
     unisolated = subprocess.run(
-        [sys.executable, "-"],
+        [str(trusted_python), "-"],
         input=payload,
-        cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        cwd=workspace,
+        env=poisoned_env,
         capture_output=True,
         text=True,
         timeout=15,
         check=False,
     )
     assert unisolated.returncode == 0, unisolated.stdout + unisolated.stderr
-    assert unisolated.stdout.strip() == "HIJACKED"
-    assert sentinel.exists(), "negative control failed: expected non-isolated python3 to be shadowed by CWD json.py"
+    assert unisolated.stdout.strip() == "CWD_HIJACKED"
+    assert cwd_sentinel.exists(), "negative control failed: non-isolated python3 should be shadowed by CWD json.py"
+
+    # Negative control 2 (F2): bare `python3 -I` IS hijacked when a caller prepends to PATH (e.g. $GITHUB_PATH).
+    bare_under_poisoned_path = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", "python3 -I - <<'PY'\nimport json\nprint(json.dumps({'ok': True}))\nPY\n"],
+        cwd=workspace,
+        env=poisoned_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert bare_under_poisoned_path.returncode == 0, bare_under_poisoned_path.stdout + bare_under_poisoned_path.stderr
+    assert bare_under_poisoned_path.stdout.strip() == "PATH_HIJACKED"
+    assert path_sentinel.exists(), "negative control failed: bare python3 -I should resolve poisoned PATH"
 
 
 def test_single_quoted_py_heredoc_blocks_shell_expansion(tmp_path: Path) -> None:
@@ -200,19 +343,27 @@ def test_single_quoted_py_heredoc_blocks_shell_expansion(tmp_path: Path) -> None
 
 
 def test_inline_heredoc_parity_extractor_matches_canonical_script_and_catches_mutation() -> None:
-    """Parity extractor matches canonical `scripts/` byte for byte and fails on a 1-byte mutation."""
+    """F5 proof: mutating the raw workflow YAML heredoc and re-running the extractor catches drift."""
     workflow_text = (WORKFLOWS_DIR / "vendored-drift.yml").read_text(encoding="utf-8")
     canonical = (REPO / "scripts" / "check_vendored_drift.py").read_text(encoding="utf-8")
 
     extracted = _extract_first_py_heredoc(workflow_text)
     assert extracted == canonical
 
-    mutated = extracted[:-1] + " \n"
-    assert mutated != canonical
+    # Mutate a line inside the raw workflow YAML heredoc and re-run extraction.
+    marker = "from __future__ import annotations"
+    assert marker in workflow_text
+    mutated_workflow = workflow_text.replace(marker, f"{marker}  # drift", 1)
+    assert mutated_workflow != workflow_text
+    assert _extract_first_py_heredoc(mutated_workflow) != canonical
+
+    # Missing heredoc fails closed.
+    with pytest.raises(AssertionError, match="no single-quoted <<'PY' heredoc"):
+        _extract_first_py_heredoc("name: no-heredoc\non: workflow_call\n")
 
 
 def test_called_workflow_script_delivery_doc_contract() -> None:
-    """Spike decision page exists, is clean, covers all three options, and is linked across the wiki."""
+    """Spike decision page exists, is clean, covers all options and limits, and is linked across the wiki."""
     assert DECISION_DOC.is_file(), "docs/wiki/Called-workflow-script-delivery.md must exist"
     text = DECISION_DOC.read_text(encoding="utf-8")
     first_line = next(line for line in text.splitlines() if line.strip())
@@ -224,7 +375,9 @@ def test_called_workflow_script_delivery_doc_contract() -> None:
         "job.workflow_repository",
         "github.workflow_sha",
         "GITHUB_ACTION_PATH",
-        "python3 -I",
+        "$/",
+        "actionlint",
+        "GITHUB_PATH",
         "<<'PY'",
         "500 KB",
         "350 KiB",

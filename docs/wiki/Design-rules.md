@@ -118,11 +118,13 @@ so a cache can save a download and never lower the bar. **Held by.**
 
 **Why.** `steps[*].uses` forbids `${{ }}` expressions at parse time, and a
 commit cannot contain its own SHA, so a reusable workflow cannot pin a composite
-action in this repository to the called workflow's own commit. Pointing at
-`@main` would let a push here change every caller's pipeline with no pin, no
-review and no Dependabot pull request. Reusable workflows therefore inline their
-canonical `scripts/` copies byte for byte under `python3 -I` rather than calling
-composite actions or adding a runtime `job.workflow_sha` checkout; see
+action in this repository with legacy `@<sha>` syntax to the called workflow's
+own commit. Pointing at `@main` would let a push here change every caller's
+pipeline with no pin, no review and no Dependabot pull request. GitHub's newer
+`$/` self-repository syntax is still rejected by `actionlint` and unsupported on
+GHES, so reusable workflows inline their canonical `scripts/` copies byte for
+byte under `-I` with a trusted interpreter path rather than calling composite
+actions or adding a runtime `job.workflow_sha` checkout; see
 [Called-workflow script delivery](Called-workflow-script-delivery.md) for the
 full spike proof and size-ceiling threshold. **Held by.**
 `test_reusable_workflows_never_reference_this_repository_by_branch`,
