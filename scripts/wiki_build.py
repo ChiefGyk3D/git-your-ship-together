@@ -285,8 +285,10 @@ def validate_relative_dir(rel: Path, label: str, *, strict_raw: str | None = Non
     raw = str(rel) if strict_raw is None else strict_raw
     if not raw or _has_ctrl(raw) or "\\" in raw or raw.startswith(("/", "-")):
         raise WikiError(f"{label} {rel} must be a normalized relative directory inside the repository")
-    if strict_raw is not None and (raw.endswith("/") or "//" in raw or raw.startswith("./")):
-        raise WikiError(f"{label} {raw!r} must be a canonical relative directory without leading './' or trailing '/'")
+    if strict_raw is not None and (
+        raw.endswith("/") or "//" in raw or raw.startswith("./") or any(seg in ("", ".") for seg in raw.split("/"))
+    ):
+        raise WikiError(f"{label} must be a canonical relative directory without '.', '//', or trailing '/'")
     if rel.is_absolute():
         raise WikiError(f"{label} {rel} must be a normalized relative directory inside the repository")
     parts = rel.parts
@@ -308,28 +310,28 @@ def validate_relative_dir(rel: Path, label: str, *, strict_raw: str | None = Non
 
 
 def validate_exclude_pattern(pattern: str) -> tuple[str, ...]:
-    """Validate one repo-relative exclude pattern and return its path segments."""
+    """Validate one repo-relative exclude pattern and return its path segments without echoing raw values."""
     if not isinstance(pattern, str) or not pattern:
         raise WikiError("exclude patterns must be non-empty strings")
     if len(pattern) > MAX_EXCLUDE_LEN or _has_ctrl(pattern) or "\\" in pattern:
-        raise WikiError(f"exclude pattern {pattern!r} is invalid or exceeds {MAX_EXCLUDE_LEN} characters")
+        raise WikiError(f"exclude pattern (len {len(pattern)}) is invalid or exceeds {MAX_EXCLUDE_LEN} characters")
     if pattern.startswith(("/", "-")) or pattern.endswith("/") or "//" in pattern:
-        raise WikiError(f"exclude pattern {pattern!r} must be a canonical repo-relative path or glob")
+        raise WikiError(f"exclude pattern (len {len(pattern)}) must be a canonical repo-relative path or glob")
     segs = tuple(pattern.split("/"))
     if len(segs) > MAX_DIR_DEPTH:
-        raise WikiError(f"exclude pattern {pattern!r} exceeds maximum depth ({MAX_DIR_DEPTH})")
+        raise WikiError(f"exclude pattern exceeds maximum depth ({MAX_DIR_DEPTH})")
     wildcards = 0
     for seg in segs:
         if not seg or seg in (".", ".."):
-            raise WikiError(f"exclude pattern {pattern!r} contains a disallowed path segment {seg!r}")
+            raise WikiError("exclude pattern contains a disallowed path segment")
         if seg == "**":
             wildcards += 1
         else:
             if "**" in seg:
-                raise WikiError(f"exclude pattern {pattern!r} may only use '**' as a full path segment")
+                raise WikiError("exclude pattern may only use '**' as a full path segment")
             wildcards += seg.count("*") + seg.count("?")
         if wildcards > MAX_EXCLUDE_WILDCARDS:
-            raise WikiError(f"exclude pattern {pattern!r} exceeds maximum wildcard count ({MAX_EXCLUDE_WILDCARDS})")
+            raise WikiError(f"exclude pattern exceeds maximum wildcard count ({MAX_EXCLUDE_WILDCARDS})")
     return segs
 
 
@@ -861,7 +863,12 @@ def _walk_source_fd(
     sidebar_candidates: list[tuple[tuple[str, ...], str]],
     depth: int = 0,
 ) -> None:
-    """Descriptor-relative recursive walk enforcing symlinks, FIFOs, hidden dirs, depth, and byte caps."""
+    """Descriptor-relative recursive walk enforcing symlinks, FIFOs, hidden dirs, depth, and byte caps.
+
+    When ``config.recursive`` is false (issue #167 flat SAFO-parity mode), nested subdirectories
+    are traversed only for security checks and total-byte accounting and are intentionally not
+    collected as wiki pages.
+    """
     prefix = "/".join(dir_parts)
     if depth > config.max_dir_depth or len(dir_parts) > config.max_dir_depth:
         raise WikiError(f"{prefix} exceeds maximum directory depth ({config.max_dir_depth})")

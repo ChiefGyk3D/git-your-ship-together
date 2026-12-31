@@ -2021,3 +2021,52 @@ def test_non_recursive_allows_nested_non_markdown_links_as_repo_urls_while_refus
     )
     with pytest.raises(wb.WikiError, match="not a wiki page"):
         wb.render(wb.BuildConfig(root=repo_md, recursive=False, commit=SHA, repo_url=REPO_URL))
+
+
+def test_daybreak_v2_exclude_redaction_internal_dot_source_and_max_files_with_sidebar(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression tests for Daybreak v2 findings R2-2, R2-3, and R2-4."""
+    # R2-2: Invalid exclude patterns never echo credential-shaped strings in CLI/API errors.
+    secret = "EXCLUDE_SECRET_CRED_9911"
+    r_exc = _make_tree(
+        tmp_path / "r2_2",
+        {
+            "wiki.toml": f'sources = ["docs"]\nexclude = ["https://user:{secret}@host/path"]\n',
+            "docs/home.md": "# H\n",
+        },
+    )
+    assert wb.main(["--config", "wiki.toml", "--check"], root=r_exc, env={}) == 1
+    captured = capsys.readouterr()
+    assert "exclude pattern" in captured.err
+    assert secret not in captured.err and secret not in captured.out
+
+    assert wb.main(["--check", "--exclude", f"https://user:{secret}@host/path"], root=r_exc, env={}) == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.err and secret not in captured.out
+
+    # R2-3: Exact max_files pages PLUS grouped _sidebar.md passes generate() and check() cleanly
+    # (ownership record is kept beside --out in parent_fd, so --out contains max_files + 1 entries).
+    r_cap = _make_tree(
+        tmp_path / "r2_3",
+        {
+            "docs/home.md": "# Home\n",
+            "docs/a.md": "# A\n",
+            "docs/b.md": "# B\n",
+            "docs/_sidebar.md": "## Group\n- [Home](home.md)\n- [A](a.md)\n- [B](b.md)\n",
+        },
+    )
+    cfg_cap = wb.BuildConfig(root=r_cap, out=r_cap / "wiki-out", commit=SHA, max_files=3)
+    wb.generate(cfg_cap)
+    assert len(list((r_cap / "wiki-out").iterdir())) == 4
+    assert (r_cap / ".wiki-out.wiki_build").is_file()
+    wb.check(cfg_cap)
+
+    # R2-4: Internal '.' segments in CLI --source or wiki.toml sources fail closed.
+    r_dot = _make_tree(tmp_path / "r2_4", {"docs/sub/home.md": "# H\n"})
+    for bad_src in ("docs/./sub", "docs/.", "docs/sub/.", "./docs/sub"):
+        assert wb.main(["--check", "--source", bad_src], root=r_dot, env={}) == 1
+        assert "canonical relative" in capsys.readouterr().err
+    (r_dot / "wiki.toml").write_text('sources = ["docs/./sub"]\n', encoding="utf-8")
+    with pytest.raises(wb.WikiError, match="canonical relative"):
+        wb.load_wiki_config(r_dot, Path("wiki.toml"))
