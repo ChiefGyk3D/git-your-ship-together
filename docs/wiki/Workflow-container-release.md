@@ -15,7 +15,7 @@ tested natively, so the arm64 image the test runs against is the arm64 image tha
 |---|---|---|
 | `plan` | `contents: read` | Works out the per-platform build matrix, the lower-cased GHCR image name, and (on tag publishes with Docker Hub enabled) the tag ancestry verdict for `merge` |
 | `dockerfile-lint` | `contents: read` | hadolint, pinned version and per-architecture sha256, cached and hash-checked on disk |
-| `build` (per platform, publishing runs only) | `contents: read`, `packages: write`, `security-events: write` | Builds once on a native runner (`ubuntu-24.04-arm` for arm64), pushes under a temporary `<sha>-<run id>-<attempt>-<arch>` tag, pulls it back by digest and runs the non-root check, the optional read-only probe and the Trivy scan (SARIF) on that image; records its digest |
+| `build` (per platform, publishing runs only) | `contents: read`, `packages: write`, `security-events: write` | Builds once on a native runner (`ubuntu-24.04-arm` for arm64), pushes under a temporary `<sha>-<run id>-<attempt>-<arch>` tag, pulls it back by digest and runs the non-root check, the optional hardening probes (`probe-read-only`, `probe-cap-drop-all`, `probe-no-new-privileges`, `probe-reproducible-build`) and the Trivy scan (SARIF) on that image; records its digest |
 | `build-local` (per platform, runs that do not publish) | `contents: read`, `security-events: write` | The same checks on one local build. No package write, no login, no push |
 | `merge` | `contents: read`, `packages: write`, `id-token: write`, `attestations: write` | Stages an index per registry from the recorded digests (GHCR, and Docker Hub when enabled) under a tag of this run, checks each one's digest and contents and that the digests agree, then signs, attaches the SBOM, records provenance and verifies, and only then writes the real tags (`sha-` tags first, `latest` last). Only after a push, never on a pull request |
 
@@ -77,9 +77,14 @@ jobs:
 
 ## Behaviour from measured trouble
 
-- **Hardening gates (2026-10-03).** hadolint on the Dockerfile; a non-root check in the workflow itself
-  (`require-non-root`, default on; fix is a `USER` instruction); an opt-in read-only root filesystem probe; and
-  `trivy-exit-code` now defaults to `"1"`, with `trivy-ignore-unfixed` so an advisory with no fix does not block. A caller with a
+- **Hardening gates (2026-10-03; extended in #123).** hadolint on the Dockerfile; a non-root check in the workflow itself
+  (`require-non-root`, default on; fix is a `USER` instruction); opt-in runtime hardening probes (`probe-read-only` with
+  `--read-only --tmpfs /tmp`, `probe-cap-drop-all` with `--cap-drop ALL`, and `probe-no-new-privileges` with
+  `--security-opt no-new-privileges:true`, all running `probe-command` with bounded timeouts and failing closed on empty
+  or multi-line commands); an opt-in reproducible-build check (`probe-reproducible-build`, which rebuilds the image twice
+  locally with `--no-cache`, `SOURCE_DATE_EPOCH` pinned to the checked-out commit timestamp, and BuildKit's OCI exporter
+  with `rewrite-timestamp=true`, failing if the two resulting `containerimage.digest` values differ); and
+  `trivy-exit-code` defaulting to `"1"`, with `trivy-ignore-unfixed` so an advisory with no fix does not block. A caller with a
   fixable high or critical goes red until its base image or dependency moves; `trivyignores` takes a `.trivyignore` whose entries
   each carry a reason and a review date.
 - **Secret findings inside installed packages (2026-11-07).** Trivy's `gcp-service-account` rule matched docstring text about an

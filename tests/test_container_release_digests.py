@@ -45,6 +45,9 @@ BUILD_UNGATED = {
     "Require a non-root user",
     "Check the image",
     "Probe with a read-only root filesystem",
+    "Probe with all capabilities dropped",
+    "Probe with no-new-privileges",
+    "Probe reproducible build",
     "Suppress Trivy secret findings under installed Python package roots",
     "Scan the image with Trivy",
     "Summarize a failed Trivy scan",  # prints rule ids and paths from the scan's SARIF; holds no push ability
@@ -249,6 +252,9 @@ SHARED_STEPS = (
     "Require a non-root user",
     "Check the image",
     "Probe with a read-only root filesystem",
+    "Probe with all capabilities dropped",
+    "Probe with no-new-privileges",
+    "Probe reproducible build",
     "Suppress Trivy secret findings under installed Python package roots",
     "Scan the image with Trivy",
     "Upload Trivy results to the Security tab",
@@ -373,6 +379,9 @@ def test_a_publishing_leg_tests_the_pushed_image_and_a_non_publishing_leg_the_lo
             "Require a non-root user",
             "Check the image",
             "Probe with a read-only root filesystem",
+            "Probe with all capabilities dropped",
+            "Probe with no-new-privileges",
+            "Probe reproducible build",
             "Scan the image with Trivy",
         )
     ]
