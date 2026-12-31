@@ -275,6 +275,14 @@ def test_inlined_script_is_byte_for_byte_identical_to_check_licenses_py():
     assert inlined + "# drift\n" != disk
 
 
+def test_security_workflow_stays_within_audit_baseline_max_workflow_bytes():
+    import audit_baseline
+
+    raw = (WORKFLOWS / "security.yml").read_bytes()
+    limit = audit_baseline.MAX_WORKFLOW_BYTES
+    assert len(raw) <= limit, f"security.yml ({len(raw)} bytes) exceeds MAX_WORKFLOW_BYTES ({limit})"
+
+
 def test_license_audit_bash_steps_pass_shellcheck():
     shellcheck = shutil.which("shellcheck")
     if shellcheck is None:
