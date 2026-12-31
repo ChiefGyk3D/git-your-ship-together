@@ -1004,6 +1004,9 @@ def test_invalid_commit_refused(tmp_path: Path, bad_sha: str) -> None:
         "http://github.com/org/repo",
         "https://user:pass@github.com/org/repo",
         "https://github.com/only-one",
+        "https://github.com/org/repo/extra",
+        "https://github.com/org/repo/a/b",
+        "https://github.com/org/repo/extra/",
         "https://github.com/org/repo?x=1",
         "https://github.com/org/repo#frag",
         "https://github.com/../repo",
@@ -1014,6 +1017,11 @@ def test_invalid_repo_url_refused(tmp_path: Path, bad_url: str) -> None:
     repo = make_repo(tmp_path)
     with pytest.raises(wb.WikiError, match="--repo-url"):
         wb.render(make_config(repo, repo_url=bad_url))
+
+
+def test_valid_two_segment_repo_url_normalized() -> None:
+    assert wb.validate_repo_url("https://github.com/org/repo") == "https://github.com/org/repo"
+    assert wb.validate_repo_url("https://github.com/org/repo/") == "https://github.com/org/repo"
 
 
 @pytest.mark.parametrize(
@@ -1192,3 +1200,52 @@ def test_nested_link_inside_html_href_does_not_overlap_or_corrupt(tmp_path: Path
     repo = home_with(tmp_path, '<a href="https://example.com/[x](alpha.md)">t</a> [ok](alpha.md)')
     out = run_build(repo)["Home.md"]
     assert '<a href="https://example.com/[x](alpha.md)">t</a> [ok](Alpha)' in out
+
+
+def test_ownership_record_size_limit_covers_max_files_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #625 thread 5105382264: MAX_RECORD_BYTES covers worst-case MAX_FILES + _Sidebar.md and fails before write."""
+    worst_case = {f"{'a' * 196}{i:04d}.md": "0" * 64 for i in range(wb.MAX_FILES)}
+    worst_case["_Sidebar.md"] = "0" * 64
+    record_bytes = wb._record_body(worst_case).encode("utf-8")
+    assert len(record_bytes) <= wb.MAX_RECORD_BYTES
+    assert wb.MAX_RECORD_BYTES == wb._record_size_limit(wb.MAX_FILES)
+
+    # Exact max_files pages + _Sidebar.md with max-length filenames build, check, and regenerate cleanly.
+    long_a = ("a" * 197) + ".md"
+    long_b = ("b" * 197) + ".md"
+    repo = make_repo(tmp_path / "max_len", {"home.md": "# H\n", long_a: "# A\n", long_b: "# B\n"})
+    cfg = make_config(repo, max_files=3)
+    wb.generate(cfg)
+    wb.check(cfg)
+    wb.generate(cfg)
+
+    # If the serialized record ever exceeds the limit, generate() refuses before creating --out.
+    repo_fail = make_repo(tmp_path / "fail_limit")
+    monkeypatch.setattr(wb, "_record_size_limit", lambda _n: 50)
+    with pytest.raises(wb.WikiError, match="ownership record exceeds"):
+        wb.generate(make_config(repo_fail))
+    assert not (repo_fail / "wiki-out").exists()
+
+
+def test_total_size_cap_accounts_for_all_regular_files_under_source(tmp_path: Path) -> None:
+    """PR #625 thread 5105382310: max_total_bytes sums non-Markdown and nested regular files under source."""
+    # Nested non-Markdown asset pushes tree over cap.
+    r1 = make_repo(tmp_path / "nested_asset", {"home.md": "# H\n"})
+    (r1 / "docs" / "assets").mkdir()
+    (r1 / "docs" / "assets" / "big.bin").write_bytes(b"x" * 300)
+    with pytest.raises(wb.WikiError, match="total size limit"):
+        wb.render(make_config(r1, max_total_bytes=250))
+
+    # Top-level non-Markdown asset + page combined push tree over cap.
+    r2 = make_repo(tmp_path / "combined", {"home.md": "# H\n" + ("a" * 146)})
+    (r2 / "docs" / "pic.png").write_bytes(b"x" * 150)
+    with pytest.raises(wb.WikiError, match="total size limit"):
+        wb.render(make_config(r2, max_total_bytes=250))
+
+    # Within cap: no double-counting of top-level pages.
+    r3 = make_repo(tmp_path / "within", {"home.md": "# H\n" + ("a" * 146)})
+    (r3 / "docs" / "assets").mkdir()
+    (r3 / "docs" / "assets" / "small.bin").write_bytes(b"x" * 50)
+    assert "Home.md" in wb.render(make_config(r3, max_total_bytes=250))

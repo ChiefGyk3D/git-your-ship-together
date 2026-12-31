@@ -44,7 +44,16 @@ MAX_FILES = 5000
 MAX_WALK_ENTRIES = 10_000
 MAX_DIR_DEPTH = 32
 MAX_FILENAME_LEN = 200
-MAX_RECORD_BYTES = 1 * 1024 * 1024
+_RECORD_HEADER_MAX_BYTES = 128
+_RECORD_LINE_MAX_BYTES = MAX_FILENAME_LEN + 3 + 66  # max "<name>.md <64-hex>\n"
+
+
+def _record_size_limit(max_files: int) -> int:
+    """Upper byte bound for an ownership record covering up to `max_files` pages plus `_Sidebar.md`."""
+    return _RECORD_HEADER_MAX_BYTES + (max_files + 1) * _RECORD_LINE_MAX_BYTES
+
+
+MAX_RECORD_BYTES = _record_size_limit(MAX_FILES)
 MAX_FRONTMATTER_LINES = 100
 MAX_BRANCH_LEN = 256
 _READ_CHUNK = 65_536
@@ -78,7 +87,7 @@ _SIDEBAR_ITEM = re.compile(r"^- \[([^\]\\]+)\]\(([A-Za-z0-9][A-Za-z0-9._-]*\.md)
 _FRONTMATTER_KV = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)$")
 _REPO_URL_RE = re.compile(
     r"^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?"
-    r"(?:/[A-Za-z0-9._-]+){2,}$"
+    r"(?:/[A-Za-z0-9._-]+){2}$"
 )
 _SERVER_URL_RE = re.compile(r"^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -316,18 +325,24 @@ def _refuse_symlinks_fd(
     dir_fd: int,
     prefix: str,
     max_entries: int,
-    seen: list[int] | None = None,
+    max_total_bytes: int,
+    state: list[int] | None = None,
     depth: int = 0,
-) -> None:
-    """Refuse any symbolic link under `dir_fd` using bounded descriptor-relative traversal."""
+) -> int:
+    """Refuse symlinks under `dir_fd` with bounded entry and total-byte traversal.
+
+    Returns the byte total of regular files under `dir_fd` that are not top-level ``*.md``
+    pages, while enforcing `max_total_bytes` across every regular file encountered.
+    """
     if depth > MAX_DIR_DEPTH:
         raise WikiError(f"{prefix} exceeds maximum directory depth ({MAX_DIR_DEPTH})")
-    counter = [0] if seen is None else seen
+    # state = [entries_seen, all_regular_bytes, non_page_regular_bytes]
+    walk_state = [0, 0, 0] if state is None else state
     names: list[str] = []
     with os.scandir(dir_fd) as it:
         for entry in it:
-            counter[0] += 1
-            if counter[0] > max_entries:
+            walk_state[0] += 1
+            if walk_state[0] > max_entries:
                 raise WikiError(f"{prefix} exceeds maximum entry count ({max_entries})")
             names.append(entry.name)
     for name in sorted(names):
@@ -337,14 +352,22 @@ def _refuse_symlinks_fd(
             continue
         if stat.S_ISLNK(found.st_mode):
             raise WikiError(f"{rel} is a symbolic link; refusing to publish through it")
-        if stat.S_ISDIR(found.st_mode):
+        if stat.S_ISREG(found.st_mode):
+            size = max(found.st_size, 0)
+            walk_state[1] += size
+            if walk_state[1] > max_total_bytes:
+                raise WikiError(f"{prefix} exceeds total size limit ({max_total_bytes} bytes)")
+            if depth > 0 or not name.endswith(".md"):
+                walk_state[2] += size
+        elif stat.S_ISDIR(found.st_mode):
             sub_fd = _open_dir(name, dir_fd)
             try:
                 if not stat.S_ISDIR(os.fstat(sub_fd).st_mode):
                     raise WikiError(f"{rel} is not a directory; refusing to traverse it")
-                _refuse_symlinks_fd(sub_fd, rel, max_entries, counter, depth + 1)
+                _refuse_symlinks_fd(sub_fd, rel, max_entries, max_total_bytes, walk_state, depth + 1)
             finally:
                 os.close(sub_fd)
+    return walk_state[2]
 
 
 def _stat_confined_target(root_fd: int, joined: str, where: str) -> os.stat_result:
@@ -391,7 +414,7 @@ def _read_source_pages(
     source_rel = "/".join(source_parts)
     docs_fd = _open_rel_dir(root_fd, source_parts, f"source directory {source_rel}")
     try:
-        _refuse_symlinks_fd(docs_fd, source_rel, config.max_walk_entries)
+        non_page_bytes = _refuse_symlinks_fd(docs_fd, source_rel, config.max_walk_entries, config.max_total_bytes)
         ident = os.fstat(docs_fd)
         expected_id = (ident.st_dev, ident.st_ino)
         names: list[str] = []
@@ -411,7 +434,7 @@ def _read_source_pages(
 
         _after_listing()
         texts: dict[str, str] = {}
-        total_bytes = 0
+        total_bytes = non_page_bytes
         for name in names:
             raw = _read_bounded(name, docs_fd, config.max_file_bytes, label=f"{source_rel}/{name}")
             if raw is None:
@@ -1088,10 +1111,10 @@ def _record_body(hashes: dict[str, str]) -> str:
     return f"{RECORD_HEADER} {_digest(chr(10).join(lines).encode())}\n" + "".join(f"{x}\n" for x in lines)
 
 
-def _owned(parent_fd: int, out_name: str) -> dict[str, str] | None:
+def _owned(parent_fd: int, out_name: str, max_record_bytes: int = MAX_RECORD_BYTES) -> dict[str, str] | None:
     """Return ``{name: sha256}`` from an intact ownership record, or None if absent/invalid."""
     try:
-        raw = _read_bounded(_record_name(out_name), parent_fd, MAX_RECORD_BYTES)
+        raw = _read_bounded(_record_name(out_name), parent_fd, max_record_bytes)
         text = raw.decode("utf-8") if raw is not None else ""
     except (WikiError, UnicodeDecodeError):
         return None
@@ -1225,7 +1248,12 @@ def _open_target(
         raise
 
 
-def _check_clean(target: _Target, out: Path, max_file_bytes: int) -> dict[str, str]:
+def _check_clean(
+    target: _Target,
+    out: Path,
+    max_file_bytes: int,
+    max_record_bytes: int = MAX_RECORD_BYTES,
+) -> dict[str, str]:
     """Return owned files in a non-empty output tree; refuse foreign, emptied, or hand-edited trees."""
     entries = os.listdir(target.out_fd)
     if not entries:
@@ -1234,7 +1262,7 @@ def _check_clean(target: _Target, out: Path, max_file_bytes: int) -> dict[str, s
                 f"--out {out} is empty but its ownership record already exists; refusing to overwrite modified tree"
             )
         return {}
-    owned = _owned(target.parent_fd, target.name)
+    owned = _owned(target.parent_fd, target.name, max_record_bytes)
     if owned is None:
         raise WikiError(f"--out {out} is not empty and was not written by wiki_build; refusing to write into it")
     stray: list[str] = []
@@ -1264,14 +1292,18 @@ def generate(config: BuildConfig) -> list[str]:
         raise WikiError("--out is required for generate")
     source_parts = validate_relative_dir(config.source, "--source")
     pages = render(config)
+    data = {name: text.encode("utf-8") for name, text in pages.items()}
+    record_limit = _record_size_limit(config.max_files)
+    record_bytes = _record_body({n: _digest(r) for n, r in data.items()}).encode("utf-8")
+    if len(record_bytes) > record_limit:
+        raise WikiError(f"ownership record exceeds the {record_limit}-byte size limit")
     root_resolved, root_fd = _open_root(config.root)
     try:
         target = _open_target(config.out, config.root, root_resolved, root_fd, source_parts, create=True)
         try:
-            owned = _check_clean(target, config.out, config.max_file_bytes)
+            owned = _check_clean(target, config.out, config.max_file_bytes, record_limit)
             _after_checks()
             target.verify()
-            data = {name: text.encode("utf-8") for name, text in pages.items()}
             for name, raw in sorted(data.items()):
                 _write_atomic(target.out_fd, name, raw, mode=0o644)
             for old in sorted(set(owned) - set(data)):
@@ -1279,8 +1311,7 @@ def generate(config: BuildConfig) -> list[str]:
                 if found is not None and stat.S_ISREG(found.st_mode):
                     os.unlink(old, dir_fd=target.out_fd)
             target.verify()
-            record = _record_body({n: _digest(r) for n, r in data.items()})
-            _write_atomic(target.parent_fd, _record_name(target.name), record.encode("utf-8"), mode=0o600)
+            _write_atomic(target.parent_fd, _record_name(target.name), record_bytes, mode=0o600)
             target.verify()
         finally:
             target.close()
@@ -1297,13 +1328,14 @@ def check(config: BuildConfig) -> list[str]:
         return sorted(pages)
 
     expected = {name: text.encode("utf-8") for name, text in pages.items()}
+    record_limit = _record_size_limit(config.max_files)
     root_resolved, root_fd = _open_root(config.root)
     try:
         target = _open_target(config.out, config.root, root_resolved, root_fd, source_parts, create=False)
         try:
             entries = sorted(os.listdir(target.out_fd))
-            if len(entries) > config.max_files:
-                raise WikiError(f"--out {config.out} exceeds maximum file count ({config.max_files})")
+            if len(entries) > config.max_files + 1:
+                raise WikiError(f"--out {config.out} exceeds maximum file count ({config.max_files + 1})")
             actual: dict[str, bytes] = {}
             total_bytes = 0
             for entry in entries:
@@ -1328,7 +1360,7 @@ def check(config: BuildConfig) -> list[str]:
                 raise WikiError(
                     f"the ownership record for {config.out} is a symbolic link or not a regular file; refusing"
                 )
-            owned = _owned(target.parent_fd, target.name)
+            owned = _owned(target.parent_fd, target.name, record_limit)
             if owned is None:
                 raise WikiError(f"--out {config.out} is missing a valid ownership record")
             target.verify()
