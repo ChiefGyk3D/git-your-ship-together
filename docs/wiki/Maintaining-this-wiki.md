@@ -19,6 +19,7 @@ docs/wiki/*.md ──▶ scripts/gen_wiki.py ──▶ wiki-out/ ──▶ wiki-
   secrets and outputs tables of every reusable workflow from its `workflow_call` block**. `--check` writes nothing and
   exits 1 if the wiki tree is stale or if `README.md` drifts from the live workflows, composite actions, or caller inputs.
 - **`.github/workflows/wiki.yml`**: calls the repository's own [`wiki-publish.yml`](Workflow-wiki-publish.md) on every push to `main`.
+- **`.github/workflows/link-check.yml`** and **`.lychee.toml`**: checks external HTTP/HTTPS links across `README.md`, `SECURITY.md`, and `docs/wiki/` on a weekly schedule and on manual dispatch (internal links are checked on every pull request by `tests/test_wiki.py`).
 - **`tests/test_wiki.py`**: the guard, below.
 
 ## How it is kept up to date
