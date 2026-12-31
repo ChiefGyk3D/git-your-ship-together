@@ -36,7 +36,9 @@ jobs:
       test-command: node --test
 ```
 
-Require `ci / CI green` in branch protection.
+Require `ci / CI green` in branch protection. Right after checkout, the always-required `test` job runs an inlined
+byte-for-byte copy of `scripts/check-claude-gitlinks.sh` (`claude-gitlink-check: true` by default; set
+`require-claude-worktrees-ignore: true` to also require `.claude/worktrees/` in a repository `.gitignore`).
 
 <!-- inputs -->
 

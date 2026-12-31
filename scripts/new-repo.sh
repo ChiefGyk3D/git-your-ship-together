@@ -1932,10 +1932,139 @@ if n:
 PY
 }
 
+# Ensure `.claude/worktrees/` is ignored in `.gitignore` so agent worktrees are
+# never committed as mode-160000 gitlinks. Evaluates existing `.gitignore` rules
+# with Git itself and fails closed on symlinks, non-regular, oversized, or
+# unreadable `.gitignore` files.
+write_gitignore() {
+  python3 - "$path/.gitignore" "$out/.gitignore" <<'PY'
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+
+src, dst = sys.argv[1:3]
+MAX_BYTES = 1024 * 1024
+ENTRY = "# Agent worktrees (prevent accidental gitlinks under .claude/)\n.claude/worktrees/\n"
+
+
+def fail(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def write_regular_nofollow(path_str: str, content: str) -> None:
+    wflags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(path_str, wflags, 0o644)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            fail("destination .gitignore must be a regular file")
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(content)
+    except OSError:
+        fail("destination .gitignore is a symlink, non-regular file, or cannot be written")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def is_effectively_ignored(gitignore_bytes: bytes) -> bool:
+    git_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_TEMPLATE_DIR": "",
+    }
+    try:
+        with tempfile.TemporaryDirectory(prefix="gyst-gitignore-") as td:
+            init = subprocess.run(
+                ["git", "init", "-q", td],
+                env=git_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if init.returncode != 0:
+                fail("could not initialize temporary git repository to evaluate .gitignore")
+            with open(os.path.join(td, ".gitignore"), "wb") as fh:
+                fh.write(gitignore_bytes)
+            for probe in (".claude/worktrees/", ".claude/worktrees/probe"):
+                chk = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        td,
+                        "-c",
+                        "core.excludesFile=",
+                        "--no-optional-locks",
+                        "check-ignore",
+                        "--no-index",
+                        "-q",
+                        "--",
+                        probe,
+                    ],
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if chk.returncode == 1:
+                    return False
+                if chk.returncode != 0:
+                    fail("git check-ignore failed while evaluating .gitignore")
+            return True
+    except (OSError, subprocess.SubprocessError):
+        fail("could not run git to evaluate .gitignore")
+        return False
+
+
+if not os.path.lexists(src):
+    write_regular_nofollow(dst, ENTRY)
+    sys.exit(0)
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(src, flags)
+except OSError:
+    fail(".gitignore is a symlink or not a readable regular file")
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
+        fail(".gitignore must be a regular file of at most 1 MiB")
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        fail(".gitignore exceeds 1 MiB")
+    text = raw.decode("utf-8")
+except (OSError, UnicodeDecodeError):
+    fail(".gitignore could not be read as UTF-8")
+finally:
+    if fd >= 0:
+        os.close(fd)
+
+if is_effectively_ignored(raw):
+    sys.exit(0)
+
+sep = "" if not text else ("\n" if text.endswith("\n") else "\n\n")
+write_regular_nofollow(dst, text + sep + ENTRY)
+PY
+}
+
 write_files() {
   mkdir -p "$out/.github/workflows"
   write_hook
   write_readme_hook_line
+  write_gitignore
   write_ci
   write_security
   write_release
@@ -2024,6 +2153,9 @@ prepare_branch() {
 commit_and_pr() {
   git -C "$path" add .github .githooks
   [ -f "$path/README.md" ] && git -C "$path" add README.md
+  if [ -f "$path/.gitignore" ] && [ ! -L "$path/.gitignore" ]; then
+    git -C "$path" add -- .gitignore
+  fi
   if git -C "$path" diff --cached --quiet; then
     echo "nothing to commit: the caller files are already in place"
     return 0
@@ -2210,7 +2342,13 @@ if $dry_run; then
   write_files
   echo
   echo "wrote:"
-  (cd "$out" && find .github .githooks -type f 2>/dev/null | sort)
+  (
+    cd "$out"
+    find .github .githooks -type f 2>/dev/null | sort
+    if [ -f .gitignore ] && [ ! -L .gitignore ]; then
+      echo ".gitignore"
+    fi
+  )
   echo
   echo "would apply:"
   settings_plan

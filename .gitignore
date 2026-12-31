@@ -6,3 +6,6 @@ __pycache__/
 # Build residue of a local `pip install ./fixture`
 /fixture/build/
 /fixture/src/*.egg-info/
+
+# Agent worktrees (prevent accidental gitlinks under .claude/)
+.claude/worktrees/
