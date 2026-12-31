@@ -18,6 +18,9 @@ repository and the issue tracker are right and this page has a bug.
 - The gitleaks binary pinned by sha256 in place of the licence-gated action (#90, closed), after the
   Hammunition suite moved into an organization.
 - `scripts/docmove.py` and `scripts/splitcheck.py` (#181, part of #165): registry-driven documentation moves, ordered merges, code-safe Markdown link and literal-path rewrites, deterministic `where-did-it-go` reports, and lossless split verification.
+- Weekly fleet CI health pass in `fleet-status.yml` and `scripts/fleet_status.py` (#205): GYST caller pins,
+  local action pin lag against GYST's canonical pins, stuck in-progress runs (`>20m`), risk-register and
+  security-exception expiry countdowns, and upstream pinned action release checks.
 
 ## Unreleased
 
