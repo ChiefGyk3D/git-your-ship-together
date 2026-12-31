@@ -60,7 +60,7 @@ Read in this order. Each one is short.
 
 ## What is in the repository
 
-Thirty-three reusable workflows and five composite actions:
+Thirty-four reusable workflows and five composite actions:
 
 | File | What it does |
 |---|---|
@@ -81,6 +81,7 @@ Thirty-three reusable workflows and five composite actions:
 | `.github/workflows/token-drift.yml` | Opt-in check that a vendored file (brand tokens) still equals its pin, and with `check-live` that the pin still equals the source repository's file at one resolved commit (public source, `api.github.com` only). Read-only, no secret |
 | `.github/workflows/node-typecheck.yml` | Opt-in TypeScript type-check for a Node project with a lockfile: `npm ci --ignore-scripts --no-audit --no-fund` then `npx --no-install tsc -p .` from one directory. The commands and the egress list (`github.com`, `api.github.com`, `registry.npmjs.org`) are fixed; no secret, `contents: read` |
 | `.github/workflows/pr-title-lint.yml` | Opt-in pull request title check: a configurable Python regular expression, length ceiling and prefix bypass list. Reads only the event payload, checks out no code and holds no token |
+| `.github/workflows/require-linked-issue.yml` | Opt-in pull request issue-link check: requires a GitHub closing/reference link (`Closes #N`, `Fixes #N`, `Resolves #N`, `Refs #N`, `Part of #N`, `owner/repo#N`, or issue URL) or Jira key (`KEY-N`) in the title or body outside HTML comments and code spans, ignoring self-references, with bot-only `exempt-authors` and `exempt-repos`. Reads only the event payload, checks out no code and holds no token |
 | `.github/workflows/markdown-lint.yml` | Opt-in Markdown linter using a pinned, SHA-256-verified `rvben/rumdl` single binary installed through `fetch_release` with digest-keyed caching, configurable repository-relative globs, `block` egress, and GitHub Actions annotations. Script: `scripts/run_markdown_lint.py`. Holds no secret, `contents: read` only |
 | `.github/workflows/base-image-digest.yml` | Opt-in scheduled check of a Dockerfile's `FROM image:tag@sha256:...` pins: resolves today's digest of each tag and fails when the pinned digest has a fixable HIGH or CRITICAL finding (Trivy, container-release.yml's flags) that the current digest does not. Read-only, no secret, no issue write |
 | `.github/workflows/parallel-ci.yml` | One build, then caller-supplied checks as separate jobs that share it: a matrix over a `jobs` list, each leg downloading the one-day build artifact, with path rules that skip checks a change cannot affect (failing closed: a push, a schedule, an unmatched path or an unreadable diff runs everything), pip and tool-download caches keyed on pin files, and one `CI green` gate that counts only deliberate skips as passed. Holds no token |
@@ -1536,6 +1537,43 @@ Inputs of `pr-title-lint.yml`:
 The stdlib script checks length first and wraps `re.fullmatch` in a 0.25 second POSIX interval timer, because Python's `re`
 module has no timeout parameter. Invalid or catastrophically slow expressions fail with a clear annotation, not a traceback.
 See [the workflow page](docs/wiki/Workflow-pr-title-lint.md) for the default verbs and annotation behavior.
+
+### Require linked issue
+
+`require-linked-issue.yml` is an opt-in gate enforcing the no-hidden-work rule on pull requests. It reads the pull request
+title, body, number, author, author type and repository from the event payload through environment variables; the job checks
+out neither the base nor the head and holds no token. A call from any other event prints a notice and succeeds as a no-op.
+
+```yaml
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  linked-issue:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/require-linked-issue.yml@<sha> # vX.Y.Z
+    permissions: {}
+    with:
+      exempt-authors: "dependabot[bot]"
+```
+
+Inputs of `require-linked-issue.yml`:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `exempt-authors` | empty | Comma-separated bot logins allowed to open pull requests without an issue link (for example `dependabot[bot]`). Applies only when GitHub reports `user.type == 'Bot'`; human accounts never bypass the check |
+| `exempt-repos` | empty | Comma-separated `owner/repo` names exempt from the issue-link requirement (case-insensitive exact match against `github.repository`) |
+| `allow-jira` | `true` | Accept uppercase Jira issue keys (`KEY-N`) in addition to GitHub closing/reference keywords (`Closes`, `Fixes`, `Resolves`, `Refs`, `References`, `Part of`) with `#N`, `owner/repo#N`, or `https://github.com/owner/repo/issues/N` |
+| `egress-policy`, `egress-policy-secretless` | `block` | Standard validated harden-runner inputs; this job follows the secretless value |
+| `allowed-endpoints`, `extra-allowed-endpoints` | GitHub hosts, empty | Standard allow-list inputs; the issue-link check itself makes no network request |
+| `timeout-minutes` | `5` | Job timeout |
+
+Links inside HTML comments (`<!-- ... -->`), fenced code blocks, and inline code spans are stripped in linear time before
+matching, and self-references to the pull request itself (`#<PR_NUMBER>` in the same repository) are ignored. Oversized or
+malformed inputs fail closed with exit code `2`. See [the workflow page](docs/wiki/Workflow-require-linked-issue.md) for the
+accepted link syntax and security boundaries.
 
 ### Token drift check (the pin against its source)
 
