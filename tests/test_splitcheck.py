@@ -392,3 +392,10 @@ def test_ref_dest_unbalanced_parens_does_not_mask_changed_content(tmp_path: Path
     out.write_text("[ref]:\nwiki/Note(1).md\n", encoding="utf-8")
     res_ok = _run_cli("--source", str(src), "--out", str(out))
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+
+    # Escaped ASCII control character in bare or angle-bracket destination is rejected.
+    src.write_text("[ref]:\nfoo\\\x01\n", encoding="utf-8")
+    out.write_text("[ref]:\nbar\\\x01\n", encoding="utf-8")
+    res_ctrl = _run_cli("--source", str(src), "--out", str(out))
+    assert res_ctrl.returncode == 1
+    assert "MISSING" in res_ctrl.stdout

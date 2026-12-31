@@ -1384,14 +1384,20 @@ def _parse_ref_def(text: str, line_start: int) -> tuple[int, int, int, bool] | N
         k += 1
         limit = min(n, dest_start + MAX_LINK_DEST_LEN)
         while k < limit:
-            if text[k] == "\\" and k + 1 < limit:
+            ch = text[k]
+            if ord(ch) < 0x20 or ord(ch) == 0x7F:
+                return None
+            if ch == "\\" and k + 1 < limit:
+                nxt = text[k + 1]
+                if ord(nxt) < 0x20 or ord(nxt) == 0x7F:
+                    return None
                 k += 2
                 continue
-            if text[k] == ">":
+            if ch == ">":
                 dest_end = k
                 k += 1
                 break
-            if text[k] in ("\n", "\r", "<"):
+            if ch == "<":
                 return None
             k += 1
         else:
@@ -1407,6 +1413,9 @@ def _parse_ref_def(text: str, line_start: int) -> tuple[int, int, int, bool] | N
             if ord(ch) < 0x20 or ord(ch) == 0x7F:
                 return None
             if ch == "\\" and k + 1 < limit:
+                nxt = text[k + 1]
+                if ord(nxt) < 0x20 or ord(nxt) == 0x7F or nxt in (" ", "\t", "\n", "\r"):
+                    return None
                 k += 2
                 continue
             if ch == "(":
@@ -1945,13 +1954,19 @@ def _is_ref_dest_line(line: str) -> bool:
         i = 1
         limit = min(n, 1 + MAX_LINK_DEST_LEN)
         while i < limit:
-            if stripped[i] == "\\" and i + 1 < limit:
+            ch = stripped[i]
+            if ord(ch) < 0x20 or ord(ch) == 0x7F:
+                return False
+            if ch == "\\" and i + 1 < limit:
+                nxt = stripped[i + 1]
+                if ord(nxt) < 0x20 or ord(nxt) == 0x7F:
+                    return False
                 i += 2
                 continue
-            if stripped[i] == ">":
+            if ch == ">":
                 i += 1
                 break
-            if stripped[i] in ("<", "\n", "\r"):
+            if ch == "<":
                 return False
             i += 1
         else:
@@ -1966,6 +1981,9 @@ def _is_ref_dest_line(line: str) -> bool:
             if ord(ch) < 0x20 or ord(ch) == 0x7F:
                 return False
             if ch == "\\" and i + 1 < limit:
+                nxt = stripped[i + 1]
+                if ord(nxt) < 0x20 or ord(nxt) == 0x7F or nxt in (" ", "\t", "\n", "\r"):
+                    return False
                 i += 2
                 continue
             if ch == "(":

@@ -805,6 +805,8 @@ def test_stub_url_encodes_hash_question_percent_and_spaces() -> None:
 def test_lossless_check_rejects_unbalanced_paren_ref_dest_masking() -> None:
     with pytest.raises(docmove.DocMoveError, match="lossless check failed"):
         docmove.verify_no_lines_lost(["[ref]:\nfoo)\n"], "[ref]:\nbar)\n", destination="wiki/Out.md")
+    with pytest.raises(docmove.DocMoveError, match="lossless check failed"):
+        docmove.verify_no_lines_lost(["[ref]:\nfoo\\\x01\n"], "[ref]:\nbar\\\x01\n", destination="wiki/Out.md")
 
 
 def test_execute_docmove_never_invokes_git_mv_or_git_rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
