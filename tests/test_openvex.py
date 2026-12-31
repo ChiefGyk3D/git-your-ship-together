@@ -371,6 +371,96 @@ def test_duplicate_json_keys_and_deep_json_rejected_by_vex_validator(tmp_path):
         gen_openvex.validate_openvex_file("deep.json", root=tmp_path)
 
 
+def test_statements_without_review_by_expiry_fail_closed(tmp_path):
+    """OV-01 regression: statements without review_by expiry metadata must be refused."""
+    base = {
+        "@context": "https://openvex.dev/ns/v0.2.0",
+        "@id": "https://example.org/vex/1",
+        "author": "ChiefGyk3D",
+        "timestamp": "2026-12-31T00:00:00Z",
+        "version": 1,
+        "statements": [
+            {
+                "vulnerability": {"name": "CVE-2026-103111"},
+                "products": [{"@id": "pkg:oci/app?repository_url=ghcr.io/chiefgyk3d/app"}],
+                "status": "not_affected",
+                "justification": "inline_mitigations_already_exist",
+            }
+        ],
+    }
+    # Missing impact_statement entirely
+    with pytest.raises(gen_openvex.OpenVEXError, match="impact_statement"):
+        gen_openvex.validate_openvex_doc(base, today=gen_openvex.dt.date(2026, 12, 31))
+
+    # impact_statement present but omits review_by expiry
+    base["statements"][0]["impact_statement"] = "Mitigated without an expiry date."
+    with pytest.raises(gen_openvex.OpenVEXError, match="missing required 'review_by: YYYY-MM-DD'"):
+        gen_openvex.validate_openvex_doc(base, today=gen_openvex.dt.date(2026, 12, 31))
+
+    # under_investigation omitting review_by in status_notes
+    ui = {
+        **base,
+        "statements": [
+            {
+                "vulnerability": {"name": "CVE-2026-103111"},
+                "products": [{"@id": "pkg:oci/app?repository_url=ghcr.io/chiefgyk3d/app"}],
+                "status": "under_investigation",
+                "status_notes": "Investigating without expiry.",
+            }
+        ],
+    }
+    with pytest.raises(gen_openvex.OpenVEXError, match="missing required 'review_by: YYYY-MM-DD'"):
+        gen_openvex.validate_openvex_doc(ui, today=gen_openvex.dt.date(2026, 12, 31))
+
+
+def test_hostile_unknown_keys_escape_workflow_commands_in_errors(tmp_path):
+    """OV-02 regression: unknown keys with embedded newlines must never emit raw workflow commands."""
+    hostile_doc = {
+        "@context": "https://openvex.dev/ns/v0.2.0",
+        "@id": "https://example.org/vex/1",
+        "author": "ChiefGyk3D",
+        "timestamp": "2026-12-31T00:00:00Z",
+        "version": 1,
+        "statements": [],
+        "\n::add-mask::injected": "x",
+    }
+    bad_file = tmp_path / "hostile_key.json"
+    bad_file.write_text(json.dumps(hostile_doc), encoding="utf-8")
+    with pytest.raises(gen_openvex.OpenVEXError) as exc_info:
+        gen_openvex.validate_openvex_file("hostile_key.json", root=tmp_path)
+    msg = str(exc_info.value)
+    assert "\n" not in msg and "\r" not in msg
+    assert "\\n::add-mask::injected" in msg
+
+    proc = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), "--validate-vex", "hostile_key.json", "--root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    assert proc.returncode == 1
+    assert len(proc.stderr.strip().splitlines()) == 1
+    assert "\n::add-mask::" not in proc.stderr
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_non_standard_json_constants_are_rejected(tmp_path, constant):
+    """OV-03 regression: NaN/Infinity/-Infinity must be rejected by strict JSON parsing."""
+    raw = (
+        '{"@context": "https://openvex.dev/ns/v0.2.0", '
+        '"@id": "https://example.org/vex/1", '
+        '"author": "ChiefGyk3D", '
+        '"timestamp": "2026-12-31T00:00:00Z", '
+        '"version": 1, '
+        f'"tooling": {constant}, '
+        '"statements": []}\n'
+    )
+    path = tmp_path / f"const_{constant}.json"
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(gen_openvex.OpenVEXError, match="non-standard JSON constant"):
+        gen_openvex.validate_openvex_file(path.name, root=tmp_path)
+
+
 def test_path_confinement_symlinks_fifo_and_unsafe_outputs_fail_closed(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()

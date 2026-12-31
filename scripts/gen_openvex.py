@@ -81,8 +81,19 @@ class OpenVEXError(Exception):
 
 
 def _sanitize_for_error(value: str, limit: int = 120) -> str:
-    cleaned = json.dumps(value)[1:-1].replace("\x7f", "\\u007f")
+    cleaned = json.dumps(value, allow_nan=False)[1:-1].replace("\x7f", "\\u007f")
     return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
+
+
+def _format_unknown_keys(keys: Sequence[str]) -> str:
+    shown = ", ".join(_sanitize_for_error(str(k), limit=60) for k in keys[:16])
+    if len(keys) > 16:
+        shown += f" (+{len(keys) - 16} more)"
+    return shown
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise OpenVEXError(f"non-standard JSON constant is not allowed: {_sanitize_for_error(token)}")
 
 
 def _has_disallowed_control(text: str, *, allow_newlines: bool = False) -> bool:
@@ -323,9 +334,15 @@ def _loads_json_strict(raw: bytes) -> dict[str, Any]:
         return out
 
     try:
-        parsed = json.loads(text, object_pairs_hook=_reject_duplicates)
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicates,
+            parse_constant=_reject_json_constant,
+        )
+    except OpenVEXError:
+        raise
     except (json.JSONDecodeError, RecursionError, ValueError) as exc:
-        raise OpenVEXError(f"invalid OpenVEX JSON: {exc}") from exc
+        raise OpenVEXError(f"invalid OpenVEX JSON: {_sanitize_for_error(str(exc), limit=200)}") from exc
     if not isinstance(parsed, dict):
         raise OpenVEXError("OpenVEX document root must be a JSON object")
     return parsed
@@ -349,7 +366,10 @@ def _require_non_empty_str(
 
 
 def _check_embedded_review_by(text: str, today: dt.date, context: str) -> None:
-    for match in REVIEW_BY_RE.finditer(text):
+    matches = list(REVIEW_BY_RE.finditer(text))
+    if not matches:
+        raise OpenVEXError(f"{context}: missing required 'review_by: YYYY-MM-DD' expiry metadata")
+    for match in matches:
         raw_date = match.group(1)
         try:
             review_by = dt.date.fromisoformat(raw_date)
@@ -359,6 +379,31 @@ def _check_embedded_review_by(text: str, today: dt.date, context: str) -> None:
             raise OpenVEXError(
                 f"{context}: review_by {review_by.isoformat()} has expired (today is {today.isoformat()})"
             )
+
+
+def _validate_optional_iso_timestamp(mapping: dict[str, Any], key: str, context: str) -> None:
+    if key not in mapping:
+        return
+    ts = _require_non_empty_str(mapping, key, context)
+    if not ISO_TIMESTAMP_RE.fullmatch(ts):
+        raise OpenVEXError(f"{context}: {key!r} must be an ISO-8601 UTC timestamp")
+    try:
+        dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise OpenVEXError(f"{context}: {key!r} is not a valid calendar timestamp") from exc
+
+
+def _validate_optional_str_map(mapping: dict[str, Any], key: str, context: str) -> None:
+    if key not in mapping:
+        return
+    val = mapping[key]
+    if not isinstance(val, dict) or len(val) > 32:
+        raise OpenVEXError(f"{context}: {key!r} must be a JSON object with at most 32 entries")
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip() or _has_disallowed_control(k):
+            raise OpenVEXError(f"{context}.{key}: keys must be non-empty strings without control characters")
+        if not isinstance(v, str) or not v.strip() or len(v) > MAX_TEXT_LEN or _has_disallowed_control(v):
+            raise OpenVEXError(f"{context}.{key}: values must be non-empty strings without control characters")
 
 
 def _validate_purl(value: Any, context: str) -> str:
@@ -372,19 +417,19 @@ def validate_openvex_doc(doc: dict[str, Any], *, today: dt.date | None = None) -
     eval_today = today or dt.datetime.now(dt.UTC).date()
     unknown_top = sorted(set(doc) - ALLOWED_DOC_KEYS)
     if unknown_top:
-        raise OpenVEXError(f"OpenVEX document has unknown top-level keys: {', '.join(unknown_top)}")
+        raise OpenVEXError(f"OpenVEX document has unknown top-level keys: {_format_unknown_keys(unknown_top)}")
 
     if doc.get("@context") != OPENVEX_CONTEXT:
         raise OpenVEXError(f"OpenVEX @context must be {OPENVEX_CONTEXT!r}")
     _require_non_empty_str(doc, "@id", "OpenVEX document")
     _require_non_empty_str(doc, "author", "OpenVEX document")
-    ts = _require_non_empty_str(doc, "timestamp", "OpenVEX document")
-    if not ISO_TIMESTAMP_RE.fullmatch(ts):
-        raise OpenVEXError("OpenVEX document: 'timestamp' must be an ISO-8601 UTC timestamp")
-    try:
-        dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise OpenVEXError("OpenVEX document: 'timestamp' is not a valid calendar timestamp") from exc
+    _validate_optional_iso_timestamp(doc, "timestamp", "OpenVEX document")
+    if "timestamp" not in doc:
+        raise OpenVEXError("OpenVEX document: 'timestamp' must be a non-empty string")
+    _validate_optional_iso_timestamp(doc, "last_updated", "OpenVEX document")
+    for opt_key in ("tooling", "role"):
+        if opt_key in doc:
+            _require_non_empty_str(doc, opt_key, "OpenVEX document")
 
     version = doc.get("version")
     if isinstance(version, bool) or not isinstance(version, int) or version < 1:
@@ -402,17 +447,20 @@ def validate_openvex_doc(doc: dict[str, Any], *, today: dt.date | None = None) -
             raise OpenVEXError(f"{ctx}: must be a JSON object")
         unknown_stmt = sorted(set(stmt) - ALLOWED_STATEMENT_KEYS)
         if unknown_stmt:
-            raise OpenVEXError(f"{ctx}: unknown keys: {', '.join(unknown_stmt)}")
+            raise OpenVEXError(f"{ctx}: unknown keys: {_format_unknown_keys(unknown_stmt)}")
 
         vuln = stmt.get("vulnerability")
         if not isinstance(vuln, dict):
             raise OpenVEXError(f"{ctx}: 'vulnerability' must be an object")
         unknown_vuln = sorted(set(vuln) - ALLOWED_VULN_KEYS)
         if unknown_vuln:
-            raise OpenVEXError(f"{ctx}.vulnerability: unknown keys: {', '.join(unknown_vuln)}")
+            raise OpenVEXError(f"{ctx}.vulnerability: unknown keys: {_format_unknown_keys(unknown_vuln)}")
         vname = _require_non_empty_str(vuln, "name", f"{ctx}.vulnerability")
         if not ADVISORY_RE.fullmatch(vname):
             raise OpenVEXError(f"{ctx}.vulnerability: invalid advisory ID {_sanitize_for_error(vname)}")
+        for vopt in ("@id", "description"):
+            if vopt in vuln:
+                _require_non_empty_str(vuln, vopt, f"{ctx}.vulnerability", allow_newlines=(vopt == "description"))
         if "aliases" in vuln:
             aliases = vuln["aliases"]
             if not isinstance(aliases, list):
@@ -434,8 +482,10 @@ def validate_openvex_doc(doc: dict[str, Any], *, today: dt.date | None = None) -
                 raise OpenVEXError(f"{pctx}: must be an object")
             unknown_prod = sorted(set(prod) - ALLOWED_PRODUCT_KEYS)
             if unknown_prod:
-                raise OpenVEXError(f"{pctx}: unknown keys: {', '.join(unknown_prod)}")
+                raise OpenVEXError(f"{pctx}: unknown keys: {_format_unknown_keys(unknown_prod)}")
             _validate_purl(prod.get("@id"), pctx)
+            _validate_optional_str_map(prod, "identifiers", pctx)
+            _validate_optional_str_map(prod, "hashes", pctx)
             if "subcomponents" in prod:
                 subs = prod["subcomponents"]
                 if not isinstance(subs, list) or not subs:
@@ -448,8 +498,16 @@ def validate_openvex_doc(doc: dict[str, Any], *, today: dt.date | None = None) -
                         raise OpenVEXError(f"{sctx}: must be an object")
                     unknown_sub = sorted(set(sub) - ALLOWED_SUBCOMPONENT_KEYS)
                     if unknown_sub:
-                        raise OpenVEXError(f"{sctx}: unknown keys: {', '.join(unknown_sub)}")
+                        raise OpenVEXError(f"{sctx}: unknown keys: {_format_unknown_keys(unknown_sub)}")
                     _validate_purl(sub.get("@id"), sctx)
+                    _validate_optional_str_map(sub, "identifiers", sctx)
+                    _validate_optional_str_map(sub, "hashes", sctx)
+
+        _validate_optional_iso_timestamp(stmt, "timestamp", f"{ctx} ({vname})")
+        _validate_optional_iso_timestamp(stmt, "last_updated", f"{ctx} ({vname})")
+        _validate_optional_iso_timestamp(stmt, "action_statement_timestamp", f"{ctx} ({vname})")
+        if "action_statement" in stmt:
+            _require_non_empty_str(stmt, "action_statement", f"{ctx} ({vname})", allow_newlines=True)
 
         status = stmt.get("status")
         if not isinstance(status, str) or status not in VALID_STATUSES:
@@ -465,13 +523,19 @@ def validate_openvex_doc(doc: dict[str, Any], *, today: dt.date | None = None) -
                     f"{ctx} ({vname}): status 'not_affected' requires a valid OpenVEX justification "
                     f"({', '.join(sorted(VALID_JUSTIFICATIONS))})"
                 )
-        elif "justification" in stmt and stmt["justification"] is not None:
-            raise OpenVEXError(f"{ctx} ({vname}): 'justification' is only allowed when status is 'not_affected'")
-
-        for note_key in ("impact_statement", "status_notes"):
-            if note_key in stmt:
-                note_val = _require_non_empty_str(stmt, note_key, f"{ctx} ({vname})", allow_newlines=True)
-                _check_embedded_review_by(note_val, eval_today, f"{ctx} ({vname})")
+            impact = _require_non_empty_str(stmt, "impact_statement", f"{ctx} ({vname})", allow_newlines=True)
+            _check_embedded_review_by(impact, eval_today, f"{ctx} ({vname})")
+            if "status_notes" in stmt:
+                notes = _require_non_empty_str(stmt, "status_notes", f"{ctx} ({vname})", allow_newlines=True)
+                _check_embedded_review_by(notes, eval_today, f"{ctx} ({vname})")
+        else:
+            if "justification" in stmt and stmt["justification"] is not None:
+                raise OpenVEXError(f"{ctx} ({vname}): 'justification' is only allowed when status is 'not_affected'")
+            notes = _require_non_empty_str(stmt, "status_notes", f"{ctx} ({vname})", allow_newlines=True)
+            _check_embedded_review_by(notes, eval_today, f"{ctx} ({vname})")
+            if "impact_statement" in stmt:
+                impact = _require_non_empty_str(stmt, "impact_statement", f"{ctx} ({vname})", allow_newlines=True)
+                _check_embedded_review_by(impact, eval_today, f"{ctx} ({vname})")
 
     return doc
 
@@ -487,7 +551,7 @@ def validate_openvex_file(
     raw = _read_confined_bytes(src, root=root, max_bytes=MAX_VEX_BYTES)
     doc = _loads_json_strict(raw)
     validate_openvex_doc(doc, today=today)
-    canonical = (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+    canonical = (json.dumps(doc, indent=2, ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
     digest = hashlib.sha256(canonical).hexdigest()
     if copy_to is not None:
         _write_atomic_bytes(copy_to, canonical, mode=0o644)
@@ -501,7 +565,7 @@ def _validate_cli(argv: Sequence[str]) -> int:
     try:
         digest = validate_openvex_file(argv[0], copy_to=argv[1], root=Path.cwd())
     except OpenVEXError as exc:
-        print(f"openvex-validate: {exc}", file=sys.stderr)
+        print(f"openvex-validate: {_sanitize_for_error(str(exc), limit=500)}", file=sys.stderr)
         return 1
     print(digest)
     return 0
@@ -626,7 +690,7 @@ def _parse_strict_yaml(raw: bytes) -> dict[str, Any]:
     except OpenVEXError:
         raise
     except (yaml.YAMLError, RecursionError, ValueError) as exc:
-        raise OpenVEXError(f"invalid risk register YAML: {exc}") from exc
+        raise OpenVEXError(f"invalid risk register YAML: {_sanitize_for_error(str(exc), limit=200)}") from exc
 
     if data is None:
         return {}
@@ -667,7 +731,7 @@ def _validate_register_entry(raw: Any, idx: int, seen_ids: set[str]) -> dict[str
         raise OpenVEXError(f"{ctx}: must be a YAML mapping")
     unknown = sorted(set(raw) - ALLOWED_ENTRY_KEYS)
     if unknown:
-        raise OpenVEXError(f"{ctx}: unknown keys: {', '.join(unknown)}")
+        raise OpenVEXError(f"{ctx}: unknown keys: {_format_unknown_keys(unknown)}")
     missing = sorted(REQUIRED_ENTRY_KEYS - set(raw))
     if missing:
         raise OpenVEXError(f"{ctx}: missing required keys: {', '.join(missing)}")
@@ -779,7 +843,7 @@ def load_risk_register(path: str | Path, *, root: Path | None = None) -> dict[st
     data = _parse_strict_yaml(raw)
     unknown_top = sorted(set(data) - ALLOWED_TOP_KEYS)
     if unknown_top:
-        raise OpenVEXError(f"risk register has unknown top-level keys: {', '.join(unknown_top)}")
+        raise OpenVEXError(f"risk register has unknown top-level keys: {_format_unknown_keys(unknown_top)}")
 
     author = DEFAULT_AUTHOR
     if "author" in data and data["author"] is not None:
@@ -939,6 +1003,7 @@ def generate_openvex(
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
+            allow_nan=False,
         ).encode("utf-8")
         digest_hex = hashlib.sha256(digest_seed).hexdigest()[:16]
         resolved_doc_id = f"https://github.com/ChiefGyk3D/git-your-ship-together/openvex/{digest_hex}"
@@ -1050,7 +1115,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             today=eval_today,
             timestamp=args.timestamp,
         )
-        rendered = (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+        rendered = (json.dumps(doc, indent=2, ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
 
         if args.check:
             if args.output == "-":
@@ -1066,7 +1131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_atomic_bytes(args.output, rendered, root=root, mode=0o644)
         return 0
     except OpenVEXError as exc:
-        print(f"gen_openvex: {exc}", file=sys.stderr)
+        print(f"gen_openvex: {_sanitize_for_error(str(exc), limit=500)}", file=sys.stderr)
         return 1
 
 
