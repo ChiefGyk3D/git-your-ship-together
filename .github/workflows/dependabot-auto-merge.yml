@@ -13,7 +13,7 @@
 #     contents: read
 #   concurrency:
 #     group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-#     cancel-in-progress: true
+#     cancel-in-progress: false
 #   jobs:
 #     auto-merge:
 #       uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@<sha> # vX.Y.Z
@@ -121,13 +121,13 @@ jobs:
     runs-on: ubuntu-latest
     # normal: ~1 min (p50 0.2, p95 0.3; last ~30 green runs)
     timeout-minutes: ${{ inputs.timeout-minutes }}
-    # Serialize per pull request and cancel superseded runs so an older run
-    # cannot reach the disable-auto cleanup after a newer run has already
-    # verified and authorized the updated head. Keyed with a fixed prefix
-    # rather than `github.workflow` so it never collides with a caller's group.
+    # Serialize per pull request without cancelling an in-progress run so a
+    # running disable-auto cleanup always finishes before the next run starts.
+    # Uses a distinct `gyst-` prefix (do not reuse this group name in a caller
+    # workflow, as equal caller and callee groups conflict in GitHub Actions).
     concurrency:
-      group: dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
+      group: gyst-dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write  # enable auto-merge on the pull request
       pull-requests: write  # read its Dependabot metadata
@@ -367,6 +367,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -382,18 +383,30 @@ jobs:
             echo "::error title=Auto-merge::unexpected pull request URL"
             exit 1
           fi
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=Auto-merge::unexpected pull request head SHA"
+            exit 1
+          fi
           # If an earlier Dependabot commit queued auto-merge and a later push
           # (for example, a non-Dependabot commit by a user with write access,
           # or a major bump) made the pull request ineligible, turn auto-merge
           # back off so the new head cannot ride the previous authorization.
-          auto_merge_enabled=$(
+          # Re-check the live head SHA so a delayed older run never disables
+          # auto-merge that a newer run already authorized for the current head.
+          pr_state=$(
             timeout -k 5 60 gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
-              --jq 'if type != "object" then error("expected pull request object") else (.auto_merge != null) end'
+              --jq 'if type != "object" then error("expected pull request object") else "\(.head.sha // "") \(.auto_merge != null)" end'
           )
+          IFS=' ' read -r live_head_sha auto_merge_enabled extra <<< "$pr_state"
+          if [ -n "${extra-}" ] || [[ ! "$live_head_sha" =~ ^[0-9a-f]{40}$ ]] || { [ "$auto_merge_enabled" != "true" ] && [ "$auto_merge_enabled" != "false" ]; }; then
+            echo "::error title=Auto-merge::unexpected pull request state while checking auto-merge status"
+            exit 1
+          fi
+          if [ "$live_head_sha" != "$HEAD_SHA" ]; then
+            echo "::notice title=Auto-merge::pull request head moved since this run started; leaving auto-merge state to the current head's run"
+            exit 0
+          fi
           if [ "$auto_merge_enabled" = "true" ]; then
             echo "::notice title=Auto-merge::disabling previously queued auto-merge on ineligible pull request"
             timeout -k 5 60 gh pr merge --disable-auto "$PR_URL"
-          elif [ "$auto_merge_enabled" != "false" ]; then
-            echo "::error title=Auto-merge::unexpected auto-merge status while checking pull request"
-            exit 1
           fi

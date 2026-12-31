@@ -108,19 +108,12 @@ FIXED_GROUPS = {
     ("pages-deploy.yml", "deploy"): "pages-deploy",
     # Keyed on the GHCR image only (the plan's serialize output), never on the ref, github.workflow or the commit.
     ("container-release.yml", "merge"): "container-release-${{ needs.plan.outputs.serialize }}",
-}
-
-
-# Pull-request automation that mutates PR state (enabling/disabling auto-merge)
-# must serialize per PR and cancel superseded runs so an older run cannot finish
-# cleanup after a newer run has already authorized the updated head. Keyed with
-# a fixed prefix rather than `github.workflow` so it never collides with the
-# caller's own concurrency group.
-PR_CONCURRENCY_GROUPS = {
+    # Serializes auto-merge enable/disable per pull request without cancelling an in-progress cleanup;
+    # uses a distinct `gyst-` prefix rather than `github.workflow`.
     (
         "dependabot-auto-merge.yml",
         "auto-merge",
-    ): "dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}",
+    ): "gyst-dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}",
 }
 
 
@@ -130,7 +123,7 @@ def test_a_reusable_workflow_does_not_declare_concurrency(path):
     doc = load(path)
     assert "concurrency" not in doc, f"{path.name}: concurrency belongs to the caller"
     for job_name, job in jobs(doc).items():
-        if (path.name, job_name) in FIXED_GROUPS or (path.name, job_name) in PR_CONCURRENCY_GROUPS:
+        if (path.name, job_name) in FIXED_GROUPS:
             continue
         assert "concurrency" not in job, f"{path.name}: job {job_name!r} declares concurrency"
 
@@ -140,16 +133,6 @@ def test_a_fixed_concurrency_group_is_a_literal_and_never_cancels(name, job_name
     declared = jobs(load(WORKFLOWS / name))[job_name]["concurrency"]
     assert declared == {"group": FIXED_GROUPS[(name, job_name)], "cancel-in-progress": False}, (
         f"{name}: job {job_name!r} must use the literal group {FIXED_GROUPS[(name, job_name)]!r} and never cancel"
-    )
-
-
-@pytest.mark.parametrize(("name", "job_name"), sorted(PR_CONCURRENCY_GROUPS))
-def test_a_pr_concurrency_group_serializes_per_pr_and_cancels_superseded_runs(name, job_name):
-    declared = jobs(load(WORKFLOWS / name))[job_name]["concurrency"]
-    expected = PR_CONCURRENCY_GROUPS[(name, job_name)]
-    assert "github.workflow" not in expected
-    assert declared == {"group": expected, "cancel-in-progress": True}, (
-        f"{name}: job {job_name!r} must serialize per PR with group {expected!r} and cancel-in-progress: true"
     )
 
 

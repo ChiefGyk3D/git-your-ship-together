@@ -3051,7 +3051,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   auto-merge:
@@ -3062,9 +3062,11 @@ jobs:
 ```
 
 The reusable `auto-merge` job also declares its own per-pull-request
-`concurrency` group (`cancel-in-progress: true`), so an older run cannot race a
-newer run's auto-merge authorization even in callers without workflow-level
-concurrency.
+`concurrency` group (`gyst-dependabot-auto-merge-...`,
+`cancel-in-progress: false`) and re-checks the live head SHA before disabling
+auto-merge, so an older run cannot race a newer run's authorization or be
+cancelled mid-cleanup (do not reuse the `gyst-dependabot-auto-merge-...` group
+name in a caller workflow).
 
 Two settings have to be on, or nothing happens: **Allow auto-merge** in the
 repository (`gh api -X PATCH repos/OWNER/REPO -F allow_auto_merge=true`) and a

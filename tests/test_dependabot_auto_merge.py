@@ -237,8 +237,10 @@ def test_job_gate_permissions_no_checkout_and_harden_runner_intact():
         "&& github.event.pull_request.head.repo.full_name == github.repository"
     )
     assert job["concurrency"] == {
-        "group": "dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}",
-        "cancel-in-progress": True,
+        "group": (
+            "gyst-dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}"
+        ),
+        "cancel-in-progress": False,
     }
     assert "github.workflow" not in job["concurrency"]["group"]
 
@@ -302,6 +304,7 @@ def test_app_mint_step_is_pinned_scoped_and_only_used_for_workflow_updates():
         "REPO": "${{ github.repository }}",
         "PR_NUMBER": "${{ github.event.pull_request.number }}",
         "PR_URL": "${{ github.event.pull_request.html_url }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
     }
 
 
@@ -657,6 +660,7 @@ def _disable_env(**overrides: str) -> dict[str, str]:
         "REPO": "ChiefGyk3D/typo-sniper",
         "PR_NUMBER": "73",
         "PR_URL": "https://github.com/ChiefGyk3D/typo-sniper/pull/73",
+        "HEAD_SHA": SAMPLE_HEAD_SHA,
     }
     base.update(overrides)
     return base
@@ -667,7 +671,7 @@ def test_disable_step_turns_off_queued_auto_merge_when_enabled(tmp_path):
         "disable",
         tmp_path,
         _disable_env(),
-        pr_json=json.dumps({"auto_merge": {"merge_method": "squash"}}),
+        pr_json=json.dumps({"head": {"sha": SAMPLE_HEAD_SHA}, "auto_merge": {"merge_method": "squash"}}),
     )
     assert proc.returncode == 0, proc.stderr
     assert len(calls) == 2
@@ -678,12 +682,25 @@ def test_disable_step_turns_off_queued_auto_merge_when_enabled(tmp_path):
     )
 
 
+def test_disable_step_skips_when_pr_head_moved_to_newer_commit(tmp_path):
+    proc, _, calls = _run_step(
+        "disable",
+        tmp_path,
+        _disable_env(),
+        pr_json=json.dumps({"head": {"sha": OTHER_HEAD_SHA}, "auto_merge": {"merge_method": "squash"}}),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "pull request head moved" in proc.stdout
+    assert len(calls) == 1
+    assert "pr merge --disable-auto" not in calls[0]
+
+
 def test_disable_step_is_noop_when_auto_merge_is_not_enabled(tmp_path):
     proc, _, calls = _run_step(
         "disable",
         tmp_path,
         _disable_env(),
-        pr_json=json.dumps({"auto_merge": None}),
+        pr_json=json.dumps({"head": {"sha": SAMPLE_HEAD_SHA}, "auto_merge": None}),
     )
     assert proc.returncode == 0, proc.stderr
     assert len(calls) == 1
@@ -697,11 +714,19 @@ def test_disable_step_fails_closed_on_api_or_disable_error(tmp_path):
     p_bad, _, _ = _run_step("disable", tmp_path / "bad", _disable_env(), pr_json="[]")
     assert p_bad.returncode != 0
 
+    p_bad_sha, _, _ = _run_step(
+        "disable",
+        tmp_path / "bad_sha",
+        _disable_env(),
+        pr_json=json.dumps({"head": {"sha": "not-a-sha"}, "auto_merge": {"merge_method": "squash"}}),
+    )
+    assert p_bad_sha.returncode != 0
+
     p_dis, _, _ = _run_step(
         "disable",
         tmp_path / "dis",
         _disable_env(),
-        pr_json=json.dumps({"auto_merge": {"merge_method": "squash"}}),
+        pr_json=json.dumps({"head": {"sha": SAMPLE_HEAD_SHA}, "auto_merge": {"merge_method": "squash"}}),
         merge_exit=1,
     )
     assert p_dis.returncode != 0
@@ -714,6 +739,8 @@ def test_disable_step_fails_closed_on_api_or_disable_error(tmp_path):
         {"PR_NUMBER": "73/files"},
         {"PR_URL": "--admin"},
         {"PR_URL": "http://github.com/ChiefGyk3D/typo-sniper/pull/73"},
+        {"HEAD_SHA": "not-a-sha"},
+        {"HEAD_SHA": "A" * 40},
     ],
 )
 def test_disable_step_rejects_hostile_inputs_fail_closed(tmp_path, bad_env):
@@ -721,7 +748,7 @@ def test_disable_step_rejects_hostile_inputs_fail_closed(tmp_path, bad_env):
         "disable",
         tmp_path,
         _disable_env(**bad_env),
-        pr_json=json.dumps({"auto_merge": {"merge_method": "squash"}}),
+        pr_json=json.dumps({"head": {"sha": SAMPLE_HEAD_SHA}, "auto_merge": {"merge_method": "squash"}}),
     )
     assert proc.returncode != 0
     assert calls == []
