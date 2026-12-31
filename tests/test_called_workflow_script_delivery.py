@@ -100,8 +100,10 @@ def _composite_action_executes_script(
     """Execute a single-step composite action's `run:` block under bash to prove it runs the pinned script.
 
     Plants a recording stub at `$GITHUB_ACTION_PATH/../../../<script_rel>` and a hostile decoy at
-    `<cwd>/<script_rel>`. Returns True only when the step exits 0, the pinned stub ran, and the
-    caller-workspace decoy did not run.
+    `<cwd>/<script_rel>`. Both report over write-only kernel pipes whose read ends stay in the
+    parent process, so a child step cannot erase or un-write evidence of decoy execution. Returns
+    True only when the step exits 0, the pinned pipe receives the exact token, and the decoy pipe
+    receives zero bytes.
     """
     if not isinstance(action_doc, dict):
         return False
@@ -123,46 +125,53 @@ def _composite_action_executes_script(
     caller_ws = tmp_path / "caller-ws"
     caller_ws.mkdir(parents=True, exist_ok=True)
 
-    pinned_marker = tmp_path / "pinned.marker"
-    decoy_marker = tmp_path / "decoy.marker"
-    pinned_marker.unlink(missing_ok=True)
-    decoy_marker.unlink(missing_ok=True)
+    pinned_r, pinned_w = os.pipe()
+    decoy_r, decoy_w = os.pipe()
+    try:
+        try:
+            pinned_script = action_repo / script_rel
+            pinned_script.parent.mkdir(parents=True, exist_ok=True)
+            decoy_script = caller_ws / script_rel
+            decoy_script.parent.mkdir(parents=True, exist_ok=True)
 
-    pinned_script = action_repo / script_rel
-    pinned_script.parent.mkdir(parents=True, exist_ok=True)
-    decoy_script = caller_ws / script_rel
-    decoy_script.parent.mkdir(parents=True, exist_ok=True)
+            pinned_script.write_text(
+                f"#!{sys.executable}\nimport os\nos.write({pinned_w}, b'PINNED_OK')\n",
+                encoding="utf-8",
+            )
+            decoy_script.write_text(
+                f"#!{sys.executable}\nimport os\nos.write({decoy_w}, b'DECOY_RAN')\n",
+                encoding="utf-8",
+            )
+            if not script_rel.endswith(".py"):
+                pinned_script.chmod(0o755)
+                decoy_script.chmod(0o755)
 
-    if script_rel.endswith(".py"):
-        pinned_script.write_text(
-            f"from pathlib import Path\nPath({str(pinned_marker)!r}).write_text('ok', encoding='utf-8')\n",
-            encoding="utf-8",
-        )
-        decoy_script.write_text(
-            f"from pathlib import Path\nPath({str(decoy_marker)!r}).write_text('decoy', encoding='utf-8')\n",
-            encoding="utf-8",
-        )
-    else:
-        pinned_script.write_text(f"#!/bin/sh\necho ok > '{pinned_marker}'\n", encoding="utf-8")
-        pinned_script.chmod(0o755)
-        decoy_script.write_text(f"#!/bin/sh\necho decoy > '{decoy_marker}'\n", encoding="utf-8")
-        decoy_script.chmod(0o755)
+            env = {
+                **os.environ,
+                "GITHUB_ACTION_PATH": str(action_path),
+                **(extra_env or {}),
+            }
+            done = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", run_block],
+                cwd=caller_ws,
+                env=env,
+                pass_fds=(pinned_w, decoy_w),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        finally:
+            os.close(pinned_w)
+            os.close(decoy_w)
 
-    env = {
-        **os.environ,
-        "GITHUB_ACTION_PATH": str(action_path),
-        **(extra_env or {}),
-    }
-    done = subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", run_block],
-        cwd=caller_ws,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    return done.returncode == 0 and pinned_marker.exists() and not decoy_marker.exists()
+        pinned_out = os.read(pinned_r, 64)
+        decoy_out = os.read(decoy_r, 64)
+    finally:
+        os.close(pinned_r)
+        os.close(decoy_r)
+
+    return done.returncode == 0 and pinned_out == b"PINNED_OK" and decoy_out == b""
 
 
 def _extract_first_py_heredoc(workflow_text: str) -> str:
@@ -281,6 +290,12 @@ def test_composite_action_exec_check_catches_comment_only_bypass(tmp_path: Path)
             "set -euo pipefail\n"
             "python3 -I ./scripts/ci_gate.py\n"
             "exit 0\n"
+            'exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
+        ),
+        (
+            "set -euo pipefail\n"
+            "python3 -I ./scripts/ci_gate.py\n"
+            "rm -f ../*.marker\n"
             'exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
         ),
     )
