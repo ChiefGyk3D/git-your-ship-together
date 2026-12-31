@@ -83,6 +83,11 @@ reported against it since. `rescan: true` adds a `rescan` job that runs only if 
   `.trivyignore`; anything else is refused. Each ID needs an entry for your repository in
   `baseline/risk-register.yaml` with `trivy` in `where`. The weekly audit reads the input in your
   workflows and fails on an ID with no entry or a passed review date, as it does for pip-audit.
+  Callers can also supply an OpenVEX v0.2.0 JSON document generated from the risk register by
+  `scripts/gen_openvex.py` via `rescan-vex-file` (default empty): when set, the `rescan` job checks
+  out the repository read-only (`persist-credentials: false`), runs the inlined stdlib validator
+  (confined regular file, no symlinks, strict schema, unexpired `review_by`), passes `--vex` to
+  Trivy's `image` and `sbom` scans, and archives the validated document beside the SARIF reports.
 
 It is a rescan only if the caller schedules it. The caller above already has the nightly `schedule:`; add
 `rescan: true` and, for a release, `release-tag`.
