@@ -159,8 +159,20 @@ on:
         description: Also run the image with a read-only root filesystem (`--read-only --tmpfs /tmp`) and fail if it breaks. Enable once the image is known to write only under tmpfs or volumes.
         type: boolean
         default: false
+      probe-cap-drop-all:
+        description: Also run the image with all Linux capabilities dropped (`--cap-drop ALL`) and fail if it breaks. Uses `probe-command`, which is required when `probe-cap-drop-all` is true.
+        type: boolean
+        default: false
+      probe-no-new-privileges:
+        description: Also run the image with privilege escalation disabled (`--security-opt no-new-privileges:true`) and fail if it breaks. Uses `probe-command`, which is required when `probe-no-new-privileges` is true.
+        type: boolean
+        default: false
+      probe-reproducible-build:
+        description: Verify reproducible builds with a pinned `SOURCE_DATE_EPOCH` (the checked-out commit timestamp) and BuildKit OCI timestamp rewriting (`oci-mediatypes=true,rewrite-timestamp=true`). Publishing runs apply those settings to the pushed candidate and compare its digest against a `--no-cache` rebuild; non-publishing runs compare two `--no-cache` OCI builds. Fails if digests differ.
+        type: boolean
+        default: false
       probe-command:
-        description: Arguments for the read-only probe, which runs `docker run --rm --read-only --tmpfs /tmp "$IMAGE" <probe-command>` with the image's own entrypoint. Must exit on its own, such as `--version`. Required when `probe-read-only` is true.
+        description: Arguments for the runtime hardening probes (`probe-read-only`, `probe-cap-drop-all`, `probe-no-new-privileges`), passed to the image's own entrypoint. Must exit on its own, such as `--version`. Required when any of those probes is true.
         type: string
         default: ""
       dockerhub:
@@ -1037,6 +1049,22 @@ jobs:
           images: ${{ needs.plan.outputs.ghcr }}
           tags: ${{ inputs.tags }}
 
+      - name: Resolve SOURCE_DATE_EPOCH
+        id: source_date_epoch
+        if: inputs.probe-reproducible-build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! epoch="$(git log -1 --format=%ct 2>/dev/null)"; then
+            echo "::error title=probe-reproducible-build::could not read commit timestamp for SOURCE_DATE_EPOCH"
+            exit 1
+          fi
+          if ! [[ "$epoch" =~ ^(0|[1-9][0-9]{0,19})$ ]]; then
+            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH derived from git commit timestamp"
+            exit 1
+          fi
+          echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push this platform's image
         if: needs.plan.outputs.publish == 'true'
         id: push
@@ -1045,9 +1073,11 @@ jobs:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
           platforms: ${{ matrix.platform }}
-          push: true
+          push: ${{ !inputs.probe-reproducible-build }}
           tags: ${{ needs.plan.outputs.ghcr }}:${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ inputs.probe-reproducible-build && format('SOURCE_DATE_EPOCH={0}', steps.source_date_epoch.outputs.epoch) || '' }}
+          outputs: ${{ inputs.probe-reproducible-build && 'type=registry,oci-mediatypes=true,rewrite-timestamp=true' || '' }}
           # No cache here: a publishing build never reads the Actions cache.
           # Signing, the SBOM and provenance are produced by `merge` as
           # explicit, verifiable artefacts; BuildKit's own attestation
@@ -1146,18 +1176,307 @@ jobs:
 
       - name: Probe with a read-only root filesystem
         if: inputs.probe-read-only
+        shell: bash
         env:
           PROBE_COMMAND: ${{ inputs.probe-command }}
         run: |
           set -euo pipefail
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-read-only::timeout command is required"
+            exit 1
+          fi
+          probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
+            echo "::error title=probe-read-only::invalid PROBE_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          case "$PROBE_COMMAND" in
+            *$'\n'* | *$'\r'*)
+              echo "::error title=probe-read-only::probe-command must be a single line"
+              exit 1
+              ;;
+          esac
           if [ -z "$PROBE_COMMAND" ]; then
             echo "::error title=probe-read-only::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
             exit 1
           fi
           read -r -a args <<< "$PROBE_COMMAND"
-          if ! docker run --rm --read-only --tmpfs /tmp release-candidate:local "${args[@]}"; then
-            echo "::error title=probe-read-only::the image fails with a read-only root filesystem; it writes outside /tmp. Point its writable paths at a tmpfs or a volume, or leave probe-read-only off"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error title=probe-read-only::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
             exit 1
+          fi
+          cname="gyst-probe-ro-$$"
+          start_s=$SECONDS
+          rc=0
+          timeout -k 10 "$probe_timeout" docker run --rm --name "$cname" --read-only --tmpfs /tmp release-candidate:local "${args[@]}" || rc=$?
+          elapsed=$((SECONDS - start_s))
+          if [ "$rc" -ne 0 ]; then
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$probe_timeout" ]; then
+              echo "::error title=probe-read-only::the probe timed out after ${probe_timeout}s; probe-command must exit on its own"
+            else
+              echo "::error title=probe-read-only::the image fails with --read-only --tmpfs /tmp; it writes outside /tmp. Point its writable paths at a tmpfs or a volume, or leave probe-read-only off"
+            fi
+            exit 1
+          fi
+
+      - name: Probe with all capabilities dropped
+        if: inputs.probe-cap-drop-all
+        shell: bash
+        env:
+          PROBE_COMMAND: ${{ inputs.probe-command }}
+        run: |
+          set -euo pipefail
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-cap-drop-all::timeout command is required"
+            exit 1
+          fi
+          probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
+            echo "::error title=probe-cap-drop-all::invalid PROBE_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          case "$PROBE_COMMAND" in
+            *$'\n'* | *$'\r'*)
+              echo "::error title=probe-cap-drop-all::probe-command must be a single line"
+              exit 1
+              ;;
+          esac
+          if [ -z "$PROBE_COMMAND" ]; then
+            echo "::error title=probe-cap-drop-all::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          read -r -a args <<< "$PROBE_COMMAND"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error title=probe-cap-drop-all::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          cname="gyst-probe-cap-drop-$$"
+          start_s=$SECONDS
+          rc=0
+          timeout -k 10 "$probe_timeout" docker run --rm --name "$cname" --cap-drop ALL release-candidate:local "${args[@]}" || rc=$?
+          elapsed=$((SECONDS - start_s))
+          if [ "$rc" -ne 0 ]; then
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$probe_timeout" ]; then
+              echo "::error title=probe-cap-drop-all::the probe timed out after ${probe_timeout}s; probe-command must exit on its own"
+            else
+              echo "::error title=probe-cap-drop-all::the image fails with --cap-drop ALL; remove its reliance on Linux capabilities, or leave probe-cap-drop-all off"
+            fi
+            exit 1
+          fi
+
+      - name: Probe with no-new-privileges
+        if: inputs.probe-no-new-privileges
+        shell: bash
+        env:
+          PROBE_COMMAND: ${{ inputs.probe-command }}
+        run: |
+          set -euo pipefail
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-no-new-privileges::timeout command is required"
+            exit 1
+          fi
+          probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
+            echo "::error title=probe-no-new-privileges::invalid PROBE_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          case "$PROBE_COMMAND" in
+            *$'\n'* | *$'\r'*)
+              echo "::error title=probe-no-new-privileges::probe-command must be a single line"
+              exit 1
+              ;;
+          esac
+          if [ -z "$PROBE_COMMAND" ]; then
+            echo "::error title=probe-no-new-privileges::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          read -r -a args <<< "$PROBE_COMMAND"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error title=probe-no-new-privileges::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          cname="gyst-probe-nnp-$$"
+          start_s=$SECONDS
+          rc=0
+          timeout -k 10 "$probe_timeout" docker run --rm --name "$cname" --security-opt no-new-privileges:true release-candidate:local "${args[@]}" || rc=$?
+          elapsed=$((SECONDS - start_s))
+          if [ "$rc" -ne 0 ]; then
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$probe_timeout" ]; then
+              echo "::error title=probe-no-new-privileges::the probe timed out after ${probe_timeout}s; probe-command must exit on its own"
+            else
+              echo "::error title=probe-no-new-privileges::the image fails with --security-opt no-new-privileges:true; remove its reliance on privilege escalation, or leave probe-no-new-privileges off"
+            fi
+            exit 1
+          fi
+
+      - name: Probe reproducible build
+        if: inputs.probe-reproducible-build
+        shell: bash
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          PLATFORM: ${{ matrix.platform }}
+          LABELS: ${{ steps.meta.outputs.labels }}
+          SOURCE_DATE_EPOCH: ${{ steps.source_date_epoch.outputs.epoch }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          CANDIDATE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          shopt -u nocasematch
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-reproducible-build::timeout command is required"
+            exit 1
+          fi
+          if ! command -v jq >/dev/null 2>&1; then
+            echo "::error title=probe-reproducible-build::jq command is required"
+            exit 1
+          fi
+          for pair in "dockerfile:${DOCKERFILE}" "context:${CONTEXT}" "platform:${PLATFORM}"; do
+            label="${pair%%:*}"
+            val="${pair#*:}"
+            if [ -z "$val" ]; then
+              echo "::error title=probe-reproducible-build::${label} must not be empty"
+              exit 1
+            fi
+            case "$val" in
+              *$'\n'* | *$'\r'*)
+                echo "::error title=probe-reproducible-build::${label} must be a single line"
+                exit 1
+                ;;
+              -*)
+                echo "::error title=probe-reproducible-build::${label} must not start with '-'"
+                exit 1
+                ;;
+            esac
+          done
+          if ! [[ "$PLATFORM" =~ ^linux/[a-z0-9]+(/v[0-9]+)?$ ]]; then
+            echo "::error title=probe-reproducible-build::invalid platform"
+            exit 1
+          fi
+          if [ "$PUBLISH" != "true" ] && [ "$PUBLISH" != "false" ]; then
+            echo "::error title=probe-reproducible-build::invalid publish decision"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && ! [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=probe-reproducible-build::missing or malformed candidate digest for publishing build"
+            exit 1
+          fi
+          if [ -z "${RUNNER_TEMP:-}" ] || [ -L "$RUNNER_TEMP" ] || [ ! -d "$RUNNER_TEMP" ]; then
+            echo "::error title=probe-reproducible-build::RUNNER_TEMP must be a non-symlink directory"
+            exit 1
+          fi
+          epoch="${SOURCE_DATE_EPOCH:-}"
+          if ! [[ "$epoch" =~ ^(0|[1-9][0-9]{0,19})$ ]]; then
+            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH"
+            exit 1
+          fi
+          build_timeout="${REPRO_BUILD_TIMEOUT_SECONDS:-1800}"
+          if ! [[ "$build_timeout" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$build_timeout" -gt 3600 ]; then
+            echo "::error title=probe-reproducible-build::invalid REPRO_BUILD_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          delay="${REPRO_DELAY_SECONDS:-1}"
+          if ! [[ "$delay" =~ ^(0|[1-9][0-9]?)$ ]] || [ "$delay" -gt 10 ]; then
+            echo "::error title=probe-reproducible-build::invalid REPRO_DELAY_SECONDS"
+            exit 1
+          fi
+          label_args=()
+          if [ -n "$LABELS" ]; then
+            while IFS= read -r line; do
+              [ -n "$line" ] || continue
+              case "$line" in
+                *$'\r'*)
+                  echo "::error title=probe-reproducible-build::label line contains carriage return"
+                  exit 1
+                  ;;
+                -* | =*)
+                  echo "::error title=probe-reproducible-build::invalid label line"
+                  exit 1
+                  ;;
+                *=*)
+                  label_args+=(--label "$line")
+                  ;;
+                *)
+                  echo "::error title=probe-reproducible-build::invalid label line"
+                  exit 1
+                  ;;
+              esac
+            done <<< "$LABELS"
+          fi
+          tmpdir="$(mktemp -d "${RUNNER_TEMP%/}/repro-build.XXXXXX")"
+          cleanup() {
+            rm -rf -- "$tmpdir"
+          }
+          trap cleanup EXIT
+          case "$tmpdir" in
+            *,* | *\"* | *$'\n'* | *$'\r'*)
+              echo "::error title=probe-reproducible-build::temporary directory path contains disallowed characters"
+              exit 1
+              ;;
+          esac
+          REPRO_DIGEST=""
+          run_repro_build() {
+            local idx=$1
+            local tar_path="${tmpdir}/build${idx}.tar"
+            local meta_path="${tmpdir}/meta${idx}.json"
+            local digest=""
+            REPRO_DIGEST=""
+            if ! SOURCE_DATE_EPOCH="$epoch" timeout -k 10 "$build_timeout" docker buildx build \
+              --no-cache \
+              --platform "$PLATFORM" \
+              --file "$DOCKERFILE" \
+              --build-arg "SOURCE_DATE_EPOCH=${epoch}" \
+              --provenance=false \
+              --sbom=false \
+              "${label_args[@]}" \
+              --output "type=oci,dest=${tar_path},oci-mediatypes=true,rewrite-timestamp=true" \
+              --metadata-file "$meta_path" \
+              -- "$CONTEXT"; then
+              echo "::error title=probe-reproducible-build::reproducible build pass ${idx} failed"
+              return 1
+            fi
+            rm -f -- "$tar_path"
+            if [ ! -f "$meta_path" ] || [ -L "$meta_path" ]; then
+              echo "::error title=probe-reproducible-build::build pass ${idx} wrote no regular metadata file"
+              return 1
+            fi
+            if ! digest="$(jq -er '."containerimage.digest" // empty' -- "$meta_path" 2>/dev/null)"; then
+              echo "::error title=probe-reproducible-build::build pass ${idx} metadata file had no valid containerimage.digest"
+              return 1
+            fi
+            if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error title=probe-reproducible-build::build pass ${idx} produced malformed digest"
+              return 1
+            fi
+            REPRO_DIGEST="$digest"
+          }
+          if [ "$PUBLISH" = "true" ]; then
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
+            fi
+            run_repro_build 1
+            digest1="$REPRO_DIGEST"
+            if [ "$CANDIDATE_DIGEST" != "$digest1" ]; then
+              echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): candidate=${CANDIDATE_DIGEST}, rebuild=${digest1}"
+              exit 1
+            fi
+            echo "reproducible build verified against pushed candidate for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
+          else
+            run_repro_build 1
+            digest1="$REPRO_DIGEST"
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
+            fi
+            run_repro_build 2
+            digest2="$REPRO_DIGEST"
+            if [ "$digest1" != "$digest2" ]; then
+              echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): pass 1=${digest1}, pass 2=${digest2}"
+              exit 1
+            fi
+            echo "reproducible build verified for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
           fi
 
       - name: Suppress Trivy secret findings under installed Python package roots
@@ -1668,6 +1987,22 @@ jobs:
           images: ${{ needs.plan.outputs.ghcr }}
           tags: ${{ inputs.tags }}
 
+      - name: Resolve SOURCE_DATE_EPOCH
+        id: source_date_epoch
+        if: inputs.probe-reproducible-build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! epoch="$(git log -1 --format=%ct 2>/dev/null)"; then
+            echo "::error title=probe-reproducible-build::could not read commit timestamp for SOURCE_DATE_EPOCH"
+            exit 1
+          fi
+          if ! [[ "$epoch" =~ ^(0|[1-9][0-9]{0,19})$ ]]; then
+            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH derived from git commit timestamp"
+            exit 1
+          fi
+          echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
+
       - name: Build for this platform and load it
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -1678,6 +2013,7 @@ jobs:
           load: true
           tags: release-candidate:local
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ inputs.probe-reproducible-build && format('SOURCE_DATE_EPOCH={0}', steps.source_date_epoch.outputs.epoch) || '' }}
           # The Actions cache is writable by anyone who can open a pull
           # request; a publishing build must not read it. One scope per
           # platform so the architectures do not overwrite each other.
@@ -1707,18 +2043,307 @@ jobs:
 
       - name: Probe with a read-only root filesystem
         if: inputs.probe-read-only
+        shell: bash
         env:
           PROBE_COMMAND: ${{ inputs.probe-command }}
         run: |
           set -euo pipefail
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-read-only::timeout command is required"
+            exit 1
+          fi
+          probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
+            echo "::error title=probe-read-only::invalid PROBE_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          case "$PROBE_COMMAND" in
+            *$'\n'* | *$'\r'*)
+              echo "::error title=probe-read-only::probe-command must be a single line"
+              exit 1
+              ;;
+          esac
           if [ -z "$PROBE_COMMAND" ]; then
             echo "::error title=probe-read-only::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
             exit 1
           fi
           read -r -a args <<< "$PROBE_COMMAND"
-          if ! docker run --rm --read-only --tmpfs /tmp release-candidate:local "${args[@]}"; then
-            echo "::error title=probe-read-only::the image fails with a read-only root filesystem; it writes outside /tmp. Point its writable paths at a tmpfs or a volume, or leave probe-read-only off"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error title=probe-read-only::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
             exit 1
+          fi
+          cname="gyst-probe-ro-$$"
+          start_s=$SECONDS
+          rc=0
+          timeout -k 10 "$probe_timeout" docker run --rm --name "$cname" --read-only --tmpfs /tmp release-candidate:local "${args[@]}" || rc=$?
+          elapsed=$((SECONDS - start_s))
+          if [ "$rc" -ne 0 ]; then
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$probe_timeout" ]; then
+              echo "::error title=probe-read-only::the probe timed out after ${probe_timeout}s; probe-command must exit on its own"
+            else
+              echo "::error title=probe-read-only::the image fails with --read-only --tmpfs /tmp; it writes outside /tmp. Point its writable paths at a tmpfs or a volume, or leave probe-read-only off"
+            fi
+            exit 1
+          fi
+
+      - name: Probe with all capabilities dropped
+        if: inputs.probe-cap-drop-all
+        shell: bash
+        env:
+          PROBE_COMMAND: ${{ inputs.probe-command }}
+        run: |
+          set -euo pipefail
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-cap-drop-all::timeout command is required"
+            exit 1
+          fi
+          probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
+            echo "::error title=probe-cap-drop-all::invalid PROBE_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          case "$PROBE_COMMAND" in
+            *$'\n'* | *$'\r'*)
+              echo "::error title=probe-cap-drop-all::probe-command must be a single line"
+              exit 1
+              ;;
+          esac
+          if [ -z "$PROBE_COMMAND" ]; then
+            echo "::error title=probe-cap-drop-all::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          read -r -a args <<< "$PROBE_COMMAND"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error title=probe-cap-drop-all::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          cname="gyst-probe-cap-drop-$$"
+          start_s=$SECONDS
+          rc=0
+          timeout -k 10 "$probe_timeout" docker run --rm --name "$cname" --cap-drop ALL release-candidate:local "${args[@]}" || rc=$?
+          elapsed=$((SECONDS - start_s))
+          if [ "$rc" -ne 0 ]; then
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$probe_timeout" ]; then
+              echo "::error title=probe-cap-drop-all::the probe timed out after ${probe_timeout}s; probe-command must exit on its own"
+            else
+              echo "::error title=probe-cap-drop-all::the image fails with --cap-drop ALL; remove its reliance on Linux capabilities, or leave probe-cap-drop-all off"
+            fi
+            exit 1
+          fi
+
+      - name: Probe with no-new-privileges
+        if: inputs.probe-no-new-privileges
+        shell: bash
+        env:
+          PROBE_COMMAND: ${{ inputs.probe-command }}
+        run: |
+          set -euo pipefail
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-no-new-privileges::timeout command is required"
+            exit 1
+          fi
+          probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
+            echo "::error title=probe-no-new-privileges::invalid PROBE_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          case "$PROBE_COMMAND" in
+            *$'\n'* | *$'\r'*)
+              echo "::error title=probe-no-new-privileges::probe-command must be a single line"
+              exit 1
+              ;;
+          esac
+          if [ -z "$PROBE_COMMAND" ]; then
+            echo "::error title=probe-no-new-privileges::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          read -r -a args <<< "$PROBE_COMMAND"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error title=probe-no-new-privileges::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          cname="gyst-probe-nnp-$$"
+          start_s=$SECONDS
+          rc=0
+          timeout -k 10 "$probe_timeout" docker run --rm --name "$cname" --security-opt no-new-privileges:true release-candidate:local "${args[@]}" || rc=$?
+          elapsed=$((SECONDS - start_s))
+          if [ "$rc" -ne 0 ]; then
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$probe_timeout" ]; then
+              echo "::error title=probe-no-new-privileges::the probe timed out after ${probe_timeout}s; probe-command must exit on its own"
+            else
+              echo "::error title=probe-no-new-privileges::the image fails with --security-opt no-new-privileges:true; remove its reliance on privilege escalation, or leave probe-no-new-privileges off"
+            fi
+            exit 1
+          fi
+
+      - name: Probe reproducible build
+        if: inputs.probe-reproducible-build
+        shell: bash
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          PLATFORM: ${{ matrix.platform }}
+          LABELS: ${{ steps.meta.outputs.labels }}
+          SOURCE_DATE_EPOCH: ${{ steps.source_date_epoch.outputs.epoch }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          CANDIDATE_DIGEST: ""
+        run: |
+          set -euo pipefail
+          shopt -u nocasematch
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-reproducible-build::timeout command is required"
+            exit 1
+          fi
+          if ! command -v jq >/dev/null 2>&1; then
+            echo "::error title=probe-reproducible-build::jq command is required"
+            exit 1
+          fi
+          for pair in "dockerfile:${DOCKERFILE}" "context:${CONTEXT}" "platform:${PLATFORM}"; do
+            label="${pair%%:*}"
+            val="${pair#*:}"
+            if [ -z "$val" ]; then
+              echo "::error title=probe-reproducible-build::${label} must not be empty"
+              exit 1
+            fi
+            case "$val" in
+              *$'\n'* | *$'\r'*)
+                echo "::error title=probe-reproducible-build::${label} must be a single line"
+                exit 1
+                ;;
+              -*)
+                echo "::error title=probe-reproducible-build::${label} must not start with '-'"
+                exit 1
+                ;;
+            esac
+          done
+          if ! [[ "$PLATFORM" =~ ^linux/[a-z0-9]+(/v[0-9]+)?$ ]]; then
+            echo "::error title=probe-reproducible-build::invalid platform"
+            exit 1
+          fi
+          if [ "$PUBLISH" != "true" ] && [ "$PUBLISH" != "false" ]; then
+            echo "::error title=probe-reproducible-build::invalid publish decision"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && ! [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=probe-reproducible-build::missing or malformed candidate digest for publishing build"
+            exit 1
+          fi
+          if [ -z "${RUNNER_TEMP:-}" ] || [ -L "$RUNNER_TEMP" ] || [ ! -d "$RUNNER_TEMP" ]; then
+            echo "::error title=probe-reproducible-build::RUNNER_TEMP must be a non-symlink directory"
+            exit 1
+          fi
+          epoch="${SOURCE_DATE_EPOCH:-}"
+          if ! [[ "$epoch" =~ ^(0|[1-9][0-9]{0,19})$ ]]; then
+            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH"
+            exit 1
+          fi
+          build_timeout="${REPRO_BUILD_TIMEOUT_SECONDS:-1800}"
+          if ! [[ "$build_timeout" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$build_timeout" -gt 3600 ]; then
+            echo "::error title=probe-reproducible-build::invalid REPRO_BUILD_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          delay="${REPRO_DELAY_SECONDS:-1}"
+          if ! [[ "$delay" =~ ^(0|[1-9][0-9]?)$ ]] || [ "$delay" -gt 10 ]; then
+            echo "::error title=probe-reproducible-build::invalid REPRO_DELAY_SECONDS"
+            exit 1
+          fi
+          label_args=()
+          if [ -n "$LABELS" ]; then
+            while IFS= read -r line; do
+              [ -n "$line" ] || continue
+              case "$line" in
+                *$'\r'*)
+                  echo "::error title=probe-reproducible-build::label line contains carriage return"
+                  exit 1
+                  ;;
+                -* | =*)
+                  echo "::error title=probe-reproducible-build::invalid label line"
+                  exit 1
+                  ;;
+                *=*)
+                  label_args+=(--label "$line")
+                  ;;
+                *)
+                  echo "::error title=probe-reproducible-build::invalid label line"
+                  exit 1
+                  ;;
+              esac
+            done <<< "$LABELS"
+          fi
+          tmpdir="$(mktemp -d "${RUNNER_TEMP%/}/repro-build.XXXXXX")"
+          cleanup() {
+            rm -rf -- "$tmpdir"
+          }
+          trap cleanup EXIT
+          case "$tmpdir" in
+            *,* | *\"* | *$'\n'* | *$'\r'*)
+              echo "::error title=probe-reproducible-build::temporary directory path contains disallowed characters"
+              exit 1
+              ;;
+          esac
+          REPRO_DIGEST=""
+          run_repro_build() {
+            local idx=$1
+            local tar_path="${tmpdir}/build${idx}.tar"
+            local meta_path="${tmpdir}/meta${idx}.json"
+            local digest=""
+            REPRO_DIGEST=""
+            if ! SOURCE_DATE_EPOCH="$epoch" timeout -k 10 "$build_timeout" docker buildx build \
+              --no-cache \
+              --platform "$PLATFORM" \
+              --file "$DOCKERFILE" \
+              --build-arg "SOURCE_DATE_EPOCH=${epoch}" \
+              --provenance=false \
+              --sbom=false \
+              "${label_args[@]}" \
+              --output "type=oci,dest=${tar_path},oci-mediatypes=true,rewrite-timestamp=true" \
+              --metadata-file "$meta_path" \
+              -- "$CONTEXT"; then
+              echo "::error title=probe-reproducible-build::reproducible build pass ${idx} failed"
+              return 1
+            fi
+            rm -f -- "$tar_path"
+            if [ ! -f "$meta_path" ] || [ -L "$meta_path" ]; then
+              echo "::error title=probe-reproducible-build::build pass ${idx} wrote no regular metadata file"
+              return 1
+            fi
+            if ! digest="$(jq -er '."containerimage.digest" // empty' -- "$meta_path" 2>/dev/null)"; then
+              echo "::error title=probe-reproducible-build::build pass ${idx} metadata file had no valid containerimage.digest"
+              return 1
+            fi
+            if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error title=probe-reproducible-build::build pass ${idx} produced malformed digest"
+              return 1
+            fi
+            REPRO_DIGEST="$digest"
+          }
+          if [ "$PUBLISH" = "true" ]; then
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
+            fi
+            run_repro_build 1
+            digest1="$REPRO_DIGEST"
+            if [ "$CANDIDATE_DIGEST" != "$digest1" ]; then
+              echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): candidate=${CANDIDATE_DIGEST}, rebuild=${digest1}"
+              exit 1
+            fi
+            echo "reproducible build verified against pushed candidate for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
+          else
+            run_repro_build 1
+            digest1="$REPRO_DIGEST"
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
+            fi
+            run_repro_build 2
+            digest2="$REPRO_DIGEST"
+            if [ "$digest1" != "$digest2" ]; then
+              echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): pass 1=${digest1}, pass 2=${digest2}"
+              exit 1
+            fi
+            echo "reproducible build verified for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
           fi
 
       - name: Suppress Trivy secret findings under installed Python package roots

@@ -29,7 +29,8 @@ would distrust. One tool per class, each reporting to the same place.
 | **Snyk Open Source** | Vulnerable dependencies, scanned from a `pip freeze` of what the lock installed | Same token; see below | Code scanning (SARIF) |
 | **OpenSSF Scorecard** | An outside opinion of the repository's practices: pinned dependencies, branch protection, a security policy, fuzzing, signed releases | It scores the repository, not the code | Code scanning and the public Scorecard record; default branch only |
 
-Trivy (an image scan for CRITICAL and HIGH findings) lives in
+Trivy (an image scan for CRITICAL and HIGH findings) and the opt-in runtime and reproducible-build hardening probes
+(`probe-read-only`, `probe-cap-drop-all`, `probe-no-new-privileges`, `probe-reproducible-build`) live in
 [container-release](Workflow-container-release.md), and a configuration scan in
 [tofu-ci](Workflow-tofu-ci.md); both upload SARIF too. Fuzzing is
 [python-fuzz](Workflow-python-fuzz.md).

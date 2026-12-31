@@ -365,7 +365,7 @@ Filed 2026-10-07 after #109, as epic **#115** (nine items, in order), each to cl
 - **#121** Block-mode egress for this repository's own CI jobs (`security-self.yml` moved to `block` in v1.45.0 (#511,
   #516); `ci.yml` direct `harden-runner` jobs remain open).
 - **#122** OpenVEX generated from the risk register, attached to releases, consumed by Trivy.
-- **#123** Image hardening probes: `cap-drop ALL`, `no-new-privileges`, reproducible build.
+- **#123** Image hardening probes: `cap-drop ALL`, `no-new-privileges`, reproducible build. Implemented in PR #615 (opt-in `probe-cap-drop-all`, `probe-no-new-privileges`, and `probe-reproducible-build` in `container-release.yml`, dogfooded in `fixture-release`).
 - **#124** Docs hygiene: `SECURITY.md` releases, a lychee link check, badges.
 
 Two baseline follow-ups filed with it:

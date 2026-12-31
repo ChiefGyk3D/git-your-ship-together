@@ -43,6 +43,7 @@ import contextlib
 import datetime as dt
 import email.utils
 import http.client
+import io
 import json
 import math
 import os
@@ -52,10 +53,11 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -1563,9 +1565,20 @@ def check_risk_exceptions(
     return Result(repo, "risk-exceptions", PASS, f"{len(items)} registered exception(s), none expired")
 
 
-def check_trivyignore(repo: str, fetch: Fetcher, branch: str, register: list[dict]) -> Result:
+def check_trivyignore(
+    repo: str,
+    fetch: Fetcher,
+    branch: str,
+    register: list[dict],
+    *,
+    tree_response: tuple[int, dict | list] | None = None,
+) -> Result:
     """Check root and nested .trivyignore files against Trivy-specific register entries."""
-    code, body = fetch(f"/repos/{repo}/git/trees/{urllib.parse.quote(branch, safe='')}?recursive=1")
+    code, body = (
+        tree_response
+        if tree_response is not None
+        else fetch(f"/repos/{repo}/git/trees/{urllib.parse.quote(branch, safe='')}?recursive=1")
+    )
     paths = set()
     root_directory = False
     unread = []
@@ -2463,6 +2476,1151 @@ def check_open_alerts(
     )
 
 
+# --- dependency manifest pinning check --------------------------------------
+
+MAX_MANIFEST_BYTES = 512 * 1024
+MAX_LOCKFILE_BYTES = 2 * 1024 * 1024
+MAX_MANIFEST_FILES = 100
+MAX_PIN_PROBLEMS = 20
+MAX_JSON_DEPTH = 32
+
+REQUIREMENTS_FILE_RE = re.compile(r"requirements[^/]*\.txt")
+PYTHON_LOCKFILE_NAMES = frozenset({"uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock"})
+PYTHON_REQ_LOCK_NAMES = frozenset({"requirements.txt", "requirements-lock.txt"})
+_PIP_NO_VALUE_OPTIONS = frozenset(
+    {
+        "--no-index",
+        "--prefer-binary",
+        "--require-hashes",
+        "--no-deps",
+        "--pre",
+        "--no-build-isolation",
+    }
+)
+_PIP_VALUE_OPTIONS = frozenset(
+    {
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-f",
+        "--find-links",
+        "--trusted-host",
+        "--only-binary",
+        "--no-binary",
+        "--use-feature",
+        "--abi",
+        "--platform",
+        "--python-version",
+        "--implementation",
+        "-C",
+        "--config-settings",
+        "--global-option",
+        "--install-option",
+        "--build-option",
+    }
+)
+_PIP_TRAILING_HASHES = re.compile(
+    r"(?:\s+--hash=(?:sha256:[0-9a-fA-F]{64}|sha384:[0-9a-fA-F]{96}|sha512:[0-9a-fA-F]{128}))+$"
+)
+_PIP_SHA256_HASH = re.compile(r"--hash=sha256:[0-9a-fA-F]{64}(?:\s|$)")
+_PIP_EXACT_PIN = re.compile(
+    r"^(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)"
+    r"(?:\s*\[\s*[A-Za-z0-9._-]+(?:\s*,\s*[A-Za-z0-9._-]+)*\s*\])?"
+    r"\s*={2,3}\s*(?P<version>(?:\d+!)?[A-Za-z0-9][A-Za-z0-9._+-]*)$"
+)
+_PIP_LEADING_NAME = re.compile(r"^(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\s|$|\[|[=<>!~;@])")
+_PIP_NAME_AT_URL = re.compile(
+    r"^(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)"
+    r"(?:\s*\[\s*[A-Za-z0-9._-]+(?:\s*,\s*[A-Za-z0-9._-]+)*\s*\])?\s*@\s*\S+$"
+)
+_PIP_DIRECT_URL = re.compile(
+    r"^(?:(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)"
+    r"(?:\s*\[\s*[A-Za-z0-9._-]+(?:\s*,\s*[A-Za-z0-9._-]+)*\s*\])?\s*@\s*)?(?P<url>\S+)$"
+)
+_PIP_LOCAL_PATH = re.compile(r"^(?P<path>\.(?:/[^\s;\[]+)?)(?:\[[^\]]+\])?(?:\s*;.*)?$")
+_PINNED_VCS_URL = re.compile(r"^git\+https://[^\s@#]+@[0-9a-f]{40}(?:#[^\s]+)?$")
+_HTTPS_URL = re.compile(r"^https://[^\s]+$")
+_REMOTE_SCHEME = re.compile(r"^(?:(?:https?|ftp|ssh):|git\+|hg\+|svn\+|bzr\+)", re.IGNORECASE)
+_USERINFO_HINT = re.compile(r"[^\s/]+:[^\s/]+@")
+_NPM_EXACT_SEMVER = re.compile(
+    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+_NPM_PINNED_GIT = re.compile(r"^(?:git\+https://|github:)[^\s#]+#[0-9a-f]{40}$")
+_POETRY_EXACT_VERSION = re.compile(r"^(?:==)?(?:\d+!)?[0-9][A-Za-z0-9._+-]*$")
+_LOCK_GIT_SHA = re.compile(r"#[0-9a-f]{40}$")
+_DOCKER_NAME = (
+    r"(?:[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/)?"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*"
+)
+_DOCKER_IMAGE = re.compile(
+    rf"^(?P<repo>{_DOCKER_NAME})"
+    rf"(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9._-]{{0,127}}))?"
+    rf"(?:@(?P<digest>sha256:[0-9a-f]{{64}}))?$"
+)
+_DOCKER_PARSER_DIRECTIVE = re.compile(r"^#\s*[A-Za-z]+\s*=.*$")
+_DOCKER_ESCAPE_DIRECTIVE = re.compile(r"^#\s*escape\s*=\s*(\S+)\s*$", re.IGNORECASE)
+
+
+class _MalformedManifest(ValueError):
+    """A dependency manifest or lockfile could not be parsed cleanly and must report UNKNOWN."""
+
+
+class _BoundedIssues:
+    """Keep at most `limit` finding strings in memory while recording whether more exist."""
+
+    def __init__(self, limit: int = MAX_PIN_PROBLEMS) -> None:
+        self.limit = limit
+        self.items: list[str] = []
+        self.has_more = False
+
+    def add(self, message: str) -> bool:
+        """Record `message` if under cap; return False once full so callers can stop scanning early."""
+        if len(self.items) < self.limit:
+            self.items.append(message)
+            return True
+        self.has_more = True
+        return False
+
+    @property
+    def is_full(self) -> bool:
+        return len(self.items) >= self.limit
+
+    def __bool__(self) -> bool:
+        return bool(self.items) or self.has_more
+
+    def format(self, label: str) -> list[str]:
+        if self.has_more:
+            return [*self.items, f"... and more {label}"]
+        return list(self.items)
+
+
+def _normalize_py_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _safe_spec_for_report(value: str) -> str:
+    """Sanitize a requirement or image spec without leaking URL credentials, queries, or paths."""
+    stripped = value.strip()
+    if "://" in stripped or "?" in stripped or _USERINFO_HINT.search(stripped) or _REMOTE_SCHEME.match(stripped):
+        match = _PIP_NAME_AT_URL.fullmatch(stripped)
+        if match:
+            return f"{shown(match.group('name'))} @ <url>"
+        return "<url>"
+    return shown(stripped)
+
+
+def manifest_kind(path: str) -> str | None:
+    """Return the manifest family for a repository path, or None if it is not a dependency manifest."""
+    parts = path.split("/")
+    name = parts[-1]
+    lower = name.lower()
+    parent_lower = parts[-2].lower() if len(parts) >= 2 else ""
+    if REQUIREMENTS_FILE_RE.fullmatch(lower) or (parent_lower == "requirements" and lower.endswith(".txt")):
+        return "requirements"
+    if lower == "pyproject.toml":
+        return "pyproject"
+    if lower == "package.json":
+        return "package-json"
+    if (
+        lower in {"dockerfile", "containerfile"}
+        or lower.endswith((".dockerfile", ".containerfile"))
+        or lower.startswith(("dockerfile.", "dockerfile-", "containerfile.", "containerfile-"))
+    ):
+        return "dockerfile"
+    return None
+
+
+def _strip_inline_comment(line: str) -> str:
+    return re.split(r"(?:^|\s)#", line, maxsplit=1)[0].strip()
+
+
+def _pinned_python_req_name(spec: str, *, has_sha256: bool = False) -> tuple[bool, str | None]:
+    """Return (is_pinned, normalized_package_name_or_None) for a PEP 508 requirement string."""
+    req_part = spec.split(";", 1)[0].strip()
+    if not req_part:
+        return False, None
+    exact = _PIP_EXACT_PIN.fullmatch(req_part)
+    if exact:
+        return True, _normalize_py_name(exact.group("name"))
+    if "@" in req_part or _REMOTE_SCHEME.match(req_part):
+        match = _PIP_DIRECT_URL.fullmatch(req_part)
+        if match:
+            url = match.group("url")
+            raw_name = match.group("name")
+            norm = _normalize_py_name(raw_name) if raw_name else None
+            if _PINNED_VCS_URL.fullmatch(url):
+                return True, norm
+            if has_sha256 and _HTTPS_URL.fullmatch(url):
+                return True, norm
+            return False, norm
+    lead = _PIP_LEADING_NAME.match(req_part)
+    return False, _normalize_py_name(lead.group("name")) if lead else None
+
+
+def _extract_pip_flag_target(tokens: list[str], short_prefix: str) -> str | None:
+    """Extract the single argument for `-r`/`-c`/`-e` or `--requirement`/`--constraint`/`--editable`."""
+    first = tokens[0]
+    if "=" in first:
+        if len(tokens) != 1:
+            return None
+        _, _, value = first.partition("=")
+        return value.strip() or None
+    if short_prefix and first.startswith(short_prefix) and len(first) > len(short_prefix):
+        if len(tokens) != 1:
+            return None
+        return first[len(short_prefix) :].strip() or None
+    if len(tokens) == 2:
+        return tokens[1].strip() or None
+    return None
+
+
+def _resolve_repo_relative(
+    base_file: str,
+    target: str,
+    *,
+    allow_root: bool = False,
+    non_regular_paths: set[str] | None = None,
+) -> str | None:
+    """Resolve a relative path step-by-step from `base_file`; return None if it escapes or crosses symlinks."""
+    if not target or target.startswith("/") or "\\" in target or "\x00" in target or "://" in target:
+        return None
+    blocked = non_regular_paths or set()
+    parent = base_file.rpartition("/")[0]
+    stack: list[str] = []
+    if parent:
+        for part in parent.split("/"):
+            stack.append(part)
+            if "/".join(stack) in blocked:
+                return None
+    for part in target.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not stack:
+                return None
+            stack.pop()
+            continue
+        stack.append(part)
+        if "/".join(stack) in blocked:
+            return None
+    if not stack:
+        return "." if allow_root else None
+    return "/".join(stack)
+
+
+def _is_confined_local_editable(
+    base_file: str,
+    target: str,
+    *,
+    non_regular_paths: set[str] | None = None,
+) -> bool:
+    if _REMOTE_SCHEME.match(target) or "://" in target:
+        return False
+    raw_path = target.split("[", 1)[0]
+    if not (raw_path in {".", ".."} or raw_path.startswith(("./", "../"))):
+        return False
+    return _resolve_repo_relative(base_file, raw_path, allow_root=True, non_regular_paths=non_regular_paths) is not None
+
+
+def _iter_requirement_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Stream logical requirement lines lazily, joining trailing backslashes without materializing the full file."""
+    parts: list[str] = []
+    start = 0
+    for number, raw_line in enumerate(io.StringIO(text), start=1):
+        raw = raw_line.rstrip("\r\n")
+        if not parts:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            start = number
+        elif not raw.strip():
+            raise _MalformedManifest(f"line {start}: incomplete line continuation")
+        if raw.endswith("\\"):
+            parts.append(raw[:-1])
+            continue
+        parts.append(raw)
+        yield start, "".join(parts).strip()
+        parts.clear()
+    if parts:
+        raise _MalformedManifest(f"line {start}: incomplete line continuation")
+
+
+def requirements_pin_problems(
+    path: str,
+    text: str,
+    *,
+    checked_req_paths: set[str] | None = None,
+    issues: _BoundedIssues | None = None,
+    non_regular_paths: set[str] | None = None,
+) -> tuple[list[str], set[str]]:
+    """Return (problems, pinned_names) for a pip requirements file; raise _MalformedManifest on syntax errors."""
+    if "\x00" in text:
+        raise _MalformedManifest("NUL byte")
+
+    sink = issues if issues is not None else _BoundedIssues()
+    before_count = len(sink.items)
+    had_problem = False
+    pinned_names: set[str] = set()
+    label = shown(path)
+    for line_no, logical in _iter_requirement_lines(text):
+        cleaned = _strip_inline_comment(logical)
+        if not cleaned:
+            continue
+        if cleaned.startswith("-"):
+            tokens = cleaned.split()
+            flag = tokens[0]
+            flag_name = flag.split("=", 1)[0]
+            if flag_name in {"-r", "--requirement"} or (flag.startswith("-r") and not flag.startswith("--")):
+                target = _extract_pip_flag_target(tokens, "-r")
+                if not target:
+                    raise _MalformedManifest(f"line {line_no}: missing include path")
+                if _REMOTE_SCHEME.match(target) or "://" in target:
+                    had_problem = True
+                    if not sink.add(f"{label}:{line_no}: remote requirements include is not pinned"):
+                        break
+                    continue
+                resolved = _resolve_repo_relative(path, target, non_regular_paths=non_regular_paths)
+                if resolved is None:
+                    had_problem = True
+                    if not sink.add(f"{label}:{line_no}: invalid requirements include {_safe_spec_for_report(target)}"):
+                        break
+                    continue
+                if checked_req_paths is not None:
+                    if resolved not in checked_req_paths:
+                        had_problem = True
+                        if not sink.add(
+                            f"{label}:{line_no}: included file {_safe_spec_for_report(resolved)} "
+                            "is not a checked requirements manifest"
+                        ):
+                            break
+                elif manifest_kind(resolved) != "requirements":
+                    had_problem = True
+                    if not sink.add(
+                        f"{label}:{line_no}: included file {_safe_spec_for_report(resolved)} "
+                        "is not a checked requirements manifest"
+                    ):
+                        break
+                continue
+            if flag_name in {"-c", "--constraint"} or (flag.startswith("-c") and not flag.startswith("--")):
+                target = _extract_pip_flag_target(tokens, "-c")
+                if not target:
+                    raise _MalformedManifest(f"line {line_no}: missing constraint path")
+                if _REMOTE_SCHEME.match(target) or "://" in target:
+                    had_problem = True
+                    if not sink.add(f"{label}:{line_no}: remote constraint include is not pinned"):
+                        break
+                continue
+            if flag_name in {"-e", "--editable"} or (flag.startswith("-e") and not flag.startswith("--")):
+                target = _extract_pip_flag_target(tokens, "-e")
+                if not target:
+                    raise _MalformedManifest(f"line {line_no}: missing editable target")
+                if _is_confined_local_editable(
+                    path, target, non_regular_paths=non_regular_paths
+                ) or _PINNED_VCS_URL.fullmatch(target):
+                    continue
+                had_problem = True
+                if not sink.add(
+                    f"{label}:{line_no}: editable requirement {_safe_spec_for_report(target)} is not pinned"
+                ):
+                    break
+                continue
+            if flag_name in _PIP_NO_VALUE_OPTIONS:
+                if len(tokens) != 1 or "=" in flag:
+                    raise _MalformedManifest(f"line {line_no}: unexpected arguments on pip option")
+                continue
+            if flag_name in _PIP_VALUE_OPTIONS:
+                if ("=" in flag and len(tokens) == 1) or ("=" not in flag and len(tokens) == 2):
+                    continue
+                raise _MalformedManifest(f"line {line_no}: unexpected arguments on pip option")
+            raise _MalformedManifest(f"line {line_no}: unexpected pip option")
+
+        local_match = _PIP_LOCAL_PATH.fullmatch(cleaned)
+        if local_match:
+            if (
+                _resolve_repo_relative(
+                    path, local_match.group("path"), allow_root=True, non_regular_paths=non_regular_paths
+                )
+                is not None
+            ):
+                continue
+            had_problem = True
+            if not sink.add(f"{label}:{line_no}: local requirement escapes repository"):
+                break
+            continue
+        hash_match = _PIP_TRAILING_HASHES.search(cleaned)
+        has_sha256 = bool(hash_match and _PIP_SHA256_HASH.search(hash_match.group(0)))
+        without_hashes = cleaned[: hash_match.start()].strip() if hash_match else cleaned
+        pinned, norm_name = _pinned_python_req_name(without_hashes, has_sha256=has_sha256)
+        if pinned:
+            if norm_name is not None:
+                pinned_names.add(norm_name)
+        else:
+            had_problem = True
+            raw_spec = without_hashes.split(";", 1)[0].strip()
+            if not sink.add(f"{label}:{line_no}: unpinned requirement {_safe_spec_for_report(raw_spec)}"):
+                break
+    return sink.items[before_count:], set() if had_problem else pinned_names
+
+
+def _poetry_spec_status(
+    base_file: str,
+    spec: object,
+    *,
+    non_regular_paths: set[str] | None = None,
+) -> str:
+    """Return 'pinned', 'unpinned', 'always_fail', or 'escape' for a Poetry dependency specification."""
+    if type(spec) is str:
+        return "pinned" if _POETRY_EXACT_VERSION.fullmatch(spec.strip()) is not None else "unpinned"
+    if isinstance(spec, dict):
+        if "git" in spec:
+            rev = spec.get("rev")
+            return "pinned" if (type(rev) is str and SHA.fullmatch(rev) is not None) else "always_fail"
+        if "url" in spec:
+            return "always_fail"
+        if "path" in spec:
+            raw_path = spec["path"]
+            if type(raw_path) is not str or not raw_path.strip():
+                raise _MalformedManifest("invalid poetry path specification")
+            if (
+                _resolve_repo_relative(
+                    base_file, raw_path.strip(), allow_root=True, non_regular_paths=non_regular_paths
+                )
+                is None
+            ):
+                return "escape"
+            return "pinned"
+        version = spec.get("version")
+        return "pinned" if (type(version) is str and _POETRY_EXACT_VERSION.fullmatch(version.strip())) else "unpinned"
+    if isinstance(spec, list) and spec:
+        statuses = [_poetry_spec_status(base_file, item, non_regular_paths=non_regular_paths) for item in spec]
+        if "escape" in statuses:
+            return "escape"
+        if "always_fail" in statuses:
+            return "always_fail"
+        return "pinned" if all(s == "pinned" for s in statuses) else "unpinned"
+    raise _MalformedManifest("invalid poetry dependency specification")
+
+
+def _pyproject_unpinned_entries(
+    path: str,
+    text: str,
+    *,
+    non_regular_paths: set[str] | None = None,
+) -> tuple[list[str], list[tuple[str, str | None]]]:
+    """Parse pyproject.toml; return (always_fail_problems, [(problem_msg, normalized_pkg_name_or_None)])."""
+    if "\x00" in text:
+        raise _MalformedManifest("NUL byte")
+    try:
+        data = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as err:
+        raise _MalformedManifest(type(err).__name__) from None
+    if not isinstance(data, dict):
+        raise _MalformedManifest("root is not a table")
+
+    always_fail: list[str] = []
+    unpinned: list[tuple[str, str | None]] = []
+    label = shown(path)
+
+    def record_pep508(section_label: str, item: str) -> None:
+        req_part = item.split(";", 1)[0].strip()
+        pinned, norm_name = _pinned_python_req_name(item)
+        if pinned:
+            return
+        msg = f"{label}: {section_label} unpinned ({_safe_spec_for_report(item)})"
+        if "@" in req_part or _REMOTE_SCHEME.match(req_part):
+            always_fail.append(msg)
+        else:
+            unpinned.append((msg, norm_name))
+
+    project = data.get("project")
+    if project is not None:
+        if not isinstance(project, dict):
+            raise _MalformedManifest("project is not a table")
+        deps = project.get("dependencies")
+        if deps is not None:
+            if not _list_of_str(deps):
+                raise _MalformedManifest("project.dependencies is not a list of strings")
+            for item in deps:
+                record_pep508("project.dependencies", item)
+        opt_deps = project.get("optional-dependencies")
+        if opt_deps is not None:
+            if not isinstance(opt_deps, dict):
+                raise _MalformedManifest("project.optional-dependencies is not a table")
+            for group, items in opt_deps.items():
+                if not isinstance(group, str) or not _list_of_str(items):
+                    raise _MalformedManifest("project.optional-dependencies group is not a list of strings")
+                for item in items:
+                    record_pep508(f"project.optional-dependencies.{_safe_spec_for_report(group)}", item)
+
+    dep_groups = data.get("dependency-groups")
+    if dep_groups is not None:
+        if not isinstance(dep_groups, dict):
+            raise _MalformedManifest("dependency-groups is not a table")
+        for group, items in dep_groups.items():
+            if not isinstance(group, str) or not isinstance(items, list):
+                raise _MalformedManifest("dependency-groups entry is not a list")
+            for item in items:
+                if type(item) is str:
+                    record_pep508(f"dependency-groups.{_safe_spec_for_report(group)}", item)
+                elif isinstance(item, dict) and set(item) == {"include-group"} and type(item["include-group"]) is str:
+                    continue
+                else:
+                    raise _MalformedManifest("dependency-groups item is invalid")
+
+    tool = data.get("tool")
+    if tool is not None:
+        if not isinstance(tool, dict):
+            raise _MalformedManifest("tool is not a table")
+        poetry = tool.get("poetry")
+        if poetry is not None:
+            if not isinstance(poetry, dict):
+                raise _MalformedManifest("tool.poetry is not a table")
+            poetry_tables: list[tuple[str, object]] = [
+                ("tool.poetry.dependencies", poetry.get("dependencies")),
+                ("tool.poetry.dev-dependencies", poetry.get("dev-dependencies")),
+            ]
+            poetry_groups = poetry.get("group")
+            if poetry_groups is not None:
+                if not isinstance(poetry_groups, dict):
+                    raise _MalformedManifest("tool.poetry.group is not a table")
+                for group_name, group_val in poetry_groups.items():
+                    if not isinstance(group_name, str) or not isinstance(group_val, dict):
+                        raise _MalformedManifest("tool.poetry.group entry is not a table")
+                    poetry_tables.append(
+                        (
+                            f"tool.poetry.group.{_safe_spec_for_report(group_name)}.dependencies",
+                            group_val.get("dependencies"),
+                        )
+                    )
+            for table_name, table in poetry_tables:
+                if table is None:
+                    continue
+                if not isinstance(table, dict):
+                    raise _MalformedManifest(f"{table_name} is not a table")
+                for pkg, spec in table.items():
+                    if not isinstance(pkg, str):
+                        raise _MalformedManifest(f"{table_name} has non-string key")
+                    if pkg.lower() == "python":
+                        continue
+                    status = _poetry_spec_status(path, spec, non_regular_paths=non_regular_paths)
+                    safe_pkg = _safe_spec_for_report(pkg)
+                    if status == "escape":
+                        always_fail.append(f"{label}: {table_name}.{safe_pkg} path escapes repository")
+                    elif status == "always_fail":
+                        always_fail.append(f"{label}: {table_name}.{safe_pkg} is unpinned")
+                    elif status == "unpinned":
+                        unpinned.append((f"{label}: {table_name}.{safe_pkg} is unpinned", _normalize_py_name(pkg)))
+    return always_fail, unpinned
+
+
+def _parse_python_lockfile(filename: str, text: str) -> set[str]:
+    """Parse uv.lock, poetry.lock, pdm.lock, or Pipfile.lock and return normalized pinned package names."""
+    if "\x00" in text:
+        raise _MalformedManifest("NUL byte")
+    pinned: set[str] = set()
+    if filename == "Pipfile.lock":
+        data = _load_json_strict(text)
+        if not isinstance(data, dict) or not isinstance(data.get("_meta"), dict):
+            raise _MalformedManifest("Pipfile.lock missing _meta object")
+        has_section = False
+        for section in ("default", "develop"):
+            entries = data.get(section)
+            if entries is None:
+                continue
+            if not isinstance(entries, dict):
+                raise _MalformedManifest(f"Pipfile.lock {section} is not an object")
+            has_section = True
+            for pkg, spec in entries.items():
+                if not isinstance(pkg, str) or not isinstance(spec, dict):
+                    raise _MalformedManifest(f"Pipfile.lock {section} has invalid entry")
+                ver = spec.get("version")
+                ref = spec.get("ref")
+                if (type(ver) is str and _PIP_EXACT_PIN.fullmatch(f"x{ver.strip()}")) or (
+                    "git" in spec and type(ref) is str and SHA.fullmatch(ref)
+                ):
+                    pinned.add(_normalize_py_name(pkg))
+        if not has_section:
+            raise _MalformedManifest("Pipfile.lock has no dependency sections")
+        return pinned
+
+    try:
+        toml_data = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as err:
+        raise _MalformedManifest(type(err).__name__) from None
+    if not isinstance(toml_data, dict):
+        raise _MalformedManifest("lockfile root is not a table")
+
+    if filename == "uv.lock":
+        if type(toml_data.get("version")) is not int:
+            raise _MalformedManifest("uv.lock missing integer version")
+    elif filename in {"poetry.lock", "pdm.lock"}:
+        if not isinstance(toml_data.get("metadata"), dict):
+            raise _MalformedManifest(f"{filename} missing metadata table")
+    else:
+        raise _MalformedManifest("unsupported lockfile")
+
+    packages = toml_data.get("package")
+    if not isinstance(packages, list) or not packages:
+        raise _MalformedManifest(f"{filename} has no package entries")
+
+    for entry in packages:
+        if not isinstance(entry, dict):
+            raise _MalformedManifest(f"{filename} package entry is not a table")
+        name = entry.get("name")
+        if type(name) is not str or not name.strip():
+            raise _MalformedManifest(f"{filename} package entry missing name")
+        version = entry.get("version")
+        source = entry.get("source")
+        if filename == "uv.lock" and isinstance(source, dict) and "git" in source:
+            git_src = source.get("git")
+            if type(git_src) is str and _LOCK_GIT_SHA.search(git_src):
+                pinned.add(_normalize_py_name(name))
+            continue
+        if filename == "poetry.lock" and isinstance(source, dict) and source.get("type") == "git":
+            resolved_ref = source.get("resolved_reference")
+            if type(resolved_ref) is str and SHA.fullmatch(resolved_ref):
+                pinned.add(_normalize_py_name(name))
+            continue
+        if filename == "pdm.lock" and "git" in entry:
+            rev = entry.get("revision")
+            if type(rev) is str and SHA.fullmatch(rev):
+                pinned.add(_normalize_py_name(name))
+            continue
+        if type(version) is str and _POETRY_EXACT_VERSION.fullmatch(version.strip()):
+            pinned.add(_normalize_py_name(name))
+    return pinned
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise _MalformedManifest(f"invalid JSON constant {token}")
+
+
+def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Fail closed before json.loads if JSON container nesting exceeds max_depth."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise _MalformedManifest("excessive JSON nesting")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _load_json_strict(text: str) -> object:
+    """Parse JSON while rejecting duplicate keys, non-standard constants, and excessive nesting."""
+    if "\x00" in text:
+        raise _MalformedManifest("NUL byte")
+    _check_json_depth(text)
+
+    def no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for key, value in pairs:
+            if key in out:
+                raise _MalformedManifest("duplicate JSON key")
+            out[key] = value
+        return out
+
+    try:
+        return json.loads(text, object_pairs_hook=no_duplicates, parse_constant=_reject_json_constant)
+    except _MalformedManifest:
+        raise
+    except (json.JSONDecodeError, ValueError, RecursionError) as err:
+        raise _MalformedManifest(type(err).__name__) from None
+
+
+def _is_pinned_npm_spec(
+    base_file: str,
+    spec: str,
+    *,
+    non_regular_paths: set[str] | None = None,
+) -> bool:
+    """True when a package.json version is exact SemVer, npm: exact alias, 40-hex git SHA, or confined file:."""
+    value = spec.strip()
+    if not value:
+        return False
+    if _NPM_EXACT_SEMVER.fullmatch(value):
+        return True
+    if value.startswith("npm:"):
+        rest = value[4:]
+        name, sep, version = rest.rpartition("@")
+        return bool(sep and name and _NPM_EXACT_SEMVER.fullmatch(version))
+    if _NPM_PINNED_GIT.fullmatch(value):
+        return True
+    if value.startswith("file:"):
+        return (
+            _resolve_repo_relative(base_file, value[5:], allow_root=True, non_regular_paths=non_regular_paths)
+            is not None
+        )
+    return False
+
+
+def package_json_pin_problems(
+    path: str,
+    text: str,
+    *,
+    issues: _BoundedIssues | None = None,
+    non_regular_paths: set[str] | None = None,
+) -> list[str]:
+    """Return unpinned dependency problems for a package.json; raise _MalformedManifest on parse/schema errors."""
+    data = _load_json_strict(text)
+    if not isinstance(data, dict):
+        raise _MalformedManifest("root is not a JSON object")
+    sink = issues if issues is not None else _BoundedIssues()
+    before_count = len(sink.items)
+    label = shown(path)
+    for section in ("dependencies", "devDependencies", "optionalDependencies"):
+        mapping = data.get(section)
+        if mapping is None:
+            continue
+        if not isinstance(mapping, dict):
+            raise _MalformedManifest(f"{section} is not an object")
+        for pkg, spec in mapping.items():
+            if not isinstance(pkg, str):
+                raise _MalformedManifest(f"{section} has non-string key")
+            safe_pkg = _safe_spec_for_report(pkg)
+            if type(spec) is not str:
+                if not sink.add(f"{label}: {section}.{safe_pkg} has non-string version"):
+                    return sink.items[before_count:]
+            elif not _is_pinned_npm_spec(path, spec, non_regular_paths=non_regular_paths) and not sink.add(
+                f"{label}: {section}.{safe_pkg} is unpinned ({_safe_spec_for_report(spec)})"
+            ):
+                return sink.items[before_count:]
+    return sink.items[before_count:]
+
+
+def _iter_docker_logical_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Stream Dockerfile instructions lazily, joining continuations and rejecting unsupported escape directives."""
+    pending = ""
+    start = 0
+    in_directives = True
+    for number, raw_line in enumerate(io.StringIO(text), start=1):
+        line = raw_line.strip()
+        if in_directives:
+            if _DOCKER_PARSER_DIRECTIVE.fullmatch(line):
+                directive = _DOCKER_ESCAPE_DIRECTIVE.fullmatch(line)
+                if directive and directive.group(1) != "\\":
+                    raise _MalformedManifest("unsupported Dockerfile escape directive")
+                continue
+            in_directives = False
+        if line.startswith("#"):
+            continue
+        if not pending:
+            start = number
+        if line.endswith("\\"):
+            pending += line[:-1] + " "
+            continue
+        full = (pending + line).strip()
+        pending = ""
+        if full:
+            yield start, full
+    if pending.strip():
+        raise _MalformedManifest(f"line {start}: incomplete line continuation")
+
+
+def _check_docker_external_ref(
+    label: str,
+    line_no: int,
+    raw_ref: str,
+    stages: set[str],
+    stage_count: int,
+    *,
+    allow_scratch: bool,
+    allow_stage_index: bool,
+) -> str | None:
+    if "$" in raw_ref:
+        return f"{label}:{line_no}: image reference uses a build-time variable and is not immutably pinned"
+    if allow_stage_index and raw_ref.isdigit() and int(raw_ref) < stage_count:
+        return None
+    if raw_ref.lower() in stages or (allow_scratch and raw_ref.lower() == "scratch"):
+        return None
+    match = _DOCKER_IMAGE.fullmatch(raw_ref)
+    if not match:
+        return f"{label}:{line_no}: {_safe_spec_for_report(raw_ref)} is not a valid digest-pinned image reference"
+    if not match["digest"]:
+        return f"{label}:{line_no}: {_safe_spec_for_report(raw_ref)} is not pinned by digest (@sha256:...)"
+    return None
+
+
+def dockerfile_pin_problems(path: str, text: str, *, issues: _BoundedIssues | None = None) -> list[str]:
+    """Return unpinned image reference problems for a Dockerfile/Containerfile."""
+    if "\x00" in text:
+        raise _MalformedManifest("NUL byte")
+    sink = issues if issues is not None else _BoundedIssues()
+    before_count = len(sink.items)
+    stages: set[str] = set()
+    stage_count = 0
+    seen_from = False
+    label = shown(path)
+    for number, line in _iter_docker_logical_lines(text):
+        parts = line.split(None, 1)
+        instruction = parts[0].upper()
+        rest = parts[1] if len(parts) > 1 else ""
+        is_onbuild = False
+        while instruction == "ONBUILD":
+            if not rest:
+                raise _MalformedManifest(f"line {number}: bare ONBUILD instruction")
+            is_onbuild = True
+            parts = rest.split(None, 1)
+            instruction = parts[0].upper()
+            rest = parts[1] if len(parts) > 1 else ""
+        if instruction == "FROM":
+            if is_onbuild:
+                raise _MalformedManifest(f"line {number}: invalid ONBUILD FROM instruction")
+            seen_from = True
+            tokens = rest.split()
+            while tokens and tokens[0].startswith("--"):
+                tokens.pop(0)
+            if not tokens:
+                raise _MalformedManifest(f"line {number}: FROM names no image")
+            raw_image = tokens[0]
+            new_stage: str | None = None
+            if len(tokens) == 3 and tokens[1].upper() == "AS":
+                new_stage = tokens[2].lower()
+            elif len(tokens) != 1:
+                raise _MalformedManifest(f"line {number}: malformed FROM instruction")
+            problem = _check_docker_external_ref(
+                label,
+                number,
+                raw_image,
+                stages,
+                stage_count,
+                allow_scratch=True,
+                allow_stage_index=False,
+            )
+            if problem and not sink.add(problem):
+                return sink.items[before_count:]
+            stage_count += 1
+            if new_stage is not None:
+                stages.add(new_stage)
+            continue
+        if instruction == "COPY":
+            copy_stages = set() if is_onbuild else stages
+            copy_stage_count = 0 if is_onbuild else stage_count
+            for token in rest.split():
+                if not token.startswith("--"):
+                    break
+                if token.lower().startswith("--from="):
+                    from_val = token.split("=", 1)[1]
+                    if not from_val:
+                        raise _MalformedManifest(f"line {number}: empty COPY --from")
+                    problem = _check_docker_external_ref(
+                        label,
+                        number,
+                        from_val,
+                        copy_stages,
+                        copy_stage_count,
+                        allow_scratch=False,
+                        allow_stage_index=not is_onbuild,
+                    )
+                    if problem and not sink.add(problem):
+                        return sink.items[before_count:]
+            continue
+        if instruction == "RUN":
+            run_stages = set() if is_onbuild else stages
+            run_stage_count = 0 if is_onbuild else stage_count
+            for token in rest.split():
+                if not token.startswith("--"):
+                    break
+                if token.lower().startswith("--mount="):
+                    mount_spec = token.split("=", 1)[1]
+                    for part in mount_spec.split(","):
+                        key, sep, val = part.partition("=")
+                        if sep and key.lower() == "from":
+                            if not val:
+                                raise _MalformedManifest(f"line {number}: empty RUN --mount from")
+                            problem = _check_docker_external_ref(
+                                label,
+                                number,
+                                val,
+                                run_stages,
+                                run_stage_count,
+                                allow_scratch=False,
+                                allow_stage_index=not is_onbuild,
+                            )
+                            if problem and not sink.add(problem):
+                                return sink.items[before_count:]
+    if not seen_from:
+        raise _MalformedManifest("no FROM instruction")
+    return sink.items[before_count:]
+
+
+def _fetch_verified_tree_text(
+    repo: str,
+    fetch: Fetcher,
+    branch: str,
+    path: str,
+    expected_sha: str,
+    expected_size: int,
+    max_bytes: int,
+) -> tuple[str | None, str]:
+    """Fetch a repository file at `branch`, verifying base64, size cap, UTF-8, and tree blob sha/size."""
+    ref_q = urllib.parse.quote(branch, safe="")
+    f_code, file = fetch(f"/repos/{repo}/contents/{urllib.parse.quote(path)}?ref={ref_q}")
+    if f_code != 200:
+        return None, f"{shown(path)}: could not read file (HTTP {f_code})"
+    raw = plain_file_bytes(file, path)
+    if raw is None:
+        return None, f"{shown(path)}: the contents answer is not a plain base64 file"
+    if len(raw) > max_bytes:
+        return None, f"{shown(path)}: file exceeds {max_bytes} bytes"
+    if b"\x00" in raw:
+        return None, f"{shown(path)}: file contains NUL bytes"
+    file_sha = file.get("sha") if isinstance(file, dict) else None
+    if type(file_sha) is not str or file_sha != expected_sha or len(raw) != expected_size:
+        return None, f"{shown(path)}: file contents changed since repository tree snapshot"
+    try:
+        return raw.decode("utf-8"), ""
+    except UnicodeError:
+        return None, f"{shown(path)}: file is not valid UTF-8"
+
+
+def check_dependencies_pinned(
+    repo: str,
+    fetch: Fetcher,
+    branch: str,
+    *,
+    tree_response: tuple[int, dict | list] | None = None,
+) -> Result:
+    """Verify dependency manifests in the repository pin exact versions or immutable digests."""
+    check = "dependencies-pinned"
+    code, body = (
+        tree_response
+        if tree_response is not None
+        else fetch(f"/repos/{repo}/git/trees/{urllib.parse.quote(branch, safe='')}?recursive=1")
+    )
+    if code != 200 or not isinstance(body, dict) or not isinstance(body.get("tree"), list):
+        return Result(repo, check, UNKNOWN, f"could not read repository tree (HTTP {code})")
+
+    unread = _BoundedIssues()
+    problems = _BoundedIssues()
+    if body.get("truncated") is not False:
+        unread.add("repository tree may be incomplete")
+
+    manifests: dict[str, tuple[str, str, int]] = {}  # path -> (kind, blob_sha, size)
+    sibling_lockfiles: dict[str, list[tuple[str, str, int]]] = {}  # dir -> [(path, blob_sha, size)]
+    seen_tree_paths: set[str] = set()
+    non_regular_paths: set[str] = set()
+    for item in body["tree"]:
+        if not isinstance(item, dict):
+            unread.add("invalid repository tree entry")
+            continue
+        path = item.get("path")
+        if (
+            type(path) is not str
+            or not path
+            or "\x00" in path
+            or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            unread.add("invalid repository tree entry")
+            continue
+        if path in seen_tree_paths:
+            unread.add(f"{shown(path)}: duplicate path in repository tree")
+            continue
+        seen_tree_paths.add(path)
+        item_type = item.get("type")
+        kind = manifest_kind(path)
+        parent_dir, _, basename = path.rpartition("/")
+        is_lockfile_name = basename in PYTHON_LOCKFILE_NAMES
+        if item_type == "tree":
+            tree_mode = item.get("mode")
+            if tree_mode != "040000":
+                non_regular_paths.add(path)
+                unread.add(f"{shown(path)}: missing or invalid directory mode in repository tree")
+            if kind is not None:
+                unread.add(f"{shown(path)}: manifest is not a regular file")
+            elif is_lockfile_name:
+                unread.add(f"{shown(path)}: lockfile is not a regular file")
+            continue
+        if item_type == "commit":
+            non_regular_paths.add(path)
+            if kind is not None or is_lockfile_name:
+                unread.add(f"{shown(path)}: manifest is not a regular file")
+            continue
+        if item_type != "blob":
+            non_regular_paths.add(path)
+            unread.add(f"{shown(path)}: missing or unexpected tree entry type")
+            continue
+        mode = item.get("mode")
+        if type(mode) is not str:
+            non_regular_paths.add(path)
+            unread.add(f"{shown(path)}: missing or invalid file mode in repository tree")
+            continue
+        size = item.get("size")
+        if type(size) is not int or size < 0:
+            unread.add(f"{shown(path)}: missing or invalid file size in repository tree")
+            continue
+        blob_sha = item.get("sha")
+        if type(blob_sha) is not str or not SHA.fullmatch(blob_sha):
+            unread.add(f"{shown(path)}: missing or invalid blob sha in repository tree")
+            continue
+        is_regular = mode in {"100644", "100755"}
+        if not is_regular:
+            non_regular_paths.add(path)
+        if is_lockfile_name:
+            if not is_regular:
+                unread.add(f"{shown(path)}: lockfile is not a regular file")
+            elif size == 0:
+                unread.add(f"{shown(path)}: empty lockfile")
+            else:
+                sibling_lockfiles.setdefault(parent_dir, []).append((path, blob_sha, size))
+        if kind is None:
+            continue
+        if not is_regular:
+            unread.add(f"{shown(path)}: manifest is not a regular file")
+            continue
+        if basename.lower() == "requirements-lock.txt" and size == 0:
+            unread.add(f"{shown(path)}: empty lockfile")
+            continue
+        if size > MAX_MANIFEST_BYTES:
+            unread.add(f"{shown(path)}: manifest exceeds {MAX_MANIFEST_BYTES} bytes")
+            continue
+        manifests[path] = (kind, blob_sha, size)
+
+    sorted_paths = sorted(manifests)
+    if len(sorted_paths) > MAX_MANIFEST_FILES:
+        unread.add(f"repository has {len(sorted_paths)} dependency manifests, exceeding limit of {MAX_MANIFEST_FILES}")
+        sorted_paths = sorted_paths[:MAX_MANIFEST_FILES]
+
+    all_lockfiles = sorted(
+        (lock_path, parent_dir, lock_sha, lock_size)
+        for parent_dir, entries in sibling_lockfiles.items()
+        for lock_path, lock_sha, lock_size in entries
+    )
+    if len(all_lockfiles) > MAX_MANIFEST_FILES:
+        unread.add(f"repository has {len(all_lockfiles)} dependency lockfiles, exceeding limit of {MAX_MANIFEST_FILES}")
+        all_lockfiles = all_lockfiles[:MAX_MANIFEST_FILES]
+
+    checked_req_paths = {p for p in sorted_paths if manifests[p][0] == "requirements"}
+    ordered_paths = [p for p in sorted_paths if manifests[p][0] != "pyproject"] + [
+        p for p in sorted_paths if manifests[p][0] == "pyproject"
+    ]
+    req_locked_names: dict[str, set[str]] = {}
+    parsed_lockfile_cache: dict[str, tuple[set[str] | None, str]] = {}
+    checked_count = 0
+
+    def load_sibling_lockfile(lock_path: str, lock_sha: str, lock_size: int) -> tuple[set[str] | None, str]:
+        if lock_path in parsed_lockfile_cache:
+            return parsed_lockfile_cache[lock_path]
+        if lock_size > MAX_LOCKFILE_BYTES:
+            res: tuple[set[str] | None, str] = (
+                None,
+                f"{shown(lock_path)}: lockfile exceeds {MAX_LOCKFILE_BYTES} bytes",
+            )
+            parsed_lockfile_cache[lock_path] = res
+            return res
+        lock_text, err_msg = _fetch_verified_tree_text(
+            repo, fetch, branch, lock_path, lock_sha, lock_size, MAX_LOCKFILE_BYTES
+        )
+        if lock_text is None:
+            res = (None, err_msg)
+            parsed_lockfile_cache[lock_path] = res
+            return res
+        if not lock_text:
+            res = (None, f"{shown(lock_path)}: empty lockfile")
+            parsed_lockfile_cache[lock_path] = res
+            return res
+        try:
+            names = _parse_python_lockfile(lock_path.rpartition("/")[2], lock_text)
+        except _MalformedManifest as err:
+            res = (None, f"{shown(lock_path)}: malformed lockfile ({shown(str(err))})")
+        else:
+            res = (names, "")
+        parsed_lockfile_cache[lock_path] = res
+        return res
+
+    # Validate every discovered sibling lockfile independently so malformed or oversized lockfiles
+    # always fail closed to UNKNOWN, even when pyproject.toml already uses exact pins.
+    validated_lockfiles_by_dir: dict[str, list[tuple[str, str, int]]] = {}
+    for lock_path, parent_dir, lock_sha, lock_size in all_lockfiles:
+        validated_lockfiles_by_dir.setdefault(parent_dir, []).append((lock_path, lock_sha, lock_size))
+        names, lock_err = load_sibling_lockfile(lock_path, lock_sha, lock_size)
+        if names is None:
+            unread.add(lock_err)
+
+    for path in ordered_paths:
+        if problems.is_full:
+            problems.has_more = True
+            break
+        kind, blob_sha, expected_size = manifests[path]
+        text, err_msg = _fetch_verified_tree_text(
+            repo, fetch, branch, path, blob_sha, expected_size, MAX_MANIFEST_BYTES
+        )
+        if text is None:
+            unread.add(err_msg)
+            continue
+        if path.rpartition("/")[2].lower() == "requirements-lock.txt" and len(text.encode("utf-8")) == 0:
+            unread.add(f"{shown(path)}: empty lockfile")
+            continue
+        checked_count += 1
+        try:
+            if kind == "requirements":
+                _, pinned_names = requirements_pin_problems(
+                    path,
+                    text,
+                    checked_req_paths=checked_req_paths,
+                    issues=problems,
+                    non_regular_paths=non_regular_paths,
+                )
+                parent_dir, _, basename = path.rpartition("/")
+                if pinned_names and basename.lower() in PYTHON_REQ_LOCK_NAMES:
+                    req_locked_names.setdefault(parent_dir, set()).update(pinned_names)
+            elif kind == "package-json":
+                package_json_pin_problems(path, text, issues=problems, non_regular_paths=non_regular_paths)
+            elif kind == "dockerfile":
+                dockerfile_pin_problems(path, text, issues=problems)
+            elif kind == "pyproject":
+                always_fail, unpinned = _pyproject_unpinned_entries(path, text, non_regular_paths=non_regular_paths)
+                for msg in always_fail:
+                    if not problems.add(msg):
+                        break
+                if unpinned and not problems.is_full:
+                    parent_dir = path.rpartition("/")[0]
+                    locked_names: set[str] = set(req_locked_names.get(parent_dir, set()))
+                    lockfile_unreadable = False
+                    for lock_path, lock_sha, lock_size in validated_lockfiles_by_dir.get(parent_dir, []):
+                        names, _ = load_sibling_lockfile(lock_path, lock_sha, lock_size)
+                        if names is None:
+                            lockfile_unreadable = True
+                        else:
+                            locked_names.update(names)
+                    for msg, norm_name in unpinned:
+                        if norm_name is not None and norm_name in locked_names:
+                            continue
+                        if lockfile_unreadable:
+                            continue
+                        if not problems.add(msg):
+                            break
+        except _MalformedManifest as err:
+            unread.add(f"{shown(path)}: malformed manifest ({shown(str(err))})")
+
+    if problems:
+        detail_parts = problems.format("unpinned dependency issue(s)")
+        if unread:
+            detail_parts.extend(unread.format("unreadable manifest issue(s)"))
+        return Result(repo, check, FAIL, "; ".join(detail_parts))
+    if unread:
+        return Result(repo, check, UNKNOWN, "; ".join(unread.format("unreadable manifest issue(s)")))
+    if checked_count == 0:
+        return Result(repo, check, PASS, "no dependency manifests found")
+    return Result(repo, check, PASS, f"all {checked_count} dependency manifest(s) are pinned")
+
+
 # --- organization checks -----------------------------------------------------
 
 # What an organization hands every repository created (or transferred in) after
@@ -2638,10 +3796,30 @@ def _audit_repo(
     ):
         results += _guarded(repo, name, call)
     results += workflow_results
+    tree_cache: dict[str, tuple[int, dict | list]] = {}
+
+    def repo_tree() -> tuple[int, dict | list]:
+        if "resp" not in tree_cache:
+            tree_cache["resp"] = fetch(
+                f"/repos/{repo}/git/trees/{urllib.parse.quote(default_branch, safe='')}?recursive=1"
+            )
+        return tree_cache["resp"]
+
     results += _guarded(
         repo,
         "trivyignore",
-        lambda: check_trivyignore(repo, fetch, default_branch, register if register is not None else load_register()),
+        lambda: check_trivyignore(
+            repo,
+            fetch,
+            default_branch,
+            register if register is not None else load_register(),
+            tree_response=repo_tree(),
+        ),
+    )
+    results += _guarded(
+        repo,
+        "dependencies-pinned",
+        lambda: check_dependencies_pinned(repo, fetch, default_branch, tree_response=repo_tree()),
     )
     results += _guarded(
         repo,
