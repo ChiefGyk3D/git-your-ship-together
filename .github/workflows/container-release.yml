@@ -2033,7 +2033,7 @@ jobs:
                       if "status_notes" in stmt:
                           notes = _require_non_empty_str(stmt, "status_notes", f"{ctx} ({vname})", allow_newlines=True)
                           _check_embedded_review_by(notes, eval_today, f"{ctx} ({vname})")
-                  else:
+                  elif status == "under_investigation":
                       if "justification" in stmt and stmt["justification"] is not None:
                           raise OpenVEXError(f"{ctx} ({vname}): 'justification' is only allowed when status is 'not_affected'")
                       notes = _require_non_empty_str(stmt, "status_notes", f"{ctx} ({vname})", allow_newlines=True)
@@ -3513,7 +3513,7 @@ jobs:
                       if "status_notes" in stmt:
                           notes = _require_non_empty_str(stmt, "status_notes", f"{ctx} ({vname})", allow_newlines=True)
                           _check_embedded_review_by(notes, eval_today, f"{ctx} ({vname})")
-                  else:
+                  elif status == "under_investigation":
                       if "justification" in stmt and stmt["justification"] is not None:
                           raise OpenVEXError(f"{ctx} ({vname}): 'justification' is only allowed when status is 'not_affected'")
                       notes = _require_non_empty_str(stmt, "status_notes", f"{ctx} ({vname})", allow_newlines=True)
