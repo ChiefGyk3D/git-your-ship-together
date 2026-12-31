@@ -76,8 +76,9 @@ already there. Pass `--language` or `--lang` to override detection. Then it
 writes callers for what it found, commits them on a branch
 `ci/git-your-ship-together`, pushes, opens the pull request, applies the
 repository settings in [BASELINE.md](../../BASELINE.md) through the API, and
-appends the repository to `baseline/repos.txt`. Look first without changing
-anything:
+prints the follow-up command to add the repository to `baseline/repos.txt`
+without leaving an uncommitted edit in your GYST checkout. Look first without
+changing anything:
 
 ```sh
 scripts/new-repo.sh OWNER/NAME --dry-run --path ./a-checkout --out /tmp/preview
@@ -102,9 +103,11 @@ when no other language job runs workflow linting). One caller job per language,
 each ending in its own `CI green`.
 
 What it cannot do is the Doppler side: the service account and identity are
-made in the Doppler dashboard. It prints those steps and takes the identity's
-UUID back with `--doppler-identity`. A project that needs no secrets can skip
-Doppler entirely. See [Secrets: Doppler and OIDC](Secrets-Doppler-and-OIDC.md).
+made in the Doppler dashboard. Doppler is omitted from generated callers by
+default; pass `--doppler` or `--doppler-identity <UUID>` (or have existing
+Doppler config/Pages deploy in the repository) to wire it in and print the
+dashboard steps. A project that needs no secrets skips Doppler automatically.
+See [Secrets: Doppler and OIDC](Secrets-Doppler-and-OIDC.md).
 
 ## Config, notes, and dotfile repositories
 

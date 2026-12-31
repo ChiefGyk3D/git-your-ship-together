@@ -138,7 +138,7 @@ And what keeps the callers honest:
 | `baseline/ruff.toml` | Canonical shared Ruff baseline configuration (`target-version = "py312"`, `line-length = 100`, unified rules `E, F, B, I, UP, S, SIM, RUF`, `S101` test ignores). Extended directly by this repository's `pyproject.toml`, or vendored by callers with `vendored-drift.yml` and passed via `python-ci.yml`'s `ruff-config` input |
 | `baseline/mypy.toml` | Canonical shared mypy baseline template (`python_version = "3.12"`, `check_untyped_defs`, `warn_redundant_casts`, `warn_unused_ignores`). Vendored by callers with `vendored-drift.yml` and passed via `mypy --config-file` in `typecheck-command`, or copied into `pyproject.toml` |
 | `scripts/audit_baseline.py` | Reads each repository's settings and workflows from the API and reports PASS, FAIL or UNKNOWN per baseline item. Exit 0 only when every check passed |
-| `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that, commits on a branch and opens the pull request, applies every BASELINE setting, appends to `baseline/repos.txt`. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
+| `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that (leaving Doppler out unless requested or detected), commits on a branch and opens the pull request, applies every BASELINE setting, and prints the follow-up command to add the repository to `baseline/repos.txt` without dirtying this checkout. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
 | `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
 | `examples/config-notes-dotfiles-caller.yml` | Minimal starter caller for config, notes, and dotfile repositories with no language build: calls `security.yml` (`codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`) plus `ci-gate.yml` to produce `gate / CI green`, with top-level `permissions: {}` and no Doppler setup required |
 | `scripts/wait-ci.sh` | The CI watcher behind `.github/actions/wait-ci`: pins the head SHA, waits for the required check and every other check on that commit, optionally squash-merges it. A second line only: the atomic guarantee is GitHub-enforced required checks or a merge queue (`--require-protection` fails when the base branch has none). Tested against a fake `gh` in `tests/test_wait_ci.py` |
@@ -3969,13 +3969,16 @@ regenerate its hash-pinned `requirements.txt`.
 
 Adding a repository: `scripts/new-repo.sh OWNER/NAME`. It reads the
 repository (Python, shell, OpenTofu `*.tf`, Arduino `*.ino`, Hugo `hugo.toml`,
-tool configuration, Dockerfile, the workflows already there; pass
+tool configuration, Dockerfile, test runner, the workflows already there; pass
 `--language` / `--lang` to force a language), writes the caller files from
 what it found with one CI job per language, replaces the old CI workflows and
-names them in the pull request it opens, applies every setting in BASELINE.md,
-and appends the repository to `baseline/repos.txt`. What it cannot do is
-Doppler: the service account and identity are made in the dashboard, and it
-prints those two steps and takes the UUID back through `--doppler-identity`.
+lists them (along with their `run` commands) in the pull request it opens,
+applies every setting in BASELINE.md, and prints the follow-up command to add
+the repository to `baseline/repos.txt` without leaving uncommitted edits in the
+checkout. Doppler is left out unless requested (`--doppler` /
+`--doppler-identity`), required (`pages-deploy`), or detected in the
+repository; when used, it prints the dashboard steps and takes the UUID back
+through `--doppler-identity`.
 `--dry-run --out DIR` shows the files and the settings without touching
 anything. Then run the audit until it is clean. A repository not in the list
 is not covered.
