@@ -1,7 +1,9 @@
 # python-fuzz
 
 **What it does.** Runs every [Atheris](https://github.com/google/atheris) fuzz target a repository keeps under `fuzz/` for a
-fixed time per target, fails the job on a crash and uploads the crashing input. Holds no token.
+fixed time per target, fails the job on a crash and uploads the crashing input. Seeds every run read-only from a dedicated
+non-SemVer GitHub prerelease corpus archive (never the Actions cache), and updates that archive only from a separate
+checkout-free `persist-corpus` job on trusted default-branch runs.
 
 **Why it exists.** OpenSSF Scorecard's Fuzzing check credits a Python repository for exactly one thing: an `import atheris` in a
 `*.py` file in the tree (or OSS-Fuzz, ClusterFuzzLite, OneFuzz). Hypothesis does not count. This workflow makes that credit
@@ -55,6 +57,19 @@ if __name__ == "__main__":
 - Atheris is installed from one pinned version under `--require-hashes` with `--only-binary`, so nothing is built on the
   runner. It publishes x86_64 manylinux wheels for CPython 3.12 to 3.14 only, so the default Python is `3.14` and `runner`
   must be x86_64 Linux. A test fails when the workflow's pin and `requirements-dev.in` disagree.
+- **Corpus persistence stays outside anything a pull request can write (issue #120).** With `corpus-persist: true` (default),
+  the corpus is stored as `<corpus-asset-prefix>.tar.gz` and `<corpus-asset-prefix>.tar.gz.sha256` on a dedicated non-SemVer
+  GitHub prerelease (default tag `fuzz-corpus`), never in the GitHub Actions cache. `fuzz` holds `contents: read` only,
+  verifies the SHA-256 sidecar and every archive member (regular files only, strict `<64-hex>/<64-hex>` paths, content hash
+  matching filename, no symlinks/hardlinks/traversal) before seeding, and starts from an empty corpus on HTTP 404 or missing
+  assets. Only on an exact case-sensitive match of the default branch (`refs/heads/<default_branch>`) for `push`, `schedule`,
+  or `workflow_dispatch` (never `pull_request`) does `fuzz` run `libFuzzer -merge=1` per target (carrying forward prior
+  sanitized seeds if a target's merge fails or returns empty), apply per-target file and fair-share round-robin byte bounds,
+  and stage a 1-day artifact bound by its SHA-256 job output. The separate checkout-free `persist-corpus` job (`contents: write`,
+  fixed GitHub-only egress allow-list, serialized per `corpus-release-tag` with `cancel-in-progress: false`) re-verifies the
+  exact default-branch check, rejects SemVer tags (`^[Vv]?[0-9]+\.`) and non-prerelease releases, re-validates the archive,
+  and updates the rolling prerelease. Set a distinct `corpus-asset-prefix` per caller job or matrix leg when invoking
+  `python-fuzz.yml` more than once in the same repository.
 - Add the job to the caller's `CI green` `needs:` (or run it on a schedule) so a crash cannot merge unseen. The Hammunition suite's callers run
   it for 30 seconds on a pull request and 600 seconds weekly.
 
@@ -65,7 +80,7 @@ jobs:
   fuzz:
     uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-fuzz.yml@<sha> # vX.Y.Z
     permissions:
-      contents: read
+      contents: write  # persist-corpus updates the dedicated corpus prerelease on default-branch runs only
     with:
       seconds-per-target: 60
       install-command: pip install -e ".[parse]"   # only when the default is not enough
@@ -75,4 +90,6 @@ jobs:
 
 ## What it refuses to do
 
-It never holds a token, never treats a missing target as a pass, and never builds Atheris from source on the runner.
+It never stores the fuzz corpus in the Actions cache, never lets a pull request or non-default branch write the corpus,
+never touches a SemVer release tag or non-prerelease release, never runs caller code with `contents: write`, never treats a
+missing target as a pass, and never builds Atheris from source on the runner.

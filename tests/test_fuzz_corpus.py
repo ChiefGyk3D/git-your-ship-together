@@ -1,0 +1,848 @@
+"""PR-unwritable fuzz corpus persistence in python-fuzz.yml (issue #120).
+
+Verifies the dedicated GitHub prerelease asset design (zero Actions cache):
+- `fuzz` holds `contents: read` only, seeds read-only from the rolling prerelease
+  archive, and stages a digest-bound 1-day artifact only on trusted default-branch
+  `push`, `schedule`, or `workflow_dispatch` runs (never `pull_request`).
+- `persist-corpus` checks out nothing, runs no caller code, uses a fixed
+  GitHub-only egress allow-list and tag-scoped non-cancelling concurrency, and
+  holds `contents: write` strictly to update a dedicated non-SemVer prerelease.
+- Every bash/Python script is executed against stub `gh` and `python` binaries to
+  prove trust boundaries, case-sensitive default-branch checks, SemVer and
+  non-prerelease refusals, SHA-256 verification, tar extraction safety,
+  fair-share round-robin bounding, and per-target merge carry-forward.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+from pathlib import Path
+
+import pytest
+import yaml
+from workflow_files import collect_workflows
+
+REPO = Path(__file__).resolve().parent.parent
+WORKFLOWS_DIR = REPO / ".github" / "workflows"
+MAX_WORKFLOW_BYTES = 262_144
+
+
+def _workflow_path(name: str) -> Path:
+    matches = [p for p in collect_workflows(WORKFLOWS_DIR) if p.name == name]
+    assert len(matches) == 1, f"expected one {name} workflow, found {matches}"
+    return matches[0]
+
+
+def _load_workflow(name: str = "python-fuzz.yml") -> dict:
+    return yaml.safe_load(_workflow_path(name).read_text(encoding="utf-8"))
+
+
+def _step_by_name(job: dict, name: str) -> dict:
+    found = [s for s in job["steps"] if s.get("name") == name]
+    assert len(found) == 1, f"expected one step named {name!r}, found {len(found)}"
+    return found[0]
+
+
+# --- Linear-time GitHub Actions expression evaluator -------------------------
+
+
+_TOKEN_RE = re.compile(
+    r"\s*(?:"
+    r"(?P<AND>&&)"
+    r"|(?P<OR>\|\|)"
+    r"|(?P<EQ>==)"
+    r"|(?P<NE>!=)"
+    r"|(?P<LPAREN>\()"
+    r"|(?P<RPAREN>\))"
+    r"|(?P<NOT>!)"
+    r"|(?P<STR>'(?:''|[^'])*')"
+    r"|(?P<IDENT>[A-Za-z_][A-Za-z0-9_.-]*(?:\(\))?)"
+    r")"
+)
+
+
+def _eval_actions_if(expr: str, ctx: dict[str, object]) -> bool:
+    """Evaluate the subset of GitHub Actions `if:` expressions used in python-fuzz.yml."""
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(expr):
+        m = _TOKEN_RE.match(expr, pos)
+        if not m:
+            raise ValueError(f"unexpected token in Actions expression at {pos}: {expr[pos:]!r}")
+        kind = m.lastgroup
+        assert kind is not None
+        tokens.append((kind, m.group(kind)))
+        pos = m.end()
+    idx = 0
+
+    def peek() -> tuple[str, str] | None:
+        return tokens[idx] if idx < len(tokens) else None
+
+    def consume(expected: str | None = None) -> tuple[str, str]:
+        nonlocal idx
+        tok = tokens[idx]
+        if expected is not None and tok[0] != expected:
+            raise ValueError(f"expected {expected}, got {tok}")
+        idx += 1
+        return tok
+
+    def eq_val(a: object, b: object) -> bool:
+        if isinstance(a, str) and isinstance(b, str):
+            return a.lower() == b.lower()
+        return a == b
+
+    def parse_or() -> object:
+        val = parse_and()
+        while (t := peek()) is not None and t[0] == "OR":
+            consume("OR")
+            rhs = parse_and()
+            val = bool(val) or bool(rhs)
+        return val
+
+    def parse_and() -> object:
+        val = parse_eq()
+        while (t := peek()) is not None and t[0] == "AND":
+            consume("AND")
+            rhs = parse_eq()
+            val = bool(val) and bool(rhs)
+        return val
+
+    def parse_eq() -> object:
+        val = parse_unary()
+        while (t := peek()) is not None and t[0] in ("EQ", "NE"):
+            op = consume()[0]
+            rhs = parse_unary()
+            val = eq_val(val, rhs) if op == "EQ" else not eq_val(val, rhs)
+        return val
+
+    def parse_unary() -> object:
+        if (t := peek()) is not None and t[0] == "NOT":
+            consume("NOT")
+            return not bool(parse_unary())
+        return parse_primary()
+
+    def parse_primary() -> object:
+        t = peek()
+        assert t is not None, "unexpected end of expression"
+        if t[0] == "LPAREN":
+            consume("LPAREN")
+            val = parse_or()
+            consume("RPAREN")
+            return val
+        if t[0] == "STR":
+            raw = consume("STR")[1][1:-1].replace("''", "'")
+            return raw
+        if t[0] == "IDENT":
+            ident = consume("IDENT")[1]
+            if ident == "true":
+                return True
+            if ident == "false":
+                return False
+            if ident in ctx:
+                return ctx[ident]
+            raise KeyError(f"missing context key {ident!r}")
+        raise ValueError(f"unexpected token {t}")
+
+    res = bool(parse_or())
+    assert idx == len(tokens), f"unconsumed tokens: {tokens[idx:]}"
+    return res
+
+
+def _build_corpus_tar_gz(
+    entries: list[tuple[str, bytes]], *, extra_members: list[tarfile.TarInfo] | None = None
+) -> bytes:
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for name, data in entries:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                info.mtime = 0
+                info.mode = 0o600
+                info.uid = 0
+                info.gid = 0
+                tf.addfile(info, io.BytesIO(data))
+            for member in extra_members or []:
+                tf.addfile(member)
+    return buf.getvalue()
+
+
+def _write_stub_gh(bindir: Path, mode_script: str) -> Path:
+    gh = bindir / "gh"
+    gh.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + mode_script + "\n", encoding="utf-8")
+    gh.chmod(0o755)
+    return gh
+
+
+# --- Structural & security contract tests -----------------------------------
+
+
+def test_workflow_size_and_zero_actions_cache_for_corpus():
+    path = _workflow_path("python-fuzz.yml")
+    raw = path.read_text(encoding="utf-8")
+    assert len(raw.encode("utf-8")) < MAX_WORKFLOW_BYTES
+    assert "\u2014" not in raw, "python-fuzz.yml must not contain em dashes"
+    doc = yaml.safe_load(raw)
+    for job_name, job in doc["jobs"].items():
+        for step in job["steps"]:
+            uses = str(step.get("uses", ""))
+            assert not uses.startswith("actions/cache"), (
+                f"python-fuzz.yml:{job_name} must never use actions/cache for corpus persistence"
+            )
+
+
+def test_least_privilege_separation_between_fuzz_and_persist_corpus():
+    doc = _load_workflow()
+    assert doc["permissions"] == {"contents": "read"}
+    fuzz = doc["jobs"]["fuzz"]
+    persist = doc["jobs"]["persist-corpus"]
+
+    assert fuzz["permissions"] == {"contents": "read"}
+    assert persist["permissions"] == {"contents": "write"}
+    assert persist["needs"] == ["fuzz"]
+    assert persist["runs-on"] == "ubuntu-latest"
+    assert persist["concurrency"] == {
+        "group": "fuzz-corpus-${{ inputs.corpus-release-tag }}",
+        "cancel-in-progress": False,
+    }
+
+    # persist-corpus must never check out caller code.
+    for step in persist["steps"]:
+        assert not str(step.get("uses", "")).startswith("actions/checkout@")
+
+    # Both jobs enforce harden-runner with disable-sudo: true and follow egress-policy (block by default).
+    inputs = doc[True]["workflow_call"]["inputs"]
+    assert inputs["egress-policy"]["default"] == "block"
+    for job_name in ("fuzz", "persist-corpus"):
+        job = doc["jobs"][job_name]
+        hr = [s for s in job["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@")]
+        assert len(hr) == 1
+        with_ = hr[0]["with"]
+        assert with_["disable-sudo"] is True
+        assert with_["egress-policy"] == "${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}"
+
+    # persist-corpus uses a fixed literal GitHub-only allow-list (never caller extra-allowed-endpoints or PyPI).
+    persist_hr = next(s for s in persist["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
+    persist_eps = persist_hr["with"]["allowed-endpoints"]
+    assert "${{" not in persist_eps
+    assert "pypi.org" not in persist_eps
+    assert "files.pythonhosted.org" not in persist_eps
+    assert "uploads.github.com:443" in persist_eps.split()
+    assert "api.github.com:443" in persist_eps.split()
+
+    # Staged artifact upload is 1-day retention and wired to digest output.
+    stage_upload = _step_by_name(fuzz, "Upload staged fuzz corpus artifact")
+    assert stage_upload["with"]["retention-days"] == 1
+    assert fuzz["outputs"]["persist"] == "${{ steps.corpus-pack.outputs.persist }}"
+    assert fuzz["outputs"]["archive-sha256"] == "${{ steps.corpus-pack.outputs.archive_sha256 }}"
+
+
+@pytest.mark.parametrize(
+    "event_name,ref_type,default_branch,corpus_persist,fuzz_ok,pack_persist,expected",
+    [
+        ("pull_request", "branch", "main", True, True, "true", False),
+        ("pull_request_target", "branch", "main", True, True, "true", False),
+        ("release", "tag", "main", True, True, "true", False),
+        ("workflow_run", "branch", "main", True, True, "true", False),
+        ("push", "tag", "main", True, True, "true", False),
+        ("push", "branch", "", True, True, "true", False),
+        ("push", "branch", "main", False, True, "true", False),
+        ("push", "branch", "main", True, False, "true", False),
+        ("push", "branch", "main", True, True, "false", False),
+        ("push", "branch", "main", True, True, "true", True),
+        ("schedule", "branch", "main", True, True, "true", True),
+        ("workflow_dispatch", "branch", "main", True, True, "true", True),
+    ],
+)
+def test_trust_boundary_if_conditions(
+    event_name, ref_type, default_branch, corpus_persist, fuzz_ok, pack_persist, expected
+):
+    doc = _load_workflow()
+    fuzz = doc["jobs"]["fuzz"]
+    persist = doc["jobs"]["persist-corpus"]
+
+    ctx = {
+        "success()": fuzz_ok,
+        "inputs.corpus-persist": corpus_persist,
+        "github.event_name": event_name,
+        "github.ref_type": ref_type,
+        "github.event.repository.default_branch": default_branch,
+        "steps.corpus-pack.outputs.persist": pack_persist,
+        "needs.fuzz.outputs.persist": pack_persist,
+    }
+    pack_step = _step_by_name(fuzz, "Minimize, bound, and pack fuzz corpus")
+    upload_step = _step_by_name(fuzz, "Upload staged fuzz corpus artifact")
+
+    # Pack runs before persist output is produced, so it matches expected whenever pack_persist is ignored.
+    pack_expected = (
+        fuzz_ok
+        and corpus_persist
+        and event_name in ("push", "schedule", "workflow_dispatch")
+        and ref_type == "branch"
+        and default_branch != ""
+    )
+    assert _eval_actions_if(pack_step["if"], ctx) is pack_expected
+    assert _eval_actions_if(upload_step["if"], ctx) is expected
+    # persist-corpus depends on `needs: [fuzz]` (which already enforces fuzz success) plus its own `if:`.
+    persist_expected = (
+        corpus_persist
+        and pack_persist == "true"
+        and event_name in ("push", "schedule", "workflow_dispatch")
+        and ref_type == "branch"
+        and default_branch != ""
+    )
+    assert _eval_actions_if(persist["if"], ctx) is persist_expected
+
+
+# --- Download & sanitize execution tests -------------------------------------
+
+
+def _run_download_step(tmp_path: Path, gh_script: str, extra_env: dict[str, str] | None = None):
+    doc = _load_workflow()
+    step = _step_by_name(doc["jobs"]["fuzz"], "Download and sanitize fuzz corpus")
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    _write_stub_gh(bindir, gh_script)
+
+    work = tmp_path / "work"
+    seed = tmp_path / "seed"
+    dl = tmp_path / "dl"
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "GH_TOKEN": "test-token",
+        "REPO": "owner/repo",
+        "CORPUS_TAG": "fuzz-corpus",
+        "ASSET_PREFIX": "fuzz-corpus",
+        "CORPUS_WORK_DIR": str(work),
+        "CORPUS_SEED_DIR": str(seed),
+        "CORPUS_DL_DIR": str(dl),
+        "MAX_FILES": "10",
+        "MAX_FILE_BYTES": "1024",
+        "MAX_TOTAL_BYTES": "4096",
+        **(extra_env or {}),
+    }
+    res = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return res, work, seed
+
+
+def test_download_404_seeds_empty_cleanly(tmp_path):
+    res, work, seed = _run_download_step(
+        tmp_path,
+        'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{\\"message\\":\\"Not Found\\"}\\n"\nexit 1',
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "starting from an empty corpus" in res.stdout
+    assert list(work.iterdir()) == []
+    assert list(seed.iterdir()) == []
+
+
+def test_download_existing_release_without_matching_prefix_seeds_empty(tmp_path):
+    body = json.dumps({"tag_name": "fuzz-corpus", "draft": False, "prerelease": True, "assets": []})
+    res, work, _ = _run_download_step(
+        tmp_path,
+        f"printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{body}'",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "No corpus assets for prefix" in res.stdout
+    assert list(work.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [
+        {"CORPUS_TAG": "v1.0.0"},
+        {"CORPUS_TAG": "V2.3.4"},
+        {"CORPUS_TAG": "1.2.3"},
+        {"CORPUS_TAG": "0.1"},
+        {"CORPUS_TAG": "../escape"},
+        {"ASSET_PREFIX": "bad*glob"},
+        {"ASSET_PREFIX": "../escape"},
+        {"MAX_FILES": "0"},
+        {"MAX_FILES": "10001"},
+        {"MAX_FILE_BYTES": "0"},
+        {"MAX_TOTAL_BYTES": "notanumber"},
+    ],
+)
+def test_download_rejects_invalid_inputs_before_calling_gh(tmp_path, bad_env):
+    marker = tmp_path / "gh-called"
+    res, _, _ = _run_download_step(tmp_path, f"touch '{marker}'\nexit 0", extra_env=bad_env)
+    assert res.returncode != 0
+    assert not marker.exists(), "gh should never be invoked on invalid inputs"
+
+
+def test_download_rejects_non_prerelease_and_500(tmp_path):
+    stable = json.dumps({"tag_name": "fuzz-corpus", "draft": False, "prerelease": False, "assets": []})
+    res1, _, _ = _run_download_step(tmp_path, f"printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{stable}'")
+    assert res1.returncode != 0
+
+    res2, _, _ = _run_download_step(tmp_path, 'printf "HTTP/2.0 500 Internal Server Error\\r\\n\\r\\n{}\\n"\nexit 1')
+    assert res2.returncode != 0
+
+
+def test_download_extracts_verified_archive_with_fair_share_round_robin(tmp_path):
+    t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+    t2 = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
+    # Target 1 has three 40-byte files; target 2 has three 40-byte files.
+    # Total budget = 160 bytes -> fair-share round-robin keeps 2 from t1 and 2 from t2 (never 3 from t1 + 1 from t2).
+    entries = []
+    for i in range(3):
+        b1 = f"t1-seed-{i}-".encode() + b"A" * 30
+        b2 = f"t2-seed-{i}-".encode() + b"B" * 30
+        entries.append((f"{t1}/{hashlib.sha256(b1).hexdigest()}", b1))
+        entries.append((f"{t2}/{hashlib.sha256(b2).hexdigest()}", b2))
+    # Plus one legitimately oversized file (> MAX_FILE_BYTES=50) that must be skipped cleanly.
+    big = b"Z" * 80
+    entries.append((f"{t1}/{hashlib.sha256(big).hexdigest()}", big))
+
+    archive_bytes = _build_corpus_tar_gz(entries)
+    digest = hashlib.sha256(archive_bytes).hexdigest()
+    fixture_dir = tmp_path / "remote"
+    fixture_dir.mkdir()
+    (fixture_dir / "fuzz-corpus.tar.gz").write_bytes(archive_bytes)
+    (fixture_dir / "fuzz-corpus.tar.gz.sha256").write_text(f"{digest}  fuzz-corpus.tar.gz\n", encoding="utf-8")
+
+    meta = json.dumps(
+        {
+            "tag_name": "fuzz-corpus",
+            "draft": False,
+            "prerelease": True,
+            "assets": [
+                {"name": "fuzz-corpus.tar.gz", "state": "uploaded", "size": len(archive_bytes)},
+                {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": 85},
+            ],
+        }
+    )
+    gh_script = f"""
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta}'
+  exit 0
+fi
+if [ "$1" = "release" ] && [ "$2" = "download" ]; then
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--dir" ]; then
+      outdir="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  cp '{fixture_dir}/fuzz-corpus.tar.gz' "$outdir/"
+  cp '{fixture_dir}/fuzz-corpus.tar.gz.sha256' "$outdir/"
+  exit 0
+fi
+exit 99
+"""
+    res, work, seed = _run_download_step(
+        tmp_path,
+        gh_script,
+        extra_env={"MAX_FILE_BYTES": "50", "MAX_TOTAL_BYTES": "160", "MAX_FILES": "10"},
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    t1_files = list((work / t1).iterdir())
+    t2_files = list((work / t2).iterdir())
+    assert len(t1_files) == 2, f"expected 2 fair-share files for t1, got {len(t1_files)}"
+    assert len(t2_files) == 2, f"expected 2 fair-share files for t2, got {len(t2_files)}"
+    # Seed backup directory mirrors work directory with 0600 regular files.
+    assert len(list((seed / t1).iterdir())) == 2
+    assert len(list((seed / t2).iterdir())) == 2
+    for f in t1_files + t2_files:
+        assert stat.S_IMODE(f.lstat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("kind", ["sha_mismatch", "symlink", "traversal", "content_hash_mismatch"])
+def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
+    t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+    payload = b"hello"
+    good_name = f"{t1}/{hashlib.sha256(payload).hexdigest()}"
+
+    if kind == "symlink":
+        sym = tarfile.TarInfo(name=f"{t1}/{'a' * 64}")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "/etc/passwd"
+        archive_bytes = _build_corpus_tar_gz([(good_name, payload)], extra_members=[sym])
+    elif kind == "traversal":
+        archive_bytes = _build_corpus_tar_gz([("../escape.txt", payload)])
+    elif kind == "content_hash_mismatch":
+        archive_bytes = _build_corpus_tar_gz([(f"{t1}/{'0' * 64}", payload)])
+    else:
+        archive_bytes = _build_corpus_tar_gz([(good_name, payload)])
+
+    digest = "f" * 64 if kind == "sha_mismatch" else hashlib.sha256(archive_bytes).hexdigest()
+    fixture_dir = tmp_path / "remote"
+    fixture_dir.mkdir()
+    (fixture_dir / "fuzz-corpus.tar.gz").write_bytes(archive_bytes)
+    (fixture_dir / "fuzz-corpus.tar.gz.sha256").write_text(f"{digest}  fuzz-corpus.tar.gz\n", encoding="utf-8")
+
+    meta = json.dumps(
+        {
+            "tag_name": "fuzz-corpus",
+            "draft": False,
+            "prerelease": True,
+            "assets": [
+                {"name": "fuzz-corpus.tar.gz", "state": "uploaded", "size": len(archive_bytes)},
+                {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": 85},
+            ],
+        }
+    )
+    gh_script = f"""
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta}'
+  exit 0
+fi
+if [ "$1" = "release" ] && [ "$2" = "download" ]; then
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--dir" ]; then
+      outdir="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  cp '{fixture_dir}/fuzz-corpus.tar.gz' "$outdir/"
+  cp '{fixture_dir}/fuzz-corpus.tar.gz.sha256' "$outdir/"
+  exit 0
+fi
+exit 99
+"""
+    res, work, seed = _run_download_step(tmp_path, gh_script)
+    assert res.returncode != 0, f"expected failure for {kind}, got 0: {res.stdout}"
+    assert list(work.iterdir()) == [], f"no files should be extracted on {kind}"
+    assert list(seed.iterdir()) == []
+
+
+# --- Minimize, bound, and pack execution tests -------------------------------
+
+
+def _run_pack_step(tmp_path: Path, extra_env: dict[str, str] | None = None, fail_target: str = ""):
+    doc = _load_workflow()
+    step = _step_by_name(doc["jobs"]["fuzz"], "Minimize, bound, and pack fuzz corpus")
+
+    # Stub python that implements libFuzzer -merge=1 for regular files.
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    stub_py = bindir / "python"
+    stub_py.write_text(
+        f"""#!/usr/bin/env python3
+import os, shutil, sys
+target = sys.argv[1]
+if {fail_target!r} and {fail_target!r} in target:
+    sys.exit(1)
+if "-merge=1" in sys.argv:
+    dst, src = sys.argv[-2], sys.argv[-1]
+    for name in sorted(os.listdir(src)):
+        p = os.path.join(src, name)
+        if os.path.isfile(p) and not os.path.islink(p):
+            shutil.copyfile(p, os.path.join(dst, name))
+""",
+        encoding="utf-8",
+    )
+    stub_py.chmod(0o755)
+
+    gh_out = tmp_path / "github_output.txt"
+    gh_out.write_text("", encoding="utf-8")
+    work = tmp_path / "work"
+    seed = tmp_path / "seed"
+    merged = tmp_path / "merged"
+    artifact = tmp_path / "artifact"
+    work.mkdir(exist_ok=True)
+    seed.mkdir(exist_ok=True)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "GITHUB_OUTPUT": str(gh_out),
+        "EVENT_NAME": "push",
+        "REF_TYPE": "branch",
+        "GITHUB_REF_VALUE": "refs/heads/main",
+        "DEFAULT_BRANCH": "main",
+        "FUZZ_DIR": "fuzz",
+        "TARGET_GLOB": "fuzz_*.py",
+        "TIMEOUT_PER_INPUT": "25",
+        "MAX_LEN": "4096",
+        "ASSET_PREFIX": "fuzz-corpus",
+        "CORPUS_WORK_DIR": str(work),
+        "CORPUS_SEED_DIR": str(seed),
+        "CORPUS_MERGED_DIR": str(merged),
+        "CORPUS_ARTIFACT_DIR": str(artifact),
+        "MAX_FILES": "10",
+        "MAX_FILE_BYTES": "1024",
+        "MAX_TOTAL_BYTES": "4096",
+        **(extra_env or {}),
+    }
+    res = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    return res, outputs, artifact
+
+
+@pytest.mark.parametrize(
+    "untrusted_env",
+    [
+        {"EVENT_NAME": "pull_request"},
+        {"EVENT_NAME": "pull_request_target"},
+        {"GITHUB_REF_VALUE": "refs/heads/Main", "DEFAULT_BRANCH": "main"},  # case-sensitive refusal!
+        {"GITHUB_REF_VALUE": "refs/heads/feature", "DEFAULT_BRANCH": "main"},
+        {"REF_TYPE": "tag", "GITHUB_REF_VALUE": "refs/tags/v1.0.0"},
+    ],
+)
+def test_pack_rejects_untrusted_and_case_mismatched_refs(tmp_path, untrusted_env):
+    (tmp_path / "fuzz").mkdir()
+    (tmp_path / "fuzz" / "fuzz_a.py").write_text("# target\n", encoding="utf-8")
+    res, outputs, artifact = _run_pack_step(tmp_path, extra_env=untrusted_env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs.get("persist") == "false"
+    assert outputs.get("archive_sha256") == ""
+    assert not artifact.exists() or list(artifact.iterdir()) == []
+
+
+def test_pack_sanitizes_carries_forward_failed_merge_and_fair_shares(tmp_path):
+    (tmp_path / "fuzz").mkdir()
+    (tmp_path / "fuzz" / "fuzz_a.py").write_text("# a\n", encoding="utf-8")
+    (tmp_path / "fuzz" / "fuzz_b.py").write_text("# b\n", encoding="utf-8")
+
+    ka = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+    kb = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
+
+    # Target A has fresh seeds + a symlink + an oversized file in work dir.
+    work_a = tmp_path / "work" / ka
+    work_a.mkdir(parents=True)
+    (work_a / "s1").write_bytes(b"A" * 20)
+    (work_a / "s2").write_bytes(b"B" * 20)
+    (work_a / "s3").write_bytes(b"C" * 20)
+    (work_a / "oversized").write_bytes(b"X" * 200)
+    (work_a / "evil_link").symlink_to("/etc/passwd")
+
+    # Target B's -merge=1 will fail, so its prior sanitized seed in seed_dir MUST carry forward.
+    work_b = tmp_path / "work" / kb
+    work_b.mkdir(parents=True)
+    (work_b / "fresh").write_bytes(b"N" * 20)
+    seed_b = tmp_path / "seed" / kb
+    seed_b.mkdir(parents=True)
+    prior_bytes = b"PRIOR_SEED_B_1234567"  # 20 bytes
+    (seed_b / hashlib.sha256(prior_bytes).hexdigest()).write_bytes(prior_bytes)
+
+    res, outputs, artifact = _run_pack_step(
+        tmp_path,
+        extra_env={"MAX_FILE_BYTES": "64", "MAX_TOTAL_BYTES": "60", "MAX_FILES": "10"},
+        fail_target="fuzz_b.py",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs["persist"] == "true"
+    assert re.fullmatch(r"[0-9a-f]{64}", outputs["archive_sha256"])
+
+    archive_path = artifact / "fuzz-corpus.tar.gz"
+    sha_path = artifact / "fuzz-corpus.tar.gz.sha256"
+    assert sha_path.read_text(encoding="utf-8") == f"{outputs['archive_sha256']}  fuzz-corpus.tar.gz\n"
+    assert hashlib.sha256(archive_path.read_bytes()).hexdigest() == outputs["archive_sha256"]
+
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = tf.getmembers()
+        names = [m.name for m in members]
+        assert all(m.isreg() for m in members)
+        # Budget 60 bytes: 20 bytes each -> 2 from target A + 1 carried forward from target B = 3 files.
+        assert len(members) == 3, names
+        assert f"{kb}/{hashlib.sha256(prior_bytes).hexdigest()}" in names
+        assert sum(1 for n in names if n.startswith(f"{ka}/")) == 2
+
+
+# --- Verify and publish (`persist-corpus`) execution tests -------------------
+
+
+def _run_publish_step(tmp_path: Path, gh_script: str, in_dir: Path, expected_sha: str, extra_env=None):
+    doc = _load_workflow()
+    step = _step_by_name(doc["jobs"]["persist-corpus"], "Verify and publish fuzz corpus release asset")
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    _write_stub_gh(bindir, gh_script)
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir(exist_ok=True)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GH_TOKEN": "test-token",
+        "REPO": "owner/repo",
+        "EVENT_NAME": "push",
+        "REF_TYPE": "branch",
+        "GITHUB_REF_VALUE": "refs/heads/main",
+        "DEFAULT_BRANCH": "main",
+        "CORPUS_TAG": "fuzz-corpus",
+        "ASSET_PREFIX": "fuzz-corpus",
+        "EXPECTED_SHA256": expected_sha,
+        "IN_DIR": str(in_dir),
+        "MAX_FILES": "10",
+        "MAX_FILE_BYTES": "1024",
+        "MAX_TOTAL_BYTES": "4096",
+        **(extra_env or {}),
+    }
+    return subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def _stage_valid_artifact(tmp_path: Path, prefix: str = "fuzz-corpus") -> tuple[Path, str]:
+    in_dir = tmp_path / "in"
+    in_dir.mkdir(exist_ok=True)
+    t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+    payload = b"seed-data"
+    arch = _build_corpus_tar_gz([(f"{t1}/{hashlib.sha256(payload).hexdigest()}", payload)])
+    sha = hashlib.sha256(arch).hexdigest()
+    (in_dir / f"{prefix}.tar.gz").write_bytes(arch)
+    (in_dir / f"{prefix}.tar.gz.sha256").write_text(f"{sha}  {prefix}.tar.gz\n", encoding="utf-8")
+    return in_dir, sha
+
+
+def test_publish_creates_prerelease_on_404(tmp_path):
+    in_dir, sha = _stage_valid_artifact(tmp_path)
+    calls_log = tmp_path / "calls.log"
+    gh_script = f"""
+echo "$@" >> '{calls_log}'
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{{"message":"Not Found"}}\\n'
+  exit 1
+fi
+exit 0
+"""
+    res = _run_publish_step(tmp_path, gh_script, in_dir, sha)
+    assert res.returncode == 0, res.stdout + res.stderr
+    log = calls_log.read_text(encoding="utf-8")
+    assert "release create fuzz-corpus --repo owner/repo --target main --prerelease" in log
+
+
+def test_publish_uploads_with_clobber_to_existing_prerelease(tmp_path):
+    in_dir, sha = _stage_valid_artifact(tmp_path)
+    calls_log = tmp_path / "calls.log"
+    meta = json.dumps({"tag_name": "fuzz-corpus", "draft": False, "prerelease": True})
+    gh_script = f"""
+echo "$@" >> '{calls_log}'
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta}'
+  exit 0
+fi
+exit 0
+"""
+    res = _run_publish_step(tmp_path, gh_script, in_dir, sha)
+    assert res.returncode == 0, res.stdout + res.stderr
+    log = calls_log.read_text(encoding="utf-8")
+    assert "release upload fuzz-corpus --repo owner/repo --clobber" in log
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [
+        {"EVENT_NAME": "pull_request"},
+        {"GITHUB_REF_VALUE": "refs/heads/Main", "DEFAULT_BRANCH": "main"},
+        {"CORPUS_TAG": "v1.0.0"},
+        {"CORPUS_TAG": "1.2.3"},
+        {"EXPECTED_SHA256": "0" * 64},
+    ],
+)
+def test_publish_refuses_untrusted_context_semver_or_digest_mismatch(tmp_path, bad_env):
+    in_dir, sha = _stage_valid_artifact(tmp_path)
+    marker = tmp_path / "gh-called"
+    res = _run_publish_step(tmp_path, f"touch '{marker}'\nexit 0", in_dir, sha, extra_env=bad_env)
+    assert res.returncode != 0
+    assert not marker.exists(), "gh must never be invoked when guard fails"
+
+
+def test_publish_refuses_stable_or_draft_release(tmp_path):
+    in_dir, sha = _stage_valid_artifact(tmp_path)
+    for meta in (
+        {"tag_name": "fuzz-corpus", "draft": False, "prerelease": False},
+        {"tag_name": "fuzz-corpus", "draft": True, "prerelease": True},
+    ):
+        calls_log = tmp_path / "calls.log"
+        calls_log.unlink(missing_ok=True)
+        gh_script = f"""
+echo "$@" >> '{calls_log}'
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{json.dumps(meta)}'
+  exit 0
+fi
+exit 0
+"""
+        res = _run_publish_step(tmp_path, gh_script, in_dir, sha)
+        assert res.returncode != 0
+        assert "release upload" not in calls_log.read_text(encoding="utf-8")
+
+
+# --- Static hygiene: shell, env wiring, shellcheck, and zizmor ---------------
+
+
+def test_all_run_steps_use_bash_no_template_interpolation_and_pass_shellcheck():
+    doc = _load_workflow()
+    for job_name, job in doc["jobs"].items():
+        for idx, step in enumerate(job["steps"]):
+            if "run" not in step:
+                continue
+            assert step.get("shell") == "bash", f"{job_name}[{idx}] {step.get('name')!r} must set shell: bash"
+            assert "${{" not in step["run"], f"{job_name}[{idx}] {step.get('name')!r} interpolates in run:"
+            if shutil.which("shellcheck") is not None:
+                done = subprocess.run(
+                    ["shellcheck", "-s", "bash", "-"],
+                    input=step["run"],
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                assert done.returncode == 0, (
+                    f"shellcheck failed on {job_name}[{idx}] {step.get('name')!r}:\n{done.stdout}{done.stderr}"
+                )
+
+
+def test_zizmor_pedantic_gate_in_ci_and_local_cli():
+    # Unconditionally verify ci.yml's required pedantic zizmor gate covers python-fuzz.yml.
+    ci = _load_workflow("ci.yml")
+    zizmor_job = ci["jobs"]["zizmor"]
+    assert "if" not in zizmor_job
+    assert "continue-on-error" not in zizmor_job
+    zstep = next(s for s in zizmor_job["steps"] if str(s.get("uses", "")).startswith("zizmorcore/zizmor-action@"))
+    assert "if" not in zstep
+    assert "continue-on-error" not in zstep
+    assert (zstep.get("with") or {}).get("persona") == "pedantic"
+    assert (zstep.get("with") or {}).get("inputs") in (None, ".")
+
+    ci_green = ci["jobs"]["ci-green"]
+    assert "zizmor" in ci_green["needs"]
+    gate_step = next(s for s in ci_green["steps"] if str(s.get("uses", "")).startswith("./.github/actions/ci-gate"))
+    assert "zizmor" in gate_step["with"]["required-jobs"].split()
+    assert "zizmor" not in gate_step["with"]["skippable-jobs"].split()
+
+    if shutil.which("zizmor") is None:
+        pytest.skip("zizmor CLI not installed in this environment; ci.yml pedantic gate verified above")
+    done = subprocess.run(
+        ["zizmor", "--no-online-audits", "--persona", "pedantic", str(_workflow_path("python-fuzz.yml"))],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr

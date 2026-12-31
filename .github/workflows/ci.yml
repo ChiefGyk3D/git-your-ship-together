@@ -351,23 +351,28 @@ jobs:
 
   # python-fuzz.yml at this ref over the fixture's one Atheris target, for five
   # seconds, in block mode with the workflow's own default list, so a host the
-  # list lacks fails here before a caller meets it. That a crashing target
-  # fails the job is proved by tests/test_fuzz.py, which runs the workflow's
-  # run step against one: a deliberately failing job here would leave every
-  # run red.
+  # list lacks fails here before a caller meets it. On pull requests,
+  # corpus-persist is enabled so the read-only release lookup runs under block
+  # mode (404 seeds empty) while persist-corpus is skipped; on push to main,
+  # corpus-persist is false so GYST's own repository never publishes a fixture
+  # corpus release. contents: write is what persist-corpus declares statically,
+  # so a fork pull request skips the job. That a crashing target fails the job
+  # is proved by tests/test_fuzz.py, which runs the workflow's run step against
+  # one: a deliberately failing job here would leave every run red.
   fixture-fuzz:
     name: fixture fuzz
     needs: changes
-    if: needs.changes.outputs.docs-only != 'true'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.docs-only != 'true'
     uses: ./.github/workflows/python-fuzz.yml # zizmor: ignore[self-repository]
     permissions:
-      contents: read
+      contents: write  # persist-corpus declares it for default-branch runs; skipped on PRs and disabled on main push here
     with:
       # normal: ~1 min (p50 0.5, p95 0.7; last ~30 green runs)
       timeout-minutes: 5
       fuzz-dir: fixture/fuzz
       seconds-per-target: 5
       install-command: pip install --no-deps ./fixture
+      corpus-persist: ${{ github.event_name == 'pull_request' }}
       egress-policy: block
 
   # The fixture package through python-package-release.yml at this ref:
@@ -1437,5 +1442,5 @@ jobs:
           required-jobs: changes actionlint zizmor test coverage fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-require-linked-issue fixture-markdown-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-node-ci fixture-pin-comments fixture-stale-actions fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
           skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-require-linked-issue fixture-markdown-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-node-ci fixture-pin-comments fixture-stale-actions fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
           classifier-job: changes
-          fork-skippable-jobs: fixture-package fixture-artifact fixture-pages fixture-pages-deploy fixture-wiki fixture-release fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
+          fork-skippable-jobs: fixture-fuzz fixture-package fixture-artifact fixture-pages fixture-pages-deploy fixture-wiki fixture-release fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
           fork-pull-request: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}

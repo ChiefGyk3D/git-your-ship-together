@@ -108,6 +108,8 @@ FIXED_GROUPS = {
     ("pages-deploy.yml", "deploy"): "pages-deploy",
     # Keyed on the GHCR image only (the plan's serialize output), never on the ref, github.workflow or the commit.
     ("container-release.yml", "merge"): "container-release-${{ needs.plan.outputs.serialize }}",
+    # Serializes rolling corpus prerelease updates per release tag without cancelling an in-progress publish (#120).
+    ("python-fuzz.yml", "persist-corpus"): "fuzz-corpus-${{ inputs.corpus-release-tag }}",
     # Serializes auto-merge enable/disable per pull request without cancelling an in-progress cleanup;
     # uses a distinct `gyst-` prefix rather than `github.workflow`.
     (

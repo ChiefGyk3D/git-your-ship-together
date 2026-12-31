@@ -56,7 +56,7 @@ from its own caller job, and requires every gate. See
 | `tofu-ci.yml` | `plan` job has `id-token`, default branch only | For the plan's credentials | Yes (no plan) | No, nothing applies |
 | `arduino-ci.yml` | No | No | Yes | No (binaries kept as an artifact) |
 | `node-ci.yml` | No | No | Yes | No |
-| `python-fuzz.yml` | No | No | Yes | No |
+| `python-fuzz.yml` | `contents: write` on `persist-corpus` only (default branch only, no checkout); `fuzz` holds `contents: read` | No | Yes (read-only corpus seed) | Rolling fuzz corpus prerelease asset (off PRs) |
 | `container-release.yml` | Yes, after a push only | Docker Hub credentials, if used | Builds and scans only | GHCR (and Docker Hub) |
 | `verify-published.yml` | No (`packages: read`; the rescan adds nothing) | No | n/a (scheduled) | No |
 | `token-drift.yml` | No | No | Yes | No |

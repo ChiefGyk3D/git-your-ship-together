@@ -41,6 +41,12 @@ INPUTS = {
     "install-command": "pip install -e .",
     "runner": "ubuntu-24.04",
     "allow-self-hosted": False,
+    "corpus-persist": True,
+    "corpus-release-tag": "fuzz-corpus",
+    "corpus-asset-prefix": "fuzz-corpus",
+    "corpus-max-files": 1000,
+    "corpus-max-file-bytes": 65536,
+    "corpus-max-total-bytes": 20971520,
 }
 
 
@@ -131,7 +137,12 @@ def test_the_python_version_guard_bites():
 
 
 def test_findings_are_uploaded_for_thirty_days_even_when_the_step_failed():
-    upload = [s for s in steps_of(fuzz_job()) if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+    upload = [
+        s
+        for s in steps_of(fuzz_job())
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        and (s.get("with") or {}).get("name") == "fuzz-findings"
+    ]
     assert len(upload) == 1
     step = upload[0]
     assert step["if"] == "always()", "a crash fails the run step; the upload must still happen"

@@ -401,6 +401,14 @@ ALLOWED_WRITES = {
     ("fixture-image.yml", "publish", "id-token"),
     ("fixture-image.yml", "publish", "attestations"),
     ("fixture-image.yml", "publish", "security-events"),
+    # python-fuzz.yml: `persist-corpus` alone holds `contents: write` (strictly
+    # on trusted default-branch push/schedule/workflow_dispatch runs, never on
+    # pull requests, with no checkout and no caller code) to update the
+    # dedicated non-SemVer rolling corpus prerelease (#120). `fuzz` runs caller
+    # code under `contents: read` only. `ci.yml:fixture-fuzz` grants it
+    # statically for the reusable workflow call and skips on forks.
+    ("python-fuzz.yml", "persist-corpus", "contents"),
+    ("ci.yml", "fixture-fuzz", "contents"),
     # And python-package-release.yml on the fixture: the grants its two
     # publishing jobs declare, which publish: false skips.
     ("ci.yml", "fixture-package", "contents"),
@@ -1573,7 +1581,7 @@ def test_readme_explains_caller_permission_startup_failures():
 
 @pytest.mark.parametrize(
     "workflow_name",
-    ("python-ci.yml", "tofu-ci.yml", "container-release.yml", "bash-ci.yml", "node-ci.yml"),
+    ("python-ci.yml", "python-fuzz.yml", "tofu-ci.yml", "container-release.yml", "bash-ci.yml", "node-ci.yml"),
 )
 def test_readme_caller_grants_every_permission_used_by_workflow_jobs(workflow_name):
     text = README.read_text()

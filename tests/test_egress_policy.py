@@ -441,6 +441,8 @@ KEPT_BLOCK = {
     ("pages-deploy.yml", "deploy"),  # id-token, Doppler, the Cloudflare token
     ("python-ci.yml", "coverage"),  # id-token, Doppler, the Codecov upload
     ("python-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
+    ("python-fuzz.yml", "fuzz"),  # job token reads the corpus release and stages an artifact for persist-corpus (#120)
+    ("python-fuzz.yml", "persist-corpus"),  # contents: write for the dedicated non-SemVer corpus prerelease (#120)
     ("tofu-ci.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#460)
     ("bash-ci.yml", "classify"),  # likewise
     ("security.yml", "classify"),  # job token reaches api.github.com to list the PR's files; read-only (#462)
@@ -475,6 +477,7 @@ MUST_STAY_BLOCK = {
     ("container-release.yml", "build"),  # packages: write, id-token, Doppler
     ("container-release.yml", "merge"),  # packages: write, id-token, Doppler
     ("artifact-release.yml", "publish"),  # contents: write, id-token, attestations
+    ("python-fuzz.yml", "persist-corpus"),  # contents: write for the dedicated corpus prerelease (#120)
     ("python-package-release.yml", "github-release"),  # contents: write, id-token, attestations
     ("docs-pages.yml", "deploy"),  # pages: write, id-token
     ("wiki-publish.yml", "publish"),  # contents: write
@@ -1702,7 +1705,7 @@ EGRESS_POLICY_BASELINE = {
     "project-sync.yml": "block",
     "python-ci.yml": "audit",
     "python-docker-release.yml": "audit",
-    "python-fuzz.yml": "audit",
+    "python-fuzz.yml": "block",
     "python-package-release.yml": "block",
     "repin.yml": "block",
     "require-linked-issue.yml": "block",
