@@ -96,8 +96,8 @@ NON_JIRA_PREFIXES = frozenset(
 )
 
 _LIST_MARKER_RE = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+", re.ASCII)
-_FENCE_OPEN_REST_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>.*)$", re.ASCII)
-_FENCE_CLOSE_REST_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*$", re.ASCII)
+_FENCE_OPEN_REST_RE = re.compile(r"^[ ]{0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$", re.ASCII)
+_FENCE_CLOSE_REST_RE = re.compile(r"^[ ]{0,3}(?P<fence>`{3,}|~{3,})[ \t]*$", re.ASCII)
 
 _STRIP_CONTROL_CHARS = frozenset(
     {
@@ -197,13 +197,20 @@ def parse_bool(name: str, raw: str | None, *, default: bool) -> bool:
     raise ConfigError(f"{name} must be 'true' or 'false'")
 
 
-def _strip_container_prefix(line: str, *, allow_list: bool, lead_indent: int = 0) -> tuple[int, int, str]:
+def _strip_container_prefix(
+    line: str,
+    *,
+    allow_list: bool,
+    lead_indent: int = 0,
+    post_indent: int = 0,
+) -> tuple[int, int, int, str]:
     """Strip CommonMark blockquote (`>`) and optional list markers in strict O(L) time.
 
-    Returns `(quote_depth, first_quote_indent, remainder)`.
+    Returns `(quote_depth, first_quote_indent, post_quote_indent, remainder)`.
     """
     depth = 0
     first_quote_indent = 0
+    post_quote_indent = 0
     idx = 0
     n = len(line)
     if not allow_list and lead_indent > 0:
@@ -219,24 +226,28 @@ def _strip_container_prefix(line: str, *, allow_list: bool, lead_indent: int = 0
             if depth == 0:
                 first_quote_indent = idx
             depth += 1
+            post_quote_indent = 0
             idx += spaces + 1
             if idx < n and line[idx] == " ":
                 idx += 1
             continue
-        if allow_list:
-            ws = idx
-            while ws < n and line[ws] in (" ", "\t"):
-                ws += 1
-            marker = _LIST_MARKER_RE.match(line, ws)
+        if allow_list and idx + spaces < n:
+            marker = _LIST_MARKER_RE.match(line, idx + spaces)
             if marker is not None:
+                post_quote_indent += marker.end() - idx
                 idx = marker.end()
                 continue
         break
-    return depth, first_quote_indent, line[idx:]
+    if not allow_list and post_indent > 0:
+        consumed = 0
+        while idx < n and consumed < post_indent and line[idx] == " ":
+            idx += 1
+            consumed += 1
+    return depth, first_quote_indent, post_quote_indent, line[idx:]
 
 
-def _is_fence_opener(line: str) -> tuple[int, int, str, int] | None:
-    depth, lead_indent, rest = _strip_container_prefix(line, allow_list=True)
+def _is_fence_opener(line: str) -> tuple[int, int, int, str, int] | None:
+    depth, lead_indent, post_indent, rest = _strip_container_prefix(line, allow_list=True)
     match = _FENCE_OPEN_REST_RE.match(rest)
     if match is None:
         return None
@@ -244,11 +255,23 @@ def _is_fence_opener(line: str) -> tuple[int, int, str, int] | None:
     info = match.group("info")
     if fence[0] == "`" and "`" in info:
         return None
-    return depth, lead_indent, fence[0], len(fence)
+    return depth, lead_indent, post_indent, fence[0], len(fence)
 
 
-def _is_fence_closer(line: str, quote_depth: int, lead_indent: int, fence_char: str, fence_len: int) -> bool:
-    depth, _first_indent, rest = _strip_container_prefix(line, allow_list=False, lead_indent=lead_indent)
+def _is_fence_closer(
+    line: str,
+    quote_depth: int,
+    lead_indent: int,
+    post_indent: int,
+    fence_char: str,
+    fence_len: int,
+) -> bool:
+    depth, _first_indent, _post, rest = _strip_container_prefix(
+        line,
+        allow_list=False,
+        lead_indent=lead_indent,
+        post_indent=post_indent,
+    )
     if depth != quote_depth:
         return False
     match = _FENCE_CLOSE_REST_RE.match(rest)
@@ -323,19 +346,28 @@ def strip_non_prose(raw: str) -> str:
             line_end = n if nl == -1 else nl
             opener = _is_fence_opener(text[i:line_end])
             if opener is not None:
-                quote_depth, lead_indent, fence_char, fence_len = opener
+                quote_depth, lead_indent, post_indent, fence_char, fence_len = opener
                 i = n if nl == -1 else nl + 1
                 while i < n:
                     next_nl = text.find("\n", i)
                     close_end = n if next_nl == -1 else next_nl
                     candidate_line = text[i:close_end]
                     if quote_depth > 0:
-                        cand_depth, _, _ = _strip_container_prefix(
-                            candidate_line, allow_list=False, lead_indent=lead_indent
+                        cand_depth, _, _, _ = _strip_container_prefix(
+                            candidate_line,
+                            allow_list=False,
+                            lead_indent=lead_indent,
                         )
                         if cand_depth < quote_depth:
                             break
-                    is_close = _is_fence_closer(candidate_line, quote_depth, lead_indent, fence_char, fence_len)
+                    is_close = _is_fence_closer(
+                        candidate_line,
+                        quote_depth,
+                        lead_indent,
+                        post_indent,
+                        fence_char,
+                        fence_len,
+                    )
                     i = n if next_nl == -1 else next_nl + 1
                     if is_close:
                         break

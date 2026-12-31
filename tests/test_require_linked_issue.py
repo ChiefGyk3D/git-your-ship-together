@@ -120,6 +120,9 @@ def run_check(
         ("Closes https://github.com/owner/repo/issues/164.", "owner/repo#164"),
         ("(Closes https://github.com/owner/repo/issues/164)", "owner/repo#164"),
         ("Closes #164.", "#164"),
+        # Daybreak R164-05: 4-space or tab-indented fence marker is code content, not a fence opener.
+        ("    ~~~\nCloses #164", "#164"),
+        ("\t~~~\nCloses #164", "#164"),
     ],
 )
 def test_accepts_valid_github_links_in_body(body, expected_match):
@@ -192,6 +195,10 @@ def test_jira_keys_can_be_disabled_via_allow_jira_false():
         "```\nCloses #164\n```",
         "```markdown\nFixes owner/repo#164\n```",
         "~~~\nResolves #164\n~~~",
+        # Daybreak R164-04: 4-space or tab-indented closer inside a fence is code content, not a closer.
+        "~~~\n    ~~~\nCloses #164\n~~~",
+        "~~~\n\t~~~\nCloses #164\n~~~",
+        "- ```\n      ```\n  Closes #164\n  ```",
         "````\n```\nCloses #164\n````",
         "```\nCloses #164",
         "> ```\n> Closes #164\n> ```",
