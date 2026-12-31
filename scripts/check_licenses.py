@@ -510,9 +510,9 @@ def map_classifier(classifier: str) -> str | None:
         return None
     if len(parts) == 2 and parts[1].lower() == "public domain":
         return "Public-Domain"
-    if len(parts) < 3:
+    if len(parts) != 3 or parts[1].lower() != "osi approved":
         return None
-    leaf = parts[-1].lower()
+    leaf = parts[2].lower()
     if "proprietary" in leaf or "other/" in leaf:
         return None
     for pattern, spdx in CLASSIFIER_LEAF_RULES:
@@ -661,6 +661,7 @@ def evaluate_metadata(
                 try:
                     ast = parse_spdx_expression(raw_expr.strip())
                 except ParseError:
+                    denied_any.extend(_find_denied_in_unparseable_header(raw_expr, deny_set))
                     continue
                 st, denied_ids, _ = evaluate_ast(ast, deny_set)
                 if st == "DENIED":
@@ -712,7 +713,8 @@ def evaluate_metadata(
         try:
             ast = parse_spdx_expression(expr_text)
         except ParseError as err:
-            if legacy_denied:
+            all_err_denied = sorted(set(legacy_denied + _find_denied_in_unparseable_header(expr_text, deny_set)))
+            if all_err_denied:
                 return AuditResult(
                     name=name,
                     normalized_name=norm,
@@ -720,8 +722,8 @@ def evaluate_metadata(
                     status="DENIED",
                     exempt=exempt,
                     license_display=sanitize(expr_text, limit=80),
-                    source="License-Expression+Legacy",
-                    detail=_format_detail("DENIED", legacy_denied, []),
+                    source="License-Expression+Legacy" if legacy_denied else "License-Expression",
+                    detail=_format_detail("DENIED", all_err_denied, []),
                 )
             return AuditResult(
                 name=name,

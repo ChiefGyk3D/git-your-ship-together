@@ -388,6 +388,7 @@ def test_install_step_rejects_unhashed_comment_spoofed_symlink_and_over_limit(tm
         "-e .\n" + HASHED_LOCK,
         "-f ./wheels\n" + HASHED_LOCK,
         f"demo==1.0.0 --hash=sha256:{'a' * 64} --only-binary=:none:\n",
+        f'demo==1.0.0; python_version == "--hash=sha256:{"a" * 64}"\n',
         f"demo @ file:///tmp/evil.tar.gz --hash=sha256:{'a' * 64}\n",
         f"demo @ https://files.pythonhosted.org/packages/source/d/demo/demo-1.0.0.tar.gz --hash=sha256:{'a' * 64}\n",
         f"https://files.pythonhosted.org/packages/source/d/demo/demo-1.0.0.tar.gz --hash=sha256:{'a' * 64}\n",
@@ -538,6 +539,8 @@ def test_legacy_classifiers_headers_dual_license_and_contradiction(tmp_path):
         ({"license_header": ["MIT", "Apache-2.0"]}, "duplicate License"),
         ({"license_header": ["UNKNOWN", "MIT"]}, "duplicate License"),
         ({"classifiers": ["License :: Other/Proprietary License"]}, "unrecognized"),
+        ({"classifiers": ["License :: Proprietary :: MIT License"]}, "unrecognized"),
+        ({"classifiers": ["License :: OSI Approved :: Nested :: MIT License"]}, "unrecognized"),
         ({"classifiers": ["License :: OSI Approved"]}, "unrecognized"),
     ],
 )
@@ -563,6 +566,17 @@ def test_duplicate_header_smuggling_with_denied_license_reports_denied(tmp_path)
     _write_dist_info(site, "smuggle", "1.0.0", license_expression=["MIT", "GPL-3.0-only"])
     done = _run_cli(site, fail_on_unknown="false")
     assert done.returncode == 1 and "DENIED" in done.stdout
+
+    # Malformed License-Expression containing a denied ID must stay DENIED even when fail-on-unknown=false.
+    site_mal = tmp_path / "site-mal-denied"
+    _write_dist_info(site_mal, "mal-denied", "1.0.0", license_expression="GPL-3.0-only WITH")
+    done_mal = _run_cli(site_mal, fail_on_unknown="false")
+    assert done_mal.returncode == 1 and "DENIED" in done_mal.stdout
+
+    site_dup_mal = tmp_path / "site-dup-mal-denied"
+    _write_dist_info(site_dup_mal, "dup-mal-denied", "1.0.0", license_expression=["MIT", "GPL-3.0-only WITH"])
+    done_dup_mal = _run_cli(site_dup_mal, fail_on_unknown="false")
+    assert done_dup_mal.returncode == 1 and "DENIED" in done_dup_mal.stdout
 
 
 def test_contradictory_legacy_license_or_classifier_with_license_expression_fails_closed(tmp_path):

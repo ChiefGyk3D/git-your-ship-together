@@ -2503,12 +2503,12 @@ jobs:
                   if not line:
                       continue
                   try:
-                      tokens = shlex.split(line)
+                      tokens = shlex.split(line, posix=False)
                   except ValueError:
                       die(f"pip-audit-requirements: '{path}' line {lineno} has malformed quoting")
                   if not tokens:
                       continue
-                  if tokens[0].startswith("-"):
+                  if tokens[0].startswith("-") or tokens[0].strip("'\"").startswith("-"):
                       die(f"pip-audit-requirements: '{path}' line {lineno} contains a disallowed pip option; only per-requirement --hash flags are permitted")
                   hashes = 0
                   spec_tokens: list[str] = []
@@ -2517,6 +2517,7 @@ jobs:
                   i = 0
                   while i < len(tokens):
                       tok = tokens[i]
+                      unquoted = tok.strip("'\"")
                       if tok.startswith("--hash="):
                           val = tok[len("--hash="):]
                           if not HASH_VALUE_RE.fullmatch(val):
@@ -2530,10 +2531,10 @@ jobs:
                           hashes += 1
                           i += 2
                           continue
-                      if tok.startswith("-"):
+                      if tok.startswith("-") or unquoted.startswith("-"):
                           die(f"pip-audit-requirements: '{path}' line {lineno} contains a disallowed pip option; only --hash is permitted")
-                      low = tok.lower()
-                      if "://" in low or "@" in tok or "file:" in low or tok.startswith(("/", "./", "../", "~")):
+                      low = unquoted.lower()
+                      if "://" in low or "@" in unquoted or "file:" in low or unquoted.startswith(("/", "./", "../", "~")):
                           die(f"pip-audit-requirements: '{path}' line {lineno} references a direct URL, VCS spec, or local path, which is refused")
                       if not in_marker and ";" in tok:
                           before, after = tok.split(";", 1)
@@ -3090,9 +3091,9 @@ jobs:
                   return None
               if len(parts) == 2 and parts[1].lower() == "public domain":
                   return "Public-Domain"
-              if len(parts) < 3:
+              if len(parts) != 3 or parts[1].lower() != "osi approved":
                   return None
-              leaf = parts[-1].lower()
+              leaf = parts[2].lower()
               if "proprietary" in leaf or "other/" in leaf:
                   return None
               for pattern, spdx in CLASSIFIER_LEAF_RULES:
@@ -3241,6 +3242,7 @@ jobs:
                           try:
                               ast = parse_spdx_expression(raw_expr.strip())
                           except ParseError:
+                              denied_any.extend(_find_denied_in_unparseable_header(raw_expr, deny_set))
                               continue
                           st, denied_ids, _ = evaluate_ast(ast, deny_set)
                           if st == "DENIED":
@@ -3292,7 +3294,8 @@ jobs:
                   try:
                       ast = parse_spdx_expression(expr_text)
                   except ParseError as err:
-                      if legacy_denied:
+                      all_err_denied = sorted(set(legacy_denied + _find_denied_in_unparseable_header(expr_text, deny_set)))
+                      if all_err_denied:
                           return AuditResult(
                               name=name,
                               normalized_name=norm,
@@ -3300,8 +3303,8 @@ jobs:
                               status="DENIED",
                               exempt=exempt,
                               license_display=sanitize(expr_text, limit=80),
-                              source="License-Expression+Legacy",
-                              detail=_format_detail("DENIED", legacy_denied, []),
+                              source="License-Expression+Legacy" if legacy_denied else "License-Expression",
+                              detail=_format_detail("DENIED", all_err_denied, []),
                           )
                       return AuditResult(
                           name=name,
