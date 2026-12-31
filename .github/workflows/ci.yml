@@ -307,6 +307,7 @@ jobs:
         docker run --rm "$IMAGE" --version
         test "$(docker run --rm --entrypoint id "$IMAGE" -u)" != "0"
       zizmor-persona: pedantic
+      require-claude-worktrees-ignore: true
       # The two pull-request checks, with the smallest commands that still
       # need what they exist for: the whole history, and BASE and HEAD set.
       fragment-check-command: |

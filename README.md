@@ -141,6 +141,7 @@ And what keeps the callers honest:
 | `scripts/new-repo.sh` | Adopts a repository, or starts one: reads what it holds, writes the caller workflows and `dependabot.yml` from that (leaving Doppler out unless requested or detected), commits on a branch and opens the pull request, applies every BASELINE setting, and prints the follow-up command to add the repository to `baseline/repos.txt` without dirtying this checkout. `--dry-run` writes the files somewhere else and prints the settings instead; that is what its test runs |
 | `scripts/repin.sh` | Moves a repository's pins of these workflows to a release, changing only the SHA and the `# vX.Y.Z` comment: `status` (pinned against latest, with ages), `apply`, and `pr` (branch, push, pull request; never merges). Lists other copies of the old SHA in tracked files (exit 11) and rewrites them with `--also-update-literals`. A Dependabot template with a GYST group is in `examples/dependabot-gyst.yml`; `examples/dependabot-template.yml` is the general one (Actions, pip, docker, npm, gomod, each with the 7-day cooldown the weekly audit checks). See [repin](docs/wiki/Script-repin.md) |
 | `examples/config-notes-dotfiles-caller.yml` | Minimal starter caller for config, notes, and dotfile repositories with no language build: calls `security.yml` (`codeql-languages: actions`, `pip-audit-requirements: ""`, `egress-policy: block`) plus `ci-gate.yml` to produce `gate / CI green`, with top-level `permissions: {}` and no Doppler setup required |
+| `scripts/check-claude-gitlinks.sh` | Canonical stdlib bash check that reads the git index with `git ls-files -s -z`, fails on any mode-160000 gitlink at or under `.claude/`, and with `--require-ignore` fails when `.claude/worktrees/` is not ignored by a repository `.gitignore` (exit 2 outside a git checkout or on unreadable git state). Inlined byte-for-byte into `python-ci.yml`, `bash-ci.yml`, `tofu-ci.yml`, `node-ci.yml` and `arduino-ci.yml` |
 | `scripts/wait-ci.sh` | The CI watcher behind `.github/actions/wait-ci`: pins the head SHA, waits for the required check and every other check on that commit, optionally squash-merges it. A second line only: the atomic guarantee is GitHub-enforced required checks or a merge queue (`--require-protection` fails when the base branch has none). Tested against a fake `gh` in `tests/test_wait_ci.py` |
 | `scripts/doppler-ci-set.sh` | Sets one secret in the shared Doppler `ci` config. The value is typed twice with echo off and never reaches a command line, shell history or the terminal |
 | `docs/wiki/` | The source of the [GitHub wiki](https://github.com/ChiefGyk3D/git-your-ship-together/wiki), a generated mirror: edit here, never on github.com. A change that alters what a person would read changes the page in the same pull request |
@@ -342,6 +343,8 @@ Inputs of `python-ci.yml`:
 | `docker-context` | `.` | Build context |
 | `docker-test-command` | empty (skips the check) | Run against the built image; `$IMAGE` names it |
 | `workflow-lint` | `true` | actionlint and zizmor over the caller's own `.github/workflows` |
+| `claude-gitlink-check` | `true` | Fail in `lint` right after checkout if the git index contains any mode-160000 gitlink at or under `.claude/` (catches agent worktrees committed by `git add -A`; normal submodules outside `.claude/` pass). Inlines `scripts/check-claude-gitlinks.sh` byte-for-byte |
+| `require-claude-worktrees-ignore` | `false` | With `claude-gitlink-check`, also fail when `.claude/worktrees/` is not ignored by a repository `.gitignore` |
 | `zizmor-persona` | `regular` | zizmor strictness: `regular`, `pedantic`, `auditor` |
 | `egress-policy` | `audit` | harden-runner on every job except `distro`: `audit` logs outbound connections, `block` allows only `allowed-endpoints` |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes verbatim as code or a build output (`test` is a stated EX-0001 extension: its coverage report is a data file that the privileged `coverage` job sends to Codecov); exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
@@ -464,6 +467,8 @@ Inputs of `bash-ci.yml`:
 | `fragment-check-command` | empty (skips the job) | Pull requests only, full history, `BASE` set to the base branch name: the `Changelog fragment` job. See [Pull-request checks](#pull-request-checks) |
 | `commit-claims-command` | empty (skips the job) | Pull requests only, full history, `BASE` and `HEAD` set: the `Commit claims` job. See [Pull-request checks](#pull-request-checks) |
 | `workflow-lint` | `true` | actionlint and zizmor over the caller's own `.github/workflows`; turn off on one job when another caller job already runs it |
+| `claude-gitlink-check` | `true` | Fail in `shellcheck` right after checkout if the git index contains any mode-160000 gitlink at or under `.claude/` (normal submodules outside `.claude/` pass). Inlines `scripts/check-claude-gitlinks.sh` byte-for-byte |
+| `require-claude-worktrees-ignore` | `false` | With `claude-gitlink-check`, also fail when `.claude/worktrees/` is not ignored by a repository `.gitignore` |
 | `zizmor-persona` | `regular` | zizmor strictness: `regular`, `pedantic`, `auditor` |
 | `egress-policy` | `audit` | harden-runner on every job; see [Egress](#egress) |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
@@ -948,6 +953,8 @@ Inputs of `tofu-ci.yml`:
 | `trivy-exit-code` | `1` | `1` fails the job on a finding, `0` reports only. A migration aid |
 | `plan-command` | empty (skips the job) | The plan, run only on a push to the default branch with the Doppler config's secrets in the environment |
 | `workflow-lint` | `true` | actionlint and zizmor over the caller's own `.github/workflows`; turn off when another caller job already runs it |
+| `claude-gitlink-check` | `true` | Fail in `fmt` right after checkout if the git index contains any mode-160000 gitlink at or under `.claude/` (normal submodules outside `.claude/` pass). Inlines `scripts/check-claude-gitlinks.sh` byte-for-byte |
+| `require-claude-worktrees-ignore` | `false` | With `claude-gitlink-check`, also fail when `.claude/worktrees/` is not ignored by a repository `.gitignore` |
 | `zizmor-persona` | `regular` | zizmor strictness |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `audit`, the tool downloads, Trivy's checks bundle and the workflow-lint hosts (including `pypi.org` and `files.pythonhosted.org`, for actionlint's `pipx install pyflakes`), empty | harden-runner, as in `python-ci.yml`. A provider registry or a cloud API the plan reaches goes in `extra-allowed-endpoints` |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
@@ -994,6 +1001,8 @@ Inputs of `arduino-ci.yml`:
 | `test-install-command` | empty | Run before the host-side tests |
 | `test-command` | empty (skips the job) | The host-side unit tests |
 | `workflow-lint` | `true` | actionlint and zizmor over the caller's own `.github/workflows` |
+| `claude-gitlink-check` | `true` | Fail in `compile` right after checkout if the git index contains any mode-160000 gitlink at or under `.claude/` (normal submodules outside `.claude/` pass). Inlines `scripts/check-claude-gitlinks.sh` byte-for-byte |
+| `require-claude-worktrees-ignore` | `false` | With `claude-gitlink-check`, also fail when `.claude/worktrees/` is not ignored by a repository `.gitignore` |
 | `zizmor-persona` | `regular` | zizmor strictness |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `audit`, arduino-cli's download, Arduino's index and workflow-lint hosts, empty | harden-runner, as in `python-ci.yml`. A core from another index adds its hosts |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
@@ -1672,6 +1681,8 @@ Inputs of `node-ci.yml`:
 | `typecheck-install-command` | empty | Optional shell run before `typecheck-command` |
 | `typecheck-command` | empty | Optional type-check command (e.g. `npx --no-install tsc -p .`); empty skips the `Type check` job |
 | `workflow-lint` | `true` | Run actionlint and zizmor over the caller's own `.github/workflows` |
+| `claude-gitlink-check` | `true` | Fail in `test` right after checkout if the git index contains any mode-160000 gitlink at or under `.claude/` (normal submodules outside `.claude/` pass). Inlines `scripts/check-claude-gitlinks.sh` byte-for-byte |
+| `require-claude-worktrees-ignore` | `false` | With `claude-gitlink-check`, also fail when `.claude/worktrees/` is not ignored by a repository `.gitignore` |
 | `zizmor-persona` | `regular` | zizmor strictness: `regular`, `pedantic` or `auditor` |
 | `egress-policy` | `block` | Accepted for a uniform caller, validated (`audit` or `block`), no effect on secretless jobs |
 | `egress-policy-secretless` | `block` | harden-runner egress policy for all jobs here, `audit` or `block` (defaults to `block`; `audit` takes effect on GitHub-hosted runners only) |

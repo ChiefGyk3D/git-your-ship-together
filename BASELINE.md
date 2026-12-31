@@ -207,6 +207,16 @@ accepted for that reason.
 **Commands reach the shell as environment variables**, never by template
 expansion into `run:`.
 
+**Ignore `.claude/worktrees/` in `.gitignore` and reject `.claude/` gitlinks.**
+An agent worktree under `.claude/worktrees/` looks like a nested repository, so
+`git add -A` records it as a mode-160000 gitlink. Every repository's `.gitignore`
+lists `.claude/worktrees/` (`scripts/new-repo.sh` adds it automatically when
+missing), and the shared language CI workflows (`python-ci.yml`, `bash-ci.yml`,
+`tofu-ci.yml`, `node-ci.yml`, `arduino-ci.yml`) run `scripts/check-claude-gitlinks.sh`
+by default (`claude-gitlink-check: true`) right after checkout. Set
+`require-claude-worktrees-ignore: true` to enforce the `.gitignore` entry in CI
+as well.
+
 **Dependabot bumps merge themselves up to a size.** Every repository calls
 `dependabot-auto-merge.yml` from a `pull_request` workflow. Its default
 `max-update-type: minor` leaves a major bump, and any pull request whose
