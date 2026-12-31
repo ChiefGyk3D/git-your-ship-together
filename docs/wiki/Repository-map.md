@@ -102,6 +102,7 @@ publish).
 | `dependabot-auto-merge-self.yml` | `dependabot-auto-merge.yml` run on this repository's own bumps |
 | `audit.yml` | The weekly [baseline audit](Baseline-and-the-weekly-audit.md), risk-register issues, and credential rotation reminders |
 | `fleet-status.yml` | Weekly and on demand: `scripts/fleet_status.py` writes one table to the job summary and a JSON artifact (pins behind, open alert counts by severity, default-branch protection and required checks, newest push result). Counts only, `contents: read`, no secret; what the job token cannot read is `n/a` |
+| `link-check.yml` | Weekly and on demand: runs a pinned, SHA-256-verified `lychee` binary (`v0.24.2`) with `.lychee.toml` over external HTTP/HTTPS links in `README.md`, `SECURITY.md`, and `docs/wiki/`; `contents: read`, no secret, `audit` egress by construction, never runs on pull requests |
 | `wiki.yml` | Publishes this wiki from `main`; see [Maintaining this wiki](Maintaining-this-wiki.md) |
 | `main-verify.yml` | After a push to `main`, every six hours and by hand: start `ci.yml` by `workflow_dispatch` when the head has no required check, fail when one is red or missing ([Verify main](Verify-main.md)) |
 | `release.yml` | On a push of a `vMAJOR.MINOR.PATCH` tag: verify tag format, GitHub-verified annotated tag signature, reachability from `main`, `CI green` on the tagged commit, absence of an existing or draft release, and a non-empty `CHANGELOG.md` section, then create the GitHub Release from a separate checkout-free `publish` job |
@@ -119,6 +120,7 @@ publish).
 | `examples/lory-audit-caller.yml` | Caller template for `lory-audit.yml`: a monthly cron plus `workflow_dispatch`, advisory, not a per-PR gate |
 | `docs/security/exceptions/` | Dated, time-boxed security exceptions; EX-0001 is the westus2 harden-runner one |
 | `.github/dependabot.yml` | Weekly action, pip (the repository root and `.github/requirements/`) and docker bumps with a seven-day cooldown |
+| `.lychee.toml` | External link-checker configuration for `link-check.yml` (HTTPS/HTTP schemes, private-IP exclusion, TLS 1.2+, retry and concurrency bounds, auth-gated URL exclusions) |
 | `BASELINE.md` | The settings every repository must meet, with the `gh api` command for each |
 | `baseline/repos.txt` | Tracked repository inventory used for `risk-register.yaml`, default owner discovery, `--static-list`, and live-enumeration diffs |
 | `baseline/selected-actions.json` | The Actions allow-list every repository sets |

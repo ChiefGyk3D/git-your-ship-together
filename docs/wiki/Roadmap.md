@@ -366,7 +366,7 @@ Filed 2026-10-07 after #109, as epic **#115** (nine items, in order), each to cl
   #516); `ci.yml` direct `harden-runner` jobs remain open).
 - **#122** OpenVEX generated from the risk register, attached to releases, consumed by Trivy.
 - **#123** Image hardening probes: `cap-drop ALL`, `no-new-privileges`, reproducible build. Implemented in PR #615 (opt-in `probe-cap-drop-all`, `probe-no-new-privileges`, and `probe-reproducible-build` in `container-release.yml`, dogfooded in `fixture-release`).
-- **#124** Docs hygiene: `SECURITY.md` releases, a lychee link check, badges.
+- **#124** Docs hygiene: `SECURITY.md` releases, a lychee link check, badges (`SECURITY.md` updated for numbered SemVer releases and SHA-pinned callers, scheduled/manual `link-check.yml` with pinned `lychee` and `.lychee.toml`, and CI / Security / OpenSSF Scorecard badges in `README.md`; OpenSSF Best Practices badge still awaits the maintainer's manual web questionnaire at `www.bestpractices.dev`).
 
 Two baseline follow-ups filed with it:
 
