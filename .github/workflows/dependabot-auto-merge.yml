@@ -302,6 +302,7 @@ jobs:
           permission-workflows: write  # allow auto-merging a stale Dependabot branch touching .github/workflows/
 
       - name: Merge it when the required checks pass
+        id: merge
         if: steps.decide.outputs.merge == 'true'
         timeout-minutes: 2
         shell: bash
@@ -348,7 +349,7 @@ jobs:
 
       - name: Disable auto-merge when this pull request no longer qualifies
         id: disable
-        if: (success() || failure()) && steps.metadata.outcome != 'skipped' && (steps.decide.outputs.merge != 'true' || steps.app.outcome == 'failure')
+        if: (success() || failure()) && steps.metadata.outcome != 'skipped' && steps.merge.outcome != 'success'
         timeout-minutes: 2
         shell: bash
         env:

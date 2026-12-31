@@ -278,7 +278,8 @@ def test_app_mint_step_is_pinned_scoped_and_only_used_for_workflow_updates():
         "permission-workflows": "write",
     }
 
-    merge_step = _step("Merge it when the required checks pass")
+    merge_step = _step("merge")
+    assert merge_step["name"] == "Merge it when the required checks pass"
     assert merge_step["if"] == "steps.decide.outputs.merge == 'true'"
     assert merge_step["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}"
     assert merge_step["env"]["MINT_APP_TOKEN"] == "${{ steps.decide.outputs.mint-app-token }}"
@@ -288,8 +289,8 @@ def test_app_mint_step_is_pinned_scoped_and_only_used_for_workflow_updates():
 
     disable_step = _step("disable")
     assert (
-        disable_step["if"] == "(success() || failure()) && steps.metadata.outcome != 'skipped' "
-        "&& (steps.decide.outputs.merge != 'true' || steps.app.outcome == 'failure')"
+        disable_step["if"]
+        == "(success() || failure()) && steps.metadata.outcome != 'skipped' && steps.merge.outcome != 'success'"
     )
     assert disable_step["env"] == {
         "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
