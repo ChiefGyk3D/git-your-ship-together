@@ -11,6 +11,7 @@ workflows named for replacement rather than silently deleted.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -1011,7 +1012,7 @@ def test_replaced_workflow_command_sanitization_blocks_yaml_injection(tmp_path):
             "    runs-on: ubuntu-latest\n"
             "    steps:\n"
             '      - name: "ok\\u2028  pwn: true"\n'
-            '        run: "python3 scripts/validate.py\\u2028      evil-input: injected"\n'
+            '        run: "python3 scripts/validate.py\\npython3 scripts/check.py\\u2028      evil-input: injected"\n'
         ),
     }
     out = tmp_path / "out"
@@ -1124,6 +1125,7 @@ def test_replaced_workflow_secret_bearing_commands_are_redacted(tmp_path):
             "      - name: Call API\n"
             "        run: |\n"
             "          curl -H 'Authorization: Bearer literal-secret-value' https://api.example.com\n"
+            "          curl -H'PRIVATE-TOKEN: private-token-secret' https://api.example.com\n"
             "          python3 scripts/validate.py\n"
         ),
     }
@@ -1132,8 +1134,10 @@ def test_replaced_workflow_secret_bearing_commands_are_redacted(tmp_path):
     ci_text = caller_text(out, "ci.yml")
     assert "literal-secret-value" not in stdout
     assert "literal-secret-value" not in ci_text
-    assert "redacted: possible credential in command" in stdout
-    assert "redacted: possible credential in command" in ci_text
+    assert "private-token-secret" not in stdout
+    assert "private-token-secret" not in ci_text
+    assert "custom run step omitted" in stdout
+    assert "custom run step omitted" in ci_text
     assert "python3 scripts/validate.py" in stdout
     assert "python3 scripts/validate.py" in ci_text
     _assert_matches_live_contracts(out)
@@ -1225,3 +1229,67 @@ def test_large_workflow_with_early_doppler_reference_still_detects_doppler(tmp_p
     stdout = adopt(write(tmp_path / "tree", large_wf), out)
     assert "doppler:      true" in stdout
     assert workflow(out, "security.yml")["jobs"]["security"]["with"]["doppler-project"] == "ci"
+
+
+def test_fifo_workflow_entry_does_not_hang_adoption(tmp_path):
+    tree = write(tmp_path / "tree", STDLIB_NON_PACKAGE)
+    os.mkfifo(tree / ".github" / "workflows" / "00.yml")
+    out = tmp_path / "out"
+    out.mkdir()
+    res = subprocess.run(
+        [
+            str(SCRIPT),
+            "ChiefGyk3D/example",
+            "--dry-run",
+            "--path",
+            str(tree),
+            "--out",
+            str(out),
+            "--pin",
+            PIN,
+            "--sha",
+            SHA,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_doppler_scan_skips_fifty_earlier_symlinks_and_detects_later_regular_workflow(tmp_path):
+    tree = write(
+        tmp_path / "tree",
+        {
+            **STDLIB_NON_PACKAGE,
+            ".github/workflows/zz.yml": (
+                "name: Z\non: push\njobs:\n  j:\n    env:\n      T: ${{ secrets.DOPPLER_TOKEN }}\n"
+            ),
+        },
+    )
+    outside = tmp_path / "target.yml"
+    outside.write_text("name: Target\n")
+    wf_dir = tree / ".github" / "workflows"
+    for i in range(50):
+        (wf_dir / f"{i:02d}.yml").symlink_to(outside)
+    out = tmp_path / "out"
+    stdout = adopt(tree, out)
+    assert "doppler:      true" in stdout
+    assert workflow(out, "security.yml")["jobs"]["security"]["with"]["doppler-project"] == "ci"
+
+
+def test_marker_gated_lint_tools_still_emit_explicit_ruff_and_mypy_installs(tmp_path):
+    marker_repo = {
+        "pyproject.toml": "[tool.ruff]\nline-length = 100\n",
+        "mypy.ini": "[mypy]\nstrict = True\n",
+        "requirements-dev.txt": (
+            "pytest==9.0\nruff==0.17.3; python_version < '3.0'\nmypy==1.15.0; python_version < '3.0'\n"
+        ),
+        "tests/test_x.py": "import pytest\n",
+    }
+    out = tmp_path / "out"
+    adopt(write(tmp_path / "tree", marker_repo), out)
+    lint_install = workflow(out, "ci.yml")["jobs"]["ci"]["with"]["lint-install-command"]
+    assert 'pip install "ruff==0.17.3"' in lint_install
+    assert "pip install mypy" in lint_install

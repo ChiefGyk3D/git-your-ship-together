@@ -457,10 +457,12 @@ from pathlib import Path
 
 root = Path(sys.argv[1]).resolve(strict=True)
 MAX_BYTES = 262144
-MAX_FILES = 50
+MAX_REGULAR_FILES = 50
+MAX_DIR_ENTRIES = 500
 PAT = re.compile(r"DOPPLER_IDENTITY_ID|DOPPLER_TOKEN|doppler-project|dopplerhq/")
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 odir = getattr(os, "O_DIRECTORY", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
 
 cur_fd = -1
 try:
@@ -476,14 +478,20 @@ except OSError:
     sys.exit(0)
 
 try:
-    names = sorted(n for n in os.listdir(cur_fd) if n.endswith((".yml", ".yaml")))[:MAX_FILES]
-    for name in names:
+    all_names = sorted(n for n in os.listdir(cur_fd) if n.endswith((".yml", ".yaml")))
+    regular_scanned = 0
+    capped = False
+    for idx, name in enumerate(all_names):
+        if idx >= MAX_DIR_ENTRIES or regular_scanned >= MAX_REGULAR_FILES:
+            capped = True
+            break
         fd = -1
         try:
-            fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=cur_fd)
+            fd = os.open(name, os.O_RDONLY | nofollow | nonblock, dir_fd=cur_fd)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 continue
+            regular_scanned += 1
             with os.fdopen(fd, "rb") as fh:
                 fd = -1
                 raw = fh.read(MAX_BYTES)
@@ -500,6 +508,11 @@ try:
             if PAT.search(line):
                 print("true")
                 sys.exit(0)
+    if capped:
+        print(
+            "warning: workflow Doppler scan hit file cap; pass --doppler or --doppler-identity if needed",
+            file=sys.stderr,
+        )
 finally:
     os.close(cur_fd)
 
@@ -535,21 +548,75 @@ MAX_BYTES = 262144
 MAX_ITEMS = 50
 MAX_LEN = 160
 
-SECRET_PAT = re.compile(
-    r"(?i)("
-    r"authorization\s*:|"
-    r"\bbearer\s+\S+|"
-    r"\bbasic\s+[A-Za-z0-9+/=]{8,}|"
-    r"\bx-api-key\s*:|"
-    r"https?://[^/\s:@]+:[^/\s@]+@|"
-    r"(?:^|\s)(?:-u|--user|-H|--header|--token|--password|--passwd|--secret|--api-key)(?:=|\s|$)|"
-    r"\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret[_-]?key|token)\s*=|"
-    r"\b[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASS|PASSWORD|CRED|AUTH)[A-Z0-9_]*\s*=\s*\S+|"
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|"
-    r"dp\.(?:st|pt|sa)\.[A-Za-z0-9._-]{8,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{20,})|"
-    r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----"
-    r")"
-)
+SAFE_EXECUTABLES = frozenset({
+    "python",
+    "python3",
+    "pytest",
+    "ruff",
+    "mypy",
+    "flake8",
+    "black",
+    "isort",
+    "pylint",
+    "bandit",
+    "yamllint",
+    "ansible-lint",
+    "shellcheck",
+    "shfmt",
+    "bash",
+    "sh",
+    "make",
+    "tofu",
+    "terraform",
+    "tflint",
+    "opa",
+    "hugo",
+    "npm",
+    "go",
+    "cargo",
+})
+FORBIDDEN_FLAGS = frozenset({
+    "-c",
+    "-e",
+    "-h",
+    "-u",
+    "-d",
+    "-f",
+    "--header",
+    "--user",
+    "--token",
+    "--password",
+    "--passwd",
+    "--secret",
+    "--api-key",
+    "--key",
+    "--auth",
+    "--cookie",
+    "--data",
+})
+SAFE_TOKEN = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
+SAFE_LABEL = re.compile(r"^[A-Za-z0-9._/ -]{1,60}$")
+OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9_-]{24,}")
+
+
+def is_safe_command(line: str) -> bool:
+    tokens = line.split()
+    if not tokens or len(tokens) > 12:
+        return False
+    if tokens[0] not in SAFE_EXECUTABLES:
+        return False
+    for tok in tokens[1:]:
+        if not SAFE_TOKEN.fullmatch(tok):
+            return False
+        if tok.lower() in FORBIDDEN_FLAGS:
+            return False
+        if OPAQUE_TOKEN.search(tok) and "/" not in tok:
+            return False
+    return True
+
+
+def is_safe_label(text: str) -> bool:
+    return bool(SAFE_LABEL.fullmatch(text)) and not OPAQUE_TOKEN.search(text)
 
 
 def sanitize(text: str) -> str:
@@ -570,6 +637,7 @@ def sanitize(text: str) -> str:
 def read_safe(base: Path, rel_parts: list[str]) -> bytes | None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     odir = getattr(os, "O_DIRECTORY", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     cur_fd = -1
     try:
         cur_fd = os.open(base, os.O_RDONLY | odir)
@@ -582,7 +650,7 @@ def read_safe(base: Path, rel_parts: list[str]) -> bytes | None:
         leaf = rel_parts[-1]
         if leaf in ("", ".", ".."):
             return None
-        fd = os.open(leaf, os.O_RDONLY | nofollow, dir_fd=cur_fd)
+        fd = os.open(leaf, os.O_RDONLY | nofollow | nonblock, dir_fd=cur_fd)
     except OSError:
         return None
     finally:
@@ -645,15 +713,14 @@ for name in names:
             if not isinstance(run_val, str) or not run_val.strip():
                 continue
             safe_job = sanitize(str(job_id))
-            if SECRET_PAT.search(safe_job):
-                safe_job = "redacted-job"
+            if not is_safe_label(safe_job):
+                safe_job = "job"
             label = safe_job
             step_name = step.get("name")
             if isinstance(step_name, str) and step_name.strip():
                 safe_step = sanitize(step_name)
-                if SECRET_PAT.search(safe_step):
-                    safe_step = "redacted-step"
-                label = f"{safe_job}/{safe_step}"
+                if is_safe_label(safe_step):
+                    label = f"{safe_job}/{safe_step}"
             for raw_line in run_val.splitlines():
                 stripped = raw_line.strip()
                 if not stripped or stripped.startswith("#"):
@@ -661,8 +728,8 @@ for name in names:
                 cmd = sanitize(stripped)
                 if not cmd:
                     continue
-                if SECRET_PAT.search(stripped) or SECRET_PAT.search(cmd):
-                    cmd = "(redacted: possible credential in command; inspect manually)"
+                if not is_safe_command(stripped) or not is_safe_command(cmd):
+                    cmd = "(custom run step omitted; inspect replaced workflow manually)"
                 entry = f"{safe_name} ({label}): {cmd}"
                 if entry in seen:
                     continue
@@ -748,6 +815,7 @@ def read_regular(rel: str, limit: int) -> bytes | None:
         return None
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     odir = getattr(os, "O_DIRECTORY", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     cur_fd = -1
     try:
         cur_fd = os.open(root, os.O_RDONLY | odir)
@@ -755,7 +823,7 @@ def read_regular(rel: str, limit: int) -> bytes | None:
             nxt = os.open(seg, os.O_RDONLY | nofollow | odir, dir_fd=cur_fd)
             os.close(cur_fd)
             cur_fd = nxt
-        fd = os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=cur_fd)
+        fd = os.open(parts[-1], os.O_RDONLY | nofollow | nonblock, dir_fd=cur_fd)
     except OSError:
         return None
     finally:
@@ -828,10 +896,12 @@ if has_pp:
     has_dev_extra = "dev" in opt_deps
     dev_deps = opt_deps.get("dev") if isinstance(opt_deps.get("dev"), list) else []
     dev_extra_has_ruff = any(
-        isinstance(dep, str) and re.match(r"^\s*ruff(?:[^A-Za-z0-9_-]|$)", dep, re.I) for dep in dev_deps
+        isinstance(dep, str) and ";" not in dep and re.match(r"^\s*ruff(?:[^A-Za-z0-9_-]|$)", dep, re.I)
+        for dep in dev_deps
     )
     dev_extra_has_mypy = any(
-        isinstance(dep, str) and re.match(r"^\s*mypy(?:[^A-Za-z0-9_-]|$)", dep, re.I) for dep in dev_deps
+        isinstance(dep, str) and ";" not in dep and re.match(r"^\s*mypy(?:[^A-Za-z0-9_-]|$)", dep, re.I)
+        for dep in dev_deps
     )
     has_mypy_pp = "mypy" in tool
     if "pytest" in tool:
@@ -920,9 +990,9 @@ def scan_req(rel: str) -> tuple[bool, bool, bool, bool]:
     hashed = bool(active_reqs) and all(
         re.search(r"--hash=sha(?:256|384|512):[0-9a-fA-F]+", e) is not None for e in active_reqs
     )
-    has_pt = any(re.match(r"^\s*pytest(?:[^A-Za-z0-9_-]|$)", e, re.I) for e in active_reqs)
-    has_rf = any(re.match(r"^\s*ruff(?:[^A-Za-z0-9_-]|$)", e, re.I) for e in active_reqs)
-    has_mp = any(re.match(r"^\s*mypy(?:[^A-Za-z0-9_-]|$)", e, re.I) for e in active_reqs)
+    has_pt = any(";" not in e and re.match(r"^\s*pytest(?:[^A-Za-z0-9_-]|$)", e, re.I) for e in active_reqs)
+    has_rf = any(";" not in e and re.match(r"^\s*ruff(?:[^A-Za-z0-9_-]|$)", e, re.I) for e in active_reqs)
+    has_mp = any(";" not in e and re.match(r"^\s*mypy(?:[^A-Za-z0-9_-]|$)", e, re.I) for e in active_reqs)
     return hashed, has_pt, has_rf, has_mp
 
 
