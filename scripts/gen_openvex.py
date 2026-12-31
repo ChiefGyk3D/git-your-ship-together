@@ -48,7 +48,7 @@ ISO_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{
 REVIEW_BY_RE = re.compile(r"\breview_by:\s*(\d{4}-\d{2}-\d{2})\b")
 HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$")
 URN_URI_RE = re.compile(r"^urn:[a-z0-9][a-z0-9-]{0,31}:(?:[A-Za-z0-9()+,\-.:=@;$_!*'?/#]|%[0-9A-Fa-f]{2})+$")
-HTTPS_PART_RE = re.compile(r"^(?:[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})*$")
+HTTPS_PART_RE = re.compile(r"^(?:[A-Za-z0-9._~:/?@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})*$")
 MAX_URI_LEN = 512
 
 MAX_VEX_BYTES = 1_048_576

@@ -365,6 +365,7 @@ def test_default_document_id_derives_from_caller_repo_never_hardcodes_gyst(tmp_p
         "https://example.com",
         "https://[broken/path",
         "https://example.com/%ZZ",
+        "https://example.com/vex[1]",
         "https://example.com/vex?q=%2",
         "urn:invalid",
         "urn:example:%ZZ",
