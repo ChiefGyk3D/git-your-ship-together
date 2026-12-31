@@ -1479,7 +1479,8 @@ jobs:
             release_state=$(inspect_release)
 
             if [ "$release_state" = "CREATE" ]; then
-              pub_name="${ASSET_PREFIX}-000000000001-${candidate_sha}.tar.gz"
+              next_gen="000000000001"
+              pub_name="${ASSET_PREFIX}-${next_gen}-${candidate_sha}.tar.gz"
               pub_path="$pub_dir/$pub_name"
               rm -f "$pub_path"
               cp "$candidate_path" "$pub_path"
@@ -1497,19 +1498,15 @@ jobs:
                 sleep 1
                 continue
               fi
-              final_pub_name="$pub_name"
-              published_ok=1
-              break
-            fi
-
-            export CANDIDATE_SHA="$candidate_sha"
-            export MERGED_SHAS="$merged_shas"
-            export LAST_PUB_GEN="$last_published_gen"
-            plan_json="$RUNNER_TEMP/persist-plan.json"
-            rm -f "$plan_json"
-            export PLAN_JSON="$plan_json"
-            python3 - <<'PY'
-          import json, os, re
+            else
+              export CANDIDATE_SHA="$candidate_sha"
+              export MERGED_SHAS="$merged_shas"
+              export LAST_PUB_GEN="$last_published_gen"
+              plan_json="$RUNNER_TEMP/persist-plan.json"
+              rm -f "$plan_json"
+              export PLAN_JSON="$plan_json"
+              python3 - <<'PY'
+          import json, os, re, sys
 
           with open(os.environ["LIVE_ASSETS_JSON"], "r", encoding="utf-8") as fh:
               assets = json.load(fh)
@@ -1541,8 +1538,10 @@ jobs:
           max_gen = uploaded[-1][0] if uploaded else 0
           top_shas = {row[2] for row in uploaded if row[0] == max_gen}
 
-          # Collect unseen concurrent generations at max_gen (or >= last_pub_gen on retry), capped at 4.
+          # Collect every unseen concurrent generation at max_gen (or >= last_pub_gen on retry);
+          # fail closed if more than 16 unseen siblings exist rather than dropping any silently.
           floor_gen = last_pub_gen if last_pub_gen > 0 else max_gen
+          max_merge = 16
           to_merge: list[dict[str, str]] = []
           seen_shas: set[str] = {cand_sha, *merged_set}
           for gen, _, sha, name in reversed(uploaded):
@@ -1552,8 +1551,11 @@ jobs:
                   continue
               seen_shas.add(sha)
               to_merge.append({"sha": sha, "name": name})
-              if len(to_merge) >= 4:
-                  break
+              if len(to_merge) > max_merge:
+                  sys.stderr.write(
+                      f"too many unseen concurrent generations (>{max_merge}); refusing partial union\n"
+                  )
+                  sys.exit(1)
 
           plan = {
               "max_gen": max_gen,
@@ -1564,44 +1566,44 @@ jobs:
               json.dump(plan, out)
           PY
 
-            read -r max_gen already_top merge_count <<< "$(python3 - <<'PY'
+              read -r max_gen already_top merge_count <<< "$(python3 - <<'PY'
           import json, os
           p = json.load(open(os.environ["PLAN_JSON"], encoding="utf-8"))
           print(p["max_gen"], "yes" if p["already_top"] else "no", len(p["to_merge"]))
           PY
-            )"
+              )"
 
-            if [ "$merge_count" -gt 0 ]; then
-              rm -rf "${live_dir:?}/"* "${union_dir:?}/"*
-              mapfile -t merge_entries < <(python3 - <<'PY'
+              if [ "$merge_count" -gt 0 ]; then
+                rm -rf "${live_dir:?}/"* "${union_dir:?}/"*
+                mapfile -t merge_entries < <(python3 - <<'PY'
           import json, os
           p = json.load(open(os.environ["PLAN_JSON"], encoding="utf-8"))
           for item in p["to_merge"]:
               print(f"{item['sha']} {item['name']}")
           PY
-              )
-              dl_failed=0
-              for entry in "${merge_entries[@]}"; do
-                read -r msha mname <<< "$entry"
-                dl_rc=0
-                timeout --kill-after=10 120 gh release download "$CORPUS_TAG" --repo "$REPO" \
-                  --dir "$live_dir" \
-                  --pattern "$mname" || dl_rc=$?
-                if [ "$dl_rc" -ne 0 ]; then
-                  echo "::warning title=fuzz corpus::download of concurrent generation $mname exited $dl_rc; retrying attempt"
-                  dl_failed=1
-                  break
+                )
+                dl_failed=0
+                for entry in "${merge_entries[@]}"; do
+                  read -r msha mname <<< "$entry"
+                  dl_rc=0
+                  timeout --kill-after=10 120 gh release download "$CORPUS_TAG" --repo "$REPO" \
+                    --dir "$live_dir" \
+                    --pattern "$mname" || dl_rc=$?
+                  if [ "$dl_rc" -ne 0 ]; then
+                    echo "::warning title=fuzz corpus::download of concurrent generation $mname exited $dl_rc; retrying attempt"
+                    dl_failed=1
+                    break
+                  fi
+                done
+                if [ "$dl_failed" -ne 0 ]; then
+                  sleep 1
+                  continue
                 fi
-              done
-              if [ "$dl_failed" -ne 0 ]; then
-                sleep 1
-                continue
-              fi
 
-              export CANDIDATE_PATH="$candidate_path"
-              export LIVE_DIR="$live_dir"
-              export UNION_DIR="$union_dir"
-              merged_info=$(python3 - <<'PY'
+                export CANDIDATE_PATH="$candidate_path"
+                export LIVE_DIR="$live_dir"
+                export UNION_DIR="$union_dir"
+                merged_info=$(python3 - <<'PY'
           import gzip, hashlib, io, json, os, re, stat, sys, tarfile
 
           cand_path = os.environ["CANDIDATE_PATH"]
@@ -1812,42 +1814,44 @@ jobs:
                   mh.update(chunk)
           print(f"{mh.hexdigest()} {tmp_out}")
           PY
-              )
-              read -r new_sha new_path <<< "$merged_info"
-              for entry in "${merge_entries[@]}"; do
-                read -r msha _ <<< "$entry"
-                merged_shas="${merged_shas:+$merged_shas,}$msha"
-              done
-              candidate_sha="$new_sha"
-              candidate_path="$new_path"
-              echo "Merged concurrent live corpus ($merge_count generation(s)) -> $candidate_sha."
+                )
+                read -r new_sha new_path <<< "$merged_info"
+                for entry in "${merge_entries[@]}"; do
+                  read -r msha _ <<< "$entry"
+                  merged_shas="${merged_shas:+$merged_shas,}$msha"
+                done
+                candidate_sha="$new_sha"
+                candidate_path="$new_path"
+                echo "Merged concurrent live corpus ($merge_count generation(s)) -> $candidate_sha."
+              fi
+
+              if [ "$already_top" = "yes" ]; then
+                echo "Corpus unchanged (sha256=$candidate_sha matches latest generation); skipping upload."
+                published_ok=1
+                break
+              fi
+
+              next_gen=$(printf '%012d' "$((10#$max_gen + 1))")
+              pub_name="${ASSET_PREFIX}-${next_gen}-${candidate_sha}.tar.gz"
+              pub_path="$pub_dir/$pub_name"
+              rm -f "$pub_path"
+              cp "$candidate_path" "$pub_path"
+              chmod 0600 "$pub_path"
+
+              upload_rc=0
+              timeout --kill-after=10 120 gh release upload "$CORPUS_TAG" \
+                --repo "$REPO" \
+                "$pub_path" || upload_rc=$?
+              if [ "$upload_rc" -ne 0 ]; then
+                echo "::warning title=fuzz corpus::generation upload $pub_name exited $upload_rc on attempt $attempt; re-checking release state"
+                last_published_gen="$((10#$next_gen))"
+                sleep 1
+                continue
+              fi
             fi
 
-            if [ "$already_top" = "yes" ]; then
-              echo "Corpus unchanged (sha256=$candidate_sha matches latest generation); skipping upload."
-              published_ok=1
-              break
-            fi
-
-            next_gen=$(printf '%012d' "$((10#$max_gen + 1))")
-            pub_name="${ASSET_PREFIX}-${next_gen}-${candidate_sha}.tar.gz"
-            pub_path="$pub_dir/$pub_name"
-            rm -f "$pub_path"
-            cp "$candidate_path" "$pub_path"
-            chmod 0600 "$pub_path"
-
-            upload_rc=0
-            timeout --kill-after=10 120 gh release upload "$CORPUS_TAG" \
-              --repo "$REPO" \
-              "$pub_path" || upload_rc=$?
-            if [ "$upload_rc" -ne 0 ]; then
-              echo "::warning title=fuzz corpus::generation upload $pub_name exited $upload_rc on attempt $attempt; re-checking release state"
-              last_published_gen="$((10#$next_gen))"
-              sleep 1
-              continue
-            fi
-
-            # Post-upload re-read: verify no concurrent sibling or newer generation landed alongside ours.
+            # Unified post-upload re-read (covers BOTH CREATE and UPLOAD): verify no concurrent
+            # sibling or newer generation landed alongside ours.
             recheck_state=$(inspect_release)
             if [ "$recheck_state" != "UPLOAD" ]; then
               echo "::error title=fuzz corpus::release disappeared during post-upload verification"
@@ -1895,8 +1899,9 @@ jobs:
             exit 1
           fi
 
-          # Best-effort retention cleanup for this prefix: keep the newest 3 generations
-          # AND never delete any generation created within the last 15 minutes.
+          # Best-effort retention cleanup for this prefix: ALWAYS keep at least the newest 3
+          # generations (including on unchanged runs) AND never delete any generation created
+          # within the last 15 minutes.
           if [ -f "$live_assets_json" ]; then
             export FINAL_PUB_NAME="$final_pub_name"
             mapfile -t stale_assets < <(python3 - <<'PY'
@@ -1923,7 +1928,7 @@ jobs:
               gens.append((int(m.group(1)), str(item.get("created_at") or ""), name))
 
           gens.sort(key=lambda row: row[0], reverse=True)
-          keep_count = 3 if any(row[2] == keep_name for row in gens[:3]) else 2
+          keep_count = 3 if (not keep_name or any(row[2] == keep_name for row in gens[:3])) else 2
           for _, created_raw, name in gens[keep_count:]:
               if name == keep_name or not created_raw:
                   continue

@@ -748,10 +748,10 @@ def _run_publish_step(tmp_path: Path, gh_script: str, in_dir: Path, expected_sha
     doc = _load_workflow()
     step = _step_by_name(doc["jobs"]["persist-corpus"], "Verify and publish fuzz corpus release asset")
     bindir = tmp_path / "bin"
-    bindir.mkdir(exist_ok=True)
+    bindir.mkdir(parents=True, exist_ok=True)
     _write_stub_gh(bindir, gh_script)
     runner_temp = tmp_path / "runner_temp"
-    runner_temp.mkdir(exist_ok=True)
+    runner_temp.mkdir(parents=True, exist_ok=True)
 
     env = {
         **os.environ,
@@ -808,11 +808,37 @@ def _stage_valid_artifact(
 def test_publish_creates_prerelease_with_generation_1_on_404(tmp_path):
     in_dir, sha = _stage_valid_artifact(tmp_path)
     calls_log = tmp_path / "calls.log"
+    created_flag = tmp_path / "created"
+    now_ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta = json.dumps(
+        {
+            "tag_name": "fuzz-corpus",
+            "draft": False,
+            "prerelease": True,
+            "assets": [
+                {
+                    "id": 1,
+                    "name": f"fuzz-corpus-000000000001-{sha}.tar.gz",
+                    "state": "uploaded",
+                    "size": 100,
+                    "created_at": now_ts,
+                }
+            ],
+        }
+    )
     gh_script = f"""
 echo "$@" >> '{calls_log}'
 if [ "$1" = "api" ]; then
-  printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{{"message":"Not Found"}}\\n'
-  exit 1
+  if [ ! -f '{created_flag}' ]; then
+    printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{{"message":"Not Found"}}\\n'
+    exit 1
+  fi
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta}'
+  exit 0
+fi
+if [ "$1" = "release" ] && [ "$2" = "create" ]; then
+  touch '{created_flag}'
+  exit 0
 fi
 exit 0
 """
@@ -822,6 +848,234 @@ exit 0
     assert "release create fuzz-corpus --repo owner/repo --target main --prerelease" in log
     assert f"fuzz-corpus-000000000001-{sha}.tar.gz" in log
     assert "--clobber" not in log
+
+
+def test_publish_create_path_rechecks_and_merges_sibling_gen1_race(tmp_path):
+    # R4-01: A runs `gh release create` with gen 1 (seed_a); while creating, B uploaded a
+    # sibling gen 1 (seed_b). A's post-create re-read detects sibling gen 1 and converges
+    # to gen 2 containing both seed_a and seed_b.
+    t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+    t2 = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
+    seed_a = b"creator-A-seed"
+    seed_b = b"concurrent-B-gen1-seed"
+
+    sib_bytes = _build_corpus_tar_gz([(f"{t2}/{hashlib.sha256(seed_b).hexdigest()}", seed_b)])
+    sib_sha = hashlib.sha256(sib_bytes).hexdigest()
+    sib_arch = f"fuzz-corpus-000000000001-{sib_sha}.tar.gz"
+
+    in_dir, sha_a = _stage_valid_artifact(tmp_path, entries=[(f"{t1}/{hashlib.sha256(seed_a).hexdigest()}", seed_a)])
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    (remote_dir / sib_arch).write_bytes(sib_bytes)
+    uploaded_dir = tmp_path / "uploaded"
+    uploaded_dir.mkdir()
+
+    state_file = tmp_path / "create_race.json"
+    now_ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    state_file.write_text(json.dumps({"exists": False, "assets": []}), encoding="utf-8")
+
+    gh_script = f"""
+python3 - "$@" <<'PY'
+import json, os, shutil, sys
+
+args = sys.argv[1:]
+state_path = {str(state_file)!r}
+remote_dir = {str(remote_dir)!r}
+uploaded_dir = {str(uploaded_dir)!r}
+sib_arch = {sib_arch!r}
+sib_size = {len(sib_bytes)}
+now_ts = {now_ts!r}
+
+st = json.load(open(state_path, encoding="utf-8"))
+if args[0] == "api":
+    if not st["exists"]:
+        sys.stdout.write('HTTP/2.0 404 Not Found\\r\\n\\r\\n{{"message":"Not Found"}}\\n')
+        sys.exit(1)
+    body = json.dumps({{"tag_name": "fuzz-corpus", "draft": False, "prerelease": True, "assets": st["assets"]}})
+    sys.stdout.write(f"HTTP/2.0 200 OK\\r\\n\\r\\n{{body}}\\n")
+    sys.exit(0)
+if args[0] == "release" and args[1] == "create":
+    src = args[-1]
+    name = os.path.basename(src)
+    shutil.copyfile(src, os.path.join(remote_dir, name))
+    st["exists"] = True
+    st["assets"] = [
+        {{"id": 1, "name": name, "state": "uploaded", "size": os.path.getsize(src), "created_at": now_ts}},
+        {{"id": 2, "name": sib_arch, "state": "uploaded", "size": sib_size, "created_at": now_ts}},
+    ]
+    json.dump(st, open(state_path, "w", encoding="utf-8"))
+    sys.exit(0)
+if args[0] == "release" and args[1] == "download":
+    outdir = args[args.index("--dir") + 1]
+    pat = args[args.index("--pattern") + 1]
+    shutil.copyfile(os.path.join(remote_dir, pat), os.path.join(outdir, pat))
+    sys.exit(0)
+if args[0] == "release" and args[1] == "upload":
+    src = args[-1]
+    name = os.path.basename(src)
+    shutil.copyfile(src, os.path.join(uploaded_dir, name))
+    st["assets"].append({{
+        "id": len(st["assets"]) + 1,
+        "name": name,
+        "state": "uploaded",
+        "size": os.path.getsize(src),
+        "created_at": now_ts,
+    }})
+    json.dump(st, open(state_path, "w", encoding="utf-8"))
+    sys.exit(0)
+sys.exit(0)
+PY
+"""
+    res = _run_publish_step(tmp_path, gh_script, in_dir, sha_a)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Detected concurrent generation at or above 000000000001" in res.stdout
+    gen2 = sorted(p for p in uploaded_dir.iterdir() if p.name.startswith("fuzz-corpus-000000000002-"))
+    assert len(gen2) == 1
+    with tarfile.open(gen2[0], "r:gz") as tf:
+        names = {m.name for m in tf.getmembers()}
+    assert f"{t1}/{hashlib.sha256(seed_a).hexdigest()}" in names
+    assert f"{t2}/{hashlib.sha256(seed_b).hexdigest()}" in names
+
+
+def test_publish_merges_five_siblings_and_fails_closed_above_cap(tmp_path):
+    # R4-02: Five distinct siblings at max_gen MUST ALL be merged (never silently truncated at 4),
+    # and >16 unseen siblings MUST fail closed rather than dropping any sibling silently.
+    t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+    in_dir, staged_sha = _stage_valid_artifact(
+        tmp_path / "five", entries=[(f"{t1}/{hashlib.sha256(b'local').hexdigest()}", b"local")]
+    )
+    remote_dir = tmp_path / "remote_five"
+    remote_dir.mkdir()
+    uploaded_dir = tmp_path / "uploaded_five"
+    uploaded_dir.mkdir()
+    now_ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    assets = []
+    expected_hashes = {hashlib.sha256(b"local").hexdigest()}
+    for i in range(5):
+        payload = f"sibling-seed-{i}".encode()
+        expected_hashes.add(hashlib.sha256(payload).hexdigest())
+        arch = _build_corpus_tar_gz([(f"{t1}/{hashlib.sha256(payload).hexdigest()}", payload)])
+        h = hashlib.sha256(arch).hexdigest()
+        name = f"fuzz-corpus-000000000002-{h}.tar.gz"
+        (remote_dir / name).write_bytes(arch)
+        assets.append({"id": i + 1, "name": name, "state": "uploaded", "size": len(arch), "created_at": now_ts})
+
+    state_file = tmp_path / "five_state.json"
+    state_file.write_text(json.dumps({"assets": assets}), encoding="utf-8")
+    gh_script = f"""
+python3 - "$@" <<'PY'
+import json, os, shutil, sys
+
+args = sys.argv[1:]
+st = json.load(open({str(state_file)!r}, encoding="utf-8"))
+if args[0] == "api":
+    body = json.dumps({{"tag_name": "fuzz-corpus", "draft": False, "prerelease": True, "assets": st["assets"]}})
+    sys.stdout.write(f"HTTP/2.0 200 OK\\r\\n\\r\\n{{body}}\\n")
+    sys.exit(0)
+if args[0] == "release" and args[1] == "download":
+    outdir = args[args.index("--dir") + 1]
+    pat = args[args.index("--pattern") + 1]
+    shutil.copyfile(os.path.join({str(remote_dir)!r}, pat), os.path.join(outdir, pat))
+    sys.exit(0)
+if args[0] == "release" and args[1] == "upload":
+    src = args[-1]
+    name = os.path.basename(src)
+    shutil.copyfile(src, os.path.join({str(uploaded_dir)!r}, name))
+    st["assets"].append({{
+        "id": len(st["assets"]) + 1,
+        "name": name,
+        "state": "uploaded",
+        "size": os.path.getsize(src),
+        "created_at": {now_ts!r},
+    }})
+    json.dump(st, open({str(state_file)!r}, "w", encoding="utf-8"))
+    sys.exit(0)
+sys.exit(0)
+PY
+"""
+    res = _run_publish_step(tmp_path / "five", gh_script, in_dir, staged_sha)
+    assert res.returncode == 0, res.stdout + res.stderr
+    gen3 = sorted(p for p in uploaded_dir.iterdir() if p.name.startswith("fuzz-corpus-000000000003-"))
+    assert len(gen3) == 1
+    with tarfile.open(gen3[0], "r:gz") as tf:
+        got = {m.name.split("/", 1)[1] for m in tf.getmembers()}
+    assert expected_hashes <= got, f"missing sibling seeds: {expected_hashes - got}"
+
+    # 17 unseen siblings (>16 cap) MUST fail closed before uploading.
+    too_many_assets = [
+        {
+            "id": i + 1,
+            "name": f"fuzz-corpus-000000000002-{i:064x}.tar.gz",
+            "state": "uploaded",
+            "size": 100,
+            "created_at": now_ts,
+        }
+        for i in range(1, 18)
+    ]
+    calls_cap = tmp_path / "cap_calls.log"
+    meta_cap = json.dumps({"tag_name": "fuzz-corpus", "draft": False, "prerelease": True, "assets": too_many_assets})
+    gh_cap = f"""
+echo "$@" >> '{calls_cap}'
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta_cap}'
+  exit 0
+fi
+exit 0
+"""
+    res_cap = _run_publish_step(tmp_path / "cap", gh_cap, in_dir, staged_sha)
+    assert res_cap.returncode != 0
+    assert "too many unseen concurrent generations" in res_cap.stderr
+    assert "release upload" not in calls_cap.read_text(encoding="utf-8")
+
+
+def test_publish_unchanged_keeps_all_three_generations_even_when_expired(tmp_path):
+    # R4-03: When staged digest equals the sole latest generation and all 3 generations
+    # are older than 15 minutes, the unchanged path MUST retain all 3 generations.
+    in_dir, sha = _stage_valid_artifact(tmp_path)
+    old_ts = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta = {
+        "tag_name": "fuzz-corpus",
+        "draft": False,
+        "prerelease": True,
+        "assets": [
+            {
+                "id": 1,
+                "name": f"fuzz-corpus-000000000001-{'1' * 64}.tar.gz",
+                "state": "uploaded",
+                "size": 100,
+                "created_at": old_ts,
+            },
+            {
+                "id": 2,
+                "name": f"fuzz-corpus-000000000002-{'2' * 64}.tar.gz",
+                "state": "uploaded",
+                "size": 100,
+                "created_at": old_ts,
+            },
+            {
+                "id": 3,
+                "name": f"fuzz-corpus-000000000003-{sha}.tar.gz",
+                "state": "uploaded",
+                "size": 100,
+                "created_at": old_ts,
+            },
+        ],
+    }
+    calls_log = tmp_path / "unchanged_calls.log"
+    gh_script = f"""
+echo "$@" >> '{calls_log}'
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{json.dumps(meta)}'
+  exit 0
+fi
+exit 0
+"""
+    res = _run_publish_step(tmp_path, gh_script, in_dir, sha, extra_env={"SEED_SHA256": sha})
+    assert res.returncode == 0, res.stdout + res.stderr
+    log = calls_log.read_text(encoding="utf-8")
+    assert "release upload" not in log
+    assert "release delete-asset" not in log
 
 
 def test_publish_increments_generation_without_clobber_and_respects_retention_grace(tmp_path):
