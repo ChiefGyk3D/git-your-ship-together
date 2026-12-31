@@ -813,6 +813,14 @@ def parse_risk_register(text: str, today: dt.date) -> dict:
             review_date = dt.date.fromisoformat(review_raw)
         except ValueError as err:
             raise LocalReadError(f"invalid calendar date for {adv_id}: {review_raw!r}") from err
+        accepted_raw = item.get("accepted")
+        if accepted_raw is not None:
+            if not ISO_DATE.fullmatch(accepted_raw):
+                raise LocalReadError(f"invalid accepted date for {adv_id}: {accepted_raw!r}")
+            try:
+                dt.date.fromisoformat(accepted_raw)
+            except ValueError as err:
+                raise LocalReadError(f"invalid accepted calendar date for {adv_id}: {accepted_raw!r}") from err
         days_left = (review_date - today).days
         owner = clean(item.get("owner", "")) if item.get("owner") else ""
         parsed.append(
@@ -1037,7 +1045,6 @@ def evaluate_action_pins(wf_status: str, texts: list[str], canonical_pins: dict[
     if wf_status == "none":
         return {"status": "none", "lagging": [], "lagging_count": 0, "checked": 0}
     checked = 0
-    lagging_count = 0
     lagging: set[str] = set()
     for text in texts:
         try:
@@ -1050,12 +1057,12 @@ def evaluate_action_pins(wf_status: str, texts: list[str], canonical_pins: dict[
                 continue
             checked += 1
             if ref.lower() != info["sha"]:
-                lagging_count += 1
                 lagging.add(info["action"])
     if checked == 0:
         return {"status": "none", "lagging": [], "lagging_count": 0, "checked": 0}
-    if lagging_count > 0:
-        return {"status": "behind", "lagging": sorted(lagging), "lagging_count": lagging_count, "checked": checked}
+    if lagging:
+        lagging_list = sorted(lagging)
+        return {"status": "behind", "lagging": lagging_list, "lagging_count": len(lagging_list), "checked": checked}
     return {"status": "current", "lagging": [], "lagging_count": 0, "checked": checked}
 
 

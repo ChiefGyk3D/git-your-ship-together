@@ -2169,3 +2169,54 @@ def test_copilot_5105783339_list_key_anchors_aliases_tags_and_flow_fail_closed(t
     (wf_dir / "ci.yml").write_text(f"name: CI\njobs:\n  j:\n    steps:\n{line}", encoding="utf-8")
     with pytest.raises(fs.LocalReadError):
         fs.load_canonical_action_pins(wf_dir)
+
+
+# --- Copilot review regression tests (PR #636 threads 5105954154, 5105954180) ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_accepted",
+    ["2026-02-30", "not-a-date", "2026/12/21", '""'],
+    ids=["invalid-calendar-date", "non-date", "slash-date", "empty-quoted"],
+)
+def test_copilot_5105954154_invalid_accepted_date_in_risk_register_fails_closed(tmp_path, bad_accepted):
+    today = dt.date(2026, 12, 31)
+    bad_yaml = f"entries:\n  - id: CVE-2026-1\n    accepted: {bad_accepted}\n    review_by: 2027-01-10\n"
+    with pytest.raises(fs.LocalReadError, match="accepted"):
+        fs.parse_risk_register(bad_yaml, today)
+    rr = tmp_path / "bad-accepted.yaml"
+    rr.write_text(bad_yaml, encoding="utf-8")
+    assert fs.read_risk_register(rr, today)["status"] == "n/a"
+
+
+def test_copilot_5105954180_lagging_count_counts_distinct_actions_matching_displayed_list(tmp_path):
+    wf_dir = tmp_path / "canonical-wf"
+    _write_canonical_workflows(wf_dir)
+    old_hr_sha = "a" * 40
+    routes = fleet()
+    routes |= repo_routes(
+        "behind",
+        workflows={
+            "ci.yml": "\n".join(
+                [
+                    workflow_text(LATEST),
+                    "    steps:",
+                    f"      - uses: step-security/harden-runner@{old_hr_sha} # v2.22.1",
+                    f"      - uses: step-security/harden-runner@{old_hr_sha} # v2.22.1",
+                ]
+            )
+            + "\n"
+        },
+        alerts=Reply(200, []),
+        protection=Reply(200, {"required_status_checks": {"contexts": ["CI green"]}}),
+        runs=Reply(200, {"workflow_runs": [run("success")]}),
+    )
+    code, _, md, doc = go(tmp_path, routes, extra=["--workflows-dir", str(wf_dir), "--skip-action-releases"])
+    assert code == 0
+    assert by_name(doc)["behind"]["action_pins"] == {
+        "status": "behind",
+        "lagging": ["step-security/harden-runner"],
+        "lagging_count": 1,
+        "checked": 2,
+    }
+    assert "behind (1: step-security/harden-runner)" in md

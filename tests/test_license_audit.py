@@ -424,6 +424,16 @@ def test_install_step_accepts_repo_requirements_dev_lock(tmp_path):
     assert len(calls) == 1 and "--only-binary=:all:" in calls[0]
 
 
+def test_install_step_accepts_large_hashed_lock_without_sigpipe(tmp_path):
+    """Regression: large lockfiles (>128 KiB) must not fail under pipefail from grep -q closing a pipe early."""
+    large_lock = "".join(f"pkg{i}==1.0.0 \\\n    --hash=sha256:{'a' * 64}\n" for i in range(2000))
+    assert len(large_lock.encode("utf-8")) > 128 * 1024
+    (tmp_path / "requirements-large.txt").write_text(large_lock, encoding="utf-8")
+    done, calls = _run_install_step(tmp_path, "requirements-large.txt")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(calls) == 1 and "--only-binary=:all:" in calls[0]
+
+
 # --- allowed, denied, compound, and unknown license evaluation ----------------
 
 

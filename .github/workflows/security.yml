@@ -2441,7 +2441,7 @@ jobs:
             if [ ! -f "$req" ]; then
               fail "pip-audit-requirements: '$req' does not exist as a regular file"
             fi
-            if ! grep -vE '^[[:space:]]*#' "$req" | grep -qE '(^|[[:space:]])--hash='; then
+            if ! grep -qE '^([[:space:]]*[^#[:space:]].*[[:space:]]|[[:space:]]*)--hash=' -- "$req"; then
               fail "pip-audit-requirements: '$req' has no hashes; compile it with --generate-hashes because license-audit installs under --require-hashes"
             fi
             if [ "${#req_files[@]}" -gt 0 ]; then
