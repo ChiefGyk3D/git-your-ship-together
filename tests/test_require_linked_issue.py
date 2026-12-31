@@ -116,6 +116,10 @@ def run_check(
         ("<!--\n```\n-->\nCloses #164", "#164"),
         ("`<!--` Closes #164", "#164"),
         ("> ```\n> Closes #1\nCloses #164", "#164"),
+        ("- ```\n  Closes #1\n  ```\n- Closes #164", "#164"),
+        ("Closes https://github.com/owner/repo/issues/164.", "owner/repo#164"),
+        ("(Closes https://github.com/owner/repo/issues/164)", "owner/repo#164"),
+        ("Closes #164.", "#164"),
     ],
 )
 def test_accepts_valid_github_links_in_body(body, expected_match):
@@ -166,6 +170,10 @@ def test_jira_keys_can_be_disabled_via_allow_jira_false():
         "Closes https://evil.example/github.com/owner/repo/issues/164",
         "Closes http://github.com/owner/repo/issues/164",
         "Closes https://github.com/owner/repo/issues/164/extra",
+        "Closes https://github.com/owner/repo/issues/164.evil",
+        "Closes https://github.com/owner/repo/issues/164?foo=bar",
+        "Closes https://github.com/owner/repo/issues/164-evil",
+        "Closes #164.evil",
         "Closes owner/..#12",
         "Closes owner/.#12",
         "Closes https://github.com/owner/../issues/12",
@@ -187,6 +195,11 @@ def test_jira_keys_can_be_disabled_via_allow_jira_false():
         "````\n```\nCloses #164\n````",
         "```\nCloses #164",
         "> ```\n> Closes #164\n> ```",
+        "> ```\n> > ```\n> Closes #164\n> ```",
+        "```\n> ```\nCloses #164\n```",
+        "- ```\n  Closes #164\n  ```",
+        "1. ```\n   Closes #164\n   ```",
+        "- > ```\n  > Closes #164\n  > ```",
         "```\nfoo\n``` Closes #164",
         # Inline code spans (single, double, triple backtick, split keyword/target).
         "`Closes #164`",
@@ -383,6 +396,15 @@ def test_adversarial_backtick_body_runs_in_linear_time():
     elapsed = time.monotonic() - started
     assert result.returncode == 0, result.stdout + result.stderr
     assert elapsed < 1.5, f"strip_non_prose took {elapsed:.2f}s on adversarial backticks"
+
+
+def test_adversarial_nested_blockquote_lines_run_in_linear_time():
+    adversarial = (">   " * 2000) + "not a fence\nCloses #164"
+    started = time.monotonic()
+    result = run_check(body=adversarial, number=50)
+    elapsed = time.monotonic() - started
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert elapsed < 1.5, f"strip_non_prose took {elapsed:.2f}s on nested blockquotes"
 
 
 # --- workflow contract, parity, shellcheck, and dogfooding -------------------

@@ -42,6 +42,7 @@ MAX_NUMBER_DIGITS = 20
 _OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 _REPO_NAME = r"[A-Za-z0-9._-]{1,100}"
 _KEYWORD = r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|references?|part[ \t]+of)\b:?[ \t]+"
+_LINK_BOUNDARY = r"(?=$|[ \t\r\n,;:\)\]\}>\"'!]|\.(?:$|[ \t\r\n,;:\)\]\}>\"'!]))"
 
 PR_NUMBER_RE = re.compile(rf"^[1-9][0-9]{{0,{MAX_NUMBER_DIGITS - 1}}}$", re.ASCII)
 REPO_RE = re.compile(rf"^{_OWNER}/{_REPO_NAME}$", re.ASCII)
@@ -49,13 +50,15 @@ AUTHOR_RE = re.compile(rf"^{_OWNER}(?:\[bot\])?$", re.ASCII)
 
 GITHUB_SHORTHAND_RE = re.compile(
     _KEYWORD
-    + rf"(?:(?P<repo>{_OWNER}/{_REPO_NAME}))?#(?P<num>[1-9][0-9]{{0,{MAX_NUMBER_DIGITS - 1}}})(?![0-9A-Za-z_])",
+    + rf"(?:(?P<repo>{_OWNER}/{_REPO_NAME}))?#(?P<num>[1-9][0-9]{{0,{MAX_NUMBER_DIGITS - 1}}})"
+    + _LINK_BOUNDARY,
     re.IGNORECASE | re.ASCII,
 )
 GITHUB_URL_RE = re.compile(
     _KEYWORD
     + rf"https://github\.com/(?P<repo>{_OWNER}/{_REPO_NAME})/issues/(?P<num>[1-9][0-9]{{0,{MAX_NUMBER_DIGITS - 1}}})"
-    + r"(?:#[A-Za-z0-9_-]{1,64})?(?![0-9A-Za-z_/])",
+    + r"(?:#[A-Za-z0-9_-]{1,64})?"
+    + _LINK_BOUNDARY,
     re.IGNORECASE | re.ASCII,
 )
 JIRA_KEY_RE = re.compile(
@@ -92,9 +95,9 @@ NON_JIRA_PREFIXES = frozenset(
     }
 )
 
-_QUOTE_PREFIX_RE = re.compile(r"^(?P<quotes>(?:[ ]{0,3}>[ ]?)*)")
-_FENCE_OPEN_RE = re.compile(r"^(?P<quotes>(?:[ ]{0,3}>[ ]?)*)[ ]{0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^(?P<quotes>(?:[ ]{0,3}>[ ]?)*)[ ]{0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
+_LIST_MARKER_RE = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+", re.ASCII)
+_FENCE_OPEN_REST_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>.*)$", re.ASCII)
+_FENCE_CLOSE_REST_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*$", re.ASCII)
 
 _STRIP_CONTROL_CHARS = frozenset(
     {
@@ -194,27 +197,62 @@ def parse_bool(name: str, raw: str | None, *, default: bool) -> bool:
     raise ConfigError(f"{name} must be 'true' or 'false'")
 
 
-def _quote_depth(line: str) -> int:
-    match = _QUOTE_PREFIX_RE.match(line)
-    return match.group("quotes").count(">") if match is not None else 0
+def _strip_container_prefix(line: str, *, allow_list: bool, lead_indent: int = 0) -> tuple[int, int, str]:
+    """Strip CommonMark blockquote (`>`) and optional list markers in strict O(L) time.
+
+    Returns `(quote_depth, first_quote_indent, remainder)`.
+    """
+    depth = 0
+    first_quote_indent = 0
+    idx = 0
+    n = len(line)
+    if not allow_list and lead_indent > 0:
+        consumed = 0
+        while idx < n and consumed < lead_indent and line[idx] == " ":
+            idx += 1
+            consumed += 1
+    while idx < n:
+        spaces = 0
+        while idx + spaces < n and line[idx + spaces] == " " and spaces < 3:
+            spaces += 1
+        if idx + spaces < n and line[idx + spaces] == ">":
+            if depth == 0:
+                first_quote_indent = idx
+            depth += 1
+            idx += spaces + 1
+            if idx < n and line[idx] == " ":
+                idx += 1
+            continue
+        if allow_list:
+            ws = idx
+            while ws < n and line[ws] in (" ", "\t"):
+                ws += 1
+            marker = _LIST_MARKER_RE.match(line, ws)
+            if marker is not None:
+                idx = marker.end()
+                continue
+        break
+    return depth, first_quote_indent, line[idx:]
 
 
-def _is_fence_opener(line: str) -> tuple[int, str, int] | None:
-    match = _FENCE_OPEN_RE.match(line)
+def _is_fence_opener(line: str) -> tuple[int, int, str, int] | None:
+    depth, lead_indent, rest = _strip_container_prefix(line, allow_list=True)
+    match = _FENCE_OPEN_REST_RE.match(rest)
     if match is None:
         return None
     fence = match.group("fence")
     info = match.group("info")
     if fence[0] == "`" and "`" in info:
         return None
-    return match.group("quotes").count(">"), fence[0], len(fence)
+    return depth, lead_indent, fence[0], len(fence)
 
 
-def _is_fence_closer(line: str, quote_depth: int, fence_char: str, fence_len: int) -> bool:
-    match = _FENCE_CLOSE_RE.match(line)
-    if match is None:
+def _is_fence_closer(line: str, quote_depth: int, lead_indent: int, fence_char: str, fence_len: int) -> bool:
+    depth, _first_indent, rest = _strip_container_prefix(line, allow_list=False, lead_indent=lead_indent)
+    if depth != quote_depth:
         return False
-    if match.group("quotes").count(">") < quote_depth:
+    match = _FENCE_CLOSE_REST_RE.match(rest)
+    if match is None:
         return False
     fence = match.group("fence")
     return fence[0] == fence_char and len(fence) >= fence_len
@@ -285,15 +323,19 @@ def strip_non_prose(raw: str) -> str:
             line_end = n if nl == -1 else nl
             opener = _is_fence_opener(text[i:line_end])
             if opener is not None:
-                quote_depth, fence_char, fence_len = opener
+                quote_depth, lead_indent, fence_char, fence_len = opener
                 i = n if nl == -1 else nl + 1
                 while i < n:
                     next_nl = text.find("\n", i)
                     close_end = n if next_nl == -1 else next_nl
                     candidate_line = text[i:close_end]
-                    if quote_depth > 0 and _quote_depth(candidate_line) < quote_depth:
-                        break
-                    is_close = _is_fence_closer(candidate_line, quote_depth, fence_char, fence_len)
+                    if quote_depth > 0:
+                        cand_depth, _, _ = _strip_container_prefix(
+                            candidate_line, allow_list=False, lead_indent=lead_indent
+                        )
+                        if cand_depth < quote_depth:
+                            break
+                    is_close = _is_fence_closer(candidate_line, quote_depth, lead_indent, fence_char, fence_len)
                     i = n if next_nl == -1 else next_nl + 1
                     if is_close:
                         break
