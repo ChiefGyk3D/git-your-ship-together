@@ -8,8 +8,10 @@ Advisory text, package names and the token are planted in the answers; the repor
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import importlib.util
 import json
+import os
 import re
 import sys
 import urllib.parse
@@ -195,7 +197,7 @@ def fleet() -> dict:
     return routes
 
 
-def go(tmp_path, routes=None, extra=None, sleeps=None, token=TOKEN):
+def go(tmp_path, routes=None, extra=None, sleeps=None, token=TOKEN, now=None):
     """Run the script's main against a fake; returns (exit code, FakeGitHub, markdown, json document or None)."""
     fake = FakeGitHub(routes if routes is not None else fleet())
     md, js = tmp_path / "report.md", tmp_path / "report.json"
@@ -205,6 +207,7 @@ def go(tmp_path, routes=None, extra=None, sleeps=None, token=TOKEN):
         transport=fake,
         sleep=(sleeps.append if sleeps is not None else (lambda _s: None)),
         environ=env,
+        now=now,
     )
     return code, fake, md.read_text() if md.exists() else None, json.loads(js.read_text()) if js.exists() else None
 
@@ -341,12 +344,15 @@ def test_all_unreadable_totals_report_null_and_never_false_zero(tmp_path):
         "repos_truncated": False,
         "skipped_repos": 0,
         "pins_behind": 1,
+        "action_pins_behind": 0,
         "unprotected": None,
         "ci_red": 1,
+        "stuck_runs": 0,
         "alerts": None,
         "alerts_truncated": 0,
         "protection_truncated": 0,
-        "unreadable": {"pins": 0, "alerts": 2, "protection": 2, "ci": 0},
+        "stuck_runs_truncated": 0,
+        "unreadable": {"pins": 0, "action_pins": 0, "alerts": 2, "protection": 2, "ci": 0, "stuck_runs": 0},
     }
     assert "0 with an unprotected default branch" not in md
     assert "0 critical" not in md
@@ -382,12 +388,15 @@ def test_partial_unreadable_totals_never_print_false_zero_even_when_readable_rep
         "repos_truncated": False,
         "skipped_repos": 0,
         "pins_behind": None,
+        "action_pins_behind": None,
         "unprotected": None,
         "ci_red": None,
+        "stuck_runs": None,
         "alerts": None,
         "alerts_truncated": 0,
         "protection_truncated": 0,
-        "unreadable": {"pins": 1, "alerts": 1, "protection": 1, "ci": 1},
+        "stuck_runs_truncated": 0,
+        "unreadable": {"pins": 1, "action_pins": 1, "alerts": 1, "protection": 1, "ci": 1, "stuck_runs": 1},
     }
     assert "0 of 1 readable with an unprotected default branch (protection unreadable for 1 of 2)" in md
     assert "open alerts across 1 readable: 0 critical, 0 high, 0 medium, 0 low (alerts not readable for 1 of 2)" in md
@@ -614,28 +623,44 @@ def test_no_advisory_text_package_name_or_token_reaches_either_output(tmp_path):
 
 def test_the_json_has_only_the_documented_shape(tmp_path):
     _, _, _, doc = go(tmp_path)
-    assert set(doc) == {"generated_at", "latest", "owners", "truncated", "totals", "repos"}
+    assert set(doc) == {
+        "generated_at",
+        "latest",
+        "owners",
+        "stuck_minutes",
+        "truncated",
+        "totals",
+        "repos",
+        "exceptions",
+        "action_releases",
+    }
     assert doc["truncated"] is False
+    assert doc["stuck_minutes"] == fs.DEFAULT_STUCK_MINUTES
     for r in doc["repos"]:
-        assert set(r) - {"alerts_truncated", "protection_truncated"} == {
+        assert set(r) - {"alerts_truncated", "protection_truncated", "stuck_runs_truncated"} == {
             "repo",
             "default_branch",
             "pins",
+            "action_pins",
             "alerts",
             "protection",
             "ci",
+            "stuck_runs",
         }
     assert doc["totals"] == {
         "repos": 4,
         "repos_truncated": False,
         "skipped_repos": 0,
         "pins_behind": 1,
+        "action_pins_behind": 0,
         "unprotected": None,
         "ci_red": 2,
+        "stuck_runs": 0,
         "alerts": None,
         "alerts_truncated": 0,
         "protection_truncated": 0,
-        "unreadable": {"pins": 0, "alerts": 1, "protection": 1, "ci": 0},
+        "stuck_runs_truncated": 0,
+        "unreadable": {"pins": 0, "action_pins": 0, "alerts": 1, "protection": 1, "ci": 0, "stuck_runs": 0},
     }
 
 
@@ -654,12 +679,15 @@ def test_fully_readable_fleet_reports_exact_integer_totals(tmp_path):
         "repos_truncated": False,
         "skipped_repos": 0,
         "pins_behind": 1,
+        "action_pins_behind": 0,
         "unprotected": 1,
         "ci_red": 2,
+        "stuck_runs": 0,
         "alerts": {"critical": 1, "high": 2, "medium": 1, "low": 2},
         "alerts_truncated": 0,
         "protection_truncated": 0,
-        "unreadable": {"pins": 0, "alerts": 0, "protection": 0, "ci": 0},
+        "stuck_runs_truncated": 0,
+        "unreadable": {"pins": 0, "action_pins": 0, "alerts": 0, "protection": 0, "ci": 0, "stuck_runs": 0},
     }
     assert "1 with an unprotected default branch" in md
     assert "open alerts 1 critical, 2 high, 1 medium, 2 low." in md
@@ -1394,3 +1422,479 @@ def test_the_script_is_standard_library_only_and_never_graphql():
     assert not {m for m in imports if m.split(".")[0] in {"requests", "yaml", "httpx", "github"}}
     assert "graphql" not in text.lower()
     assert "subprocess" not in text
+
+
+# --- issue #205: local action pin lag, stuck runs, exceptions, upstream action releases ------------------------
+
+
+def _write_canonical_workflows(wf_dir: Path) -> tuple[str, str, str]:
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    hr_sha = "1" * 40
+    co_sha = "2" * 40
+    cq_sha = "3" * 40
+    (wf_dir / "ci.yml").write_text(
+        "\n".join(
+            [
+                "name: CI",
+                "jobs:",
+                "  build:",
+                "    steps:",
+                f"      - uses: step-security/harden-runner@{hr_sha} # v2.24.1",
+                f"      - uses: actions/checkout@{co_sha} # v7.0.1",
+                f"      - uses: github/codeql-action/init@{cq_sha} # v4.39.7",
+                "      - name: Script with embedded uses string",
+                "        run: |",
+                "          uses: step-security/harden-runner@" + ("9" * 40) + " # v1.0.0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return hr_sha, co_sha, cq_sha
+
+
+def test_local_action_pin_lag_matches_flags_lagging_unpinned_and_subpath_and_ignores_run_blocks(tmp_path):
+    wf_dir = tmp_path / "canonical-wf"
+    hr_sha, co_sha, _cq_sha = _write_canonical_workflows(wf_dir)
+    old_hr_sha = "a" * 40
+    old_cq_sha = "b" * 40
+
+    routes = fleet()
+    routes |= repo_routes(
+        "current",
+        workflows={
+            "ci.yml": "\n".join(
+                [
+                    workflow_text(LATEST),
+                    "    steps:",
+                    f"      - uses: step-security/harden-runner@{hr_sha} # v2.24.1",
+                    f'      - uses: "actions/checkout@{co_sha}" # v7.0.1',
+                    "      - run: |",
+                    f"          uses: step-security/harden-runner@{old_hr_sha} # v2.22.1",
+                ]
+            )
+            + "\n"
+        },
+        alerts=Reply(200, []),
+        protection=Reply(200, {"required_status_checks": {"contexts": ["CI green"]}}),
+        runs=Reply(200, {"workflow_runs": [run("success")]}),
+    )
+    routes |= repo_routes(
+        "behind",
+        workflows={
+            "ci.yml": "\n".join(
+                [
+                    workflow_text(LATEST),
+                    "    steps:",
+                    f"      - uses: step-security/harden-runner@{old_hr_sha} # v2.22.1",
+                    "      - uses: actions/checkout@v6",
+                    f"      - uses: github/codeql-action/analyze@{old_cq_sha} # v4.30.0",
+                    "      - uses: some-third-party/not-in-gyst@" + ("c" * 40) + " # v1.0.0",
+                ]
+            )
+            + "\n"
+        },
+        alerts=Reply(200, []),
+        protection=Reply(200, {"required_status_checks": {"contexts": ["CI green"]}}),
+        runs=Reply(200, {"workflow_runs": [run("success")]}),
+    )
+    routes[f"/repos/{OWNER}/denied/contents/.github/workflows"] = denied()
+
+    code, _, md, doc = go(tmp_path, routes, extra=["--workflows-dir", str(wf_dir), "--skip-action-releases"])
+    assert code == 0
+    assert by_name(doc)["current"]["action_pins"] == {
+        "status": "current",
+        "lagging": [],
+        "lagging_count": 0,
+        "checked": 2,
+    }
+    assert by_name(doc)["behind"]["action_pins"] == {
+        "status": "behind",
+        "lagging": ["actions/checkout", "github/codeql-action", "step-security/harden-runner"],
+        "lagging_count": 3,
+        "checked": 3,
+    }
+    assert by_name(doc)["unprotected"]["action_pins"] == {
+        "status": "none",
+        "lagging": [],
+        "lagging_count": 0,
+        "checked": 0,
+    }
+    assert by_name(doc)["denied"]["action_pins"] == {
+        "status": "n/a",
+        "lagging": [],
+        "lagging_count": 0,
+        "checked": 0,
+    }
+    assert doc["totals"]["action_pins_behind"] is None
+    assert doc["totals"]["unreadable"]["action_pins"] == 1
+    assert "behind (3: actions/checkout, github/codeql-action, step-security/harden-runner)" in md
+    assert "1 of 3 readable behind on local action pins (action pins unreadable for 1 of 4)" in md
+
+
+def test_canonical_workflows_dir_fails_closed_on_symlink_fifo_oversize_and_conflicts(tmp_path):
+    outside = tmp_path / "outside.yml"
+    outside.write_text("name: X\n")
+
+    sym_dir = tmp_path / "sym-wf"
+    real_dir = tmp_path / "real-wf"
+    _write_canonical_workflows(real_dir)
+    sym_dir.symlink_to(real_dir, target_is_directory=True)
+    with pytest.raises(fs.LocalReadError):
+        fs.load_canonical_action_pins(sym_dir)
+
+    sym_file_dir = tmp_path / "sym-file-wf"
+    sym_file_dir.mkdir()
+    (sym_file_dir / "ci.yml").symlink_to(outside)
+    with pytest.raises(fs.LocalReadError):
+        fs.load_canonical_action_pins(sym_file_dir)
+
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo-wf"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / "ci.yml")
+        with pytest.raises(fs.LocalReadError):
+            fs.load_canonical_action_pins(fifo_dir)
+
+    conflict_dir = tmp_path / "conflict-wf"
+    conflict_dir.mkdir()
+    (conflict_dir / "a.yml").write_text("steps:\n  - uses: step-security/harden-runner@" + ("1" * 40) + " # v2.24.0\n")
+    (conflict_dir / "b.yml").write_text("steps:\n  - uses: step-security/harden-runner@" + ("2" * 40) + " # v2.24.1\n")
+    with pytest.raises(fs.LocalReadError, match="conflicting canonical SHAs"):
+        fs.load_canonical_action_pins(conflict_dir)
+
+    # End-to-end: unreadable workflows-dir degrades action_pins and action_releases to n/a.
+    code, _, md, doc = go(tmp_path, extra=["--workflows-dir", str(sym_dir)])
+    assert code == 0
+    assert all(r["action_pins"]["status"] == "n/a" for r in doc["repos"])
+    assert doc["totals"]["action_pins_behind"] is None
+    assert doc["totals"]["unreadable"]["action_pins"] == 4
+    assert doc["action_releases"]["status"] == "n/a"
+    assert "local action pins unreadable for all 4" in md
+
+
+def test_stuck_in_progress_runs_counts_above_threshold_falls_back_to_created_at_and_fails_closed(tmp_path, capsys):
+    now = dt.datetime(2026, 12, 31, 12, 0, 0, tzinfo=dt.UTC)
+    routes = fleet()
+
+    def current_runs(params):
+        if params.get("status") == "in_progress":
+            return Reply(
+                200,
+                {
+                    "workflow_runs": [
+                        # 25 minutes old -> stuck (>20m)
+                        {"status": "in_progress", "run_started_at": "2026-12-31T11:35:00Z"},
+                        # Exactly 20 minutes old -> NOT stuck (strictly >20m)
+                        {"status": "in_progress", "run_started_at": "2026-12-31T11:40:00Z"},
+                        # 5 minutes old -> NOT stuck
+                        {"status": "in_progress", "run_started_at": "2026-12-31T11:55:00Z"},
+                        # Missing run_started_at -> fallback to created_at (30m ago -> stuck)
+                        {"status": "in_progress", "run_started_at": None, "created_at": "2026-12-31T11:30:00Z"},
+                        # Non-in-progress item ignored defensively
+                        {"status": "completed", "run_started_at": "2026-12-30T00:00:00Z"},
+                    ]
+                },
+            )
+        return Reply(200, {"workflow_runs": [run("success")]})
+
+    def behind_runs(params):
+        if params.get("status") == "in_progress":
+            return Reply(
+                200,
+                {
+                    "workflow_runs": [
+                        # Malformed timestamp -> fail closed to n/a
+                        {
+                            "status": "in_progress",
+                            "run_started_at": "not-a-timestamp",
+                            "created_at": "2026-12-31T11:00:00Z",
+                        }
+                    ]
+                },
+            )
+        return Reply(200, {"workflow_runs": [run("failure")]})
+
+    def unprotected_runs(params):
+        if params.get("status") == "in_progress":
+            return Reply(
+                200,
+                {
+                    "workflow_runs": [
+                        # Naive timestamp (no tz) -> fail closed to n/a
+                        {"status": "in_progress", "run_started_at": "2026-12-31T11:00:00"}
+                    ]
+                },
+            )
+        return Reply(200, {"workflow_runs": [run("failure")]})
+
+    def denied_runs(params):
+        if params.get("status") == "in_progress":
+            return denied()
+        return Reply(200, {"workflow_runs": []})
+
+    routes[f"/repos/{OWNER}/current/actions/runs"] = current_runs
+    routes[f"/repos/{OWNER}/behind/actions/runs"] = behind_runs
+    routes[f"/repos/{OWNER}/unprotected/actions/runs"] = unprotected_runs
+    routes[f"/repos/{OWNER}/denied/actions/runs"] = denied_runs
+
+    code, _, md, doc = go(tmp_path, routes, now=now, extra=["--skip-action-releases"])
+    assert code == 0
+    assert by_name(doc)["current"]["stuck_runs"] == 2
+    assert by_name(doc)["behind"]["stuck_runs"] == "n/a"
+    assert by_name(doc)["unprotected"]["stuck_runs"] == "n/a"
+    assert by_name(doc)["denied"]["stuck_runs"] == "n/a"
+    assert doc["totals"]["stuck_runs"] is None
+    assert doc["totals"]["unreadable"]["stuck_runs"] == 3
+    assert "2 stuck runs (>20m) across 1 readable (stuck runs unreadable for 3 of 4)" in md
+
+    # Custom --stuck-minutes threshold works and invalid values are refused.
+    routes[f"/repos/{OWNER}/behind/actions/runs"] = Reply(200, {"workflow_runs": []})
+    routes[f"/repos/{OWNER}/unprotected/actions/runs"] = Reply(200, {"workflow_runs": []})
+    routes[f"/repos/{OWNER}/denied/actions/runs"] = Reply(200, {"workflow_runs": []})
+    code, _, md, doc = go(tmp_path, routes, now=now, extra=["--stuck-minutes", "10", "--skip-action-releases"])
+    assert code == 0
+    assert doc["stuck_minutes"] == 10
+    assert by_name(doc)["current"]["stuck_runs"] == 3
+    assert doc["totals"]["stuck_runs"] == 3
+    assert "3 stuck runs (>10m)." in md
+
+    bad_code, _, _, _ = go(tmp_path, routes, now=now, extra=["--stuck-minutes", "0"])
+    assert bad_code == 1
+    assert "--stuck-minutes" in capsys.readouterr().err
+    huge_code, _, _, _ = go(tmp_path, routes, now=now, extra=["--stuck-minutes", str(fs.MAX_STUCK_MINUTES + 1)])
+    assert huge_code == 1
+
+
+def test_stuck_runs_pagination_is_bounded_and_marks_truncated(tmp_path):
+    now = dt.datetime(2026, 12, 31, 12, 0, 0, tzinfo=dt.UTC)
+    routes = fleet()
+
+    def paged_stuck(params):
+        if params.get("status") == "in_progress":
+            page = int(params.get("page", "1"))
+            return Reply(
+                200,
+                {"workflow_runs": [{"status": "in_progress", "run_started_at": "2026-12-31T10:00:00Z"}]},
+                {
+                    "link": (
+                        f"<https://api.github.com/repos/{OWNER}/current/actions/runs"
+                        f'?status=in_progress&page={page + 1}>; rel="next"'
+                    )
+                },
+            )
+        return Reply(200, {"workflow_runs": [run("success")]})
+
+    routes[f"/repos/{OWNER}/current/actions/runs"] = paged_stuck
+    code, fake, md, doc = go(tmp_path, routes, now=now, extra=["--skip-action-releases"])
+    assert code == 0
+    r = by_name(doc)["current"]
+    assert r["stuck_runs"] == fs.MAX_PAGES
+    assert r["stuck_runs_truncated"] is True
+    assert doc["totals"]["stuck_runs_truncated"] == 1
+    assert doc["truncated"] is True
+    assert f"{fs.MAX_PAGES} (truncated)" in md
+    assert f"at least {fs.MAX_PAGES} stuck runs (>20m) (truncated for 1 of 4)" in md
+    in_prog_calls = [u for u, _, _ in fake.calls if f"/repos/{OWNER}/current/actions/runs" in u and "in_progress" in u]
+    assert len(in_prog_calls) == fs.MAX_PAGES
+
+
+def test_risk_register_and_security_exceptions_countdown_active_expired_and_closed(tmp_path):
+    now = dt.datetime(2026, 12, 31, 12, 0, 0, tzinfo=dt.UTC)
+    rr = tmp_path / "risk-register.yaml"
+    rr.write_text(
+        """# Risk register test
+entries:
+  - id: CVE-2026-103111
+    package: libpcre2-8-0
+    repos:
+      - ChiefGyk3D/git-your-ship-together
+    where: [trivy]
+    reason: >-
+      Ignore while base image rebuilds.
+      review_by: 2099-01-01
+    mitigation: >-
+      Non-root user.
+    accepted: 2026-12-21
+    review_by: 2027-01-04
+    owner: 'ChiefGyk3D'
+  - id: "GHSA-aaaa-bbbb-cccc"
+    review_by: "2026-12-28" # already expired
+    owner: "Evil | `owner`\\n| fake | row |"
+  - id: PYSEC-2026-0001
+    review_by: 2026-12-31
+    owner: ChiefGyk3D
+""",
+        encoding="utf-8",
+    )
+    exc_dir = tmp_path / "exceptions"
+    exc_dir.mkdir()
+    (exc_dir / "EX-0001-closed.md").write_text(
+        "# EX-0001\n\n| Field | Value |\n|---|---|\n| ID | EX-0001 |\n| Status | **closed** |\n"
+        "| Expires | was 2026-11-07 at the latest |\n",
+        encoding="utf-8",
+    )
+    (exc_dir / "EX-0002-active.md").write_text(
+        "# EX-0002\n\n| Field | Value |\n|---|---|\n| ID | EX-0002 |\n| Status | active |\n| Expires | 2027-01-10 |\n",
+        encoding="utf-8",
+    )
+    (exc_dir / "EX-0003-expired.md").write_text(
+        "# EX-0003\n\n| Field | Value |\n|---|---|\n| ID | EX-0003 |\n| Status | active |\n| Expires | 2026-12-29 |\n",
+        encoding="utf-8",
+    )
+
+    code, _, md, doc = go(
+        tmp_path,
+        now=now,
+        extra=[
+            "--risk-register",
+            str(rr),
+            "--exceptions-dir",
+            str(exc_dir),
+            "--skip-action-releases",
+        ],
+    )
+    assert code == 0
+    rr_doc = doc["exceptions"]["risk_register"]
+    assert rr_doc["status"] == "ok"
+    assert rr_doc["active"] == 2 and rr_doc["expired"] == 1
+    assert [(e["id"], e["status"], e["days_left"]) for e in rr_doc["entries"]] == [
+        ("GHSA-aaaa-bbbb-cccc", "expired", -3),
+        ("PYSEC-2026-0001", "active", 0),
+        ("CVE-2026-103111", "active", 4),
+    ]
+    se_doc = doc["exceptions"]["security_exceptions"]
+    assert se_doc["status"] == "ok"
+    assert se_doc["active"] == 1 and se_doc["expired"] == 1 and se_doc["closed"] == 1
+    assert [(e["id"], e["status"], e["days_left"]) for e in se_doc["entries"]] == [
+        ("EX-0003", "expired", -2),
+        ("EX-0002", "active", 10),
+        ("EX-0001", "closed", None),
+    ]
+    assert "expired by 3d" in md and "due today" in md and "4d left" in md
+    assert "`EX-0001`: closed" in md and "`EX-0002`: active, expires 2027-01-10 (10d left)" in md
+    assert "`EX-0003`: expired, expires 2026-12-29 (expired by 2d)" in md
+    # Hostile owner with pipe, backtick, and newline must not inject a Markdown table row.
+    assert "\n| fake" not in md
+
+
+def test_live_repo_risk_register_and_ex0001_parse_cleanly(tmp_path):
+    now = dt.datetime(2026, 12, 31, 12, 0, 0, tzinfo=dt.UTC)
+    code, _, md, doc = go(tmp_path, now=now, extra=["--skip-action-releases"])
+    assert code == 0
+    assert doc["exceptions"]["risk_register"]["status"] == "ok"
+    se = doc["exceptions"]["security_exceptions"]
+    assert se["status"] == "ok"
+    ex1 = next(e for e in se["entries"] if e["id"] == "EX-0001")
+    assert ex1["status"] == "closed" and ex1["days_left"] is None
+    assert "`EX-0001`: closed" in md
+
+
+@pytest.mark.parametrize(
+    "bad_yaml",
+    [
+        "other: []\n",
+        "entries: []\nentries: []\n",
+        "entries:\n  - id: CVE-2026-1\n    id: CVE-2026-2\n    review_by: 2027-01-01\n",
+        "entries:\n  - id: CVE-2026-1\n    review_by: 2027-01-01\n  - id: CVE-2026-1\n    review_by: 2027-01-02\n",
+        "entries:\n  - id: &a CVE-2026-1\n    review_by: 2027-01-01\n",
+        "entries:\n  - id: *a\n    review_by: 2027-01-01\n",
+        "entries:\n  - <<: *a\n    id: CVE-2026-1\n    review_by: 2027-01-01\n",
+        "entries:\n  - id: !!python/str CVE-2026-1\n    review_by: 2027-01-01\n",
+        "entries:\n\t- id: CVE-2026-1\n    review_by: 2027-01-01\n",
+        "entries:\n  - id: CVE-2026-1\n    review_by: 2026-02-30\n",
+        "entries:\n  - id: CVE-2026-1\n",
+    ],
+    ids=[
+        "unknown-top-key",
+        "dup-top-key",
+        "dup-field-key",
+        "dup-advisory-id",
+        "anchor",
+        "alias",
+        "merge-key",
+        "yaml-tag",
+        "tab-indent",
+        "bad-date",
+        "missing-review-by",
+    ],
+)
+def test_hostile_risk_register_yaml_fails_closed(tmp_path, bad_yaml):
+    today = dt.date(2026, 12, 31)
+    with pytest.raises(fs.LocalReadError):
+        fs.parse_risk_register(bad_yaml, today)
+    rr = tmp_path / "bad.yaml"
+    rr.write_text(bad_yaml, encoding="utf-8")
+    res = fs.read_risk_register(rr, today)
+    assert res == {"status": "n/a", "active": None, "expired": None, "entries": []}
+
+
+def test_risk_register_and_exceptions_refuse_symlinks_and_fifos(tmp_path):
+    today = dt.date(2026, 12, 31)
+    real = tmp_path / "real.yaml"
+    real.write_text("entries: []\n", encoding="utf-8")
+    sym = tmp_path / "sym.yaml"
+    sym.symlink_to(real)
+    assert fs.read_risk_register(sym, today)["status"] == "n/a"
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "fifo.yaml"
+        os.mkfifo(fifo)
+        assert fs.read_risk_register(fifo, today)["status"] == "n/a"
+
+    exc_dir = tmp_path / "exc"
+    exc_dir.mkdir()
+    (exc_dir / "EX-0001-link.md").symlink_to(real)
+    assert fs.read_security_exceptions(exc_dir, today)["status"] == "n/a"
+
+
+def test_upstream_action_releases_compares_versions_handles_errors_rate_limits_and_hostile_tags(tmp_path):
+    wf_dir = tmp_path / "canonical-wf"
+    _write_canonical_workflows(wf_dir)
+    routes = fleet()
+    routes["/repos/step-security/harden-runner/releases/latest"] = Reply(
+        200, {"tag_name": "v2.25.0", "name": PLANTED_TEXT, "body": PLANTED_TEXT}
+    )
+    routes["/repos/actions/checkout/releases/latest"] = Reply(200, {"tag_name": "v7.0.1"})
+    routes["/repos/github/codeql-action/releases/latest"] = Reply(200, {"tag_name": "codeql-bundle-20261231"})
+
+    code, _, md, doc = go(tmp_path, routes, extra=["--workflows-dir", str(wf_dir)])
+    assert code == 0
+    ar = doc["action_releases"]
+    assert ar["status"] == "ok"
+    assert ar["rate_limited"] is False
+    by_act = {a["action"]: a for a in ar["actions"]}
+    assert by_act["step-security/harden-runner"] == {
+        "action": "step-security/harden-runner",
+        "pinned": "v2.24.1",
+        "latest": "v2.25.0",
+        "status": "behind",
+    }
+    assert by_act["actions/checkout"]["status"] == "current"
+    assert by_act["github/codeql-action"]["status"] == "unknown"
+    assert "`step-security/harden-runner`: pinned `v2.24.1`, latest `v2.25.0` (behind)" in md
+    assert PLANTED_TEXT not in md and PLANTED_TEXT not in json.dumps(doc)
+
+    # Hostile tag_name containing injection characters is rejected to n/a.
+    routes["/repos/actions/checkout/releases/latest"] = Reply(200, {"tag_name": "v9.0.0\n| injected | row |"})
+    code, _, md, doc = go(tmp_path, routes, extra=["--workflows-dir", str(wf_dir)])
+    assert code == 0
+    by_act = {a["action"]: a for a in doc["action_releases"]["actions"]}
+    assert by_act["actions/checkout"]["latest"] == "n/a"
+    assert by_act["actions/checkout"]["status"] == "n/a"
+    assert "\n| injected" not in md
+
+    # Rate limit during upstream release checks degrades gracefully to n/a without dropping the fleet report.
+    routes["/repos/actions/checkout/releases/latest"] = Reply(429, {"message": "Too Many Requests"})
+    code, fake, md, doc = go(tmp_path, routes, extra=["--workflows-dir", str(wf_dir)])
+    assert code == 0
+    ar = doc["action_releases"]
+    assert ar["rate_limited"] is True
+    assert ar["status"] == "partial"
+    assert ar["behind"] is None
+    by_act = {a["action"]: a for a in ar["actions"]}
+    assert by_act["step-security/harden-runner"]["status"] == "behind"
+    assert by_act["actions/checkout"]["status"] == "n/a"
+    assert by_act["github/codeql-action"]["status"] == "n/a"
+    assert "/repos/github/codeql-action/releases/latest" not in fake.paths()
+    assert "rate-limited; remaining actions marked n/a" in md
