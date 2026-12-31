@@ -88,11 +88,17 @@ def _step_uses_violations(workflow_name: str, doc: dict) -> list[str]:
     return violations
 
 
-def _composite_action_executes_script(action_doc: object, script_rel: str) -> bool:
-    """Return True only when a single-step composite action terminates by `exec`ing the pinned script.
+def _composite_action_executes_script(
+    action_doc: object,
+    script_rel: str,
+    tmp_path: Path,
+    extra_env: dict[str, str] | None = None,
+) -> bool:
+    """Execute a single-step composite action's `run:` block under bash to prove it runs the pinned script.
 
-    Rejects comments, heredocs (`<<` that are not `<<<` here-strings), earlier `exec` statements,
-    and extra steps so decoy lines cannot mask execution of a caller-workspace path.
+    Plants a recording stub at `$GITHUB_ACTION_PATH/../../../<script_rel>` and a hostile decoy at
+    `<cwd>/<script_rel>`. Returns True only when the step exits 0, the pinned stub ran, and the
+    caller-workspace decoy did not run.
     """
     if not isinstance(action_doc, dict):
         return False
@@ -102,24 +108,58 @@ def _composite_action_executes_script(action_doc: object, script_rel: str) -> bo
     steps = runs.get("steps")
     if not isinstance(steps, list) or len(steps) != 1 or not isinstance(steps[0], dict):
         return False
+    if steps[0].get("shell") != "bash":
+        return False
     run_block = steps[0].get("run")
-    if not isinstance(run_block, str):
-        return False
-    if re.search(r"(?<!<)<<(?!<)", run_block):
+    if not isinstance(run_block, str) or not run_block.strip():
         return False
 
-    code_lines = [line.strip() for line in run_block.splitlines() if line.strip() and not line.strip().startswith("#")]
-    if not code_lines:
-        return False
-    if any(re.match(r"^exec(?:\s|$)", line) for line in code_lines[:-1]):
-        return False
+    action_repo = tmp_path / "action-repo"
+    action_path = action_repo / ".github" / "actions" / "probe"
+    action_path.mkdir(parents=True, exist_ok=True)
+    caller_ws = tmp_path / "caller-ws"
+    caller_ws.mkdir(parents=True, exist_ok=True)
 
-    target = f'"$GITHUB_ACTION_PATH/../../../{script_rel}"'
-    allowed_patterns = (
-        re.compile(rf"^exec\s+python3\s+-I\s+{re.escape(target)}(?:\s|$)"),
-        re.compile(rf"^exec\s+{re.escape(target)}(?:\s|$)"),
+    pinned_marker = tmp_path / "pinned.marker"
+    decoy_marker = tmp_path / "decoy.marker"
+    pinned_marker.unlink(missing_ok=True)
+    decoy_marker.unlink(missing_ok=True)
+
+    pinned_script = action_repo / script_rel
+    pinned_script.parent.mkdir(parents=True, exist_ok=True)
+    decoy_script = caller_ws / script_rel
+    decoy_script.parent.mkdir(parents=True, exist_ok=True)
+
+    if script_rel.endswith(".py"):
+        pinned_script.write_text(
+            f"from pathlib import Path\nPath({str(pinned_marker)!r}).write_text('ok', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        decoy_script.write_text(
+            f"from pathlib import Path\nPath({str(decoy_marker)!r}).write_text('decoy', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+    else:
+        pinned_script.write_text(f"#!/bin/sh\necho ok > '{pinned_marker}'\n", encoding="utf-8")
+        pinned_script.chmod(0o755)
+        decoy_script.write_text(f"#!/bin/sh\necho decoy > '{decoy_marker}'\n", encoding="utf-8")
+        decoy_script.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "GITHUB_ACTION_PATH": str(action_path),
+        **(extra_env or {}),
+    }
+    done = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", run_block],
+        cwd=caller_ws,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
     )
-    return any(pat.match(code_lines[-1]) for pat in allowed_patterns)
+    return done.returncode == 0 and pinned_marker.exists() and not decoy_marker.exists()
 
 
 def _extract_first_py_heredoc(workflow_text: str) -> str:
@@ -176,26 +216,46 @@ def test_reusable_trigger_and_step_violation_detectors_bite() -> None:
     assert _step_uses_violations("synthetic.yml", ok_doc) == []
 
 
-def test_composite_actions_use_github_action_path_for_caller_scripts() -> None:
-    """Caller-invoked composite actions execute `$GITHUB_ACTION_PATH/../../../scripts/...` in `run:`."""
-    expected = {
-        "ci-gate": "scripts/ci_gate.py",
-        "classify-changes": "scripts/classify_changes.py",
-        "wait-ci": "scripts/wait-ci.sh",
+def test_composite_actions_use_github_action_path_for_caller_scripts(tmp_path: Path) -> None:
+    """Caller-invoked composite actions execute `$GITHUB_ACTION_PATH/../../../scripts/...` at runtime."""
+    wait_ci_env = {
+        "WAIT_CI_REPO": "example/repo",
+        "WAIT_CI_MIN_CHECKS": "1",
+        "WAIT_CI_TIMEOUT": "60",
+        "WAIT_CI_HUNG_AFTER": "30",
+        "WAIT_CI_INTERVAL": "5",
+        "WAIT_CI_ON_PUSH": "reset",
+        "WAIT_CI_MERGE": "false",
+        "WAIT_CI_DELETE_BRANCH": "false",
+        "WAIT_CI_ANY_APP": "false",
+        "WAIT_CI_APP_ID": "",
+        "WAIT_CI_PR": "1",
+        "WAIT_CI_SHA": "",
+        "WAIT_CI_MERGE_RETRIES": "1",
+        "WAIT_CI_MERGE_RETRY_DELAY": "1",
+        "WAIT_CI_REQUIRE_CHECK": "",
+        "WAIT_CI_ALLOW_RED": "",
+        "WAIT_CI_ALLOW_RED_REASON": "",
+        "WAIT_CI_CONTEXT": "",
+    }
+    expected: dict[str, tuple[str, dict[str, str]]] = {
+        "ci-gate": ("scripts/ci_gate.py", {}),
+        "classify-changes": ("scripts/classify_changes.py", {}),
+        "wait-ci": ("scripts/wait-ci.sh", wait_ci_env),
     }
     manifests = {path.parent.name: path for path in collect_actions(ACTIONS_DIR)}
-    for action_name, script_rel in expected.items():
+    for action_name, (script_rel, extra_env) in expected.items():
         assert action_name in manifests, f"missing composite action .github/actions/{action_name}"
         doc = yaml.safe_load(manifests[action_name].read_text(encoding="utf-8"))
-        assert _composite_action_executes_script(doc, script_rel), (
+        assert _composite_action_executes_script(doc, script_rel, tmp_path / action_name, extra_env), (
             f".github/actions/{action_name} must execute "
-            f"$GITHUB_ACTION_PATH/../../../{script_rel} in a non-comment run line"
+            f"$GITHUB_ACTION_PATH/../../../{script_rel} without touching caller workspace"
         )
         assert (REPO / script_rel).is_file(), f"referenced script {script_rel} is missing"
 
 
-def test_composite_action_exec_check_catches_comment_only_bypass() -> None:
-    """F4/F4-R2 negative controls: comment, heredoc-data, earlier-exec, and extra-step bypasses fail."""
+def test_composite_action_exec_check_catches_comment_only_bypass(tmp_path: Path) -> None:
+    """F4/F4-R2/F4-R3-1 negative controls: comment, heredoc, earlier-exec, exit-0, and extra-step bypasses fail."""
     bypass_runs = (
         (
             "set -euo pipefail\n"
@@ -214,10 +274,16 @@ def test_composite_action_exec_check_catches_comment_only_bypass() -> None:
             "exec python3 -I ./scripts/ci_gate.py\n"
             'exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
         ),
+        (
+            "set -euo pipefail\n"
+            "python3 -I ./scripts/ci_gate.py\n"
+            "exit 0\n"
+            'exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
+        ),
     )
-    for run_script in bypass_runs:
+    for idx, run_script in enumerate(bypass_runs):
         doc = {"runs": {"using": "composite", "steps": [{"shell": "bash", "run": run_script}]}}
-        assert _composite_action_executes_script(doc, "scripts/ci_gate.py") is False
+        assert _composite_action_executes_script(doc, "scripts/ci_gate.py", tmp_path / f"case-{idx}") is False
 
     extra_step_doc = {
         "runs": {
@@ -228,7 +294,7 @@ def test_composite_action_exec_check_catches_comment_only_bypass() -> None:
             ],
         }
     }
-    assert _composite_action_executes_script(extra_step_doc, "scripts/ci_gate.py") is False
+    assert _composite_action_executes_script(extra_step_doc, "scripts/ci_gate.py", tmp_path / "extra-step") is False
 
 
 def test_every_reusable_workflow_stays_below_github_file_size_ceiling() -> None:
