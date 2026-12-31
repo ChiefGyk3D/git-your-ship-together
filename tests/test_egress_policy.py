@@ -197,7 +197,7 @@ def test_the_policy_check_is_the_first_step_of_every_job_that_has_it():
 
 def test_every_job_that_can_block_has_the_policy_check_except_the_hardcoded_audit_workflow():
     for path, name, job, _steps in workflow_jobs():
-        if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml"):
+        if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml", "link-check.yml"):
             continue
         assert job["steps"][0].get("name") == CHECK_NAME, f"{path.name}:{name}"
 
@@ -333,8 +333,8 @@ def test_the_evaluator_follows_github_semantics():
 @pytest.mark.parametrize("path,name,job,steps", list(workflow_jobs()), ids=lambda v: v if isinstance(v, str) else "")
 def test_every_job_gets_the_policy_check_before_harden_runner(path, name, job, steps):
     policy = steps[0]["with"]["egress-policy"]
-    if path.name == "main-verify.yml":
-        pytest.skip("main-verify.yml is audit by construction, there is nothing to guard")
+    if path.name in ("main-verify.yml", "link-check.yml"):
+        pytest.skip(f"{path.name} is audit by construction, there is nothing to guard")
     hardcoded = policy == "block"  # audit.yml, ci.yml, fleet-status.yml
     declared = declared_policy_inputs(path)
     if not hardcoded:
@@ -393,7 +393,7 @@ def test_the_effective_policy_follows_the_right_inputs():
     semgrep need either to say so. The exact-string control is the policy check, see the test that pins it."""
     seen = 0
     for path, name, _job, steps in workflow_jobs():
-        if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml"):
+        if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml", "link-check.yml"):
             continue
         seen += 1
         used = set(re.findall(r"inputs\.([\w-]+)", steps[0]["with"]["egress-policy"])) - {"runner", "runs-on"}
@@ -582,7 +582,7 @@ def artifact_feeds_a_privileged_job(path: Path, name: str, kept=None) -> bool:
 @pytest.mark.parametrize("path,name,job,steps", list(workflow_jobs()), ids=lambda v: v if isinstance(v, str) else "")
 def test_a_job_follows_the_secretless_input_only_if_it_holds_nothing(path, name, job, steps):
     policy = steps[0]["with"]["egress-policy"]
-    if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml"):
+    if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml", "link-check.yml"):
         pytest.skip("hardcoded policies")
     follows_secretless = "egress-policy-secretless" in policy
     assert follows_secretless == ((path.name, name) not in KEPT_BLOCK), f"{path.name}:{name} is classified differently"
@@ -747,7 +747,7 @@ def uncached_problems(path_name: str, job: dict, policy: str) -> list[str]:
 @pytest.mark.parametrize("path,name,job,steps", list(workflow_jobs()), ids=lambda v: v if isinstance(v, str) else "")
 def test_no_cache_is_used_when_the_job_is_audit(path, name, job, steps):
     policy = steps[0]["with"]["egress-policy"]
-    if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml"):
+    if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml", "link-check.yml"):
         pytest.skip("hardcoded policy")
     assert uncached_problems(f"{path.name}:{name}", job, policy) == []
     used = sorted(set(re.findall(r"inputs\.([\w-]+)", policy)) - {"runner", "runs-on"})
@@ -1117,6 +1117,19 @@ def test_main_verify_audit_jobs_use_no_non_hash_verified_cache():
     assert seen >= 3
 
 
+def test_link_check_audit_job_uses_no_non_hash_verified_cache():
+    """link-check.yml runs audit by construction (external doc hosts) and allows only hash-verified tool caches."""
+    doc = yaml.safe_load((REPO / ".github" / "workflows" / "link-check.yml").read_text())
+    seen = 0
+    for name, job in doc["jobs"].items():
+        steps = job.get("steps") or []
+        if steps and str(steps[0].get("uses", "")).startswith("step-security/harden-runner@"):
+            assert steps[0]["with"]["egress-policy"] == "audit"
+            seen += 1
+            assert [label for label, kind, _ in cache_sites(job) if kind != "hash-verified tool cache"] == [], name
+    assert seen == 1
+
+
 def test_the_expressions_depend_on_the_policy_check_for_exactness():
     """GitHub's `==` and `contains()` compare strings case-insensitively, so an effective-policy expression reads
     `AUDIT` as `audit` and `Block` as `block`. The expressions are therefore NOT the exact-string control. The
@@ -1125,7 +1138,7 @@ def test_the_expressions_depend_on_the_policy_check_for_exactness():
     """
     jobs_with_expressions = 0
     for path in WORKFLOWS:
-        if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml"):
+        if path.name in ("ci.yml", "audit.yml", "main-verify.yml", "fleet-status.yml", "release.yml", "link-check.yml"):
             continue  # hardcoded policies: no input reaches an expression
         for name, job in yaml.safe_load(path.read_text())["jobs"].items():
             steps = job.get("steps") or []
@@ -1793,8 +1806,8 @@ def test_every_harden_runner_step_blocks_unless_the_policy_says_exactly_audit():
     """The effective policy of every harden-runner step is `block`, or an expression whose fallback is `block`."""
     seen = 0
     for path, name, _job, steps in workflow_jobs():
-        if path.name == "main-verify.yml":
-            continue  # main-verify.yml is audit by construction
+        if path.name in ("main-verify.yml", "link-check.yml"):
+            continue  # audit by construction (verify-main / external link checking)
         seen += 1
         policy = steps[0]["with"]["egress-policy"]
         assert policy == "block" or policy.endswith("'audit' || 'block' }}"), f"{path.name}:{name}: {policy}"

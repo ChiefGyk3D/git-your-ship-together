@@ -476,6 +476,7 @@ def test_the_guard_collected_every_release_download():
         "base-image-digest.yml",
         "bash-ci.yml",
         "container-release.yml",
+        "link-check.yml",
         "markdown-lint.yml",
         "python-package-release.yml",
         "security.yml",
@@ -840,7 +841,7 @@ PUBLISHING_NO_CACHE = {
 }
 
 
-def tool_cache_problems(cache_step: dict | None, download_step: dict) -> list[str]:
+def tool_cache_problems(cache_step: dict | None, download_step: dict, *, reusable: bool = True) -> list[str]:
     """Validate a tool-download cache step and its paired download step."""
     problems = []
     if cache_step is None:
@@ -854,15 +855,32 @@ def tool_cache_problems(cache_step: dict | None, download_step: dict) -> list[st
     key = str(with_.get("key", ""))
     if not key.startswith("tool-"):
         problems.append(f"cache key must start with 'tool-': {key!r}")
-    for required, pattern in (
-        ("version input", r"inputs\.[a-z0-9-]+-version"),
-        ("sha256 input", r"inputs\.[a-z0-9-]+-sha256(?:-(?:amd64|arm64))?"),
-        ("runner.os", r"runner\.os"),
-        ("runner.arch", r"runner\.arch"),
-    ):
+    env = download_step.get("env") or {}
+    if reusable:
+        key_checks = (
+            ("version input", r"inputs\.[a-z0-9-]+-version"),
+            ("sha256 input", r"inputs\.[a-z0-9-]+-sha256(?:-(?:amd64|arm64))?"),
+            ("runner.os", r"runner\.os"),
+            ("runner.arch", r"runner\.arch"),
+        )
+    else:
+        version_val = str(env.get("VERSION", ""))
+        sha256_val = str(env.get("SHA256", ""))
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version_val):
+            problems.append(f"own-workflow download step needs literal X.Y.Z VERSION env: {version_val!r}")
+        elif f"-{version_val}-" not in key:
+            problems.append(f"cache key lacks pinned literal version {version_val!r}: {key!r}")
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256_val):
+            problems.append(f"own-workflow download step needs literal 64-hex SHA256 env: {sha256_val!r}")
+        elif f"sha256-{sha256_val}" not in key.lower():
+            problems.append(f"cache key lacks pinned literal sha256 digest: {key!r}")
+        key_checks = (
+            ("runner.os", r"runner\.os"),
+            ("runner.arch", r"runner\.arch"),
+        )
+    for required, pattern in key_checks:
         if not re.search(pattern, key):
             problems.append(f"cache key lacks {required}: {key!r}")
-    env = download_step.get("env") or {}
     if with_.get("path") != env.get("CACHE_DIR"):
         problems.append(f"cache path {with_.get('path')!r} != CACHE_DIR {env.get('CACHE_DIR')!r}")
     body = without_helper(download_step.get("run", ""))
@@ -886,7 +904,10 @@ def test_every_non_publishing_release_download_has_a_sha256_keyed_cache_without_
     workflow_docs = {path.name: yaml.safe_load(path.read_text()) for path in WORKFLOW_FILES}
     checked = 0
     for f, name, step, job in release_steps():
-        steps = workflow_docs[f]["jobs"][job]["steps"]
+        doc = workflow_docs[f]
+        triggers = doc.get("on") or doc.get(True) or {}
+        is_reusable = isinstance(triggers, dict) and "workflow_call" in triggers
+        steps = doc["jobs"][job]["steps"]
         index = steps.index(step)
         caches = [s for s in steps[:index] if str(s.get("uses", "")).startswith("actions/cache@")]
         if (f, job) in PUBLISHING_NO_CACHE:
@@ -894,7 +915,7 @@ def test_every_non_publishing_release_download_has_a_sha256_keyed_cache_without_
             continue
         checked += 1
         cache_step = caches[-1] if caches else None
-        problems = tool_cache_problems(cache_step, step)
+        problems = tool_cache_problems(cache_step, step, reusable=is_reusable)
         assert not problems, f"{f}:{job} ({name}): {problems}"
         # Multi-arch tools must bind both architecture hashes to runner.arch in the cache key.
         env = step.get("env") or {}
@@ -904,7 +925,7 @@ def test_every_non_publishing_release_download_has_a_sha256_keyed_cache_without_
         # Conditional install steps must gate their cache restore on the exact same condition.
         if "if" in step:
             assert cache_step.get("if") == step.get("if"), f"{f}:{job}: cache condition differs from install"
-    assert checked >= 14, f"expected at least 14 cached release download steps, saw {checked}"
+    assert checked >= 15, f"expected at least 15 cached release download steps, saw {checked}"
 
 
 def test_the_cache_key_guard_bites():
@@ -936,6 +957,25 @@ def test_the_cache_key_guard_bites():
     # Path mismatch
     wrong_path = {**good_cache, "with": {**good_cache["with"], "path": "${{ runner.temp }}/other"}}
     assert any("CACHE_DIR" in p for p in tool_cache_problems(wrong_path, good_step))
+    # Own-workflow (non-reusable) literal pin checks
+    digest = "b" * 64
+    own_cache = {
+        "uses": "actions/cache@" + "a" * 40,
+        "with": {
+            "path": "${{ runner.temp }}/tool-cache/lychee",
+            "key": f"tool-lychee-0.24.2-sha256-{digest}-${{{{ runner.os }}}}-${{{{ runner.arch }}}}",
+        },
+    }
+    own_step = {
+        "env": {"VERSION": "0.24.2", "SHA256": digest, "CACHE_DIR": "${{ runner.temp }}/tool-cache/lychee"},
+        "run": 'fetch_release "https://github.com/a/b/releases/download/v0.24.2/l" "$CACHE_DIR/l" "${SHA256}"\n'
+        'echo "${SHA256}  $CACHE_DIR/l" | sha256sum -c -\n',
+    }
+    assert tool_cache_problems(own_cache, own_step, reusable=False) == []
+    mismatched = {**own_step, "env": {**own_step["env"], "SHA256": "c" * 64}}
+    assert any("sha256" in p for p in tool_cache_problems(own_cache, mismatched, reusable=False))
+    wrong_ver = {**own_step, "env": {**own_step["env"], "VERSION": "0.25.0"}}
+    assert any("version" in p for p in tool_cache_problems(own_cache, wrong_ver, reusable=False))
 
 
 def _make_tool_tar_gz(tmp_path: Path, binary_name: str) -> bytes:

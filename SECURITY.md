@@ -2,11 +2,23 @@
 
 ## Supported Versions
 
-This repository ships reusable GitHub Actions workflows and a handful of
-scripts, consumed by other repositories that pin a tag or `main`. There are no
-numbered releases; the workflows at the tip of `main` are the supported set.
-Callers pinned to an older commit should update to a current one to pick up
-fixes.
+This repository ships numbered Semantic Versioning releases (`vMAJOR.MINOR.PATCH`)
+as immutable `v*` git tags with corresponding
+[GitHub Releases](https://github.com/ChiefGyk3D/git-your-ship-together/releases).
+Calling repositories pin a full 40-character commit SHA with a `# vX.Y.Z` version
+comment rather than a moving branch or tag.
+
+| Version | Supported |
+| --- | --- |
+| Latest `v1.x` release (`vMAJOR.MINOR.PATCH`) | Yes (security fixes land on `main` and ship in a new release) |
+| Older `v1.x` releases | No (callers should re-pin to the latest release) |
+
+Security fixes are shipped as new numbered releases rather than backported to
+older tags because `v*` tags are immutable by ruleset. Callers pinned to an
+older commit should re-pin to the latest release (by hand, through Dependabot,
+or through `scripts/repin.sh` / `repin.yml`) to pick up fixes. See
+[Versioning and deprecation](docs/wiki/Versioning-and-deprecation.md) for SemVer
+rules, breaking-change criteria, and deprecation windows.
 
 ## Reporting a Vulnerability
 
