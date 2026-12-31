@@ -729,16 +729,19 @@ def test_lossless_check_catches_dropped_line() -> None:
 
 
 @pytest.mark.parametrize(
-    "hostile",
+    ("name", "hostile", "expected"),
     [
-        "]((" * 70_000,
-        "[[a" * 70_000,
-        "` " * 100_000,
-        "[\n" * 100_000,
-        "[a](b " + '"x' * 50_000,
+        ("unclosed-parens", "]((" * 70_000, "]((" * 70_000),
+        ("trailing-paren", "]((" * 70_000 + ")", "]((" * 70_000 + ")"),
+        ("unclosed-wikilinks", "[[a" * 70_000, "[[a" * 70_000),
+        ("trailing-wikilink-close", "[[a" * 70_000 + "]]", "[[a" * 69_999 + "[[A]]"),
+        ("unmatched-backticks", "` " * 100_000, "` " * 100_000),
+        ("unclosed-ref-brackets", "[\n" * 100_000, "[\n" * 100_000),
+        ("unclosed-titles", "[a](b " + '"x' * 50_000, "[a](b " + '"x' * 50_000),
     ],
+    ids=lambda val: val if isinstance(val, str) and len(val) < 30 else "",
 )
-def test_redos_linear_time_on_200kb_hostile_markdown(hostile: str) -> None:
+def test_redos_linear_time_on_200kb_hostile_markdown(name: str, hostile: str, expected: str) -> None:
     start = time.monotonic()
     out, broken = docmove.rewrite_markdown(
         hostile,
@@ -750,6 +753,80 @@ def test_redos_linear_time_on_200kb_hostile_markdown(hostile: str) -> None:
         strict=False,
     )
     elapsed = time.monotonic() - start
-    assert elapsed < 1.0, f"rewrite_markdown took {elapsed:.3f}s on hostile input"
+    assert elapsed < 1.0, f"rewrite_markdown ({name}) took {elapsed:.3f}s on hostile input"
     assert broken == []
-    assert out == hostile
+    assert out == expected
+
+
+def test_rejects_file_directory_prefix_collision_before_mutation(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"docs/a.md": "# A\n", "docs/b.md": "# B\n"})
+    reg = tmp_path / "registry.csv"
+    reg.write_text(
+        "repo_path,new_path,action,order\ndocs/a.md,out/a.md,move,\ndocs/b.md,out/a.md/child.md,move,\n",
+        encoding="utf-8",
+    )
+    res = _run_cli("--repo", str(repo), "--map", str(reg))
+    assert res.returncode == 2
+    assert "prefix collision" in res.stderr.lower()
+    # Neither file moved; repository stayed completely clean!
+    assert (repo / "docs/a.md").is_file()
+    assert (repo / "docs/b.md").is_file()
+    assert not (repo / "out").exists()
+    assert _git(repo, "status", "--porcelain").stdout == ""
+
+
+def test_strict_rejects_unresolved_wikilink_and_allows_anchor_wikilink(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "docs/a.md": "# A\n\nSee [[Missing-Page]] and [[#local]].\n",
+        },
+    )
+    reg = tmp_path / "registry.csv"
+    reg.write_text("repo_path,page,action,order\ndocs/a.md,Page-A,move,\n", encoding="utf-8")
+    res = _run_cli("--repo", str(repo), "--map", str(reg), "--strict")
+    assert res.returncode == 2
+    assert "unresolved wikilink" in res.stderr
+    assert (repo / "docs/a.md").exists()
+
+    # Pure local heading anchor wikilink passes --strict
+    (repo / "docs/a.md").write_text("# A\n\nSee [[#local]] and [[Page-A]].\n", encoding="utf-8")
+    _git(repo, "add", "docs/a.md")
+    _git(repo, "commit", "-m", "Fix wikilink")
+    res_ok = _run_cli("--repo", str(repo), "--map", str(reg), "--strict")
+    assert res_ok.returncode == 0, res_ok.stderr
+
+
+def test_stub_url_encodes_hash_question_percent_and_spaces() -> None:
+    stub = docmove._build_stub_content("docs/old.md", "wiki/New#Page?v%1 (final).md")
+    assert stub == "Moved to [New#Page?v%1 (final)](../wiki/New%23Page%3Fv%251%20%28final%29.md).\n"
+
+
+def test_execute_docmove_never_invokes_git_mv_or_git_rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prove all working-tree writes/unlinks stay descriptor-confined (no git mv/rm path traversal)."""
+    repo = _init_repo(tmp_path, {"docs/a.md": "# A\n\nHello.\n"})
+    reg = tmp_path / "registry.csv"
+    reg.write_text("repo_path,page,action,order\ndocs/a.md,Page-A,move,\n", encoding="utf-8")
+
+    real_run_git = docmove.run_git
+    seen_subcmds: list[str] = []
+
+    def _spy_run_git(
+        git_bin: str,
+        repo_path: Path,
+        args: list[str],
+        *,
+        max_bytes: int = docmove.MAX_GIT_OUTPUT_BYTES,
+        stdin_data: bytes | None = None,
+    ) -> bytes:
+        if args:
+            seen_subcmds.append(args[0])
+        return real_run_git(git_bin, repo_path, args, max_bytes=max_bytes, stdin_data=stdin_data)
+
+    monkeypatch.setattr(docmove, "run_git", _spy_run_git)
+    docmove.execute_docmove(repo, str(reg))
+    assert "mv" not in seen_subcmds
+    assert "rm" not in seen_subcmds
+    assert "update-index" in seen_subcmds
+    status = _git(repo, "status", "--porcelain").stdout
+    assert "R  docs/a.md -> wiki/Page-A.md" in status

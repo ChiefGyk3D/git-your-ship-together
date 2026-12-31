@@ -57,6 +57,7 @@ MAX_REF_LEN = 256
 MAX_LINK_DEST_LEN = 2048
 MAX_LINK_TITLE_LEN = 1024
 MAX_REF_LABEL_LEN = 999
+MAX_WIKILINK_LEN = 512
 MAX_PAREN_DEPTH = 32
 GIT_TIMEOUT_SECONDS = 30.0
 MAX_GIT_STDERR_BYTES = 64 * 1024
@@ -627,6 +628,8 @@ def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
 def _find_inline_dest_end(text: str, open_paren: int) -> int:
     """Given index of '(' starting a Markdown link destination, return index of closing ')' or -1."""
     n = len(text)
+    if text.find(")", open_paren + 1, min(n, open_paren + MAX_LINK_DEST_LEN + MAX_LINK_TITLE_LEN + 64)) == -1:
+        return -1
     i = open_paren + 1
     while i < n and text[i] in (" ", "\t"):
         i += 1
@@ -700,6 +703,21 @@ def _find_inline_dest_end(text: str, open_paren: int) -> int:
     return -1
 
 
+def _find_wikilink_end(text: str, start: int) -> int:
+    """Return index of closing ']]' for a wikilink starting at '[[' or -1 in bounded O(1) time."""
+    n = len(text)
+    limit = min(n, start + 2 + MAX_WIKILINK_LEN)
+    i = start + 2
+    while i < limit:
+        ch = text[i]
+        if ch in ("[", "\n", "\r"):
+            return -1
+        if ch == "]" and i + 1 < limit and text[i + 1] == "]":
+            return i
+        i += 1
+    return -1
+
+
 def _normalize_inline_links(line: str) -> str:
     """Normalize Markdown inline links and wikilinks outside inline code spans in linear time."""
     runs = _build_backtick_index(line)
@@ -707,8 +725,6 @@ def _normalize_inline_links(line: str) -> str:
     out: list[str] = []
     i = 0
     n = len(line)
-    no_wikilink_close = False
-    no_paren_close = False
     while i < n:
         if line[i] == "\\" and i + 1 < n:
             out.append(line[i : i + 2])
@@ -733,11 +749,9 @@ def _normalize_inline_links(line: str) -> str:
                 i = j
             continue
         # Wikilink: [[Target]] or [[Target|Alias]]
-        if not no_wikilink_close and line.startswith("[[", i):
-            close_idx = line.find("]]", i + 2)
-            if close_idx == -1:
-                no_wikilink_close = True
-            elif "[" not in line[i + 2 : close_idx]:
+        if line.startswith("[[", i):
+            close_idx = _find_wikilink_end(line, i)
+            if close_idx != -1:
                 inner = line[i + 2 : close_idx]
                 if "|" in inner:
                     _, alias = inner.split("|", 1)
@@ -747,14 +761,12 @@ def _normalize_inline_links(line: str) -> str:
                 i = close_idx + 2
                 continue
         # Closing bracket followed by '(' -> inline link destination
-        if not no_paren_close and line[i] == "]" and i + 1 < n and line[i + 1] == "(":
+        if line[i] == "]" and i + 1 < n and line[i + 1] == "(":
             end_paren = _find_inline_dest_end(line, i + 1)
             if end_paren != -1:
                 out.append("](<LINK>)")
                 i = end_paren + 1
                 continue
-            if line.find(")", i + 2) == -1:
-                no_paren_close = True
         out.append(line[i])
         i += 1
     return "".join(out)
@@ -784,6 +796,58 @@ def _match_ref_def_header(line: str) -> tuple[str, str] | None:
     if j == i + 1 or j + 1 >= n or line[j + 1] != ":":
         return None
     return (line[i : j + 2], line[j + 2 :])
+
+
+def _is_ref_dest_line(line: str) -> bool:
+    """Return True only when line is a valid CommonMark link-reference destination line."""
+    if HEADING_RE.match(line) or THEMATIC_BREAK_RE.match(line) or LIST_MARKER_RE.match(line):
+        return False
+    stripped = line.lstrip(" \t")
+    if not stripped or stripped.startswith(">"):
+        return False
+    n = len(stripped)
+    i = 0
+    if stripped[0] == "<":
+        i = 1
+        limit = min(n, 1 + MAX_LINK_DEST_LEN)
+        while i < limit:
+            if stripped[i] == "\\" and i + 1 < limit:
+                i += 2
+                continue
+            if stripped[i] == ">":
+                i += 1
+                break
+            if stripped[i] in ("<", "\n", "\r"):
+                return False
+            i += 1
+        else:
+            return False
+    else:
+        limit = min(n, MAX_LINK_DEST_LEN)
+        while i < limit and stripped[i] not in (" ", "\t", "\n", "\r"):
+            i += 1
+        if i == 0:
+            return False
+    while i < n and stripped[i] in (" ", "\t"):
+        i += 1
+    if i == n:
+        return True
+    if stripped[i] not in ('"', "'", "("):
+        return False
+    close_q = ")" if stripped[i] == "(" else stripped[i]
+    i += 1
+    tlimit = min(n, i + MAX_LINK_TITLE_LEN)
+    while i < tlimit:
+        if stripped[i] == "\\" and i + 1 < tlimit:
+            i += 2
+            continue
+        if stripped[i] == close_q:
+            i += 1
+            break
+        i += 1
+    else:
+        return False
+    return stripped[i:].strip(" \t") == ""
 
 
 def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
@@ -856,9 +920,10 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
         # Handle second line of a two-line reference definition: "[ref]:\n  dest"
         if awaiting_ref_dest:
             awaiting_ref_dest = False
-            in_paragraph = False
-            results.append((lineno, "<LINK>"))
-            continue
+            if _is_ref_dest_line(cleaned):
+                in_paragraph = False
+                results.append((lineno, "<LINK>"))
+                continue
 
         # Check single-line or two-line reference definition: "[ref]: dest" or "[ref]:"
         ref_hdr = _match_ref_def_header(cleaned)

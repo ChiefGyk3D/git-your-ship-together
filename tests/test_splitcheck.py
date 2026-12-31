@@ -347,17 +347,31 @@ def test_cli_mode_validation_and_control_char_sanitization(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize(
-    "hostile",
+    ("name", "hostile"),
     [
-        "]((" * 70_000,
-        "[[a" * 70_000,
-        "` " * 100_000,
-        "<!-- " * 40_000,
+        ("unclosed-parens", "]((" * 70_000),
+        ("trailing-paren", "]((" * 70_000 + ")"),
+        ("unclosed-wikilinks", "[[a" * 70_000),
+        ("trailing-wikilink-close", "[[a" * 70_000 + "]]"),
+        ("unmatched-backticks", "` " * 100_000),
+        ("unclosed-comments", "<!-- " * 40_000),
     ],
+    ids=lambda val: val if isinstance(val, str) and len(val) < 30 else "",
 )
-def test_redos_linear_time_on_200kb_hostile_markdown(hostile: str) -> None:
+def test_redos_linear_time_on_200kb_hostile_markdown(name: str, hostile: str) -> None:
     start = time.monotonic()
     res = splitcheck.compare_documents([("src.md", hostile)], [("out.md", hostile)])
     elapsed = time.monotonic() - start
-    assert elapsed < 1.0, f"splitcheck took {elapsed:.3f}s on hostile input"
+    assert elapsed < 1.0, f"splitcheck ({name}) took {elapsed:.3f}s on hostile input"
     assert res.ok
+
+
+def test_ref_label_followed_by_heading_does_not_mask_changed_content(tmp_path: Path) -> None:
+    src = tmp_path / "src.md"
+    out = tmp_path / "out.md"
+    src.write_text("[ref]:\n# Critical requirement\n", encoding="utf-8")
+    out.write_text("[ref]:\n# Replaced\n", encoding="utf-8")
+    res = _run_cli("--source", str(src), "--out", str(out))
+    assert res.returncode == 1
+    assert "MISSING" in res.stdout
+    assert "# Critical requirement" in res.stdout

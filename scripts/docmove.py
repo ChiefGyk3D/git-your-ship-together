@@ -4,13 +4,15 @@
 Stdlib only (Python 3.12+). Designed to run standalone (including under ``python3 -I``).
 
 Reads a CSV registry describing documentation moves, merges, archives, keeps, splits,
-and redirect stubs, validates every path and collision before touching disk, performs
-``git mv`` / ``git rm`` and deterministic ordered merges, rewrites relative Markdown
-links (plus two-line reference definitions and wiki-style links) while leaving fenced,
-inline, and indented code untouched, rewrites literal repo-relative doc paths in
-tracked non-Markdown text files (never touching ``.gitleaksignore``), writes a
-deterministic report table when ``--report`` is given, and verifies that no non-blank
-source line was lost.
+and redirect stubs, validates every path, prefix, and collision before touching disk,
+performs all working-tree reads, atomic writes, and unlinks strictly through
+descriptor-relative ``O_NOFOLLOW`` operations while updating the git index via
+``git hash-object`` and ``git update-index`` plumbing (so git records renames without
+ever traversing working-tree paths), rewrites relative Markdown links (plus two-line
+reference definitions and wiki-style links) while leaving fenced, inline, and indented
+code untouched, rewrites literal repo-relative doc paths in tracked non-Markdown text
+files (never touching ``.gitleaksignore``), writes a deterministic report table when
+``--report`` is given, and verifies that no non-blank source line was lost.
 
 Usage:
     python3 -I scripts/docmove.py --repo DIR --map registry.csv \\
@@ -41,6 +43,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,6 +57,7 @@ MAX_PATH_DEPTH = 32
 MAX_LINK_DEST_LEN = 2048
 MAX_LINK_TITLE_LEN = 1024
 MAX_REF_LABEL_LEN = 999
+MAX_WIKILINK_LEN = 512
 MAX_PAREN_DEPTH = 32
 GIT_TIMEOUT_SECONDS = 30.0
 MAX_GIT_OUTPUT_BYTES = 32 * 1024 * 1024
@@ -435,6 +439,40 @@ def atomic_write_confined(root_fd: int, rel_path: str, data: bytes, *, mode: int
             os.close(dfd)
 
 
+def unlink_confined(root_fd: int, rel_path: str) -> None:
+    """Unlink a regular file under root_fd using dir_fd and O_NOFOLLOW, refusing symlinks/dirs."""
+    validate_relpath(rel_path, label="unlink target")
+    parts = rel_path.split("/")
+    cur_fd = root_fd
+    opened_dirs: list[int] = []
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        for seg in parts[:-1]:
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise DocMoveError(
+                    f"unlink target {q(rel_path)}: directory component {q(seg)} "
+                    "is missing, a symlink, or not a directory"
+                ) from exc
+            opened_dirs.append(next_fd)
+            cur_fd = next_fd
+        final_name = parts[-1]
+        try:
+            st = os.lstat(final_name, dir_fd=cur_fd)
+        except OSError as exc:
+            raise DocMoveError(f"cannot stat unlink target {q(rel_path)}: {exc.strerror or exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise DocMoveError(f"refusing to unlink non-regular file or symlink at {q(rel_path)}")
+        try:
+            os.unlink(final_name, dir_fd=cur_fd)
+        except OSError as exc:
+            raise DocMoveError(f"cannot unlink {q(rel_path)}: {exc.strerror or exc}") from exc
+    finally:
+        for dfd in reversed(opened_dirs):
+            os.close(dfd)
+
+
 def read_map_file(raw_path: str) -> bytes:
     """Safely read the --map CSV file (O_NOFOLLOW, O_NONBLOCK, S_ISREG, size cap)."""
     if not raw_path or len(raw_path) > MAX_PATH_LEN:
@@ -512,15 +550,22 @@ def _git_env() -> dict[str, str]:
     }
 
 
-def run_git(git_bin: str, repo: Path, args: list[str], *, max_bytes: int = MAX_GIT_OUTPUT_BYTES) -> bytes:
-    """Execute git with scrubbed env, bounded wall-clock timeout, closed stdin, and bounded streaming output."""
+def run_git(
+    git_bin: str,
+    repo: Path,
+    args: list[str],
+    *,
+    max_bytes: int = MAX_GIT_OUTPUT_BYTES,
+    stdin_data: bytes | None = None,
+) -> bytes:
+    """Execute git with scrubbed env, bounded wall-clock timeout, optional stdin, and bounded streaming output."""
     cmd = [git_bin, *args]
     try:
         proc = subprocess.Popen(  # noqa: S603
             cmd,
             cwd=repo,
             env=_git_env(),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -537,6 +582,8 @@ def run_git(git_bin: str, repo: Path, args: list[str], *, max_bytes: int = MAX_G
     stdout_total = 0
     stderr_total = 0
     deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+    stdin_view = memoryview(stdin_data) if stdin_data is not None else None
+    stdin_offset = 0
 
     sel = selectors.DefaultSelector()
     try:
@@ -544,6 +591,12 @@ def run_git(git_bin: str, repo: Path, args: list[str], *, max_bytes: int = MAX_G
         os.set_blocking(proc.stderr.fileno(), False)
         sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
         sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+        if proc.stdin is not None and stdin_view is not None:
+            if len(stdin_view) == 0:
+                proc.stdin.close()
+            else:
+                os.set_blocking(proc.stdin.fileno(), False)
+                sel.register(proc.stdin, selectors.EVENT_WRITE, data="stdin")
 
         while sel.get_map():
             remaining = deadline - time.monotonic()
@@ -555,6 +608,25 @@ def run_git(git_bin: str, repo: Path, args: list[str], *, max_bytes: int = MAX_G
             for key, _ in events:
                 fd = key.fd
                 kind = key.data
+                if kind == "stdin":
+                    if stdin_view is None:
+                        sel.unregister(key.fileobj)
+                        continue
+                    try:
+                        written = os.write(fd, stdin_view[stdin_offset : stdin_offset + 65536])
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        sel.unregister(key.fileobj)
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                        continue
+                    stdin_offset += written
+                    if stdin_offset >= len(stdin_view):
+                        sel.unregister(key.fileobj)
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                    continue
                 try:
                     chunk = os.read(fd, 65536)
                 except BlockingIOError:
@@ -584,6 +656,9 @@ def run_git(git_bin: str, repo: Path, args: list[str], *, max_bytes: int = MAX_G
             raise DocMoveError(f"git {' '.join(args[:2])} timed out after {GIT_TIMEOUT_SECONDS}s") from exc
     finally:
         sel.close()
+        if proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
         proc.stdout.close()
         proc.stderr.close()
 
@@ -593,6 +668,34 @@ def run_git(git_bin: str, repo: Path, args: list[str], *, max_bytes: int = MAX_G
         err_text = sanitize_log_text(err.decode("utf-8", errors="replace").strip())
         raise DocMoveError(f"git {' '.join(args[:2])} failed (exit {proc.returncode}): {err_text}")
     return out
+
+
+def hash_object_bytes(git_bin: str, repo: Path, data: bytes) -> str:
+    """Write raw bytes to the git object database via stdin without reading the working tree."""
+    out = run_git(git_bin, repo, ["hash-object", "-w", "--no-filters", "--stdin"], max_bytes=128, stdin_data=data)
+    sha = out.decode("ascii", errors="strict").strip()
+    if len(sha) not in (40, 64) or any(ch not in "0123456789abcdef" for ch in sha):
+        raise DocMoveError(f"unexpected git hash-object output: {q(sha)}")
+    return sha
+
+
+def update_git_index(
+    git_bin: str,
+    repo: Path,
+    *,
+    removals: list[str],
+    additions: list[tuple[str, str, str]],
+) -> None:
+    """Atomically update git index entries via NUL-delimited --index-info (no working-tree path writes)."""
+    if not removals and not additions:
+        return
+    zero_sha = "0" * (len(additions[0][1]) if additions else 40)
+    records: list[bytes] = []
+    for path in sorted(removals):
+        records.append(f"0 {zero_sha}\t{path}\0".encode())
+    for git_mode, sha, path in sorted(additions, key=lambda item: item[2]):
+        records.append(f"{git_mode} {sha}\t{path}\0".encode())
+    run_git(git_bin, repo, ["update-index", "-z", "--index-info"], max_bytes=65536, stdin_data=b"".join(records))
 
 
 def verify_git_repo_root(git_bin: str, repo: Path, root_fd: int) -> None:
@@ -865,11 +968,24 @@ def build_plan(
         post_move_files.add(report_path)
 
     folded_seen: dict[str, str] = {}
+    ancestor_dirs: dict[str, str] = {}
     for path in sorted(post_move_files):
         key = fold_path_key(path)
         if key in folded_seen and folded_seen[key] != path:
             raise DocMoveError(f"case-colliding paths in resulting tree: {q(folded_seen[key])} and {q(path)}")
         folded_seen[key] = path
+        parts = path.split("/")
+        for depth in range(1, len(parts)):
+            prefix = "/".join(parts[:depth])
+            prefix_key = fold_path_key(prefix)
+            ancestor_dirs.setdefault(prefix_key, path)
+
+    for path in sorted(post_move_files):
+        key = fold_path_key(path)
+        if key in ancestor_dirs:
+            raise DocMoveError(
+                f"file/directory prefix collision in resulting tree: {q(path)} and {q(ancestor_dirs[key])}"
+            )
 
     # Verify stub targets resolve to post-move files (or known split destinations).
     split_dests = {r.destination for r in rows if r.action == "split-into"}
@@ -1115,6 +1231,8 @@ def _parse_inline_destination(text: str, open_paren: int) -> tuple[int, int, int
     Bounded to prevent quadratic scanning on malformed input.
     """
     n = len(text)
+    if text.find(")", open_paren + 1, min(n, open_paren + MAX_LINK_DEST_LEN + MAX_LINK_TITLE_LEN + 64)) == -1:
+        return None
     i = open_paren + 1
     while i < n and text[i] in (" ", "\t"):
         i += 1
@@ -1397,12 +1515,31 @@ def _rewrite_link_target(
     return f"{rel_new}{query}{frag}"
 
 
+def _find_wikilink_end(text: str, start: int) -> int:
+    """Return index of closing ']]' for a wikilink starting at '[[' or -1 in bounded O(1) time."""
+    n = len(text)
+    limit = min(n, start + 2 + MAX_WIKILINK_LEN)
+    i = start + 2
+    while i < limit:
+        ch = text[i]
+        if ch in ("[", "\n", "\r"):
+            return -1
+        if ch == "]" and i + 1 < limit and text[i + 1] == "]":
+            return i
+        i += 1
+    return -1
+
+
 def _rewrite_wikilink_inner(
     inner: str,
     *,
     old_dir: str,
     move_map: dict[str, str],
+    post_move_files: frozenset[str],
     subfolder: str,
+    strict: bool,
+    src_label: str,
+    broken_links: list[str],
 ) -> str:
     """Rewrite [[Target]], [[Target#Frag]], [[Target|Alias]], or [[Target#Frag|Alias]]."""
     alias_sep = ""
@@ -1417,7 +1554,11 @@ def _rewrite_wikilink_inner(
         page_part, frag_rest = target_part.split("#", 1)
         frag = f"#{frag_rest}"
     clean_page = page_part.strip()
-    if not clean_page or "/" in clean_page or "\\" in clean_page:
+    if not clean_page:
+        return inner
+    if "/" in clean_page or "\\" in clean_page:
+        if strict:
+            broken_links.append(f"{src_label}: unresolved wikilink {q(inner)}")
         return inner
 
     fname = clean_page if clean_page.endswith(".md") else f"{clean_page}.md"
@@ -1438,6 +1579,11 @@ def _rewrite_wikilink_inner(
             dst_base = posixpath.basename(dst)
             new_name = dst_base if had_ext else dst_base.removesuffix(".md")
             return f"{new_name}{frag}{alias_sep}{alias}"
+    for cand in search_paths:
+        if cand in post_move_files:
+            return inner
+    if strict:
+        broken_links.append(f"{src_label}: unresolved wikilink {q(inner)}")
     return inner
 
 
@@ -1501,8 +1647,6 @@ def _rewrite_prose_chunk(
     out: list[str] = []
     i = 0
     n = len(chunk)
-    no_wikilink_close = False
-    no_paren_close = False
 
     while i < n:
         # At line start: check single-line or two-line reference link definitions.
@@ -1555,14 +1699,19 @@ def _rewrite_prose_chunk(
             continue
 
         # Wikilink [[Target]] / [[Target|Alias]]
-        if not no_wikilink_close and chunk.startswith("[[", i):
-            close_idx = chunk.find("]]", i + 2)
-            if close_idx == -1:
-                no_wikilink_close = True
-            elif "[" not in chunk[i + 2 : close_idx] and "\n" not in chunk[i + 2 : close_idx]:
+        if chunk.startswith("[[", i):
+            close_idx = _find_wikilink_end(chunk, i)
+            if close_idx != -1:
                 inner = chunk[i + 2 : close_idx]
                 rewritten_inner = _rewrite_wikilink_inner(
-                    inner, old_dir=old_dir, move_map=move_map, subfolder=subfolder
+                    inner,
+                    old_dir=old_dir,
+                    move_map=move_map,
+                    post_move_files=post_move_files,
+                    subfolder=subfolder,
+                    strict=strict,
+                    src_label=src_label,
+                    broken_links=broken_links,
                 )
                 out.append("[[")
                 out.append(rewritten_inner)
@@ -1571,7 +1720,7 @@ def _rewrite_prose_chunk(
                 continue
 
         # Inline link/image destination: ](...)
-        if not no_paren_close and chunk[i] == "]" and i + 1 < n and chunk[i + 1] == "(":
+        if chunk[i] == "]" and i + 1 < n and chunk[i + 1] == "(":
             parsed = _parse_inline_destination(chunk, i + 1)
             if parsed is not None:
                 dest_start, dest_end, close_paren, _is_angle = parsed
@@ -1592,8 +1741,6 @@ def _rewrite_prose_chunk(
                 out.append(chunk[dest_end : close_paren + 1])
                 i = close_paren + 1
                 continue
-            if chunk.find(")", i + 2) == -1:
-                no_paren_close = True
 
         out.append(chunk[i])
         i += 1
@@ -1698,8 +1845,6 @@ def _normalize_inline_links_for_check(line: str) -> str:
     out: list[str] = []
     i = 0
     n = len(line)
-    no_wikilink_close = False
-    no_paren_close = False
     while i < n:
         if line[i] == "\\" and i + 1 < n:
             out.append(line[i : i + 2])
@@ -1723,11 +1868,9 @@ def _normalize_inline_links_for_check(line: str) -> str:
                 out.append(line[i:j])
                 i = j
             continue
-        if not no_wikilink_close and line.startswith("[[", i):
-            close_idx = line.find("]]", i + 2)
-            if close_idx == -1:
-                no_wikilink_close = True
-            elif "[" not in line[i + 2 : close_idx]:
+        if line.startswith("[[", i):
+            close_idx = _find_wikilink_end(line, i)
+            if close_idx != -1:
                 inner = line[i + 2 : close_idx]
                 if "|" in inner:
                     _, alias = inner.split("|", 1)
@@ -1736,14 +1879,12 @@ def _normalize_inline_links_for_check(line: str) -> str:
                     out.append("[[<LINK>]]")
                 i = close_idx + 2
                 continue
-        if not no_paren_close and line[i] == "]" and i + 1 < n and line[i + 1] == "(":
+        if line[i] == "]" and i + 1 < n and line[i + 1] == "(":
             parsed = _parse_inline_destination(line, i + 1)
             if parsed is not None:
                 out.append("](<LINK>)")
                 i = parsed[2] + 1
                 continue
-            if line.find(")", i + 2) == -1:
-                no_paren_close = True
         out.append(line[i])
         i += 1
     return "".join(out)
@@ -1772,6 +1913,58 @@ def _match_ref_def_header(line: str) -> tuple[str, str] | None:
     if j == i + 1 or j + 1 >= n or line[j + 1] != ":":
         return None
     return (line[i : j + 2], line[j + 2 :])
+
+
+def _is_ref_dest_line(line: str) -> bool:
+    """Return True only when line is a valid CommonMark link-reference destination line."""
+    if HEADING_RE.match(line) or THEMATIC_BREAK_RE.match(line) or LIST_MARKER_RE.match(line):
+        return False
+    stripped = line.lstrip(" \t")
+    if not stripped or stripped.startswith(">"):
+        return False
+    n = len(stripped)
+    i = 0
+    if stripped[0] == "<":
+        i = 1
+        limit = min(n, 1 + MAX_LINK_DEST_LEN)
+        while i < limit:
+            if stripped[i] == "\\" and i + 1 < limit:
+                i += 2
+                continue
+            if stripped[i] == ">":
+                i += 1
+                break
+            if stripped[i] in ("<", "\n", "\r"):
+                return False
+            i += 1
+        else:
+            return False
+    else:
+        limit = min(n, MAX_LINK_DEST_LEN)
+        while i < limit and stripped[i] not in (" ", "\t", "\n", "\r"):
+            i += 1
+        if i == 0:
+            return False
+    while i < n and stripped[i] in (" ", "\t"):
+        i += 1
+    if i == n:
+        return True
+    if stripped[i] not in ('"', "'", "("):
+        return False
+    close_q = ")" if stripped[i] == "(" else stripped[i]
+    i += 1
+    tlimit = min(n, i + MAX_LINK_TITLE_LEN)
+    while i < tlimit:
+        if stripped[i] == "\\" and i + 1 < tlimit:
+            i += 2
+            continue
+        if stripped[i] == close_q:
+            i += 1
+            break
+        i += 1
+    else:
+        return False
+    return stripped[i:].strip(" \t") == ""
 
 
 def _extract_normalized_counts(text: str) -> dict[str, int]:
@@ -1832,9 +2025,10 @@ def _extract_normalized_counts(text: str) -> dict[str, int]:
             continue
         if awaiting_ref_dest:
             awaiting_ref_dest = False
-            in_paragraph = False
-            counts["<LINK>"] = counts.get("<LINK>", 0) + 1
-            continue
+            if _is_ref_dest_line(cleaned):
+                in_paragraph = False
+                counts["<LINK>"] = counts.get("<LINK>", 0) + 1
+                continue
         ref_hdr = _match_ref_def_header(cleaned)
         if ref_hdr is not None and not in_paragraph:
             label_part, rest = ref_hdr
@@ -1914,12 +2108,10 @@ def _merge_rewritten_sources(entries: list[tuple[str, str]]) -> str:
 
 
 def _build_stub_content(stub_path: str, target_path: str) -> str:
-    """Build a deterministic one-line redirect stub with URL-safe link destination."""
+    """Build a deterministic one-line redirect stub with RFC 3986 percent-encoded link destination."""
     stub_dir = posixpath.dirname(stub_path) or "."
     rel_target = posixpath.relpath(target_path, start=stub_dir)
-    safe_target = (
-        rel_target.replace(" ", "%20").replace("(", "%28").replace(")", "%29").replace("<", "%3C").replace(">", "%3E")
-    )
+    safe_target = urllib.parse.quote(rel_target, safe="/-_.~")
     label = posixpath.basename(target_path).removesuffix(".md")
     return f"Moved to [{escape_md_cell(label)}]({safe_target}).\n"
 
@@ -2075,25 +2267,21 @@ def execute_docmove(
         if dry_run:
             return stats
 
-        # Step 3: Execute git mv / git rm in topological order, then write rewritten files atomically.
-        for group in plan.groups:
-            dst = group.destination
-            ensure_parent_dirs_confined(root_fd, dst)
-            source_paths = [row.repo_path for row in group.sources]
-            if dst in source_paths:
-                # Destination is already one of the sources in this merge group: keep it in place
-                # and remove the other merged sources so git mv never collides with an existing dst.
-                for src_path in source_paths:
-                    if src_path != dst:
-                        run_git(git_bin, repo, ["rm", "--", src_path])
-            else:
-                primary = source_paths[0]
-                run_git(git_bin, repo, ["mv", "--", primary, dst])
-                for src_path in source_paths[1:]:
-                    run_git(git_bin, repo, ["rm", "--", src_path])
-
+        # Step 3: Perform all working-tree mutations through descriptor-confined dir_fd operations
+        # and update the git index directly via plumbing (git never writes working-tree paths).
+        index_additions: list[tuple[str, str, str]] = []
         for dst, (content, mode) in sorted(dest_contents.items()):
-            atomic_write_confined(root_fd, dst, content.encode("utf-8"), mode=mode)
+            encoded = content.encode("utf-8")
+            atomic_write_confined(root_fd, dst, encoded, mode=mode)
+            blob_sha = hash_object_bytes(git_bin, repo, encoded)
+            git_mode = "100755" if (mode & 0o111) else "100644"
+            index_additions.append((git_mode, blob_sha, dst))
+
+        removed_sources = sorted(set(plan.move_map) - set(dest_contents))
+        update_git_index(git_bin, repo, removals=removed_sources, additions=index_additions)
+
+        for src_path in removed_sources:
+            unlink_confined(root_fd, src_path)
 
         for rel_path, (content, mode) in sorted(rewritten_unmoved_md.items()):
             atomic_write_confined(root_fd, rel_path, content.encode("utf-8"), mode=mode)
