@@ -527,9 +527,9 @@ PY
 detect_dropped_checks() {
   dropped_checks=()
   [ ${#old_workflows[@]} -gt 0 ] || return 0
-  local line py_pid
-  exec 3< <(
-    python3 - "$path" "${old_workflows[@]}" <<'PY'
+  local py_dropped
+  py_dropped=$(
+    cat <<'PY'
 import os
 import re
 import stat
@@ -544,6 +544,7 @@ except ImportError:
 
 root = Path(sys.argv[1]).resolve(strict=True)
 names = sys.argv[2:22]  # cap at 20 replaced workflows
+tracked = [p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]
 MAX_BYTES = 262144
 MAX_ITEMS = 50
 MAX_LEN = 160
@@ -575,6 +576,19 @@ SAFE_EXECUTABLES = frozenset({
     "go",
     "cargo",
 })
+SAFE_SUBCOMMANDS = frozenset({
+    "unittest",
+    "discover",
+    "check",
+    "format",
+    "test",
+    "validate",
+    "lint",
+    "fmt",
+    "build",
+    "doctest",
+    "compileall",
+})
 FORBIDDEN_FLAGS = frozenset({
     "-c",
     "-e",
@@ -595,8 +609,23 @@ FORBIDDEN_FLAGS = frozenset({
     "--data",
 })
 SAFE_TOKEN = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
+SAFE_FLAG = re.compile(r"^(?:-[A-Za-z]|--[a-z][a-z0-9-]{1,20})$")
 SAFE_LABEL = re.compile(r"^[A-Za-z0-9._/ -]{1,60}$")
 OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9_-]{24,}")
+
+tracked_paths: set[str] = {"."}
+for rel in tracked:
+    tracked_paths.add(rel)
+    tracked_paths.add("./" + rel)
+    parts = rel.split("/")
+    for i in range(1, len(parts)):
+        d = "/".join(parts[:i])
+        tracked_paths.add(d)
+        tracked_paths.add("./" + d)
+
+
+def has_opaque_segment(text: str) -> bool:
+    return any(OPAQUE_TOKEN.search(seg) for seg in re.split(r"[/\s]+", text) if seg)
 
 
 def is_safe_command(line: str) -> bool:
@@ -606,17 +635,18 @@ def is_safe_command(line: str) -> bool:
     if tokens[0] not in SAFE_EXECUTABLES:
         return False
     for tok in tokens[1:]:
-        if not SAFE_TOKEN.fullmatch(tok):
+        if not SAFE_TOKEN.fullmatch(tok) or has_opaque_segment(tok):
             return False
-        if tok.lower() in FORBIDDEN_FLAGS:
-            return False
-        if OPAQUE_TOKEN.search(tok) and "/" not in tok:
-            return False
+        if tok in SAFE_SUBCOMMANDS or tok in tracked_paths:
+            continue
+        if SAFE_FLAG.fullmatch(tok) and tok.lower() not in FORBIDDEN_FLAGS:
+            continue
+        return False
     return True
 
 
 def is_safe_label(text: str) -> bool:
-    return bool(SAFE_LABEL.fullmatch(text)) and not OPAQUE_TOKEN.search(text)
+    return bool(SAFE_LABEL.fullmatch(text)) and not has_opaque_segment(text)
 
 
 def sanitize(text: str) -> str:
@@ -746,6 +776,12 @@ out = sys.stdout.buffer
 for item in results:
     out.write(item.encode("utf-8") + b"\0")
 PY
+  )
+  local line py_pid
+  exec 3< <(
+    if [ ${#tracked_files[@]} -gt 0 ]; then
+      printf '%s\0' "${tracked_files[@]}"
+    fi | python3 -c "$py_dropped" "$path" "${old_workflows[@]}"
   )
   py_pid=$!
   while IFS= read -r -d '' -u 3 line; do

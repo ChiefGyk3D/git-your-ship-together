@@ -1126,6 +1126,7 @@ def test_replaced_workflow_secret_bearing_commands_are_redacted(tmp_path):
             "        run: |\n"
             "          curl -H 'Authorization: Bearer literal-secret-value' https://api.example.com\n"
             "          curl -H'PRIVATE-TOKEN: private-token-secret' https://api.example.com\n"
+            "          python3 scripts/tok_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\n"
             "          python3 scripts/validate.py\n"
         ),
     }
@@ -1136,6 +1137,8 @@ def test_replaced_workflow_secret_bearing_commands_are_redacted(tmp_path):
     assert "literal-secret-value" not in ci_text
     assert "private-token-secret" not in stdout
     assert "private-token-secret" not in ci_text
+    assert "tok_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345" not in stdout
+    assert "tok_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345" not in ci_text
     assert "custom run step omitted" in stdout
     assert "custom run step omitted" in ci_text
     assert "python3 scripts/validate.py" in stdout
