@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 from test_container_release_digests import RELEASE
+from test_container_release_secret_skip import REAL_PATH, SCANNED, SKIPPED
 from test_workflows import jobs, load, steps_of
 
 REPO = Path(__file__).resolve().parent.parent
@@ -413,3 +414,116 @@ def test_elevated_findings_section_is_bounded(tmp_path):
     out = run(tmp_path, sarif(rules, results), gate="CRITICAL,HIGH", outcome="failure")
     assert out.returncode == 0
     assert "and 10 more findings with higher severity metadata" in out.stdout
+
+
+def test_site_packages_regex_matches_workflow_allow_rule():
+    text = SCRIPT.read_text()
+    assert f'SITE_PACKAGES = re.compile(r"{REAL_PATH}")' in text
+
+
+@pytest.mark.parametrize("path", SKIPPED)
+def test_hint_is_emitted_for_every_eligible_site_packages_root(tmp_path, path):
+    out = run(tmp_path, sarif([SECRET], [result("gcp-service-account", path)]))
+    assert out.returncode == 0
+    assert out.stdout.splitlines()[-1] == HINT
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        *SCANNED,
+        "site-packages/keys.py",
+        "opt/venv/lib/python3.14/site-packages/../../app/secret.py",
+        "opt/venv/lib/python3.14/site-packages/a\\..\\..\\app/secret.py",
+        "opt/venv/lib/python\u0663.\u0661\u0662/site-packages/x.py",
+    ],
+)
+def test_hint_is_withheld_for_ineligible_paths(tmp_path, path):
+    out = run(tmp_path, sarif([SECRET], [result("gcp-service-account", path)]))
+    assert out.returncode == 0
+    assert "skip-secret-scan-in-site-packages" not in out.stdout
+
+
+def test_hint_is_withheld_when_ineligible_secret_sits_past_max_rows(tmp_path):
+    results = [result("gcp-service-account", f"opt/venv/lib/python3.14/site-packages/p{i:03d}.py") for i in range(60)]
+    results.append(result("gcp-service-account", "zzz/site-packages/keys.py"))
+    out = run(tmp_path, sarif([SECRET], results))
+    assert out.returncode == 0
+    assert "and 11 more (rule, path) pairs" in out.stdout
+    assert "skip-secret-scan-in-site-packages" not in out.stdout
+
+
+def test_hint_is_withheld_for_secret_hit_without_location(tmp_path):
+    out = run(tmp_path, sarif([SECRET], [{"ruleId": "gcp-service-account", "level": "error"}]))
+    assert out.returncode == 0
+    assert "(no path)" in out.stdout
+    assert "skip-secret-scan-in-site-packages" not in out.stdout
+
+
+@pytest.mark.parametrize("levels", [("warning", "error"), ("error", "warning")])
+def test_same_rule_and_path_with_different_severities_merges_to_one_row_with_highest_severity(tmp_path, levels):
+    plain = {"id": "CVE-2026-9001"}
+    results = [result("CVE-2026-9001", APP, level=lvl) for lvl in levels]
+    out = run(tmp_path, sarif([plain], results))
+    assert out.returncode == 0
+    lines = out.stdout.splitlines()
+    assert any("HIGH=1 MEDIUM=1" in ln and "total 2" in ln for ln in lines), out.stdout
+    rows = [ln for ln in lines if "CVE-2026-9001" in ln and APP in ln]
+    assert len(rows) == 1, rows
+    assert rows[0].split()[:4] == ["2", "other", "HIGH", "CVE-2026-9001"]
+
+
+@pytest.mark.parametrize("reverse_runs", [False, True])
+def test_same_rule_and_path_across_multiple_runs_merges_count_secret_and_severity(tmp_path, reverse_runs):
+    run_non_secret = {
+        "tool": {"driver": {"name": "Trivy", "rules": [rule("shared-rule", "vulnerability", "LOW", "2.0")]}},
+        "results": [result("shared-rule", APP, level="note")],
+    }
+    run_secret = {
+        "tool": {"driver": {"name": "Trivy", "rules": [rule("shared-rule", "secret", "HIGH", "8.0"), SECRET]}},
+        "results": [result("shared-rule", APP, level="error"), result("gcp-service-account", SITE, level="error")],
+    }
+    runs = [run_secret, run_non_secret] if reverse_runs else [run_non_secret, run_secret]
+    out = run(tmp_path, {"version": "2.1.0", "runs": runs})
+    assert out.returncode == 0
+    lines = out.stdout.splitlines()
+    assert any("HIGH=2 MEDIUM=0 LOW=1" in ln and "total 3" in ln for ln in lines), out.stdout
+    rows = [ln for ln in lines if "shared-rule" in ln and APP in ln]
+    assert len(rows) == 1, rows
+    assert rows[0].split()[:4] == ["2", "secret", "HIGH", "shared-rule"]
+    assert "skip-secret-scan-in-site-packages" not in out.stdout
+
+
+def test_row_cap_counts_unique_rule_path_pairs(tmp_path):
+    plain = {"id": "r-multi"}
+    results = []
+    for i in range(55):
+        p = f"pkg/f{i:03d}.py"
+        results.append(result("r-multi", p, level="warning"))
+        results.append(result("r-multi", p, level="error"))
+    out = run(tmp_path, sarif([plain], results))
+    assert out.returncode == 0
+    assert "HIGH=55 MEDIUM=55" in out.stdout and "total 110" in out.stdout
+    assert "... and 5 more (rule, path) pairs" in out.stdout
+
+
+def test_malformed_non_list_runs_tool_rules_and_results_are_handled(tmp_path):
+    out_bad_runs = run(tmp_path, {"version": "2.1.0", "runs": "not-a-list"})
+    assert out_bad_runs.returncode == 0
+    assert "No results in the SARIF." in out_bad_runs.stdout
+    assert "Traceback" not in out_bad_runs.stdout + out_bad_runs.stderr
+
+    doc = {
+        "version": "2.1.0",
+        "runs": [
+            123,
+            {"tool": "bad-tool", "results": [result("r-one", APP, level="warning")]},
+            {"tool": {"driver": "bad-driver"}, "results": "bad-results"},
+            {"tool": {"driver": {"rules": "bad-rules"}}, "results": [result("r-two", APP, level="error")]},
+        ],
+    }
+    out = run(tmp_path, doc)
+    assert out.returncode == 0
+    assert "HIGH=1 MEDIUM=1" in out.stdout and "total 2" in out.stdout
+    assert "r-one" in out.stdout and "r-two" in out.stdout
+    assert "Traceback" not in out.stdout + out.stderr

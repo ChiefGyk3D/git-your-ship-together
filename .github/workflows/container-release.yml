@@ -2108,7 +2108,7 @@ jobs:
           TRIVY_SEV_INT = {4: "CRITICAL", 3: "HIGH", 2: "MEDIUM", 1: "LOW", 0: "UNKNOWN"}
           LEVELS = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW"}
           VENDOR_KEYS = ("vendorSeverity", "vendor-severity", "VendorSeverity")
-          SITE_PACKAGES = re.compile(r"(^|/)site-packages/")
+          SITE_PACKAGES = re.compile(r"^(usr/(local/)?lib(64)?|opt/venv/lib)/python[0-9]+\.[0-9]+/site-packages/")
           VENDOR_NAME = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
           HINT = (
               "All secret hits are under site-packages: set skip-secret-scan-in-site-packages: true on this call "
@@ -2222,6 +2222,10 @@ jobs:
               return "secret" in tags_of(rule)[1]
 
 
+          def is_eligible_site_packages(path):
+              return bool(SITE_PACKAGES.search(path)) and "\\" not in path and ".." not in path.split("/")
+
+
           def rule_id_of(result):
               raw = result.get("ruleId")
               if isinstance(raw, str) and raw:
@@ -2262,20 +2266,24 @@ jobs:
           def summarize(doc, gate_severity="", scan_failed=False, limit_sarif=None):
               """Return diagnostic lines for a parsed SARIF document."""
               totals = dict.fromkeys(SEVERITIES, 0)
-              hits: dict[tuple[str, str, bool, str], int] = {}
+              hits: dict[tuple[str, str], tuple[int, bool, str]] = {}
               elevated: dict[tuple[str, str, str], set[tuple[str, str]]] = {}
               selected, gate_invalid = parse_gate_severity(gate_severity)
-              for run in doc.get("runs") or []:
+              raw_runs = doc.get("runs")
+              for run in raw_runs if isinstance(raw_runs, list) else []:
                   if not isinstance(run, dict):
                       continue
-                  driver = ((run.get("tool") or {}).get("driver")) or {}
+                  tool = run.get("tool")
+                  driver = tool.get("driver") if isinstance(tool, dict) else None
+                  raw_rules = driver.get("rules") if isinstance(driver, dict) else None
                   rules = {}
-                  for item in driver.get("rules") or []:
+                  for item in raw_rules if isinstance(raw_rules, list) else []:
                       if isinstance(item, dict):
                           rid = item.get("id")
                           if isinstance(rid, (str, int)) and not isinstance(rid, bool):
                               rules[rid] = item
-                  for result in run.get("results") or []:
+                  raw_results = run.get("results")
+                  for result in raw_results if isinstance(raw_results, list) else []:
                       if not isinstance(result, dict):
                           continue
                       rule_key, rule_label = rule_id_of(result)
@@ -2284,8 +2292,15 @@ jobs:
                       sev, signals = severity_signals(rule, result)
                       totals[sev] += 1
                       path = location_of(result)
-                      key = (rule_label, path, is_secret(rule), sev)
-                      hits[key] = hits.get(key, 0) + 1
+                      secret = is_secret(rule)
+                      key = (rule_label, path)
+                      prev = hits.get(key)
+                      if prev is None:
+                          hits[key] = (1, secret, sev)
+                      else:
+                          prev_count, prev_secret, prev_sev = prev
+                          best_sev = sev if SEV_RANK[sev] < SEV_RANK[prev_sev] else prev_sev
+                          hits[key] = (prev_count + 1, prev_secret or secret, best_sev)
                       higher = [(lbl, s) for lbl, s in signals if SEV_RANK[s] < SEV_RANK[sev]]
                       if higher:
                           ekey = (rule_label, path, sev)
@@ -2339,14 +2354,17 @@ jobs:
               if not hits:
                   lines.append("No results in the SARIF.")
                   return lines
-              order = sorted(hits.items(), key=lambda kv: (not kv[0][2], SEV_RANK[kv[0][3]], -kv[1], kv[0][0], kv[0][1]))
+              order = sorted(
+                  hits.items(),
+                  key=lambda kv: (not kv[1][1], SEV_RANK[kv[1][2]], -kv[1][0], kv[0][0], kv[0][1]),
+              )
               lines.append(f"{'COUNT':>6}  {'KIND':<6}  {'SEVERITY':<8}  RULE  PATH")
-              for (rule_id, path, secret, sev), count in order[:MAX_ROWS]:
+              for (rule_id, path), (count, secret, sev) in order[:MAX_ROWS]:
                   lines.append(f"{count:>6}  {'secret' if secret else 'other':<6}  {sev:<8}  {clean(rule_id)}  {clean(path)}")
               if len(order) > MAX_ROWS:
                   lines.append(f"... and {len(order) - MAX_ROWS} more (rule, path) pairs")
-              secret_paths = [path for (_, path, secret, _), _ in order if secret]
-              if secret_paths and all(SITE_PACKAGES.search(p) for p in secret_paths):
+              secret_paths = [path for (_, path), (_, secret, _) in order if secret]
+              if secret_paths and all(is_eligible_site_packages(p) for p in secret_paths):
                   lines.append(HINT)
               return lines
 
@@ -3546,7 +3564,7 @@ jobs:
           TRIVY_SEV_INT = {4: "CRITICAL", 3: "HIGH", 2: "MEDIUM", 1: "LOW", 0: "UNKNOWN"}
           LEVELS = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW"}
           VENDOR_KEYS = ("vendorSeverity", "vendor-severity", "VendorSeverity")
-          SITE_PACKAGES = re.compile(r"(^|/)site-packages/")
+          SITE_PACKAGES = re.compile(r"^(usr/(local/)?lib(64)?|opt/venv/lib)/python[0-9]+\.[0-9]+/site-packages/")
           VENDOR_NAME = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
           HINT = (
               "All secret hits are under site-packages: set skip-secret-scan-in-site-packages: true on this call "
@@ -3660,6 +3678,10 @@ jobs:
               return "secret" in tags_of(rule)[1]
 
 
+          def is_eligible_site_packages(path):
+              return bool(SITE_PACKAGES.search(path)) and "\\" not in path and ".." not in path.split("/")
+
+
           def rule_id_of(result):
               raw = result.get("ruleId")
               if isinstance(raw, str) and raw:
@@ -3700,20 +3722,24 @@ jobs:
           def summarize(doc, gate_severity="", scan_failed=False, limit_sarif=None):
               """Return diagnostic lines for a parsed SARIF document."""
               totals = dict.fromkeys(SEVERITIES, 0)
-              hits: dict[tuple[str, str, bool, str], int] = {}
+              hits: dict[tuple[str, str], tuple[int, bool, str]] = {}
               elevated: dict[tuple[str, str, str], set[tuple[str, str]]] = {}
               selected, gate_invalid = parse_gate_severity(gate_severity)
-              for run in doc.get("runs") or []:
+              raw_runs = doc.get("runs")
+              for run in raw_runs if isinstance(raw_runs, list) else []:
                   if not isinstance(run, dict):
                       continue
-                  driver = ((run.get("tool") or {}).get("driver")) or {}
+                  tool = run.get("tool")
+                  driver = tool.get("driver") if isinstance(tool, dict) else None
+                  raw_rules = driver.get("rules") if isinstance(driver, dict) else None
                   rules = {}
-                  for item in driver.get("rules") or []:
+                  for item in raw_rules if isinstance(raw_rules, list) else []:
                       if isinstance(item, dict):
                           rid = item.get("id")
                           if isinstance(rid, (str, int)) and not isinstance(rid, bool):
                               rules[rid] = item
-                  for result in run.get("results") or []:
+                  raw_results = run.get("results")
+                  for result in raw_results if isinstance(raw_results, list) else []:
                       if not isinstance(result, dict):
                           continue
                       rule_key, rule_label = rule_id_of(result)
@@ -3722,8 +3748,15 @@ jobs:
                       sev, signals = severity_signals(rule, result)
                       totals[sev] += 1
                       path = location_of(result)
-                      key = (rule_label, path, is_secret(rule), sev)
-                      hits[key] = hits.get(key, 0) + 1
+                      secret = is_secret(rule)
+                      key = (rule_label, path)
+                      prev = hits.get(key)
+                      if prev is None:
+                          hits[key] = (1, secret, sev)
+                      else:
+                          prev_count, prev_secret, prev_sev = prev
+                          best_sev = sev if SEV_RANK[sev] < SEV_RANK[prev_sev] else prev_sev
+                          hits[key] = (prev_count + 1, prev_secret or secret, best_sev)
                       higher = [(lbl, s) for lbl, s in signals if SEV_RANK[s] < SEV_RANK[sev]]
                       if higher:
                           ekey = (rule_label, path, sev)
@@ -3777,14 +3810,17 @@ jobs:
               if not hits:
                   lines.append("No results in the SARIF.")
                   return lines
-              order = sorted(hits.items(), key=lambda kv: (not kv[0][2], SEV_RANK[kv[0][3]], -kv[1], kv[0][0], kv[0][1]))
+              order = sorted(
+                  hits.items(),
+                  key=lambda kv: (not kv[1][1], SEV_RANK[kv[1][2]], -kv[1][0], kv[0][0], kv[0][1]),
+              )
               lines.append(f"{'COUNT':>6}  {'KIND':<6}  {'SEVERITY':<8}  RULE  PATH")
-              for (rule_id, path, secret, sev), count in order[:MAX_ROWS]:
+              for (rule_id, path), (count, secret, sev) in order[:MAX_ROWS]:
                   lines.append(f"{count:>6}  {'secret' if secret else 'other':<6}  {sev:<8}  {clean(rule_id)}  {clean(path)}")
               if len(order) > MAX_ROWS:
                   lines.append(f"... and {len(order) - MAX_ROWS} more (rule, path) pairs")
-              secret_paths = [path for (_, path, secret, _), _ in order if secret]
-              if secret_paths and all(SITE_PACKAGES.search(p) for p in secret_paths):
+              secret_paths = [path for (_, path), (_, secret, _) in order if secret]
+              if secret_paths and all(is_eligible_site_packages(p) for p in secret_paths):
                   lines.append(HINT)
               return lines
 
