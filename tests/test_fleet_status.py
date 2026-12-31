@@ -1898,3 +1898,100 @@ def test_upstream_action_releases_compares_versions_handles_errors_rate_limits_a
     assert by_act["github/codeql-action"]["status"] == "n/a"
     assert "/repos/github/codeql-action/releases/latest" not in fake.paths()
     assert "rate-limited; remaining actions marked n/a" in md
+
+
+# --- Daybreak Round 1 regression tests (F-01 through F-05) ----------------------------------------------------
+
+
+def test_daybreak_f01_explicit_expired_exception_status_is_never_downgraded_to_active(tmp_path):
+    today = dt.date(2026, 12, 31)
+    exc_dir = tmp_path / "exceptions"
+    exc_dir.mkdir()
+    (exc_dir / "EX-0004-expired-future.md").write_text(
+        "# EX-0004\n\n| Field | Value |\n|---|---|\n| ID | EX-0004 |\n| Status | expired |\n| Expires | 2027-01-10 |\n",
+        encoding="utf-8",
+    )
+    res = fs.read_security_exceptions(exc_dir, today)
+    assert res["status"] == "ok"
+    assert res["active"] == 0 and res["expired"] == 1
+    assert res["entries"] == [{"id": "EX-0004", "status": "expired", "expires": "2027-01-10", "days_left": 10}]
+
+
+def test_daybreak_f02_unpinned_local_canonical_action_fails_closed(tmp_path):
+    wf_dir = tmp_path / "unpinned-wf"
+    wf_dir.mkdir()
+    (wf_dir / "ci.yml").write_text(
+        "name: CI\njobs:\n  j:\n    steps:\n      - uses: step-security/harden-runner@v2.24.1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(fs.LocalReadError, match="unpinned canonical action"):
+        fs.load_canonical_action_pins(wf_dir)
+
+    code, _, _, doc = go(tmp_path, extra=["--workflows-dir", str(wf_dir), "--skip-action-releases"])
+    assert code == 0
+    assert all(r["action_pins"]["status"] == "n/a" for r in doc["repos"])
+    assert doc["totals"]["action_pins_behind"] is None
+
+
+def test_daybreak_f03_active_exception_requires_leading_expires_date(tmp_path):
+    today = dt.date(2026, 12, 31)
+    bad_text = (
+        "# EX-0005\n\n| Field | Value |\n|---|---|\n| ID | EX-0005 |\n| Status | active |\n"
+        "| Expires | no expiry; review 2099-01-01 |\n"
+    )
+    with pytest.raises(fs.LocalReadError):
+        fs.parse_security_exception("EX-0005-bad-expires.md", bad_text, today)
+
+    exc_dir = tmp_path / "exceptions"
+    exc_dir.mkdir()
+    (exc_dir / "EX-0005-bad-expires.md").write_text(bad_text, encoding="utf-8")
+    assert fs.read_security_exceptions(exc_dir, today)["status"] == "n/a"
+
+    # Valid leading date with trailing upstream note still succeeds.
+    good_text = (
+        "# EX-0006\n\n| Field | Value |\n|---|---|\n| ID | EX-0006 |\n| Status | active |\n"
+        "| Expires | 2027-01-10 (or earlier if upstream fixes #1) |\n"
+    )
+    parsed = fs.parse_security_exception("EX-0006-good.md", good_text, today)
+    assert parsed == {"id": "EX-0006", "status": "active", "expires": "2027-01-10", "days_left": 10}
+
+
+def test_daybreak_f04_request_cap_during_optional_action_releases_preserves_fleet_report(tmp_path):
+    wf_dir = tmp_path / "canonical-wf"
+    _write_canonical_workflows(wf_dir)
+    routes = fleet()
+    routes["/repos/step-security/harden-runner/releases/latest"] = Reply(200, {"tag_name": "v2.25.0"})
+    routes["/repos/actions/checkout/releases/latest"] = Reply(200, {"tag_name": "v7.0.1"})
+
+    # Measure exact request count for fleet reads without action releases, then allow +1 for harden-runner only.
+    measure_dir = tmp_path / "measure"
+    capped_dir = tmp_path / "capped"
+    measure_dir.mkdir()
+    capped_dir.mkdir()
+    code0, fake0, _, _ = go(measure_dir, routes, extra=["--workflows-dir", str(wf_dir), "--skip-action-releases"])
+    assert code0 == 0
+    budget = len(fake0.calls) + 1
+
+    code, fake, md, doc = go(capped_dir, routes, extra=["--workflows-dir", str(wf_dir), "--max-requests", str(budget)])
+    assert code == 0 and md is not None and doc is not None
+    assert len(fake.calls) == budget
+    ar = doc["action_releases"]
+    assert ar["request_capped"] is True
+    assert ar["status"] == "partial"
+    assert ar["behind"] is None
+    assert doc["truncated"] is True
+    by_act = {a["action"]: a for a in ar["actions"]}
+    assert by_act["step-security/harden-runner"]["status"] == "behind"
+    assert by_act["actions/checkout"]["status"] == "n/a"
+    assert by_act["github/codeql-action"]["status"] == "n/a"
+    assert "request cap reached; remaining actions marked n/a" in md
+
+
+def test_daybreak_f05_yaml_block_scalar_boundary_under_dash_run_matches_yaml12():
+    old_sha = "a" * 40
+    # Indent 9 (> key col 8 of `      - run: |`) is block-scalar body and must be ignored.
+    inside_body = f"steps:\n      - run: |\n         uses: step-security/harden-runner@{old_sha} # v2.22.1\n"
+    assert fs.workflow_action_uses(inside_body) == []
+    # Indent 8 (== key col 8 of `      - run: |`) is a sibling YAML mapping key and must be detected.
+    sibling_key = f"steps:\n      - run: |\n          echo hi\n        uses: step-security/harden-runner@{old_sha}\n"
+    assert fs.workflow_action_uses(sibling_key) == [("step-security/harden-runner", old_sha, None)]

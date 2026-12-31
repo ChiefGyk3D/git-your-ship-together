@@ -432,7 +432,7 @@ def load_canonical_action_pins(workflows_dir: Path, *, confine_to: Path | None =
             text = _read_file_in_dirfd(dfd, name)
             for action_repo, ref, version in workflow_action_uses(text):
                 if not SHA40.fullmatch(ref):
-                    continue
+                    raise LocalReadError(f"unpinned canonical action in {name}: {action_repo}@{ref}")
                 sha = ref.lower()
                 key = action_repo.lower()
                 existing = pins.get(key)
@@ -766,8 +766,11 @@ def parse_security_exception(filename: str, text: str, today: dt.date) -> dict:
     if raw_status not in ("active", "expired", "closed", "reverted"):
         raise LocalReadError(f"unknown exception status {raw_status!r} in {filename}")
 
-    expires_raw = fields.get("expires", "")
-    date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", expires_raw)
+    expires_clean = fields.get("expires", "").strip("*_` ")
+    if raw_status in ("closed", "reverted"):
+        date_match = re.match(r"^(?:was\s+)?(\d{4}-\d{2}-\d{2})(?:$|[\s,;(:])", expires_clean, re.IGNORECASE)
+    else:
+        date_match = re.match(r"^(\d{4}-\d{2}-\d{2})(?:$|[\s,;(:])", expires_clean)
     expires_str: str | None = None
     expires_date: dt.date | None = None
     if date_match:
@@ -780,11 +783,11 @@ def parse_security_exception(filename: str, text: str, today: dt.date) -> dict:
     if raw_status in ("closed", "reverted"):
         return {"id": expected_id, "status": raw_status, "expires": expires_str, "days_left": None}
     if expires_date is None:
-        raise LocalReadError(f"active exception {expected_id} has no valid YYYY-MM-DD expires date")
+        raise LocalReadError(f"active exception {expected_id} has no valid leading YYYY-MM-DD expires date")
     days_left = (expires_date - today).days
     return {
         "id": expected_id,
-        "status": "expired" if days_left < 0 else "active",
+        "status": "expired" if (raw_status == "expired" or days_left < 0) else "active",
         "expires": expires_str,
         "days_left": days_left,
     }
@@ -1259,6 +1262,7 @@ def read_action_releases(client: Client, canonical_pins: dict[str, dict] | None)
             "unreadable": None,
             "truncated": False,
             "rate_limited": False,
+            "request_capped": False,
             "actions": [],
         }
     primary_lower = PRIMARY_ACTION.lower()
@@ -1268,17 +1272,22 @@ def read_action_releases(client: Client, canonical_pins: dict[str, dict] | None)
 
     actions: list[dict] = []
     rate_limited = False
+    request_capped = False
     for key in ordered_keys:
         info = canonical_pins[key]
         action = info["action"]
         pinned = info["version"] if isinstance(info.get("version"), str) and info["version"] else "unknown"
-        if rate_limited:
+        if rate_limited or request_capped:
             actions.append({"action": action, "pinned": pinned, "latest": "n/a", "status": "n/a"})
             continue
         try:
             status, body = client.get(f"/repos/{quote_repo(action)}/releases/latest")
         except RateLimitStop:
             rate_limited = True
+            actions.append({"action": action, "pinned": pinned, "latest": "n/a", "status": "n/a"})
+            continue
+        except Stop:
+            request_capped = True
             actions.append({"action": action, "pinned": pinned, "latest": "n/a", "status": "n/a"})
             continue
         if (
@@ -1300,7 +1309,11 @@ def read_action_releases(client: Client, canonical_pins: dict[str, dict] | None)
 
     unreadable = sum(a["status"] == "n/a" for a in actions)
     unknown = sum(a["status"] == "unknown" for a in actions)
-    behind = None if (unreadable or unknown or truncated) else sum(a["status"] == "behind" for a in actions)
+    behind = (
+        None
+        if (unreadable or unknown or truncated or request_capped)
+        else sum(a["status"] == "behind" for a in actions)
+    )
     if actions and unreadable == len(actions):
         overall = "n/a"
     elif unreadable:
@@ -1313,6 +1326,7 @@ def read_action_releases(client: Client, canonical_pins: dict[str, dict] | None)
         "unreadable": unreadable,
         "truncated": truncated,
         "rate_limited": rate_limited,
+        "request_capped": request_capped,
         "actions": actions,
     }
 
@@ -1610,7 +1624,14 @@ def render(report: dict) -> str:
                 lines.append(f"  - `{cell(item['id'])}`: {cell(item['status'])}{exp_note}")
             else:
                 days = item["days_left"]
-                countdown = f"expired by {abs(days)}d" if days < 0 else ("due today" if days == 0 else f"{days}d left")
+                if days < 0:
+                    countdown = f"expired by {abs(days)}d"
+                elif item["status"] == "expired":
+                    countdown = f"marked expired ({days}d before listed date)"
+                elif days == 0:
+                    countdown = "due today"
+                else:
+                    countdown = f"{days}d left"
                 lines.append(
                     f"  - `{cell(item['id'])}`: {cell(item['status'])}, expires {cell(item['expires'])} ({countdown})"
                 )
@@ -1631,6 +1652,8 @@ def render(report: dict) -> str:
         rel_notes = []
         if ar.get("rate_limited"):
             rel_notes.append("rate-limited; remaining actions marked n/a")
+        if ar.get("request_capped"):
+            rel_notes.append("request cap reached; remaining actions marked n/a")
         if ar.get("truncated"):
             rel_notes.append(f"truncated to {len(items)} actions")
         rel_note = f" ({'; '.join(rel_notes)})" if rel_notes else ""
@@ -1716,6 +1739,7 @@ def run(
             "unreadable": None,
             "truncated": False,
             "rate_limited": False,
+            "request_capped": False,
             "actions": [],
         }
 
@@ -1732,6 +1756,7 @@ def run(
             or summary_totals["protection_truncated"]
             or summary_totals["stuck_runs_truncated"]
             or action_releases["truncated"]
+            or action_releases["request_capped"]
             or skipped_repos
         ),
         "totals": summary_totals,
