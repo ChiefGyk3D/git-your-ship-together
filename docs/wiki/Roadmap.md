@@ -360,7 +360,7 @@ Filed 2026-10-07 after #109, as epic **#115** (nine items, in order), each to cl
 - **#116** Authenticated DAST: ZAP context and user for the full and api scans. Shipped in v1.15.0 (#127).
 - **#117** Post-release vulnerability rescans in `verify-published.yml`. Shipped in v1.16.0 (#130).
 - **#118** Semgrep pack selection by content: Dockerfile, Terraform, OWASP Top Ten.
-- **#119** Licence audit of the whole dependency tree in `security.yml`.
+- **#119** Licence audit of the whole dependency tree in `security.yml` (`license-audit` job and `scripts/check_licenses.py`, stdlib-only full-tree metadata audit with the `dependency-review` denylist default).
 - **#120** Fuzz corpus persistence outside anything a pull request can write.
 - **#121** Block-mode egress for this repository's own CI jobs (`security-self.yml` moved to `block` in v1.45.0 (#511,
   #516); `ci.yml` direct `harden-runner` jobs remain open).

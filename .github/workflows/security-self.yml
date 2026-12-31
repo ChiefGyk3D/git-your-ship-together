@@ -56,5 +56,9 @@ jobs:
         pkg:npm/%40img/sharp-libvips-linux-x64,
         pkg:npm/%40img/sharp-libvips-linuxmusl-arm64,
         pkg:npm/%40img/sharp-libvips-linuxmusl-x64
+      # Google's atheris is Apache-2.0 upstream (github.com/google/atheris) and is a dev-only
+      # fuzzing tool, not linked or shipped, but its PyPI wheel omits License-Expression,
+      # License, and Classifier license metadata so the fail-closed audit reports it as UNKNOWN.
+      license-audit-allow-packages: pkg:pypi/atheris
       audit-command: python3 scripts/audit_locks.py fixture/requirements.txt .github/requirements/*.txt
       scorecard: true
