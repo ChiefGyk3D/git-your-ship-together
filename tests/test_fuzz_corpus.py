@@ -304,9 +304,9 @@ def test_python_fuzz_passes_zizmor_pedantic():
     # CI enforces pedantic zizmor over every workflow (including python-fuzz.yml) in its own unconditional `zizmor` job.
     ci_doc = yaml.safe_load((WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8"))
     zizmor_job = ci_doc["jobs"]["zizmor"]
-    assert "if" not in zizmor_job and zizmor_job.get("continue-on-error") is not True
+    assert "if" not in zizmor_job and "continue-on-error" not in zizmor_job
     zizmor_step = next(s for s in zizmor_job["steps"] if str(s.get("uses", "")).startswith("zizmorcore/zizmor-action@"))
-    assert "if" not in zizmor_step and zizmor_step.get("continue-on-error") is not True
+    assert "if" not in zizmor_step and "continue-on-error" not in zizmor_step
     assert zizmor_step["with"]["persona"] == "pedantic"
     assert zizmor_step["with"].get("inputs") in (None, ".")
     gate = ci_doc["jobs"]["ci-green"]
