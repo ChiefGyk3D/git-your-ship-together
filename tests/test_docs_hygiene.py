@@ -115,21 +115,26 @@ def test_lychee_config_is_valid_bounded_and_excludes_private_ips() -> None:
         compiled.append(re.compile(pattern))
 
     # Every exclusion must match only its intended non-checkable targets, never real public docs URLs.
-    must_check = (
-        "https://github.com/ChiefGyk3D/git-your-ship-together/releases",
-        "https://github.com/ChiefGyk3D/git-your-ship-together/wiki",
-        "https://docs.github.com/en/actions/concepts/security/github_token",
-        "https://api.scorecard.dev/projects/github.com/ChiefGyk3D/git-your-ship-together/badge",
-        "https://owasp.org/www-project-threat-dragon/",
+    allowed_doc_excludes = {
+        "https://github.com/settings/apps/new",
+        "https://github.com/ChiefGyk3D/git-your-ship-together/security/advisories/new",
+    }
+    doc_urls: set[str] = set()
+    for doc_path in (README_MD, SECURITY_MD, *sorted((REPO / "docs" / "wiki").glob("*.md"))):
+        body = re.sub(r"```.*?```", "", doc_path.read_text(encoding="utf-8"), flags=re.S)
+        body = re.sub(r"`[^`\n]+`", "", body)
+        for url in re.findall(r"https?://[^\s\)>\"`]+", body):
+            doc_urls.add(url.rstrip(".,;:"))
+    assert len(doc_urls) >= 15
+    excluded_doc_urls = {url for url in doc_urls if any(rx.search(url) for rx in compiled)}
+    assert excluded_doc_urls == allowed_doc_excludes, (
+        f".lychee.toml excluded unexpected live doc URLs: {sorted(excluded_doc_urls ^ allowed_doc_excludes)}"
     )
-    for url in must_check:
-        assert not any(rx.search(url) for rx in compiled), f".lychee.toml exclude over-broadly matches {url}"
 
     must_exclude = (
         "http://127.0.0.1:8080/health",
         "https://example.invalid/doc",
-        "https://github.com/settings/apps/new",
-        "https://github.com/ChiefGyk3D/git-your-ship-together/security/advisories/new",
+        *sorted(allowed_doc_excludes),
     )
     for url in must_exclude:
         assert any(rx.search(url) for rx in compiled), f".lychee.toml exclude missed expected URL {url}"
@@ -189,21 +194,24 @@ def test_link_check_workflow_triggers_permissions_pinning_and_bounds() -> None:
             assert "sudo" not in step["run"]
 
     # Every step `uses:` value must be an owner/repo@<40-hex> SHA pin (rejecting docker://, local, or tag refs),
-    # and every non-comment `uses:` line in the YAML must carry a `# vX.Y.Z` version comment.
+    # and every parsed `uses:` step must have a matching unquoted YAML `uses:` line with a `# vX.Y.Z` comment.
     uses_steps = [step["uses"] for step in steps if "uses" in step]
     assert len(uses_steps) == 3
     for uses_val in uses_steps:
         assert isinstance(uses_val, str)
         action_match = re.fullmatch(r"([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)@([0-9a-f]{40})", uses_val)
         assert action_match is not None, f"unpinned or non-SHA action reference: {uses_val!r}"
+    commented_uses: list[str] = []
     for line in raw.splitlines():
         if line.lstrip().startswith("#"):
             continue
-        if re.search(r"(?:^|[\s-])uses:\s*", line):
+        if re.search(r"""(?:^|[\s-])["']?uses["']?\s*:""", line):
             m = re.search(r"uses:\s*([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)@(\S+)(.*)$", line)
             assert m is not None, f"unexpected uses: line shape: {line!r}"
             assert SHA_RE.fullmatch(m.group(2)), line
             assert VERSION_COMMENT_RE.fullmatch(m.group(3)), line
+            commented_uses.append(f"{m.group(1)}@{m.group(2)}")
+    assert commented_uses == uses_steps, "every parsed uses step must match an unquoted SHA-pinned line with # vX.Y.Z"
 
     assert "timeout -k 5 300" in check["run"]
     assert "--config .lychee.toml" in check["run"]
