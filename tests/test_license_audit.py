@@ -389,7 +389,11 @@ def test_install_step_rejects_unhashed_comment_spoofed_symlink_and_over_limit(tm
         "-f ./wheels\n" + HASHED_LOCK,
         f"demo==1.0.0 --hash=sha256:{'a' * 64} --only-binary=:none:\n",
         f"demo @ file:///tmp/evil.tar.gz --hash=sha256:{'a' * 64}\n",
+        f"demo @ https://files.pythonhosted.org/packages/source/d/demo/demo-1.0.0.tar.gz --hash=sha256:{'a' * 64}\n",
+        f"https://files.pythonhosted.org/packages/source/d/demo/demo-1.0.0.tar.gz --hash=sha256:{'a' * 64}\n",
+        f"git+https://github.com/example/demo.git@deadbeef --hash=sha256:{'a' * 64}\n",
         f"./evil.tar.gz --hash=sha256:{'a' * 64}\n",
+        f"evil-1.0.0.tar.gz --hash=sha256:{'a' * 64}\n",
         HASHED_LOCK + "unhashed-second==1.0.0\n",
     ],
 )
@@ -600,7 +604,44 @@ def test_contradictory_legacy_license_or_classifier_with_license_expression_fail
     res_malformed = _run_cli(site_malformed, fail_on_unknown="false")
     assert res_malformed.returncode == 1 and "DENIED" in res_malformed.stdout
 
-    # Agreeing PEP 639 + legacy metadata (and multiline legacy prose) still passes.
+    # Regression for Daybreak R2-2: unparseable legacy License header alongside License-Expression
+    # must never silently pass as ALLOWED; recognizable denied IDs return DENIED, others return UNKNOWN.
+    site_unparseable_denied = tmp_path / "site-unparseable-denied"
+    _write_dist_info(
+        site_unparseable_denied,
+        "sneaky-semi",
+        "1.0.0",
+        license_expression="MIT",
+        license_header="GPL-3.0-only; see LICENSE",
+    )
+    res_ud = _run_cli(site_unparseable_denied, fail_on_unknown="false")
+    assert res_ud.returncode == 1 and "DENIED" in res_ud.stdout
+
+    site_unparseable_legacy_only = tmp_path / "site-unparseable-legacy"
+    _write_dist_info(
+        site_unparseable_legacy_only,
+        "sneaky-legacy-semi",
+        "1.0.0",
+        license_header="GPL-3.0-only; see LICENSE",
+        classifiers=["License :: OSI Approved :: MIT License"],
+    )
+    res_ulo = _run_cli(site_unparseable_legacy_only, fail_on_unknown="false")
+    assert res_ulo.returncode == 1 and "DENIED" in res_ulo.stdout
+
+    site_unparseable_unknown = tmp_path / "site-unparseable-unknown"
+    _write_dist_info(
+        site_unparseable_unknown,
+        "ambiguous-legacy",
+        "1.0.0",
+        license_expression="MIT",
+        license_header="Custom terms; see LICENSE",
+    )
+    res_uu = _run_cli(site_unparseable_unknown, fail_on_unknown="true")
+    assert res_uu.returncode == 1 and "UNKNOWN" in res_uu.stdout
+    res_uu_optout = _run_cli(site_unparseable_unknown, fail_on_unknown="false")
+    assert res_uu_optout.returncode == 0 and "::warning title=license-audit::" in res_uu_optout.stdout
+
+    # Agreeing PEP 639 + legacy metadata (and placeholder License: UNKNOWN) still passes.
     site_ok = tmp_path / "site-ok"
     _write_dist_info(
         site_ok,
@@ -615,10 +656,10 @@ def test_contradictory_legacy_license_or_classifier_with_license_expression_fail
     )
     _write_dist_info(
         site_ok,
-        "pep639-with-prose",
+        "pep639-with-placeholder",
         "1.0.0",
         license_expression="Apache-2.0",
-        license_header="Copyright 2026 Example Corp. " + ("All rights reserved. " * 15),
+        license_header="UNKNOWN",
     )
     res_ok = _run_cli(site_ok)
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr

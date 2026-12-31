@@ -521,12 +521,45 @@ def map_classifier(classifier: str) -> str | None:
     return None
 
 
-def parse_legacy_license_header(raw: str | None) -> tuple[ExprNode | None, str]:
+DENIED_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsspl(?:\b|[-_ ]?1\.0\b)", re.IGNORECASE), "SSPL-1.0"),
+    (re.compile(r"\bagpl[-_ ]?v?3(?:\.0)?\+", re.IGNORECASE), "AGPL-3.0-or-later"),
+    (re.compile(r"\bagpl[-_ ]?v?3(?:\.0)?\b", re.IGNORECASE), "AGPL-3.0-only"),
+    (re.compile(r"\blgpl[-_ ]?v?3(?:\.0)?\+", re.IGNORECASE), "LGPL-3.0-or-later"),
+    (re.compile(r"\blgpl[-_ ]?v?3(?:\.0)?\b", re.IGNORECASE), "LGPL-3.0-only"),
+    (re.compile(r"\blgpl[-_ ]?v?2\.1\+", re.IGNORECASE), "LGPL-2.1-or-later"),
+    (re.compile(r"\blgpl[-_ ]?v?2\.1\b", re.IGNORECASE), "LGPL-2.1-only"),
+    (re.compile(r"\blgpl[-_ ]?v?2(?:\.0)?\+", re.IGNORECASE), "LGPL-2.0-or-later"),
+    (re.compile(r"\blgpl[-_ ]?v?2(?:\.0)?\b", re.IGNORECASE), "LGPL-2.0-only"),
+    (re.compile(r"\bgpl[-_ ]?v?3(?:\.0)?\+", re.IGNORECASE), "GPL-3.0-or-later"),
+    (re.compile(r"\bgpl[-_ ]?v?3(?:\.0)?\b", re.IGNORECASE), "GPL-3.0-only"),
+    (re.compile(r"\bgpl[-_ ]?v?2(?:\.0)?\+", re.IGNORECASE), "GPL-2.0-or-later"),
+    (re.compile(r"\bgpl[-_ ]?v?2(?:\.0)?\b", re.IGNORECASE), "GPL-2.0-only"),
+)
+
+
+def _is_placeholder_license(raw: str | None) -> bool:
     if raw is None:
+        return True
+    stripped = raw.strip()
+    return not stripped or stripped.lower() in ("unknown", "none", "n/a")
+
+
+def _find_denied_in_unparseable_header(raw: str, deny_set: frozenset[str]) -> list[str]:
+    found: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9.-]*\+?", raw):
+        if is_denied_license(tok, deny_set):
+            found.append(tok)
+    for pattern, spdx in DENIED_ALIAS_PATTERNS:
+        if pattern.search(raw) and is_denied_license(spdx, deny_set):
+            found.append(spdx)
+    return sorted(set(found))
+
+
+def parse_legacy_license_header(raw: str | None) -> tuple[ExprNode | None, str]:
+    if raw is None or _is_placeholder_license(raw):
         return None, ""
     stripped = raw.strip()
-    if not stripped or stripped.lower() in ("unknown", "none", "n/a"):
-        return None, ""
     if len(stripped) > 200:
         return None, ""
     unfolded = re.sub(r"\r?\n[ \t]+", " ", stripped)
@@ -579,11 +612,13 @@ def evaluate_metadata(
     if extra_license_expressions:
         all_exprs.extend(extra_license_expressions)
 
-    all_hdrs = [h for h in ([license_header, *(extra_license_headers or [])]) if h is not None and h.strip()]
+    all_hdrs = [h for h in ([license_header, *(extra_license_headers or [])]) if not _is_placeholder_license(h)]
 
     # Parse legacy headers and classifiers up front so contradictory legacy
     # metadata is never silently ignored when License-Expression is also present.
     parsed_hdrs: list[tuple[ExprNode, str]] = []
+    unparseable_hdrs: list[str] = []
+    unparseable_denied: list[str] = []
     legacy_denied: list[str] = []
     for raw_hdr in all_hdrs:
         node, label = parse_legacy_license_header(raw_hdr)
@@ -592,6 +627,11 @@ def evaluate_metadata(
             st, denied_ids, _ = evaluate_ast(node, deny_set)
             if st == "DENIED":
                 legacy_denied.extend(denied_ids)
+        else:
+            unparseable_hdrs.append(raw_hdr)
+            found_denied = _find_denied_in_unparseable_header(raw_hdr, deny_set)
+            unparseable_denied.extend(found_denied)
+            legacy_denied.extend(found_denied)
 
     specific_classifiers = [c for c in lic_classifiers if c.lower() != "license :: osi approved"]
     active_classifiers = specific_classifiers if (specific_classifiers or all_exprs) else lic_classifiers
@@ -726,6 +766,15 @@ def evaluate_metadata(
             source_parts.append("License")
             if hdr_label.lower() != expr_text.lower():
                 display_parts.append(f"license={hdr_label}")
+        elif unparseable_hdrs:
+            source_parts.append("License")
+            if unparseable_denied:
+                for denied_id in sorted(set(unparseable_denied)):
+                    combined_nodes.append(LeafNode(denied_id))
+                display_parts.append(f"license={sanitize(unparseable_hdrs[0], limit=40)}")
+            else:
+                combined_nodes.append(LeafNode("UNPARSEABLE-LEGACY-LICENSE"))
+                display_parts.append("license=unparseable")
         if cls_nodes:
             combined_nodes.append(combine_and(cls_nodes))
             source_parts.append("Classifier")
@@ -767,6 +816,18 @@ def evaluate_metadata(
             license_display=sanitize("; ".join(all_hdrs), limit=80),
             source="License",
             detail="duplicate License headers",
+        )
+
+    if unparseable_denied:
+        return AuditResult(
+            name=name,
+            normalized_name=norm,
+            version=version,
+            status="DENIED",
+            exempt=exempt,
+            license_display=sanitize(unparseable_hdrs[0], limit=80),
+            source="License+Classifier" if cls_nodes else "License",
+            detail=_format_detail("DENIED", unparseable_denied, []),
         )
 
     hdr_node, hdr_label = parsed_hdrs[0] if parsed_hdrs else (None, "")
