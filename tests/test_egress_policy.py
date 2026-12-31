@@ -291,16 +291,15 @@ def evaluate(expression: str, values: dict[str, str], runner=None, environment="
     body = re.sub(r"needs\.[\w.-]+ != ''", "T", body)
     body = re.sub(r"matrix\.(?:pip-cache|tools)", "T", body)
     # python-fuzz.yml: corpus cache opt-in, trusted default-branch event/ref gate, and finalize output
-    body = body.replace(
+    _fuzz_trusted = (
         "inputs.corpus-cache && github.event_name != 'pull_request' "
         "&& (github.event_name == 'push' || github.event_name == 'schedule' "
         "|| github.event_name == 'workflow_dispatch') "
         "&& github.ref_type == 'branch' && github.event.repository.default_branch != '' "
-        "&& github.ref == format('refs/heads/{0}', github.event.repository.default_branch) "
-        "&& steps.corpus-finalize.outputs.save == 'true'",
-        "T",
+        "&& github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
     )
-    body = body.replace("inputs.corpus-cache", "T")
+    body = body.replace(_fuzz_trusted + " && steps.corpus-finalize.outputs.save == 'true'", "T")
+    body = body.replace(_fuzz_trusted, "T")
     body = body.replace("runner.environment", "N")
     body = re.sub(r"runner\.os == ('[\w-]*')", r"Q(O, \1)", body)
     body = re.sub(r"inputs\.([\w-]+)", lambda m: f"V[{m.group(1)!r}]", body)

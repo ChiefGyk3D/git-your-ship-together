@@ -1,17 +1,21 @@
 """PR-unwritable fuzz corpus persistence for python-fuzz.yml (issue #120).
 
 Holds still:
-- Trust boundary: pull requests and non-default branches can seed read-only via
-  `actions/cache/restore` (no post-step save) and NEVER trigger corpus
-  minimization or `actions/cache/save`. Only trusted default-branch runs
-  (`push`, `schedule`, `workflow_dispatch` on `refs/heads/<default_branch>`)
-  that pass fuzzing minimize and save the bounded corpus.
+- Trust boundary: pull requests and non-default branches NEVER restore or save
+  the Actions corpus cache (preventing both PR cache writes and PR-scope cache
+  shadowing). Only trusted default-branch runs (`push`, `schedule`,
+  `workflow_dispatch` on `refs/heads/<default_branch>`) restore via
+  `actions/cache/restore`, and only passing runs minimize and save via
+  `actions/cache/save`.
 - Audit-mode isolation: when the effective egress policy is `audit`, no cache
   is restored or saved.
-- Sanitization and bounds: `O_NOFOLLOW` regular-file-only reads/writes reject
-  symlinks, FIFOs, non-hex target directories, and oversized files before
-  fuzzing and before saving; per-target file count and fair-share total byte
-  budgets are enforced deterministically.
+- Sanitization and bounds: `O_NOFOLLOW` regular-file-only reads/writes with
+  streaming `os.scandir` reject symlinks, FIFOs, non-hex target directories
+  (even >500 invalid entries sorting before valid targets), and oversized files
+  both before fuzzing, before `-merge=1`, and before saving; per-target file
+  count and fair-share total byte budgets are enforced deterministically.
+- Fail-closed minimization: if `-merge=1` fails or yields no regular files for
+  a target, that target is skipped rather than saving an unminimized corpus.
 - Hygiene: `shell: bash`, zero `${{ }}` in `run:`, `env:`-only wiring,
   `harden-runner` `block` default with `disable-sudo: true`, SHA-pinned
   `actions/cache/restore` and `actions/cache/save` matching the repo's
@@ -346,19 +350,23 @@ def test_save_and_finalize_trust_boundary_rejects_prs_and_non_default_refs(
     default_branch: str,
     expected_save: bool,
 ):
+    restore_if = _step_by_name("Restore the fuzz corpus cache")["if"]
+    prepare_if = _step_by_name("Prepare and sanitize fuzz corpus")["if"]
+    run_corpus_enabled = _step_by_name("Run the fuzz targets")["env"]["CORPUS_ENABLED"]
     finalize_if = _step_by_name("Minimize and bound fuzz corpus for save")["if"]
     save_if = _step_by_name("Save the minimized fuzz corpus cache")["if"]
 
-    assert (
-        _eval_gh_expr(
-            finalize_if,
-            event_name=event_name,
-            ref_type=ref_type,
-            ref=ref,
-            default_branch=default_branch,
+    for expr in (restore_if, prepare_if, run_corpus_enabled, finalize_if):
+        assert (
+            _eval_gh_expr(
+                expr,
+                event_name=event_name,
+                ref_type=ref_type,
+                ref=ref,
+                default_branch=default_branch,
+            )
+            is expected_save
         )
-        is expected_save
-    )
     assert (
         _eval_gh_expr(
             save_if,
@@ -384,13 +392,15 @@ def test_save_and_finalize_trust_boundary_rejects_prs_and_non_default_refs(
     )
 
 
-def test_restore_runs_read_only_on_prs_and_every_corpus_step_is_off_in_audit_or_when_disabled():
+def test_prs_never_restore_or_save_and_every_corpus_step_is_off_in_audit_or_when_disabled():
     restore_if = _step_by_name("Restore the fuzz corpus cache")["if"]
     prepare_if = _step_by_name("Prepare and sanitize fuzz corpus")["if"]
+    run_corpus_enabled = _step_by_name("Run the fuzz targets")["env"]["CORPUS_ENABLED"]
     finalize_if = _step_by_name("Minimize and bound fuzz corpus for save")["if"]
     save_if = _step_by_name("Save the minimized fuzz corpus cache")["if"]
 
-    # PR in block mode with corpus-cache=true: restores and prepares read-only, never finalizes or saves.
+    # PR in block mode with corpus-cache=true: NEVER restores, prepares, enables, finalizes, or saves
+    # (prevents both PR cache writes and PR-scope cache shadowing; Daybreak R1 finding #1).
     pr_kwargs = {
         "egress_policy_secretless": "block",
         "corpus_cache": True,
@@ -399,30 +409,29 @@ def test_restore_runs_read_only_on_prs_and_every_corpus_step_is_off_in_audit_or_
         "ref": "refs/pull/99/merge",
         "default_branch": "main",
     }
-    assert _eval_gh_expr(restore_if, **pr_kwargs) is True
-    assert _eval_gh_expr(prepare_if, **pr_kwargs) is True
-    assert _eval_gh_expr(finalize_if, **pr_kwargs) is False
-    assert _eval_gh_expr(save_if, **pr_kwargs) is False
+    for expr in (restore_if, prepare_if, run_corpus_enabled, finalize_if, save_if):
+        assert _eval_gh_expr(expr, **pr_kwargs) is False
 
-    # Audit mode or corpus-cache=false: ALL four steps are strictly off even on default-branch push.
+    # Audit mode or corpus-cache=false: ALL corpus expressions are strictly off even on default-branch push.
     for overrides in (
         {"egress_policy_secretless": "audit", "corpus_cache": True},
         {"egress_policy_secretless": "block", "corpus_cache": False},
     ):
-        for expr in (restore_if, prepare_if, finalize_if, save_if):
+        for expr in (restore_if, prepare_if, run_corpus_enabled, finalize_if, save_if):
             assert _eval_gh_expr(expr, event_name="push", ref="refs/heads/main", **overrides) is False
 
 
 def test_trust_boundary_guard_bites_if_pr_exclusion_is_weakened():
-    """Falsifiability: loosening the save condition to allow pull_request is caught immediately."""
-    save_if = _step_by_name("Save the minimized fuzz corpus cache")["if"]
-    weakened = save_if.replace("github.event_name != 'pull_request'", "github.event_name != 'noop'").replace(
-        "github.event_name == 'push'",
-        "github.event_name == 'pull_request'",
-    )
-    assert weakened != save_if
-    assert _eval_gh_expr(weakened, event_name="pull_request", ref="refs/heads/main", default_branch="main") is True
-    assert _eval_gh_expr(save_if, event_name="pull_request", ref="refs/heads/main", default_branch="main") is False
+    """Falsifiability: loosening restore or save to allow pull_request is caught immediately."""
+    for step_name in ("Restore the fuzz corpus cache", "Save the minimized fuzz corpus cache"):
+        cond = _step_by_name(step_name)["if"]
+        weakened = cond.replace("github.event_name != 'pull_request'", "github.event_name != 'noop'").replace(
+            "github.event_name == 'push'",
+            "github.event_name == 'pull_request'",
+        )
+        assert weakened != cond
+        assert _eval_gh_expr(weakened, event_name="pull_request", ref="refs/heads/main", default_branch="main") is True
+        assert _eval_gh_expr(cond, event_name="pull_request", ref="refs/heads/main", default_branch="main") is False
 
 
 # --- execution tests: Prepare and sanitize fuzz corpus ----------------------
@@ -433,6 +442,10 @@ def _run_prepare(
     *,
     cache_dir: Path,
     work_dir: Path,
+    event_name: str = "push",
+    ref_type: str = "branch",
+    ref: str = "refs/heads/main",
+    default_branch: str = "main",
     max_files: str = "1000",
     max_file_bytes: str = "65536",
     max_total_bytes: str = "20971520",
@@ -440,6 +453,10 @@ def _run_prepare(
     step = _step_by_name("Prepare and sanitize fuzz corpus")
     env = {
         **os.environ,
+        "EVENT_NAME": event_name,
+        "REF_TYPE": ref_type,
+        "GITHUB_REF_VALUE": ref,
+        "DEFAULT_BRANCH": default_branch,
         "CORPUS_CACHE_DIR": str(cache_dir),
         "CORPUS_WORK_DIR": str(work_dir),
         "CORPUS_MAX_FILES": max_files,
@@ -455,6 +472,42 @@ def _run_prepare(
         timeout=30,
         check=False,
     )
+
+
+def test_prepare_refuses_untrusted_event_or_ref_in_depth(tmp_path):
+    cache_dir = tmp_path / "fuzz-corpus"
+    work_dir = tmp_path / "fuzz-corpus-work"
+    key = _target_key("fuzz/fuzz_a.py")
+    (cache_dir / key).mkdir(parents=True)
+    (cache_dir / key / "seed").write_bytes(b"trusted")
+
+    res = _run_prepare(
+        tmp_path,
+        cache_dir=cache_dir,
+        work_dir=work_dir,
+        event_name="pull_request",
+        ref="refs/pull/42/merge",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "::notice title=fuzz corpus::" in res.stdout
+    assert not work_dir.exists(), "prepare must not stage restored corpus on an untrusted event"
+
+
+def test_prepare_seeds_valid_target_past_over_500_invalid_root_entries(tmp_path):
+    """Daybreak R1 #4 (Low/B1,P1): >500 invalid entries sorting before a valid SHA-256 target must not hide it."""
+    cache_dir = tmp_path / "fuzz-corpus"
+    work_dir = tmp_path / "fuzz-corpus-work"
+    cache_dir.mkdir()
+    for i in range(600):
+        (cache_dir / f"000_invalid_{i:04d}").mkdir()
+    valid_key = "f" * 64
+    (cache_dir / valid_key).mkdir()
+    (cache_dir / valid_key / "seed").write_bytes(b"valid-seed")
+
+    res = _run_prepare(tmp_path, cache_dir=cache_dir, work_dir=work_dir)
+    assert res.returncode == 0, res.stdout + res.stderr
+    staged = list((work_dir / valid_key).iterdir())
+    assert [p.read_bytes() for p in staged] == [b"valid-seed"]
 
 
 def test_prepare_sanitizes_rejects_symlinks_fifos_bad_dirs_oversized_and_enforces_bounds(tmp_path):
@@ -766,8 +819,9 @@ def test_finalize_minimizes_strips_symlinks_and_oversized_and_bounds_on_trusted_
     orphan.mkdir(parents=True)
     (orphan / "stale").write_bytes(b"old")
 
-    # Stub python implementing -merge=1: checks pre-merge input had no symlinks/oversized files,
-    # minimizes to 3 files, AND plants a hostile symlink + oversized file in merge_out to prove
+    # Stub python implementing -merge=1: verifies pre-merge input already enforced
+    # symlink/FIFO/oversized filtering AND configured max_files + max_total_bytes bounds,
+    # then minimizes AND plants a hostile symlink + oversized file in merge_out to prove
     # post-merge sanitization also blocks them!
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -787,12 +841,15 @@ merge_out = Path(args[-2])
 merge_in = Path(args[-1])
 entries = sorted(merge_in.iterdir(), key=lambda p: (p.stat().st_size, p.name))
 assert entries, "pre-merge input must be non-empty"
+assert len(entries) <= 2, f"pre-merge must cap file count at max_files=2, got {{len(entries)}}"
+total_in = sum(e.stat().st_size for e in entries)
+assert total_in <= 10, f"pre-merge must cap total bytes at max_total_bytes=10, got {{total_in}}"
 for entry in entries:
     assert not entry.is_symlink() and entry.is_file()
-    assert entry.stat().st_size <= 16, f"oversized leaked into merge_in: {{entry}}"
+    assert entry.stat().st_size <= 10, f"oversized leaked into merge_in: {{entry}}"
 
-# Keep 3 minimized files plus plant hostile symlink and oversized file in merge_out.
-for entry in entries[:3]:
+# Copy minimized files plus plant hostile symlink and oversized file in merge_out.
+for entry in entries:
     shutil.copy2(entry, merge_out / entry.name)
 (merge_out / "post_symlink").symlink_to(os.environ["OUTSIDE_SECRET"])
 (merge_out / "post_oversized").write_bytes(b"Y" * 50)
@@ -840,7 +897,62 @@ for entry in entries[:3]:
     assert sorted(staged_bytes) == [b"a", b"bb"]
 
 
-def test_finalize_falls_back_to_pre_sanitized_corpus_when_merge_fails_and_skips_save_when_empty(tmp_path):
+def test_finalize_pre_merge_enforces_file_count_and_total_byte_caps_before_merge(tmp_path):
+    """Daybreak R1 #2 (Medium/B1,O1): pre-merge rejects files > max_total_bytes and caps count/bytes before merge."""
+    fuzz_dir = tmp_path / "fuzz"
+    fuzz_dir.mkdir()
+    (fuzz_dir / "fuzz_parser.py").write_text("# stub\n", encoding="utf-8")
+    key = _target_key("fuzz/fuzz_parser.py")
+
+    work_dir = tmp_path / "work"
+    (work_dir / key).mkdir(parents=True)
+    # Plant 20 files of 512 bytes (<= max_file_bytes=1024, but > max_total_bytes=1) plus two 1-byte seeds.
+    for i in range(20):
+        (work_dir / key / f"big_{i}").write_bytes(bytes([i + 1]) * 512)
+    (work_dir / key / "tiny_1").write_bytes(b"x")
+    (work_dir / key / "tiny_2").write_bytes(b"y")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    seen_log = tmp_path / "merge_in_stats.json"
+    fake_py = bin_dir / "python"
+    fake_py.write_text(
+        f"""#!{sys.executable}
+import json, os, shutil, sys
+from pathlib import Path
+merge_out, merge_in = Path(sys.argv[-2]), Path(sys.argv[-1])
+files = list(merge_in.iterdir())
+Path(os.environ["SEEN_LOG"]).write_text(json.dumps({{
+    "count": len(files),
+    "total_bytes": sum(p.stat().st_size for p in files),
+}}))
+for p in files:
+    shutil.copy2(p, merge_out / p.name)
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    cache_dir = tmp_path / "cache"
+    res, gh_out, _ = _run_finalize(
+        tmp_path,
+        work_dir=work_dir,
+        cache_dir=cache_dir,
+        merge_dir=tmp_path / "merge",
+        bin_dir=bin_dir,
+        max_files="1",
+        max_file_bytes="1024",
+        max_total_bytes="1",
+        extra_env={"SEEN_LOG": str(seen_log)},
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "save=true\n" in gh_out
+    stats = json.loads(seen_log.read_text(encoding="utf-8"))
+    assert stats == {"count": 1, "total_bytes": 1}, stats
+
+
+def test_finalize_fails_closed_when_merge_fails_and_skips_save_when_empty(tmp_path):
+    """Daybreak R1 #3 (Medium/O1,D1): failed -merge=1 must never persist an unminimized corpus."""
     fuzz_dir = tmp_path / "fuzz"
     fuzz_dir.mkdir()
     (fuzz_dir / "fuzz_parser.py").write_text("# stub\n", encoding="utf-8")
@@ -852,7 +964,7 @@ def test_finalize_falls_back_to_pre_sanitized_corpus_when_merge_fails_and_skips_
     fake_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     fake_py.chmod(0o755)
 
-    # Case 1: merge fails, valid pre-sanitized file still staged via fallback.
+    # Case 1: merge exits 1 -> fail closed, skip unminimized corpus, emit save=false.
     work_dir = tmp_path / "work"
     (work_dir / key).mkdir(parents=True)
     (work_dir / key / "good").write_bytes(b"seed")
@@ -868,9 +980,8 @@ def test_finalize_falls_back_to_pre_sanitized_corpus_when_merge_fails_and_skips_
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert "::warning title=fuzz corpus::" in res.stdout
-    assert "save=true\n" in gh_out
-    staged = list((cache_dir / key).iterdir())
-    assert [p.read_bytes() for p in staged] == [b"seed"]
+    assert "save=false\n" in gh_out
+    assert list(cache_dir.iterdir()) == [], "unminimized corpus must never be staged when -merge=1 fails"
 
     # Case 2: work dir contains only an oversized file -> nothing valid -> save=false.
     work_empty = tmp_path / "work-empty"

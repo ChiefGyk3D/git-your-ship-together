@@ -90,7 +90,7 @@ on:
         type: number
         default: 30
       corpus-cache:
-        description: Persist the minimized fuzz corpus in the Actions cache on trusted default-branch runs (push, schedule, workflow_dispatch) and seed every run (including pull requests) read-only from it. Pull requests and non-default branches never save to the cache; audit-mode jobs never restore or save any cache.
+        description: Persist and restore the minimized fuzz corpus in the default-branch Actions cache on trusted default-branch runs (push, schedule, workflow_dispatch). Pull requests, non-default branches, and audit-mode jobs never restore or save the corpus cache, preventing both pull request writes and pull-request-scope cache shadowing.
         type: boolean
         default: true
       corpus-max-files:
@@ -226,12 +226,14 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/atheris-requirements.txt"
           python -c "import atheris"
 
-      # Read-only restore: actions/cache/restore has no post-step save, so a
-      # pull request can seed from the default branch's corpus without ever
-      # writing back to any cache scope. Off in audit mode and when disabled.
+      # Default-branch-only restore: actions/cache/restore has no post-step save
+      # and runs strictly on trusted default-branch events so GitHub's cache
+      # scope lookup only ever reads refs/heads/<default_branch>. Pull requests
+      # and non-default branches never restore or save, preventing both PR cache
+      # writes and PR-scope cache shadowing. Off in audit mode and when disabled.
       - name: Restore the fuzz corpus cache
         id: corpus-restore
-        if: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), inputs.runner)) && 'audit' || 'block') == 'block' && inputs.corpus-cache }}
+        if: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), inputs.runner)) && 'audit' || 'block') == 'block' && inputs.corpus-cache && github.event_name != 'pull_request' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref_type == 'branch' && github.event.repository.default_branch != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fuzz-corpus
@@ -241,10 +243,14 @@ jobs:
 
       - name: Prepare and sanitize fuzz corpus
         id: corpus-prepare
-        if: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), inputs.runner)) && 'audit' || 'block') == 'block' && inputs.corpus-cache }}
+        if: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), inputs.runner)) && 'audit' || 'block') == 'block' && inputs.corpus-cache && github.event_name != 'pull_request' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref_type == 'branch' && github.event.repository.default_branch != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         timeout-minutes: 5
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_VALUE: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           CORPUS_CACHE_DIR: ${{ runner.temp }}/fuzz-corpus
           CORPUS_WORK_DIR: ${{ runner.temp }}/fuzz-corpus-work
           CORPUS_MAX_FILES: ${{ inputs.corpus-max-files }}
@@ -252,6 +258,28 @@ jobs:
           CORPUS_MAX_TOTAL_BYTES: ${{ inputs.corpus-max-total-bytes }}
         run: |
           set -euo pipefail
+          lower() {
+            LOWER=$(printf '%sx' "$1" | tr '[:upper:]' '[:lower:]')
+            LOWER=${LOWER%x}
+          }
+          lower "${EVENT_NAME:-}"
+          event_lower=$LOWER
+          lower "${REF_TYPE:-}"
+          ref_type_lower=$LOWER
+          trusted=0
+          case "$event_lower" in
+            push | schedule | workflow_dispatch)
+              if [ "$ref_type_lower" = "branch" ] && [ -n "${DEFAULT_BRANCH:-}" ] \
+                && [ "${GITHUB_REF_VALUE:-}" = "refs/heads/$DEFAULT_BRANCH" ]; then
+                trusted=1
+              fi
+              ;;
+          esac
+          if [ "$trusted" -ne 1 ]; then
+            echo "::notice title=fuzz corpus::skipping restored corpus outside a trusted default-branch run"
+            exit 0
+          fi
+
           python3 -I - <<'PY'
           import hashlib
           import os
@@ -263,6 +291,7 @@ jobs:
           HEX64 = re.compile(r"^[0-9a-f]{64}$")
           POS_INT = re.compile(r"^[1-9][0-9]*$")
           MAX_TARGET_DIRS = 500
+          MAX_RAW_ROOT_ENTRIES = 10000
 
 
           def parse_bound(name: str, hard_max: int) -> int:
@@ -312,21 +341,25 @@ jobs:
               return fd
 
 
-          def read_regular_bounded(parent_fd: int, name: str, max_bytes: int) -> tuple[str, bytes | None]:
+          def read_regular_bounded(
+              parent_fd: int, name: str, max_bytes: int, read_remaining: int
+          ) -> tuple[str, bytes | None, int]:
               flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
               try:
                   fd = os.open(name, flags, dir_fd=parent_fd)
               except OSError:
-                  return "rejected", None
+                  return "rejected", None, 0
               try:
                   st = os.fstat(fd)
                   if not stat.S_ISREG(st.st_mode):
-                      return "rejected", None
+                      return "rejected", None, 0
                   if st.st_size > max_bytes:
-                      return "oversized", None
+                      return "oversized", None, 0
+                  if st.st_size > read_remaining:
+                      return "budget", None, 0
                   chunks: list[bytes] = []
                   total = 0
-                  limit = max_bytes + 1
+                  limit = min(max_bytes, read_remaining) + 1
                   while total < limit:
                       chunk = os.read(fd, min(65536, limit - total))
                       if not chunk:
@@ -334,8 +367,10 @@ jobs:
                       chunks.append(chunk)
                       total += len(chunk)
                   if total > max_bytes:
-                      return "oversized", None
-                  return "ok", b"".join(chunks)
+                      return "oversized", None, total
+                  if total > read_remaining:
+                      return "budget", None, total
+                  return "ok", b"".join(chunks), total
               finally:
                   os.close(fd)
 
@@ -343,6 +378,8 @@ jobs:
           max_files = parse_bound("CORPUS_MAX_FILES", 10000)
           max_file_bytes = parse_bound("CORPUS_MAX_FILE_BYTES", 1048576)
           max_total_bytes = parse_bound("CORPUS_MAX_TOTAL_BYTES", 104857600)
+          effective_file_cap = min(max_file_bytes, max_total_bytes)
+          read_remaining = min(max(max_total_bytes * 8, 1048576), 209715200)
           cache_dir = validate_abs_path("CORPUS_CACHE_DIR")
           work_dir = validate_abs_path("CORPUS_WORK_DIR")
           if os.path.normpath(cache_dir) == os.path.normpath(work_dir):
@@ -370,16 +407,25 @@ jobs:
                           if not stat.S_ISDIR(cst.st_mode) or cst.st_uid != os.getuid():
                               print("::warning title=fuzz corpus::restored corpus root has unexpected ownership; starting empty", flush=True)
                           else:
-                              max_scan = max(max_files * 4, 20000)
+                              max_scan = min(max(max_files * 4, 2000), 40000)
+                              valid_targets: list[str] = []
+                              with os.scandir(cache_fd) as it:
+                                  for raw_idx, entry in enumerate(it):
+                                      if raw_idx >= MAX_RAW_ROOT_ENTRIES:
+                                          pruned += 1
+                                          break
+                                      tname = entry.name
+                                      if not HEX64.fullmatch(tname):
+                                          rejected += 1
+                                          continue
+                                      valid_targets.append(tname)
+                              valid_targets.sort()
+                              if len(valid_targets) > MAX_TARGET_DIRS:
+                                  pruned += len(valid_targets) - MAX_TARGET_DIRS
+                                  valid_targets = valid_targets[:MAX_TARGET_DIRS]
+
                               per_target: dict[str, list[tuple[int, str, str]]] = {}
-                              entries = sorted(os.listdir(cache_fd))
-                              for idx, tname in enumerate(entries):
-                                  if idx >= MAX_TARGET_DIRS:
-                                      pruned += len(entries) - idx
-                                      break
-                                  if not HEX64.fullmatch(tname):
-                                      rejected += 1
-                                      continue
+                              for tname in valid_targets:
                                   try:
                                       tfd = os.open(tname, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cache_fd)
                                   except OSError:
@@ -387,22 +433,29 @@ jobs:
                                       continue
                                   try:
                                       seen: dict[str, tuple[int, str]] = {}
-                                      fnames = sorted(os.listdir(tfd))
-                                      for fidx, fname in enumerate(fnames):
-                                          if fidx >= max_scan:
-                                              pruned += len(fnames) - fidx
-                                              break
-                                          status, data = read_regular_bounded(tfd, fname, max_file_bytes)
-                                          if status == "rejected":
-                                              rejected += 1
-                                              continue
-                                          if status == "oversized":
-                                              oversized += 1
-                                              continue
-                                          assert data is not None
-                                          digest = hashlib.sha256(data).hexdigest()
-                                          if digest not in seen:
-                                              seen[digest] = (len(data), fname)
+                                      with os.scandir(tfd) as fit:
+                                          for fidx, fentry in enumerate(fit):
+                                              if fidx >= max_scan:
+                                                  pruned += 1
+                                                  break
+                                              fname = fentry.name
+                                              status, data, nread = read_regular_bounded(
+                                                  tfd, fname, effective_file_cap, read_remaining
+                                              )
+                                              read_remaining = max(0, read_remaining - nread)
+                                              if status == "rejected":
+                                                  rejected += 1
+                                                  continue
+                                              if status == "oversized":
+                                                  oversized += 1
+                                                  continue
+                                              if status == "budget":
+                                                  pruned += 1
+                                                  continue
+                                              assert data is not None
+                                              digest = hashlib.sha256(data).hexdigest()
+                                              if digest not in seen:
+                                                  seen[digest] = (len(data), fname)
                                       ordered = sorted((sz, dg, fn) for dg, (sz, fn) in seen.items())
                                       if len(ordered) > max_files:
                                           pruned += len(ordered) - max_files
@@ -450,7 +503,9 @@ jobs:
                                       wrote_here = 0
                                       try:
                                           for expected_sz, expected_dg, fname in chosen:
-                                              status, data = read_regular_bounded(src_tfd, fname, max_file_bytes)
+                                              status, data, _ = read_regular_bounded(
+                                                  src_tfd, fname, effective_file_cap, max_total_bytes
+                                              )
                                               if status != "ok" or data is None:
                                                   rejected += 1
                                                   continue
@@ -501,7 +556,7 @@ jobs:
           MAX_LEN: ${{ inputs.max-len }}
           FINDINGS: ${{ runner.temp }}/fuzz-findings
           CORPUS_WORK_DIR: ${{ runner.temp }}/fuzz-corpus-work
-          CORPUS_ENABLED: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), inputs.runner)) && 'audit' || 'block') == 'block' && inputs.corpus-cache }}
+          CORPUS_ENABLED: ${{ ((inputs.egress-policy-secretless == 'audit' && runner.environment == 'github-hosted' && contains(fromJSON('["ubuntu-latest","ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-22.04-arm","ubuntu-24.04-arm","ubuntu-26.04-arm","ubuntu-slim","windows-latest","windows-2022","windows-2025","windows-2025-vs2026","windows-11-arm","windows-11-vs2026-arm","macos-latest","macos-14","macos-15","macos-15-intel","macos-26","macos-26-intel"]'), inputs.runner)) && 'audit' || 'block') == 'block' && inputs.corpus-cache && github.event_name != 'pull_request' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref_type == 'branch' && github.event.repository.default_branch != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           set -uo pipefail
           case "$FUZZ_DIR" in
@@ -674,9 +729,10 @@ jobs:
             printf '%s\n' "$corpus_key" >> "$manifest"
           done
 
-          # Pre-merge sanitize: copy only O_NOFOLLOW regular bounded files from
-          # CORPUS_WORK_DIR into CORPUS_MERGE_DIR/in so libFuzzer -merge=1 never
-          # reads symlinks, FIFOs, or oversized files.
+          # Pre-merge sanitize: copy only O_NOFOLLOW regular files bounded by
+          # CORPUS_MAX_FILES, CORPUS_MAX_FILE_BYTES, and CORPUS_MAX_TOTAL_BYTES
+          # from CORPUS_WORK_DIR into CORPUS_MERGE_DIR/in so libFuzzer -merge=1
+          # never sees symlinks, FIFOs, oversized files, or unbounded input volume.
           CORPUS_MANIFEST="$manifest" python3 -I - <<'PY'
           import hashlib
           import os
@@ -732,21 +788,25 @@ jobs:
               return fd
 
 
-          def read_regular_bounded(parent_fd: int, name: str, max_bytes: int) -> tuple[str, bytes | None]:
+          def read_regular_bounded(
+              parent_fd: int, name: str, max_bytes: int, read_remaining: int
+          ) -> tuple[str, bytes | None, int]:
               flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
               try:
                   fd = os.open(name, flags, dir_fd=parent_fd)
               except OSError:
-                  return "rejected", None
+                  return "rejected", None, 0
               try:
                   st = os.fstat(fd)
                   if not stat.S_ISREG(st.st_mode):
-                      return "rejected", None
+                      return "rejected", None, 0
                   if st.st_size > max_bytes:
-                      return "oversized", None
+                      return "oversized", None, 0
+                  if st.st_size > read_remaining:
+                      return "budget", None, 0
                   chunks: list[bytes] = []
                   total = 0
-                  limit = max_bytes + 1
+                  limit = min(max_bytes, read_remaining) + 1
                   while total < limit:
                       chunk = os.read(fd, min(65536, limit - total))
                       if not chunk:
@@ -754,15 +814,19 @@ jobs:
                       chunks.append(chunk)
                       total += len(chunk)
                   if total > max_bytes:
-                      return "oversized", None
-                  return "ok", b"".join(chunks)
+                      return "oversized", None, total
+                  if total > read_remaining:
+                      return "budget", None, total
+                  return "ok", b"".join(chunks), total
               finally:
                   os.close(fd)
 
 
           max_files = parse_bound("CORPUS_MAX_FILES", 10000)
           max_file_bytes = parse_bound("CORPUS_MAX_FILE_BYTES", 1048576)
-          parse_bound("CORPUS_MAX_TOTAL_BYTES", 104857600)
+          max_total_bytes = parse_bound("CORPUS_MAX_TOTAL_BYTES", 104857600)
+          effective_file_cap = min(max_file_bytes, max_total_bytes)
+          read_remaining = min(max(max_total_bytes * 8, 1048576), 209715200)
           work_dir = validate_abs_path("CORPUS_WORK_DIR")
           merge_dir = validate_abs_path("CORPUS_MERGE_DIR")
           cache_dir = validate_abs_path("CORPUS_CACHE_DIR")
@@ -786,7 +850,8 @@ jobs:
                           work_fd = -1
                       if work_fd >= 0:
                           try:
-                              max_scan = max(max_files * 8, 20000)
+                              max_scan = min(max(max_files * 4, 2000), 40000)
+                              per_target: dict[str, list[tuple[int, str, str]]] = {}
                               for key in keys:
                                   try:
                                       src_tfd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=work_fd)
@@ -794,28 +859,69 @@ jobs:
                                       continue
                                   try:
                                       seen: dict[str, tuple[int, str]] = {}
-                                      for fidx, fname in enumerate(sorted(os.listdir(src_tfd))):
-                                          if fidx >= max_scan:
-                                              break
-                                          status, data = read_regular_bounded(src_tfd, fname, max_file_bytes)
-                                          if status != "ok" or data is None:
-                                              continue
-                                          digest = hashlib.sha256(data).hexdigest()
-                                          if digest not in seen:
-                                              seen[digest] = (len(data), fname)
-                                      if not seen:
+                                      with os.scandir(src_tfd) as fit:
+                                          for fidx, fentry in enumerate(fit):
+                                              if fidx >= max_scan:
+                                                  break
+                                              fname = fentry.name
+                                              status, data, nread = read_regular_bounded(
+                                                  src_tfd, fname, effective_file_cap, read_remaining
+                                              )
+                                              read_remaining = max(0, read_remaining - nread)
+                                              if status != "ok" or data is None:
+                                                  continue
+                                              digest = hashlib.sha256(data).hexdigest()
+                                              if digest not in seen:
+                                                  seen[digest] = (len(data), fname)
+                                      ordered = sorted((sz, dg, fn) for dg, (sz, fn) in seen.items())[:max_files]
+                                      if ordered:
+                                          per_target[key] = ordered
+                                  finally:
+                                      os.close(src_tfd)
+
+                              # Fair-share round-robin selection within max_total_bytes before merge.
+                              selected: dict[str, list[tuple[int, str, str]]] = {k: [] for k in per_target}
+                              cursors: dict[str, int] = {k: 0 for k in per_target}
+                              active = sorted(per_target)
+                              budget_used = 0
+                              while active:
+                                  next_active: list[str] = []
+                                  for key in active:
+                                      idx = cursors[key]
+                                      items = per_target[key]
+                                      if idx >= len(items):
                                           continue
+                                      sz, dg, fn = items[idx]
+                                      if budget_used + sz <= max_total_bytes:
+                                          selected[key].append((sz, dg, fn))
+                                          budget_used += sz
+                                          cursors[key] = idx + 1
+                                          if cursors[key] < len(items):
+                                              next_active.append(key)
+                                  active = next_active
+
+                              for key in sorted(selected):
+                                  chosen = selected[key]
+                                  if not chosen:
+                                      continue
+                                  try:
+                                      src_tfd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=work_fd)
+                                  except OSError:
+                                      continue
+                                  try:
                                       os.mkdir(key, 0o700, dir_fd=in_fd)
                                       dst_tfd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=in_fd)
                                       try:
-                                          for digest, (expected_sz, fname) in sorted(seen.items()):
-                                              status, data = read_regular_bounded(src_tfd, fname, max_file_bytes)
+                                          for expected_sz, expected_dg, fname in chosen:
+                                              status, data, _ = read_regular_bounded(
+                                                  src_tfd, fname, effective_file_cap, max_total_bytes
+                                              )
                                               if status != "ok" or data is None:
                                                   continue
-                                              if len(data) != expected_sz or hashlib.sha256(data).hexdigest() != digest:
+                                              if len(data) != expected_sz or hashlib.sha256(data).hexdigest() != expected_dg:
                                                   continue
                                               out_fd = os.open(
-                                                  digest,
+                                                  expected_dg,
                                                   os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                                   0o600,
                                                   dir_fd=dst_tfd,
@@ -840,6 +946,8 @@ jobs:
           PY
 
           # Minimize each target's pre-sanitized corpus via libFuzzer -merge=1.
+          # Fail closed per target: if minimization fails or yields no regular
+          # files, skip saving that target rather than persisting an unminimized corpus.
           sources_manifest=$(mktemp)
           trap 'rm -f -- "$manifest" "$sources_manifest"' EXIT
           while IFS= read -r corpus_key; do
@@ -857,10 +965,9 @@ jobs:
               python "$target" -merge=1 -timeout="$per_input_timeout" -max_len="$max_input_len" \
               "$merge_out" "$merge_in" >/dev/null 2>&1 || merge_rc=$?
             if [ "$merge_rc" -eq 0 ] && [ -n "$(find "$merge_out" -maxdepth 1 -type f -print -quit)" ]; then
-              printf '%s\t%s\n' "$corpus_key" "out" >> "$sources_manifest"
+              printf '%s\n' "$corpus_key" >> "$sources_manifest"
             else
-              echo "::warning title=fuzz corpus::corpus minimization for target key $corpus_key exited $merge_rc (or produced no files); keeping pre-sanitized bounded corpus"
-              printf '%s\t%s\n' "$corpus_key" "in" >> "$sources_manifest"
+              echo "::warning title=fuzz corpus::corpus minimization for target key $corpus_key exited $merge_rc (or produced no files); skipping unminimized corpus for this target"
             fi
           done < "$manifest"
 
@@ -921,21 +1028,25 @@ jobs:
               return fd
 
 
-          def read_regular_bounded(parent_fd: int, name: str, max_bytes: int) -> tuple[str, bytes | None]:
+          def read_regular_bounded(
+              parent_fd: int, name: str, max_bytes: int, read_remaining: int
+          ) -> tuple[str, bytes | None, int]:
               flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
               try:
                   fd = os.open(name, flags, dir_fd=parent_fd)
               except OSError:
-                  return "rejected", None
+                  return "rejected", None, 0
               try:
                   st = os.fstat(fd)
                   if not stat.S_ISREG(st.st_mode):
-                      return "rejected", None
+                      return "rejected", None, 0
                   if st.st_size > max_bytes:
-                      return "oversized", None
+                      return "oversized", None, 0
+                  if st.st_size > read_remaining:
+                      return "budget", None, 0
                   chunks: list[bytes] = []
                   total = 0
-                  limit = max_bytes + 1
+                  limit = min(max_bytes, read_remaining) + 1
                   while total < limit:
                       chunk = os.read(fd, min(65536, limit - total))
                       if not chunk:
@@ -943,8 +1054,10 @@ jobs:
                       chunks.append(chunk)
                       total += len(chunk)
                   if total > max_bytes:
-                      return "oversized", None
-                  return "ok", b"".join(chunks)
+                      return "oversized", None, total
+                  if total > read_remaining:
+                      return "budget", None, total
+                  return "ok", b"".join(chunks), total
               finally:
                   os.close(fd)
 
@@ -952,18 +1065,18 @@ jobs:
           max_files = parse_bound("CORPUS_MAX_FILES", 10000)
           max_file_bytes = parse_bound("CORPUS_MAX_FILE_BYTES", 1048576)
           max_total_bytes = parse_bound("CORPUS_MAX_TOTAL_BYTES", 104857600)
+          effective_file_cap = min(max_file_bytes, max_total_bytes)
+          read_remaining = min(max(max_total_bytes * 8, 1048576), 209715200)
           merge_dir = validate_abs_path("CORPUS_MERGE_DIR")
           cache_dir = validate_abs_path("CORPUS_CACHE_DIR")
 
-          source_map: dict[str, str] = {}
+          merged_keys: list[str] = []
           with open(os.environ["CORPUS_SOURCES"], encoding="utf-8") as fh:
               for raw in fh:
-                  line = raw.strip()
-                  if not line or "\t" not in line:
-                      continue
-                  key, sub = line.split("\t", 1)
-                  if HEX64.fullmatch(key) and sub in ("in", "out"):
-                      source_map[key] = sub
+                  key = raw.strip()
+                  if HEX64.fullmatch(key):
+                      merged_keys.append(key)
+          merged_keys = sorted(set(merged_keys))
 
           cache_fd = recreate_dir(cache_dir)
           rejected = 0
@@ -972,120 +1085,124 @@ jobs:
           kept_files = 0
           kept_bytes = 0
           kept_targets = 0
-          max_scan = max(max_files * 8, 20000)
+          max_scan = min(max(max_files * 4, 2000), 40000)
 
           try:
               merge_fd = os.open(merge_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
               try:
-                  per_target: dict[str, list[tuple[int, str, str]]] = {}
-                  for key in sorted(source_map):
-                      sub = source_map[key]
+                  try:
+                      out_root_fd = os.open("out", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=merge_fd)
+                  except OSError:
+                      out_root_fd = -1
+                  if out_root_fd >= 0:
                       try:
-                          sub_fd = os.open(sub, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=merge_fd)
-                      except OSError:
-                          continue
-                      try:
-                          try:
-                              src_tfd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sub_fd)
-                          except OSError:
-                              continue
-                          try:
-                              seen: dict[str, tuple[int, str]] = {}
-                              fnames = sorted(os.listdir(src_tfd))
-                              for fidx, fname in enumerate(fnames):
-                                  if fidx >= max_scan:
-                                      pruned += len(fnames) - fidx
-                                      break
-                                  status, data = read_regular_bounded(src_tfd, fname, max_file_bytes)
-                                  if status == "rejected":
-                                      rejected += 1
-                                      continue
-                                  if status == "oversized":
-                                      oversized += 1
-                                      continue
-                                  assert data is not None
-                                  digest = hashlib.sha256(data).hexdigest()
-                                  if digest not in seen:
-                                      seen[digest] = (len(data), fname)
-                              ordered = sorted((sz, dg, fn) for dg, (sz, fn) in seen.items())
-                              if len(ordered) > max_files:
-                                  pruned += len(ordered) - max_files
-                                  ordered = ordered[:max_files]
-                              if ordered:
-                                  per_target[key] = ordered
-                          finally:
-                              os.close(src_tfd)
-                      finally:
-                          os.close(sub_fd)
-
-                  # Fair-share round-robin selection within max_total_bytes.
-                  selected: dict[str, list[tuple[int, str, str]]] = {k: [] for k in per_target}
-                  cursors: dict[str, int] = {k: 0 for k in per_target}
-                  active = sorted(per_target)
-                  budget_used = 0
-                  while active:
-                      next_active: list[str] = []
-                      for key in active:
-                          idx = cursors[key]
-                          items = per_target[key]
-                          if idx >= len(items):
-                              continue
-                          sz, dg, fn = items[idx]
-                          if budget_used + sz <= max_total_bytes:
-                              selected[key].append((sz, dg, fn))
-                              budget_used += sz
-                              cursors[key] = idx + 1
-                              if cursors[key] < len(items):
-                                  next_active.append(key)
-                          else:
-                              pruned += len(items) - idx
-                      active = next_active
-
-                  for key in sorted(selected):
-                      chosen = selected[key]
-                      if not chosen:
-                          continue
-                      sub = source_map[key]
-                      sub_fd = os.open(sub, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=merge_fd)
-                      try:
-                          src_tfd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sub_fd)
-                          try:
-                              os.mkdir(key, 0o700, dir_fd=cache_fd)
-                              dst_tfd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cache_fd)
-                              wrote_here = 0
+                          per_target: dict[str, list[tuple[int, str, str]]] = {}
+                          for key in merged_keys:
                               try:
-                                  for expected_sz, expected_dg, fname in chosen:
-                                      status, data = read_regular_bounded(src_tfd, fname, max_file_bytes)
-                                      if status != "ok" or data is None:
-                                          rejected += 1
-                                          continue
-                                      if len(data) != expected_sz or hashlib.sha256(data).hexdigest() != expected_dg:
-                                          rejected += 1
-                                          continue
-                                      out_fd = os.open(
-                                          expected_dg,
-                                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                          0o600,
-                                          dir_fd=dst_tfd,
-                                      )
-                                      try:
-                                          view = memoryview(data)
-                                          off = 0
-                                          while off < len(view):
-                                              off += os.write(out_fd, view[off:])
-                                      finally:
-                                          os.close(out_fd)
-                                      wrote_here += 1
-                                      kept_files += 1
-                                      kept_bytes += len(data)
+                                  src_tfd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=out_root_fd)
+                              except OSError:
+                                  continue
+                              try:
+                                  seen: dict[str, tuple[int, str]] = {}
+                                  with os.scandir(src_tfd) as fit:
+                                      for fidx, fentry in enumerate(fit):
+                                          if fidx >= max_scan:
+                                              pruned += 1
+                                              break
+                                          fname = fentry.name
+                                          status, data, nread = read_regular_bounded(
+                                              src_tfd, fname, effective_file_cap, read_remaining
+                                          )
+                                          read_remaining = max(0, read_remaining - nread)
+                                          if status == "rejected":
+                                              rejected += 1
+                                              continue
+                                          if status == "oversized":
+                                              oversized += 1
+                                              continue
+                                          if status == "budget":
+                                              pruned += 1
+                                              continue
+                                          assert data is not None
+                                          digest = hashlib.sha256(data).hexdigest()
+                                          if digest not in seen:
+                                              seen[digest] = (len(data), fname)
+                                  ordered = sorted((sz, dg, fn) for dg, (sz, fn) in seen.items())
+                                  if len(ordered) > max_files:
+                                      pruned += len(ordered) - max_files
+                                      ordered = ordered[:max_files]
+                                  if ordered:
+                                      per_target[key] = ordered
                               finally:
-                                  os.close(dst_tfd)
-                              if wrote_here > 0:
-                                  kept_targets += 1
-                          finally:
-                              os.close(src_tfd)
+                                  os.close(src_tfd)
+
+                          # Fair-share round-robin selection within max_total_bytes.
+                          selected: dict[str, list[tuple[int, str, str]]] = {k: [] for k in per_target}
+                          cursors: dict[str, int] = {k: 0 for k in per_target}
+                          active = sorted(per_target)
+                          budget_used = 0
+                          while active:
+                              next_active: list[str] = []
+                              for key in active:
+                                  idx = cursors[key]
+                                  items = per_target[key]
+                                  if idx >= len(items):
+                                      continue
+                                  sz, dg, fn = items[idx]
+                                  if budget_used + sz <= max_total_bytes:
+                                      selected[key].append((sz, dg, fn))
+                                      budget_used += sz
+                                      cursors[key] = idx + 1
+                                      if cursors[key] < len(items):
+                                          next_active.append(key)
+                                  else:
+                                      pruned += len(items) - idx
+                              active = next_active
+
+                          for key in sorted(selected):
+                              chosen = selected[key]
+                              if not chosen:
+                                  continue
+                              src_tfd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=out_root_fd)
+                              try:
+                                  os.mkdir(key, 0o700, dir_fd=cache_fd)
+                                  dst_tfd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cache_fd)
+                                  wrote_here = 0
+                                  try:
+                                      for expected_sz, expected_dg, fname in chosen:
+                                          status, data, _ = read_regular_bounded(
+                                              src_tfd, fname, effective_file_cap, max_total_bytes
+                                          )
+                                          if status != "ok" or data is None:
+                                              rejected += 1
+                                              continue
+                                          if len(data) != expected_sz or hashlib.sha256(data).hexdigest() != expected_dg:
+                                              rejected += 1
+                                              continue
+                                          out_fd = os.open(
+                                              expected_dg,
+                                              os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                              0o600,
+                                              dir_fd=dst_tfd,
+                                          )
+                                          try:
+                                              view = memoryview(data)
+                                              off = 0
+                                              while off < len(view):
+                                                  off += os.write(out_fd, view[off:])
+                                          finally:
+                                              os.close(out_fd)
+                                          wrote_here += 1
+                                          kept_files += 1
+                                          kept_bytes += len(data)
+                                  finally:
+                                      os.close(dst_tfd)
+                                  if wrote_here > 0:
+                                      kept_targets += 1
+                              finally:
+                                  os.close(src_tfd)
                       finally:
-                          os.close(sub_fd)
+                          os.close(out_root_fd)
               finally:
                   os.close(merge_fd)
           finally:
