@@ -88,8 +88,13 @@ Each file must list at least one advisory. Every ID or alias needs an
 unexpired entry covering that repository and naming `trivy` in `where`.
 
 `tests/test_risk_register.py` checks the file's shape and fails the day an entry expires,
-and the audit's `register-issues` job opens one issue per entry within 21 days of its
-review date, reusing an open one so a renewal never opens a second.
+`scripts/gen_openvex.py` generates deterministic OpenVEX v0.2.0 JSON from the register
+(defaulting `--where` to `trivy` so non-Trivy exceptions never suppress Trivy findings,
+deriving `@id` from caller `--repo`/`--document-id` or a neutral `urn:openvex:sha256:...`
+URI, and failing closed on malformed YAML, invalid URIs, missing justifications, or
+expired entries) for Trivy and release attestations, and the audit's `register-issues`
+job opens one issue per entry within 21 days of its review date, reusing an open one so a
+renewal never opens a second.
 
 ## The severity policy
 
