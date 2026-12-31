@@ -164,7 +164,7 @@ publish).
 | `scripts/docmove.py` | Registry-driven documentation mover, ordered merger, Markdown link rewriter (leaving fenced, inline, and indented code untouched while handling two-line reference definitions and wiki-style links), literal-path rewriter, deterministic report writer, and lossless verifier; stdlib only |
 | `scripts/splitcheck.py` | Lossless line-coverage verifier for split, moved, and merged Markdown documents (direct `--source`/`--out` or `--before`/`--after`, or registry-driven `--repo`/`--map`/`--ref` against git); ignores blank lines, provenance comments, and link-only edits outside code blocks; stdlib only |
 | `scripts/gen_wiki.py` | Builds this wiki from `docs/wiki/` and renders each workflow's inputs table from its YAML |
-| `scripts/wiki_build.py` | Generic stdlib-only hardened docs-to-wiki core builder (descriptor-confined I/O, linear-time Markdown link rewriting, front-matter/H1 handling, atomic writes, and `--check` drift detection) |
+| `scripts/wiki_build.py` | Generic stdlib-only hardened docs-to-wiki core builder (strict `wiki.toml` config with `as-is`/`capitalize`/`map` page-name rules, recursive source folders and linear-time exclude list, env-validated repo/ref/SHA URLs, descriptor-confined I/O, linear-time Markdown link rewriting, front-matter/H1 handling, atomic writes, and `--check` drift detection) |
 | `fixture/` | The smallest project that exercises every job |
 | `tests/` | The [contract](Testing-and-the-contract.md), as pytest |
 | `docs/DESIGN.md`, `docs/ROADMAP.md` | The reasoning, and what is done and next |
