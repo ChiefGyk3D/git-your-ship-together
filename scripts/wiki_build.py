@@ -41,6 +41,7 @@ MAX_LINE = 20_000
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_FILES = 5000
+MAX_WALK_ENTRIES = 10_000
 MAX_DIR_DEPTH = 32
 MAX_FILENAME_LEN = 200
 MAX_RECORD_BYTES = 1 * 1024 * 1024
@@ -55,7 +56,7 @@ _SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):|^//")
 _ALLOWED_SCHEMES = frozenset({"https", "http", "mailto"})
 _REFDEF = re.compile(r"[ ]*(?:(?:>|[-*+]|\d{1,9}[.)])[ ]*)*\[(?:[^\]\\]|\\.)+\]:[ \t]*")
 _ATTR = re.compile(
-    r"(?<=[\s<\"'])((?:xlink:)?(?:href|src|srcset|poster|formaction|action))[ \t]*=[ \t]*",
+    r"(?:^|(?<=[\s<\"']))((?:xlink:)?(?:href|src|srcset|poster|formaction|action))[ \t]*=[ \t]*",
     re.IGNORECASE,
 )
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
@@ -108,6 +109,7 @@ class BuildConfig:
     max_file_bytes: int = MAX_FILE_BYTES
     max_total_bytes: int = MAX_TOTAL_BYTES
     max_files: int = MAX_FILES
+    max_walk_entries: int = MAX_WALK_ENTRIES
 
 
 def _has_ctrl(text: str) -> bool:
@@ -120,34 +122,34 @@ def _sanitize_log(text: str) -> str:
 
 
 def validate_commit(commit: str) -> str:
-    """Validate and normalize a full 40-hex commit SHA to lowercase."""
+    """Validate and normalize a full 40-hex commit SHA to lowercase without echoing raw values."""
     if not _SHA.fullmatch(commit):
-        raise WikiError(f"--commit must be the full 40 hex character commit id, not {commit!r}")
+        raise WikiError(f"--commit must be the full 40 hex character commit id (got {len(commit)} characters)")
     return commit.lower()
 
 
 def validate_repo_url(repo_url: str) -> str:
-    """Validate an https:// repository URL with no userinfo, query, fragment, or dot segments."""
+    """Validate an https:// repository URL without echoing credentials or raw values on error."""
     cleaned = repo_url.rstrip("/")
     if not cleaned or _has_ctrl(cleaned) or not _REPO_URL_RE.fullmatch(cleaned):
-        raise WikiError(f"--repo-url must be a valid https://host/owner/repo URL, not {repo_url!r}")
+        raise WikiError("--repo-url must be a valid https://host/owner/repo URL (no credentials, query, or fragment)")
     path_part = cleaned.split("://", 1)[1].split("/", 1)[1]
     if any(seg in (".", "..") for seg in path_part.split("/")):
-        raise WikiError(f"--repo-url must not contain dot segments: {repo_url!r}")
+        raise WikiError("--repo-url must not contain dot segments")
     return cleaned
 
 
 def validate_branch(branch: str) -> str:
-    """Validate a git branch/ref name used in repository blob/tree URLs."""
+    """Validate a git branch/ref name used in repository blob/tree URLs without echoing raw values."""
     if not branch or len(branch) > MAX_BRANCH_LEN or _has_ctrl(branch) or any(ch.isspace() for ch in branch):
-        raise WikiError(f"--branch must be a valid git ref name, not {branch!r}")
+        raise WikiError(f"--branch must be a valid git ref name (got {len(branch)} characters)")
     if branch.startswith(("-", "/")) or branch.endswith(("/", ".lock")):
-        raise WikiError(f"--branch must be a valid git ref name, not {branch!r}")
+        raise WikiError(f"--branch must be a valid git ref name (got {len(branch)} characters)")
     for bad in ("..", "//", "@{", "\\", "*", "?", "[", "]", "~", "^", ":"):
         if bad in branch:
-            raise WikiError(f"--branch must be a valid git ref name, not {branch!r}")
+            raise WikiError(f"--branch must be a valid git ref name (got {len(branch)} characters)")
     if any(not seg or seg.startswith(".") or seg.endswith((".lock", ".")) for seg in branch.split("/")):
-        raise WikiError(f"--branch must be a valid git ref name, not {branch!r}")
+        raise WikiError(f"--branch must be a valid git ref name (got {len(branch)} characters)")
     return branch
 
 
@@ -168,7 +170,7 @@ def validate_relative_dir(rel: Path, label: str) -> tuple[str, ...]:
 
 
 def _validate_limits(config: BuildConfig) -> None:
-    if config.max_file_bytes < 1 or config.max_total_bytes < 1 or config.max_files < 1:
+    if config.max_file_bytes < 1 or config.max_total_bytes < 1 or config.max_files < 1 or config.max_walk_entries < 1:
         raise WikiError("size and file limits must be positive integers")
 
 
@@ -305,11 +307,25 @@ def _write_atomic(dir_fd: int, name: str, data: bytes, mode: int = 0o644) -> Non
         raise
 
 
-def _refuse_symlinks_fd(dir_fd: int, prefix: str, depth: int = 0) -> None:
-    """Refuse any symbolic link anywhere under `dir_fd` using descriptor-relative traversal."""
+def _refuse_symlinks_fd(
+    dir_fd: int,
+    prefix: str,
+    max_entries: int,
+    seen: list[int] | None = None,
+    depth: int = 0,
+) -> None:
+    """Refuse any symbolic link under `dir_fd` using bounded descriptor-relative traversal."""
     if depth > MAX_DIR_DEPTH:
         raise WikiError(f"{prefix} exceeds maximum directory depth ({MAX_DIR_DEPTH})")
-    for name in sorted(os.listdir(dir_fd)):
+    counter = [0] if seen is None else seen
+    names: list[str] = []
+    with os.scandir(dir_fd) as it:
+        for entry in it:
+            counter[0] += 1
+            if counter[0] > max_entries:
+                raise WikiError(f"{prefix} exceeds maximum entry count ({max_entries})")
+            names.append(entry.name)
+    for name in sorted(names):
         rel = f"{prefix}/{name}"
         found = _lstat(name, dir_fd)
         if found is None:
@@ -321,7 +337,7 @@ def _refuse_symlinks_fd(dir_fd: int, prefix: str, depth: int = 0) -> None:
             try:
                 if not stat.S_ISDIR(os.fstat(sub_fd).st_mode):
                     raise WikiError(f"{rel} is not a directory; refusing to traverse it")
-                _refuse_symlinks_fd(sub_fd, rel, depth + 1)
+                _refuse_symlinks_fd(sub_fd, rel, max_entries, counter, depth + 1)
             finally:
                 os.close(sub_fd)
 
@@ -370,7 +386,7 @@ def _read_source_pages(
     source_rel = "/".join(source_parts)
     docs_fd = _open_rel_dir(root_fd, source_parts, f"source directory {source_rel}")
     try:
-        _refuse_symlinks_fd(docs_fd, source_rel)
+        _refuse_symlinks_fd(docs_fd, source_rel, config.max_walk_entries)
         ident = os.fstat(docs_fd)
         expected_id = (ident.st_dev, ident.st_ino)
         names: list[str] = []
@@ -782,15 +798,31 @@ def _bracket_openers(mask: str) -> dict[int, int]:
     return found
 
 
+def _apply_edits(line: str, edits: list[tuple[int, int, str]]) -> str:
+    """Apply sorted, non-overlapping (start, end, replacement) edits in one O(N) pass."""
+    if not edits:
+        return line
+    parts: list[str] = []
+    cursor = 0
+    for start, end, replacement in edits:
+        if start < cursor:
+            raise WikiError("internal error: overlapping link edits")
+        parts.append(line[cursor:start])
+        parts.append(replacement)
+        cursor = end
+    parts.append(line[cursor:])
+    return "".join(parts)
+
+
 def _rewrite_line(line: str, ctx: _Ctx) -> str:
     mask = _mask_code(line)
-    edits: list[tuple[int, int, str]] = []
+    link_edits: list[tuple[int, int, str]] = []
     definition = _REFDEF.match(mask)
     if definition:
         d0, d1, target, after = _parse_destination(line, definition.end(), ctx)
         if _skip_title(line, after, ctx) != len(line.rstrip()):
             raise ctx.fail(f"cannot read the reference definition: {line.strip()[:80]}")
-        edits.append((d0, d1, ctx.fix(target, False)))
+        link_edits.append((d0, d1, ctx.fix(target, False)))
     else:
         openers = _bracket_openers(mask)
         pos = 0
@@ -805,10 +837,20 @@ def _rewrite_line(line: str, ctx: _Ctx) -> str:
                 raise ctx.fail(
                     f"a link that is not closed on its line (multi-line links are not supported): {line.strip()[:80]}"
                 )
-            edits.append((d0, d1, ctx.fix(target, image)))
+            link_edits.append((d0, d1, ctx.fix(target, image)))
             pos = end + 1
+
+    attr_edits: list[tuple[int, int, str]] = []
+    edit_idx = 0
+    num_link_edits = len(link_edits)
+    attr_pos = 0
     for attr in _ATTR.finditer(mask):
-        if any(a <= attr.start() < b for a, b, _ in edits):
+        start = attr.start()
+        if start < attr_pos:
+            continue
+        while edit_idx < num_link_edits and link_edits[edit_idx][1] <= start:
+            edit_idx += 1
+        if edit_idx < num_link_edits and link_edits[edit_idx][0] <= start < link_edits[edit_idx][1]:
             continue
         name = attr.group(1).lower()
         value = line[attr.end() :]
@@ -820,10 +862,38 @@ def _rewrite_line(line: str, ctx: _Ctx) -> str:
         close = value.find(quote_char, 1)
         if close < 0:
             raise ctx.fail(f"an unterminated HTML attribute in: {line.strip()[:80]}")
-        edits.append((attr.end() + 1, attr.end() + close, ctx.fix(value[1:close], name == "src")))
-    for a, b, new in sorted(edits, reverse=True):
-        line = line[:a] + new + line[b:]
-    return line
+        val_start = attr.end() + 1
+        val_end = attr.end() + close
+        attr_edits.append((val_start, val_end, ctx.fix(value[1:close], name == "src")))
+        attr_pos = val_end + 1
+
+    if not attr_edits:
+        return _apply_edits(line, link_edits)
+    if not link_edits:
+        return _apply_edits(line, attr_edits)
+
+    merged: list[tuple[int, int, str]] = []
+    i = j = 0
+    cursor = 0
+    while i < len(link_edits) and j < len(attr_edits):
+        if attr_edits[j][0] <= link_edits[i][0]:
+            candidate = attr_edits[j]
+            j += 1
+        else:
+            candidate = link_edits[i]
+            i += 1
+        if candidate[0] >= cursor:
+            merged.append(candidate)
+            cursor = candidate[1]
+    for candidate in link_edits[i:]:
+        if candidate[0] >= cursor:
+            merged.append(candidate)
+            cursor = candidate[1]
+    for candidate in attr_edits[j:]:
+        if candidate[0] >= cursor:
+            merged.append(candidate)
+            cursor = candidate[1]
+    return _apply_edits(line, merged)
 
 
 def rewrite_links(
@@ -1146,10 +1216,14 @@ def _check_clean(target: _Target, out: Path, max_file_bytes: int) -> dict[str, s
             stray.append(entry)
     if stray:
         raise WikiError(f"--out {out} holds files not written by wiki_build ({', '.join(sorted(stray))}); refusing")
+    entry_set = set(entries)
+    missing = sorted(set(owned) - entry_set)
+    if missing:
+        raise WikiError(f"--out {out}: {', '.join(missing)} missing since wiki_build wrote it; refusing")
     changed = [
         name
         for name, digest in owned.items()
-        if name in entries and _digest(_read_bounded(name, target.out_fd, max_file_bytes) or b"") != digest
+        if _digest(_read_bounded(name, target.out_fd, max_file_bytes) or b"") != digest
     ]
     if changed:
         raise WikiError(f"--out {out}: {', '.join(sorted(changed))} changed since wiki_build wrote it; refusing")
@@ -1221,6 +1295,14 @@ def check(config: BuildConfig) -> list[str]:
                 if total_bytes > config.max_total_bytes:
                     raise WikiError(f"--out {config.out} exceeds total size limit ({config.max_total_bytes} bytes)")
                 actual[entry] = raw
+            record_stat = _lstat(_record_name(target.name), target.parent_fd)
+            if record_stat is not None and not stat.S_ISREG(record_stat.st_mode):
+                raise WikiError(
+                    f"the ownership record for {config.out} is a symbolic link or not a regular file; refusing"
+                )
+            owned = _owned(target.parent_fd, target.name)
+            if owned is None:
+                raise WikiError(f"--out {config.out} is missing a valid ownership record")
             target.verify()
         finally:
             target.close()
@@ -1232,6 +1314,9 @@ def check(config: BuildConfig) -> list[str]:
         shown = ", ".join(drifted[:8])
         suffix = f" (+{len(drifted) - 8} more)" if len(drifted) > 8 else ""
         raise WikiError(f"--out {config.out} is out of date ({shown}{suffix})")
+    expected_hashes = {name: _digest(raw) for name, raw in expected.items()}
+    if owned != expected_hashes:
+        raise WikiError(f"--out {config.out} ownership record does not match the expected output")
     return sorted(pages)
 
 
@@ -1249,12 +1334,12 @@ def _repo_url_from_env(environ: Mapping[str, str]) -> str | None:
     if server and repo:
         server_clean = server.rstrip("/")
         if _has_ctrl(server_clean) or not _SERVER_URL_RE.fullmatch(server_clean):
-            raise WikiError(f"GITHUB_SERVER_URL must be an https://host URL, not {server!r}")
+            raise WikiError("GITHUB_SERVER_URL must be a valid https://host URL")
         if not _REPO_SLUG_RE.fullmatch(repo):
-            raise WikiError(f"GITHUB_REPOSITORY must be owner/repo, not {repo!r}")
+            raise WikiError("GITHUB_REPOSITORY must be owner/repo")
         owner_part, repo_part = repo.split("/", 1)
         if owner_part in (".", "..") or repo_part in (".", ".."):
-            raise WikiError(f"GITHUB_REPOSITORY must be owner/repo, not {repo!r}")
+            raise WikiError("GITHUB_REPOSITORY must be owner/repo")
         return f"{server_clean}/{repo}"
     return None
 

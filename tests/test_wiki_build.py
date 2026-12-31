@@ -73,6 +73,7 @@ def make_config(
     max_file_bytes: int = wb.MAX_FILE_BYTES,
     max_total_bytes: int = wb.MAX_TOTAL_BYTES,
     max_files: int = wb.MAX_FILES,
+    max_walk_entries: int = wb.MAX_WALK_ENTRIES,
 ) -> object:
     return wb.BuildConfig(
         root=repo,
@@ -87,6 +88,7 @@ def make_config(
         max_file_bytes=max_file_bytes,
         max_total_bytes=max_total_bytes,
         max_files=max_files,
+        max_walk_entries=max_walk_entries,
     )
 
 
@@ -622,6 +624,24 @@ def test_check_with_out_passes_on_clean_tree_and_detects_all_drift_kinds(tmp_pat
     (out / "Extra.md").write_text("stray\n", encoding="utf-8")
     with pytest.raises(wb.WikiError, match=r"out of date.*Extra\.md"):
         wb.check(make_config(repo, out=out))
+    (out / "Extra.md").unlink()
+
+    # Missing, tampered, or symlinked ownership record fails check() closed (Daybreak W6).
+    record = repo / ".wiki-out.wiki_build"
+    saved_record = record.read_bytes()
+    record.unlink()
+    with pytest.raises(wb.WikiError, match="ownership record"):
+        wb.check(make_config(repo, out=out))
+    record.write_bytes(saved_record.replace(b"Zed.md ", b"Zed.md 0", 1))
+    with pytest.raises(wb.WikiError, match="ownership record"):
+        wb.check(make_config(repo, out=out))
+    record.unlink()
+    record.symlink_to(out / "Home.md")
+    with pytest.raises(wb.WikiError, match="ownership record"):
+        wb.check(make_config(repo, out=out))
+    record.unlink()
+    record.write_bytes(saved_record)
+    assert wb.main(["--check", "--out", str(out), "--commit", SHA], root=repo, env={}) == 0
 
 
 def test_check_refuses_missing_or_hostile_out_without_creating_anything(tmp_path: Path) -> None:
@@ -713,6 +733,12 @@ def test_ownership_record_protects_foreign_edited_tampered_and_symlinked_outputs
     (repo / "wiki-out" / "Zed.md").write_text("edited", encoding="utf-8")
     with pytest.raises(wb.WikiError, match="changed since"):
         wb.generate(make_config(repo))
+
+    # Deleted owned page while other pages remain also stops regeneration (Daybreak W2).
+    (repo / "wiki-out" / "Zed.md").unlink()
+    with pytest.raises(wb.WikiError, match=r"Zed\.md missing since"):
+        wb.generate(make_config(repo))
+    assert (repo / "wiki-out" / "Home.md").exists()
 
     # Restore exact content, then tamper with record.
     (repo / "wiki-out" / "Zed.md").write_text(got["Zed.md"], encoding="utf-8")
@@ -1075,3 +1101,65 @@ def test_pathological_20k_lines_finish_in_linear_time(tmp_path: Path) -> None:
     started = time.monotonic()
     text = run_build(valid_long)["Home.md"]
     assert time.monotonic() - started < 1.5 and text.count("(Alpha)") == 1400
+
+    # Daybreak W1: mixed hundreds of Markdown links + hundreds of href= attrs stay linear.
+    mixed_line = "[a](alpha.md) " * 400 + '<a href="alpha.md">x</a> ' * 400
+    assert len(mixed_line) <= wb.MAX_LINE
+    mixed_repo = make_repo(tmp_path / "mixed", {"home.md": f"# H\n{mixed_line}\n", "alpha.md": "# A\n"})
+    started = time.monotonic()
+    mixed_out = run_build(mixed_repo)["Home.md"]
+    assert time.monotonic() - started < 1.5
+    assert mixed_out.count("(Alpha)") == 400 and mixed_out.count('href="Alpha"') == 400
+
+
+def test_multiline_html_attribute_at_column_zero_is_checked_and_rewritten(tmp_path: Path) -> None:
+    """Daybreak W3: href=/src= at column 0 on a continuation line cannot bypass link checks."""
+    evil = home_with(tmp_path / "evil", '<a\nhref="javascript:alert(1)">x</a>')
+    with pytest.raises(wb.WikiError, match="disallowed URL scheme"):
+        wb.render(make_config(evil))
+
+    ok = home_with(tmp_path / "ok", '<a\nhref="alpha.md#sec">x</a>')
+    out = run_build(ok)["Home.md"]
+    assert '<a\nhref="Alpha#sec">x</a>' in out
+
+
+def test_symlink_walk_bounds_non_markdown_entries(tmp_path: Path) -> None:
+    """Daybreak W4: recursive symlink check caps total entries visited across non-Markdown subtrees."""
+    repo = make_repo(tmp_path, {"home.md": "# H\n"})
+    sub = repo / "docs" / "assets"
+    sub.mkdir()
+    for i in range(15):
+        (sub / f"file_{i}.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(wb.WikiError, match="maximum entry count"):
+        wb.render(make_config(repo, max_walk_entries=10))
+
+
+def test_validation_errors_never_echo_credentials_in_urls_or_env(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Daybreak W5: userinfo credentials in WIKI_REPO_URL / --repo-url / GITHUB_SERVER_URL are never echoed."""
+    repo = make_repo(tmp_path)
+    secret = "SUPER_SECRET_CREDENTIAL_98765"
+    bad_url = f"https://user:{secret}@example.com/org/repo"
+
+    assert wb.main(["--check"], root=repo, env={"WIKI_REPO_URL": bad_url}) == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.err and secret not in captured.out
+
+    assert wb.main(["--check", "--repo-url", bad_url], root=repo, env={}) == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.err and secret not in captured.out
+
+    bad_server_env = {
+        "GITHUB_SERVER_URL": f"https://user:{secret}@example.com",
+        "GITHUB_REPOSITORY": "org/repo",
+    }
+    assert wb.main(["--check"], root=repo, env=bad_server_env) == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.err and secret not in captured.out
+
+
+def test_nested_link_inside_html_href_does_not_overlap_or_corrupt(tmp_path: Path) -> None:
+    repo = home_with(tmp_path, '<a href="https://example.com/[x](alpha.md)">t</a> [ok](alpha.md)')
+    out = run_build(repo)["Home.md"]
+    assert '<a href="https://example.com/[x](alpha.md)">t</a> [ok](Alpha)' in out
