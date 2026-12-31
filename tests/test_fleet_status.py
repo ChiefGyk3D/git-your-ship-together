@@ -2109,3 +2109,34 @@ def test_copilot_duplicate_security_exception_ids_across_files_fail_closed(tmp_p
     (exc_dir / "EX-0001-b.md").write_text(body, encoding="utf-8")
     res = fs.read_security_exceptions(exc_dir, today)
     assert res == {"status": "n/a", "active": None, "expired": None, "closed": None, "entries": []}
+
+
+@pytest.mark.parametrize(
+    "remote_uses",
+    [
+        "      - uses: >-\n          step-security/harden-runner@" + ("a" * 40) + "\n",
+        "      - uses:\n          step-security/harden-runner@" + ("a" * 40) + "\n",
+    ],
+    ids=["folded-uses", "multiline-uses"],
+)
+def test_remote_folded_or_multiline_uses_fails_closed_to_na(tmp_path, remote_uses):
+    wf_dir = tmp_path / "canonical-wf"
+    _write_canonical_workflows(wf_dir)
+    routes = fleet()
+    routes |= repo_routes(
+        "current",
+        workflows={"ci.yml": f"{workflow_text(LATEST)}    steps:\n{remote_uses}"},
+        alerts=Reply(200, []),
+        protection=Reply(200, {"required_status_checks": {"contexts": ["CI green"]}}),
+        runs=Reply(200, {"workflow_runs": [run("success")]}),
+    )
+    code, _, _, doc = go(tmp_path, routes, extra=["--workflows-dir", str(wf_dir), "--skip-action-releases"])
+    assert code == 0
+    assert by_name(doc)["current"]["action_pins"] == {
+        "status": "n/a",
+        "lagging": [],
+        "lagging_count": 0,
+        "checked": 0,
+    }
+    assert doc["totals"]["action_pins_behind"] is None
+    assert doc["totals"]["unreadable"]["action_pins"] == 1

@@ -464,7 +464,9 @@ def _flow_seq_unsafe(rest: str) -> bool:
     return depth != 0 or in_single or in_double
 
 
-def workflow_action_uses(text: str, *, strict: bool = False) -> list[tuple[str, str, str | None]]:
+def workflow_action_uses(
+    text: str, *, strict: bool = False, fail_on_unparseable_uses: bool = False
+) -> list[tuple[str, str, str | None]]:
     """Return (action_repo, ref, version_comment) for direct external `uses:` lines, skipping block scalars."""
     found: list[tuple[str, str, str | None]] = []
     block_indent: int | None = None
@@ -489,13 +491,13 @@ def workflow_action_uses(text: str, *, strict: bool = False) -> list[tuple[str, 
         if uses_match:
             val_match = USES_VALUE.match(uses_match.group("after"))
             if not val_match:
-                if strict:
+                if strict or fail_on_unparseable_uses:
                     raise LocalReadError("unparseable or multiline uses: value in workflow")
                 continue
             target = val_match.group("quoted") if val_match.group("quoted") is not None else val_match.group("bare")
             if BLOCK_SCALAR_VALUE.fullmatch(target):
-                if strict:
-                    raise LocalReadError("block-scalar uses: value is not allowed in canonical workflow")
+                if strict or fail_on_unparseable_uses:
+                    raise LocalReadError("block-scalar uses: value is not allowed in workflow")
                 continue
             parsed = _parse_uses_target(target, val_match.group("rest"), strict=strict)
             if parsed is not None:
@@ -1043,7 +1045,11 @@ def evaluate_action_pins(wf_status: str, texts: list[str], canonical_pins: dict[
     lagging_count = 0
     lagging: set[str] = set()
     for text in texts:
-        for action_repo, ref, _ in workflow_action_uses(text):
+        try:
+            uses_entries = workflow_action_uses(text, fail_on_unparseable_uses=True)
+        except LocalReadError:
+            return {"status": "n/a", "lagging": [], "lagging_count": 0, "checked": 0}
+        for action_repo, ref, _ in uses_entries:
             info = canonical_pins.get(action_repo.lower())
             if info is None:
                 continue
