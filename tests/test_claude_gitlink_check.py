@@ -466,12 +466,105 @@ def test_new_repo_sh_writes_or_updates_gitignore_safely(tmp_path):
     adopt(write(tmp_path / "tree_keep", {**STDLIB_NON_PACKAGE, ".gitignore": ".claude/worktrees/\n"}), out_keep)
     assert not (out_keep / ".gitignore").exists()
 
-    # Symlinked .gitignore is never followed or written
+    # Daybreak R1-01: leading space in .gitignore is literal in Git (does NOT ignore .claude/worktrees/)
+    out_lead = tmp_path / "out_lead"
+    adopt(write(tmp_path / "tree_lead", {**STDLIB_NON_PACKAGE, ".gitignore": " .claude/worktrees/\n"}), out_lead)
+    gi_lead = (out_lead / ".gitignore").read_text(encoding="utf-8")
+    assert ".claude/worktrees/" in gi_lead.splitlines()
+
+    # Negated rule does not effectively ignore .claude/worktrees/probe, so rule is appended
+    out_neg = tmp_path / "out_neg"
+    adopt(
+        write(
+            tmp_path / "tree_neg",
+            {**STDLIB_NON_PACKAGE, ".gitignore": ".claude/worktrees/*\n!.claude/worktrees/probe\n"},
+        ),
+        out_neg,
+    )
+    gi_neg = (out_neg / ".gitignore").read_text(encoding="utf-8")
+    assert ".claude/worktrees/" in gi_neg.splitlines()
+
+    # Daybreak R1-02: symlinked, FIFO, oversized, or non-UTF-8 .gitignore fails closed
+    new_repo_script = REPO / "scripts" / "new-repo.sh"
     outside = tmp_path / "outside.ignore"
     outside.write_text("secret\n", encoding="utf-8")
     tree_sym = write(tmp_path / "tree_sym", STDLIB_NON_PACKAGE)
     (tree_sym / ".gitignore").symlink_to(outside)
     out_sym = tmp_path / "out_sym"
-    adopt(tree_sym, out_sym)
+    out_sym.mkdir()
+    res_sym = subprocess.run(
+        [
+            str(new_repo_script),
+            "ChiefGyk3D/example",
+            "--dry-run",
+            "--path",
+            str(tree_sym),
+            "--out",
+            str(out_sym),
+            "--pin",
+            "v9.9.9",
+            "--sha",
+            "d5d9556afeeb06f78419b91ecb5d146e789c6d51",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_sym.returncode != 0
+    assert ".gitignore" in res_sym.stderr
     assert not (out_sym / ".gitignore").exists()
     assert outside.read_text(encoding="utf-8") == "secret\n"
+
+    tree_big = write(tmp_path / "tree_big", STDLIB_NON_PACKAGE)
+    (tree_big / ".gitignore").write_bytes(b"a" * (1024 * 1024 + 1))
+    out_big = tmp_path / "out_big"
+    out_big.mkdir()
+    res_big = subprocess.run(
+        [
+            str(new_repo_script),
+            "ChiefGyk3D/example",
+            "--dry-run",
+            "--path",
+            str(tree_big),
+            "--out",
+            str(out_big),
+            "--pin",
+            "v9.9.9",
+            "--sha",
+            "d5d9556afeeb06f78419b91ecb5d146e789c6d51",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_big.returncode != 0
+    assert "1 MiB" in res_big.stderr
+
+    if hasattr(os, "mkfifo"):
+        tree_fifo = write(tmp_path / "tree_fifo", STDLIB_NON_PACKAGE)
+        os.mkfifo(tree_fifo / ".gitignore")
+        out_fifo = tmp_path / "out_fifo"
+        out_fifo.mkdir()
+        res_fifo = subprocess.run(
+            [
+                str(new_repo_script),
+                "ChiefGyk3D/example",
+                "--dry-run",
+                "--path",
+                str(tree_fifo),
+                "--out",
+                str(out_fifo),
+                "--pin",
+                "v9.9.9",
+                "--sha",
+                "d5d9556afeeb06f78419b91ecb5d146e789c6d51",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res_fifo.returncode != 0
+        assert ".gitignore" in res_fifo.stderr
