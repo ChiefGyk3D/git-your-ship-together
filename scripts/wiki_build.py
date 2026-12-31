@@ -304,7 +304,7 @@ def _read_bounded(name: str, dir_fd: int, max_bytes: int, *, label: str | None =
         os.close(fd)
 
 
-def _write_atomic(dir_fd: int, name: str, data: bytes, mode: int = 0o644) -> None:
+def _write_atomic(dir_fd: int, name: str, data: bytes, mode: int = 0o600) -> None:
     """Write through a new temp file in `dir_fd`, fsync, and replace `name` without following links."""
     tmp = f".{name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
@@ -1259,7 +1259,7 @@ def _open_target(
             except FileNotFoundError as err:
                 if not create:
                     raise WikiError(f"--out {out} does not exist") from err
-                os.mkdir(part, 0o755, dir_fd=current)
+                os.mkdir(part, 0o700, dir_fd=current)
                 nxt = _open_dir(part, current)
             os.close(current)
             current = nxt
@@ -1273,7 +1273,7 @@ def _open_target(
         if existing is None:
             if not create:
                 raise WikiError(f"--out {out} does not exist")
-            os.mkdir(name, 0o755, dir_fd=current)
+            os.mkdir(name, 0o700, dir_fd=current)
         elif stat.S_ISLNK(existing.st_mode):
             raise WikiError(f"--out {out} is a symbolic link; refusing")
         elif not stat.S_ISDIR(existing.st_mode):
@@ -1342,7 +1342,7 @@ def generate(config: BuildConfig) -> list[str]:
             _after_checks()
             target.verify()
             for name, raw in sorted(data.items()):
-                _write_atomic(target.out_fd, name, raw, mode=0o644)
+                _write_atomic(target.out_fd, name, raw, mode=0o600)
             for old in sorted(set(owned) - set(data)):
                 found = _lstat(old, target.out_fd)
                 if found is not None and stat.S_ISREG(found.st_mode):

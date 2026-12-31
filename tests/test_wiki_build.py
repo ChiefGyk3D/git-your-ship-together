@@ -722,6 +722,10 @@ def test_ownership_record_protects_foreign_edited_tampered_and_symlinked_outputs
     got = run_build(repo)
     assert [p.name for p in (repo / "wiki-out").iterdir() if p.name.startswith(".")] == []
     assert (repo / ".wiki-out.wiki_build").is_file()
+    # Output directory, generated files, and ownership record use owner-only modes (CodeQL alert #136).
+    assert (os.stat(repo / "wiki-out").st_mode & 0o077) == 0
+    assert (os.stat(repo / "wiki-out" / "Home.md").st_mode & 0o077) == 0
+    assert (os.stat(repo / ".wiki-out.wiki_build").st_mode & 0o077) == 0
 
     # Extra file stops regeneration.
     (repo / "wiki-out" / "Stale.md").write_text("hand", encoding="utf-8")
