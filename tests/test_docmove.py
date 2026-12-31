@@ -959,36 +959,31 @@ def test_exclusive_report_write_refuses_concurrently_created_report(
     reg = tmp_path / "registry.csv"
     reg.write_text("repo_path,page,action,order\ndocs/a.md,Page-A,move,\n", encoding="utf-8")
 
-    real_write = docmove.atomic_write_confined
+    real_link = os.link
+    linked = {"called": False}
 
-    def _plant_concurrent_report(
-        root_fd: int,
-        rel_path: str,
-        data: bytes,
+    def _plant_at_publish(
+        src: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        dst: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         *,
-        mode: int = 0o644,
-        exclusive: bool = False,
-        created_dirs: list[str] | None = None,
-        mutated_paths: list[str] | None = None,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+        follow_symlinks: bool = True,
     ) -> None:
-        if rel_path == "where-did-it-go.md":
+        # Plant the external report AFTER lstat() and temp-file write, right before os.link() publication.
+        if dst == "where-did-it-go.md":
+            linked["called"] = True
             (repo / "where-did-it-go.md").write_text("# Concurrent External File\n", encoding="utf-8")
-        real_write(
-            root_fd,
-            rel_path,
-            data,
-            mode=mode,
-            exclusive=exclusive,
-            created_dirs=created_dirs,
-            mutated_paths=mutated_paths,
-        )
+        real_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(docmove, "atomic_write_confined", _plant_concurrent_report)
+    monkeypatch.setattr(os, "link", _plant_at_publish)
     with pytest.raises(docmove.DocMoveError, match="refusing to overwrite existing path"):
         docmove.execute_docmove(repo, str(reg), report_path="where-did-it-go.md")
 
-    # External report file stays completely intact and the earlier move was rolled back cleanly!
+    assert linked["called"] is True
+    # External report file stays completely intact, temp file cleaned up, and earlier move rolled back!
     assert (repo / "where-did-it-go.md").read_text(encoding="utf-8") == "# Concurrent External File\n"
+    assert not list(repo.glob(".docmove-*.tmp"))
     assert not (repo / "wiki/Page-A.md").exists()
     assert (repo / "docs/a.md").read_text(encoding="utf-8") == "# A\n"
 
