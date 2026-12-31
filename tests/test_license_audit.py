@@ -651,6 +651,25 @@ def test_contradictory_legacy_license_or_classifier_with_license_expression_fail
     res_ulo = _run_cli(site_unparseable_legacy_only, fail_on_unknown="false")
     assert res_ulo.returncode == 1 and "DENIED" in res_ulo.stdout
 
+    # Regression for Daybreak L1-1: spelled-out denied legacy License header with permissive classifier fails closed.
+    for idx, spelled in enumerate(
+        (
+            "GNU Affero General Public License v3",
+            "GNU General Public License, version 3",
+            "Server Side Public License",
+        )
+    ):
+        site_spelled = tmp_path / f"site-spelled-{idx}"
+        _write_dist_info(
+            site_spelled,
+            f"spelled-{idx}",
+            "1.0.0",
+            license_header=spelled,
+            classifiers=["License :: OSI Approved :: MIT License"],
+        )
+        res_sp = _run_cli(site_spelled, fail_on_unknown="false")
+        assert res_sp.returncode == 1 and "DENIED" in res_sp.stdout, spelled
+
     site_unparseable_unknown = tmp_path / "site-unparseable-unknown"
     _write_dist_info(
         site_unparseable_unknown,

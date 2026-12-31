@@ -2633,7 +2633,7 @@ jobs:
           CLASSIFIER_LEAF_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
               (re.compile(r"\bsspl\b|\bserver\s+side\s+public\b"), "SSPL-1.0"),
               *(
-                  (re.compile(rf"\b{f}v{vs}{t}|\b{w}\b.*\bv{vs}{ws}"), f"{f.upper()}-{v}-{s}")
+                  (re.compile(rf"\b{f}v{vs}{t}|\b{w}\b.*\bv(?:ersion)?\.?\s*{vs}{ws}"), f"{f.upper()}-{v}-{s}")
                   for f, w, v, vs, _ in _GNU
                   for t, ws, s in ((r"\+", r"\s+or\s+later\b", "or-later"), (r"\b", r"\b", "only"))
               ),
@@ -2856,8 +2856,10 @@ jobs:
 
 
           def _denied_in_text(raw: str, deny_set: frozenset[str]) -> list[str]:
+              low = raw.lower()
               f = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9.-]*\+?", raw) if is_denied_license(t, deny_set)]
               f.extend(s for p, s in DENIED_ALIAS_PATTERNS if p.search(raw) and is_denied_license(s, deny_set))
+              f.extend(s for p, s in CLASSIFIER_LEAF_RULES if p.search(low) and is_denied_license(s, deny_set))
               return sorted(set(f))
 
 
