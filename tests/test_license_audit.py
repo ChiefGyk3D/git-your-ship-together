@@ -124,8 +124,11 @@ def _run_install_step(
         stubs / "python3",
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
-        "with open(os.environ['CALL_LOG'], 'a', encoding='utf-8') as fh:\n"
-        "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        "if len(sys.argv) >= 3 and sys.argv[1] == '-m' and sys.argv[2] == 'pip':\n"
+        "    with open(os.environ['CALL_LOG'], 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "    raise SystemExit(0)\n"
+        f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
     )
     rtemp = runner_temp if runner_temp is not None else (tmp_path / "rtemp")
     rtemp.mkdir(exist_ok=True)
@@ -253,6 +256,7 @@ def test_license_audit_job_permissions_egress_env_and_no_interpolation():
         assert "${{" not in step["run"], f"{step['name']} must never interpolate expressions in run:"
     assert INSTALL_STEP["env"] == {"REQUIREMENTS": "${{ inputs.pip-audit-requirements }}"}
     assert "--require-hashes" in INSTALL_STEP["run"]
+    assert "--only-binary=:all:" in INSTALL_STEP["run"]
     assert AUDIT_STEP["env"] == {
         "LICENSE_SITE_PACKAGES": "${{ runner.temp }}/license-audit-site",
         "DENY_LICENSES": "${{ inputs.license-audit-deny-licenses }}",
@@ -299,7 +303,15 @@ def test_install_step_supports_single_and_multi_file_hashed_locks(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert len(calls) == 1
     cmd = calls[0]
-    assert cmd[:6] == ["-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--require-hashes"]
+    assert cmd[:7] == [
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--require-hashes",
+        "--only-binary=:all:",
+    ]
     assert "--no-compile" in cmd
     assert "--target" in cmd
     target_dir = Path(cmd[cmd.index("--target") + 1])
@@ -362,6 +374,41 @@ def test_install_step_rejects_unhashed_comment_spoofed_symlink_and_over_limit(tm
         many.append(name)
     done_m, calls_m = _run_install_step(tmp_path, "\n".join(many))
     assert done_m.returncode != 0 and "at most 100" in done_m.stdout and calls_m == []
+
+
+@pytest.mark.parametrize(
+    "bad_lock_body",
+    [
+        "--only-binary :none:\n" + HASHED_LOCK,
+        "--no-binary :all:\n" + HASHED_LOCK,
+        "'--only-binary' ':none:'\n" + HASHED_LOCK,
+        "--no-\\\nbinary :all:\n" + HASHED_LOCK,
+        "-r other.txt\n" + HASHED_LOCK,
+        "-c constraints.txt\n" + HASHED_LOCK,
+        "-e .\n" + HASHED_LOCK,
+        "-f ./wheels\n" + HASHED_LOCK,
+        f"demo==1.0.0 --hash=sha256:{'a' * 64} --only-binary=:none:\n",
+        f"demo @ file:///tmp/evil.tar.gz --hash=sha256:{'a' * 64}\n",
+        f"./evil.tar.gz --hash=sha256:{'a' * 64}\n",
+        HASHED_LOCK + "unhashed-second==1.0.0\n",
+    ],
+)
+def test_install_step_rejects_sdist_overrides_and_disallowed_pip_options_in_lock(tmp_path, bad_lock_body):
+    """Regression for Daybreak #1: PR-controlled lockfiles cannot re-enable sdists or smuggle pip flags."""
+    (tmp_path / "requirements.txt").write_text(bad_lock_body, encoding="utf-8")
+    done, calls = _run_install_step(tmp_path, "requirements.txt")
+    assert done.returncode != 0, f"expected rejection for:\n{bad_lock_body}"
+    assert "::error title=license-audit::" in done.stdout
+    assert calls == []
+
+
+def test_install_step_accepts_repo_requirements_dev_lock(tmp_path):
+    """Sanity check: the repository's own hashed requirements-dev.txt passes the lock validator."""
+    dev_lock = (REPO / "requirements-dev.txt").read_text(encoding="utf-8")
+    (tmp_path / "requirements-dev.txt").write_text(dev_lock, encoding="utf-8")
+    done, calls = _run_install_step(tmp_path, "requirements-dev.txt")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(calls) == 1 and "--only-binary=:all:" in calls[0]
 
 
 # --- allowed, denied, compound, and unknown license evaluation ----------------
@@ -513,6 +560,91 @@ def test_duplicate_header_smuggling_with_denied_license_reports_denied(tmp_path)
     assert done.returncode == 1 and "DENIED" in done.stdout
 
 
+def test_contradictory_legacy_license_or_classifier_with_license_expression_fails_closed(tmp_path):
+    """Regression for Daybreak #2: permissive License-Expression cannot hide a denied License or Classifier."""
+    site_hdr = tmp_path / "site-hdr"
+    _write_dist_info(site_hdr, "sneaky-hdr", "1.0.0", license_expression="MIT", license_header="GPL-3.0-only")
+    res_hdr = _run_cli(site_hdr, fail_on_unknown="false")
+    assert res_hdr.returncode == 1 and "DENIED" in res_hdr.stdout
+
+    site_cls = tmp_path / "site-cls"
+    _write_dist_info(
+        site_cls,
+        "sneaky-cls",
+        "1.0.0",
+        license_expression="MIT",
+        classifiers=["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"],
+    )
+    res_cls = _run_cli(site_cls, fail_on_unknown="false")
+    assert res_cls.returncode == 1 and "DENIED" in res_cls.stdout
+
+    site_folded = tmp_path / "site-folded"
+    _write_dist_info(
+        site_folded,
+        "sneaky-folded",
+        "1.0.0",
+        license_expression="MIT",
+        license_header="MIT AND\n    GPL-3.0-only",
+    )
+    res_folded = _run_cli(site_folded, fail_on_unknown="false")
+    assert res_folded.returncode == 1 and "DENIED" in res_folded.stdout
+
+    site_malformed = tmp_path / "site-malformed"
+    _write_dist_info(
+        site_malformed,
+        "sneaky-bad-expr",
+        "1.0.0",
+        license_expression="(MIT OR",
+        license_header="GPL-3.0-only",
+    )
+    res_malformed = _run_cli(site_malformed, fail_on_unknown="false")
+    assert res_malformed.returncode == 1 and "DENIED" in res_malformed.stdout
+
+    # Agreeing PEP 639 + legacy metadata (and multiline legacy prose) still passes.
+    site_ok = tmp_path / "site-ok"
+    _write_dist_info(
+        site_ok,
+        "clean-pep639",
+        "1.0.0",
+        license_expression="MIT",
+        license_header="MIT",
+        classifiers=[
+            "License :: OSI Approved",
+            "License :: OSI Approved :: MIT License",
+        ],
+    )
+    _write_dist_info(
+        site_ok,
+        "pep639-with-prose",
+        "1.0.0",
+        license_expression="Apache-2.0",
+        license_header="Copyright 2026 Example Corp. " + ("All rights reserved. " * 15),
+    )
+    res_ok = _run_cli(site_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+
+
+def test_classifier_count_and_length_limits_fail_closed_without_truncation(tmp_path):
+    """Regression for Daybreak #3: >MAX_CLASSIFIERS never silently discards trailing denied classifiers."""
+    site = tmp_path / "site-pad"
+    padded_classifiers = [f"Topic :: Software Development :: Lib{i}" for i in range(check_licenses.MAX_CLASSIFIERS)]
+    padded_classifiers.append("License :: OSI Approved :: GNU General Public License v3 (GPLv3)")
+    _write_dist_info(site, "padded-pkg", "1.0.0", license_header="MIT", classifiers=padded_classifiers)
+
+    # Must fail closed even when fail_on_unknown is false!
+    res = _run_cli(site, fail_on_unknown="false")
+    assert res.returncode == 1
+    assert "classifiers; limit is" in res.stdout
+
+    # Oversized License classifier also fails closed instead of silently returning None.
+    site_long = tmp_path / "site-long"
+    long_clf = "License :: OSI Approved :: " + ("A" * (check_licenses.MAX_CLASSIFIER_LEN + 10))
+    _write_dist_info(site_long, "long-clf", "1.0.0", license_header="MIT", classifiers=[long_clf])
+    res_long = _run_cli(site_long, fail_on_unknown="false")
+    assert res_long.returncode == 1
+    assert "exceeding" in res_long.stdout
+
+
 def test_allow_packages_supports_plain_names_pep503_and_pypi_purls(tmp_path):
     site = tmp_path / "site"
     _write_dist_info(site, "My_Tool", "1.0.0", license_expression="LGPL-3.0-only")
@@ -643,6 +775,23 @@ def test_parser_depth_and_length_bounds_and_workflow_command_sanitization(tmp_pa
     assert done.returncode == 1
     assert "\x1b" not in done.stdout and "\x1b" not in summary.read_text(encoding="utf-8")
     assert "bad: :pkg" in done.stdout
+
+    # Regression for Daybreak #4: pipes, backticks, and backslashes cannot split Markdown table columns.
+    site_pipe = tmp_path / "site-pipe"
+    _write_dist_info(
+        site_pipe,
+        "x|DENIED|`GPL`\\y",
+        "1|2`3",
+        license_expression="GPL-3.0-only",
+    )
+    pipe_summary = tmp_path / "pipe-summary.md"
+    done_pipe = _run_cli(site_pipe, summary=pipe_summary)
+    assert done_pipe.returncode == 1
+    table_rows = [line for line in pipe_summary.read_text(encoding="utf-8").splitlines() if line.startswith("| `x/")]
+    assert len(table_rows) == 1
+    assert table_rows[0].count("|") == 6
+    assert "`x/DENIED/'GPL'/y`" in table_rows[0]
+    assert "`1/2'3`" in table_rows[0]
 
 
 # --- security-gate (`Security green`) coverage --------------------------------

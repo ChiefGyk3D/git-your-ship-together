@@ -2457,13 +2457,90 @@ jobs:
           if [ "${#req_files[@]}" -eq 0 ]; then
             fail "pip-audit-requirements is non-empty but contains no file paths"
           fi
+          python3 -I - "${req_files[@]}" <<'PY'
+          import os
+          import re
+          import shlex
+          import stat
+          import sys
+
+          MAX_REQ_BYTES = 10 * 1024 * 1024
+          HASH_VALUE_RE = re.compile(r"^[A-Za-z0-9_]+:[0-9a-fA-F]+$")
+          COMMENT_RE = re.compile(r"(^|\s+)#.*$")
+
+          def die(msg: str) -> None:
+              print(f"::error title=license-audit::{msg}")
+              raise SystemExit(1)
+
+          flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+          for path in sys.argv[1:]:
+              try:
+                  fd = os.open(path, flags)
+                  with os.fdopen(fd, "rb") as fh:
+                      st = os.fstat(fh.fileno())
+                      if not stat.S_ISREG(st.st_mode):
+                          die(f"pip-audit-requirements: '{path}' is not a regular file")
+                      if st.st_size > MAX_REQ_BYTES:
+                          die(f"pip-audit-requirements: '{path}' exceeds {MAX_REQ_BYTES} bytes")
+                      raw = fh.read(MAX_REQ_BYTES + 1)
+              except OSError as err:
+                  die(f"pip-audit-requirements: cannot read '{path}': {err}")
+              if len(raw) > MAX_REQ_BYTES:
+                  die(f"pip-audit-requirements: '{path}' exceeds {MAX_REQ_BYTES} bytes")
+              try:
+                  text = raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  die(f"pip-audit-requirements: '{path}' is not valid UTF-8")
+              joined = re.sub(r"\\\r?\n", "", text)
+              req_count = 0
+              for lineno, raw_line in enumerate(joined.splitlines(), start=1):
+                  line = COMMENT_RE.sub("", raw_line).strip()
+                  if not line:
+                      continue
+                  try:
+                      tokens = shlex.split(line)
+                  except ValueError:
+                      die(f"pip-audit-requirements: '{path}' line {lineno} has malformed quoting")
+                  if not tokens:
+                      continue
+                  if tokens[0].startswith("-"):
+                      die(f"pip-audit-requirements: '{path}' line {lineno} contains a disallowed pip option; only per-requirement --hash flags are permitted")
+                  hashes = 0
+                  i = 0
+                  while i < len(tokens):
+                      tok = tokens[i]
+                      if tok.startswith("--hash="):
+                          val = tok[len("--hash="):]
+                          if not HASH_VALUE_RE.fullmatch(val):
+                              die(f"pip-audit-requirements: '{path}' line {lineno} has an invalid --hash value")
+                          hashes += 1
+                          i += 1
+                          continue
+                      if tok == "--hash":
+                          if i + 1 >= len(tokens) or not HASH_VALUE_RE.fullmatch(tokens[i + 1]):
+                              die(f"pip-audit-requirements: '{path}' line {lineno} has an invalid --hash value")
+                          hashes += 1
+                          i += 2
+                          continue
+                      if tok.startswith("-"):
+                          die(f"pip-audit-requirements: '{path}' line {lineno} contains a disallowed pip option; only --hash is permitted")
+                      low = tok.lower()
+                      if "file:" in low or tok.startswith(("/", "./", "../")):
+                          die(f"pip-audit-requirements: '{path}' line {lineno} references a local path or file URL, which is refused")
+                      i += 1
+                  if hashes == 0:
+                      die(f"pip-audit-requirements: '{path}' line {lineno} has no --hash; every requirement must be hash-pinned")
+                  req_count += 1
+              if req_count == 0:
+                  die(f"pip-audit-requirements: '{path}' contains no hashed requirements")
+          PY
           target="${RUNNER_TEMP:?}/license-audit-site"
           if [ -L "$target" ]; then
             fail "refusing symlinked target directory"
           fi
           rm -rf "$target"
           mkdir -m 0700 "$target"
-          python3 -m pip install --disable-pip-version-check --no-input --require-hashes --no-compile --target "$target" "${req_args[@]}"
+          python3 -m pip install --disable-pip-version-check --no-input --require-hashes --only-binary=:all: --no-compile --target "$target" "${req_args[@]}"
 
       # Keep this block byte-identical to scripts/check_licenses.py;
       # tests/test_license_audit.py holds the two together.
@@ -3008,16 +3085,19 @@ jobs:
               stripped = raw.strip()
               if not stripped or stripped.lower() in ("unknown", "none", "n/a"):
                   return None, ""
-              if "\n" in stripped or "\r" in stripped or len(stripped) > 200:
+              if len(stripped) > 200:
                   return None, ""
-              alias = LEGACY_ALIASES.get(stripped.lower())
+              unfolded = re.sub(r"\r?\n[ \t]+", " ", stripped)
+              if "\n" in unfolded or "\r" in unfolded or len(unfolded) > 200:
+                  return None, ""
+              alias = LEGACY_ALIASES.get(unfolded.lower())
               if alias is not None:
                   return LeafNode(alias), alias
               try:
-                  node = parse_spdx_expression(stripped)
+                  node = parse_spdx_expression(unfolded)
               except ParseError:
                   return None, ""
-              return node, stripped
+              return node, unfolded
 
 
           def evaluate_metadata(
@@ -3035,13 +3115,65 @@ jobs:
               norm = normalize_pkg(name)
               exempt = norm in allow_packages
 
-              # 1. PEP 639 License-Expression is authoritative when present (single-use per PEP 639).
+              # Fail closed on oversized classifier lists or oversized License classifiers
+              # instead of silently truncating (truncation could discard a denied license).
+              if len(classifiers) > MAX_CLASSIFIERS:
+                  raise ConfigError(
+                      f"package {sanitize(name, 80)} declares {len(classifiers)} classifiers; limit is {MAX_CLASSIFIERS}"
+                  )
+
+              lic_classifiers: list[str] = []
+              for raw_clf in classifiers:
+                  clf = raw_clf.strip()
+                  if not clf.lower().startswith("license ::"):
+                      continue
+                  if len(clf) > MAX_CLASSIFIER_LEN:
+                      raise ConfigError(
+                          f"package {sanitize(name, 80)} has a License classifier exceeding {MAX_CLASSIFIER_LEN} characters"
+                      )
+                  lic_classifiers.append(clf)
+
               all_exprs = [license_expression] if license_expression is not None else []
               if extra_license_expressions:
                   all_exprs.extend(extra_license_expressions)
+
+              all_hdrs = [h for h in ([license_header, *(extra_license_headers or [])]) if h is not None and h.strip()]
+
+              # Parse legacy headers and classifiers up front so contradictory legacy
+              # metadata is never silently ignored when License-Expression is also present.
+              parsed_hdrs: list[tuple[ExprNode, str]] = []
+              legacy_denied: list[str] = []
+              for raw_hdr in all_hdrs:
+                  node, label = parse_legacy_license_header(raw_hdr)
+                  if node is not None:
+                      parsed_hdrs.append((node, label))
+                      st, denied_ids, _ = evaluate_ast(node, deny_set)
+                      if st == "DENIED":
+                          legacy_denied.extend(denied_ids)
+
+              specific_classifiers = [c for c in lic_classifiers if c.lower() != "license :: osi approved"]
+              active_classifiers = specific_classifiers if (specific_classifiers or all_exprs) else lic_classifiers
+
+              cls_nodes: list[ExprNode] = []
+              cls_labels: list[str] = []
+              cls_unmapped: list[str] = []
+              for clf in active_classifiers:
+                  mapped = map_classifier(clf)
+                  if mapped is None:
+                      cls_unmapped.append(clf)
+                      cls_nodes.append(LeafNode("UNMAPPED-CLASSIFIER"))
+                  else:
+                      cls_labels.append(mapped)
+                      cls_nodes.append(LeafNode(mapped))
+                      st, denied_ids, _ = evaluate_ast(LeafNode(mapped), deny_set)
+                      if st == "DENIED":
+                          legacy_denied.extend(denied_ids)
+
+              # 1. PEP 639 License-Expression (single-use per PEP 639), cross-checked against
+              #    any legacy License headers and License :: classifiers so contradictions fail closed.
               if all_exprs:
                   if len(all_exprs) > 1:
-                      denied_any: list[str] = []
+                      denied_any = list(legacy_denied)
                       for raw_expr in all_exprs:
                           try:
                               ast = parse_spdx_expression(raw_expr.strip())
@@ -3073,6 +3205,17 @@ jobs:
                       )
                   expr_text = all_exprs[0].strip()
                   if not expr_text:
+                      if legacy_denied:
+                          return AuditResult(
+                              name=name,
+                              normalized_name=norm,
+                              version=version,
+                              status="DENIED",
+                              exempt=exempt,
+                              license_display="UNKNOWN",
+                              source="License-Expression+Legacy",
+                              detail=_format_detail("DENIED", legacy_denied, []),
+                          )
                       return AuditResult(
                           name=name,
                           normalized_name=norm,
@@ -3086,6 +3229,17 @@ jobs:
                   try:
                       ast = parse_spdx_expression(expr_text)
                   except ParseError as err:
+                      if legacy_denied:
+                          return AuditResult(
+                              name=name,
+                              normalized_name=norm,
+                              version=version,
+                              status="DENIED",
+                              exempt=exempt,
+                              license_display=sanitize(expr_text, limit=80),
+                              source="License-Expression+Legacy",
+                              detail=_format_detail("DENIED", legacy_denied, []),
+                          )
                       return AuditResult(
                           name=name,
                           normalized_name=norm,
@@ -3096,29 +3250,62 @@ jobs:
                           source="License-Expression",
                           detail=str(err),
                       )
-                  status, denied, unknown = evaluate_ast(ast, deny_set)
+                  if len(all_hdrs) > 1:
+                      expr_st, expr_denied, _ = evaluate_ast(ast, deny_set)
+                      all_denied = list(legacy_denied) + (expr_denied if expr_st == "DENIED" else [])
+                      if all_denied:
+                          return AuditResult(
+                              name=name,
+                              normalized_name=norm,
+                              version=version,
+                              status="DENIED",
+                              exempt=exempt,
+                              license_display=sanitize(f"{expr_text}; {'; '.join(all_hdrs)}", limit=80),
+                              source="License-Expression+License",
+                              detail=_format_detail("DENIED", all_denied, []),
+                          )
+                      return AuditResult(
+                          name=name,
+                          normalized_name=norm,
+                          version=version,
+                          status="UNKNOWN",
+                          exempt=exempt,
+                          license_display=sanitize(f"{expr_text}; {'; '.join(all_hdrs)}", limit=80),
+                          source="License-Expression+License",
+                          detail="duplicate License headers",
+                      )
+
+                  combined_nodes: list[ExprNode] = [ast]
+                  source_parts = ["License-Expression"]
+                  display_parts = [expr_text]
+                  if parsed_hdrs:
+                      hdr_node, hdr_label = parsed_hdrs[0]
+                      combined_nodes.append(hdr_node)
+                      source_parts.append("License")
+                      if hdr_label.lower() != expr_text.lower():
+                          display_parts.append(f"license={hdr_label}")
+                  if cls_nodes:
+                      combined_nodes.append(combine_and(cls_nodes))
+                      source_parts.append("Classifier")
+                      cls_summary = ", ".join(cls_labels) if cls_labels and not cls_unmapped else "unmapped"
+                      display_parts.append(f"classifiers={cls_summary}")
+
+                  combined_ast = combine_and(combined_nodes)
+                  status, denied, unknown = evaluate_ast(combined_ast, deny_set)
                   return AuditResult(
                       name=name,
                       normalized_name=norm,
                       version=version,
                       status=status,
                       exempt=exempt,
-                      license_display=sanitize(expr_text, limit=80),
-                      source="License-Expression",
+                      license_display=sanitize("; ".join(display_parts), limit=80),
+                      source="+".join(source_parts),
                       detail=_format_detail(status, denied, unknown),
                   )
 
               # 2. Legacy metadata: reject duplicate non-empty License headers (fail closed).
-              all_hdrs = [h for h in ([license_header, *(extra_license_headers or [])]) if h is not None and h.strip()]
               if len(all_hdrs) > 1:
-                  denied_hdrs: list[str] = []
-                  for raw_hdr in all_hdrs:
-                      node, _ = parse_legacy_license_header(raw_hdr)
-                      if node is not None:
-                          st, denied_ids, _ = evaluate_ast(node, deny_set)
-                          if st == "DENIED":
-                              denied_hdrs.extend(denied_ids)
-                  if denied_hdrs:
+                  if legacy_denied:
                       return AuditResult(
                           name=name,
                           normalized_name=norm,
@@ -3127,7 +3314,7 @@ jobs:
                           exempt=exempt,
                           license_display=sanitize("; ".join(all_hdrs), limit=80),
                           source="License",
-                          detail=_format_detail("DENIED", denied_hdrs, []),
+                          detail=_format_detail("DENIED", legacy_denied, []),
                       )
                   return AuditResult(
                       name=name,
@@ -3140,23 +3327,7 @@ jobs:
                       detail="duplicate License headers",
                   )
 
-              lic_classifiers = [c.strip() for c in classifiers[:MAX_CLASSIFIERS] if c.strip().lower().startswith("license ::")]
-              specific = [c for c in lic_classifiers if c.lower() != "license :: osi approved"]
-              active_classifiers = specific if specific else lic_classifiers
-
-              cls_nodes: list[ExprNode] = []
-              cls_labels: list[str] = []
-              cls_unmapped: list[str] = []
-              for clf in active_classifiers:
-                  mapped = map_classifier(clf)
-                  if mapped is None:
-                      cls_unmapped.append(clf)
-                      cls_nodes.append(LeafNode("UNMAPPED-CLASSIFIER"))
-                  else:
-                      cls_labels.append(mapped)
-                      cls_nodes.append(LeafNode(mapped))
-
-              hdr_node, hdr_label = parse_legacy_license_header(all_hdrs[0] if all_hdrs else None)
+              hdr_node, hdr_label = parsed_hdrs[0] if parsed_hdrs else (None, "")
 
               # If a single-line License header parsed only into unrecognized words (e.g. "Dual License"),
               # defer to valid classifiers when present; otherwise keep it for fail-closed UNKNOWN reporting.
@@ -3329,6 +3500,12 @@ jobs:
               return results
 
 
+          def _md_cell(value: object, limit: int = 80) -> str:
+              """Format an arbitrary value as a safe inline-code Markdown table cell."""
+              cleaned = sanitize(value, limit=limit).replace("\\", "/").replace("|", "/").replace("`", "'")
+              return f"`{cleaned}`" if cleaned else "-"
+
+
           def write_step_summary(results: list[AuditResult], *, fail_on_unknown: bool, failed: bool) -> None:
               summary_raw = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
               if not summary_raw:
@@ -3354,8 +3531,8 @@ jobs:
                   for item in flagged[:MAX_SUMMARY_ROWS]:
                       outcome = f"EXEMPT ({item.status})" if item.exempt else item.status
                       lines.append(
-                          f"| `{sanitize(item.name, 80)}` | `{sanitize(item.version, 40)}` | `{outcome}` "
-                          f"| `{sanitize(item.license_display, 80).replace('|', '/')}` | `{sanitize(item.source, 30)}` |"
+                          f"| {_md_cell(item.name, 80)} | {_md_cell(item.version, 40)} | {_md_cell(outcome, 40)} "
+                          f"| {_md_cell(item.license_display, 80)} | {_md_cell(item.source, 30)} |"
                       )
                   if len(flagged) > MAX_SUMMARY_ROWS:
                       lines.append(f"\n... and {len(flagged) - MAX_SUMMARY_ROWS} more entries not shown.")
