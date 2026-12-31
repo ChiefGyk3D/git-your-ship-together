@@ -295,7 +295,14 @@ def validate_relative_dir(rel: Path, label: str, *, strict_raw: str | None = Non
     if len(parts) > MAX_DIR_DEPTH:
         raise WikiError(f"{label} {rel} exceeds maximum directory depth ({MAX_DIR_DEPTH})")
     for part in parts:
-        if not part or part in (".", "..") or part.startswith((".", "-")) or _has_ctrl(part):
+        if (
+            not part
+            or part in (".", "..")
+            or part.startswith((".", "-"))
+            or _has_ctrl(part)
+            or len(part) > MAX_FILENAME_LEN
+            or not _SAFE_SEGMENT.fullmatch(part)
+        ):
             raise WikiError(f"{label} {rel} contains a disallowed path component {part!r}")
     return parts
 
@@ -754,7 +761,8 @@ def load_wiki_config(
 
     unknown_top = sorted(set(doc) - _TOML_TOP_KEYS)
     if unknown_top:
-        raise WikiError(f"--config {shown}: unknown top-level key(s): {', '.join(unknown_top)}")
+        allowed_top = ", ".join(sorted(_TOML_TOP_KEYS))
+        raise WikiError(f"--config {shown}: {len(unknown_top)} unknown top-level key(s) (allowed: {allowed_top})")
 
     if "sources" not in doc:
         raise WikiError(f"--config {shown}: 'sources' is required and must be a non-empty list of directories")
@@ -800,7 +808,8 @@ def load_wiki_config(
         raise WikiError(f"--config {shown}: [pages] must be a TOML table")
     unknown_pages = sorted(set(raw_pages) - _TOML_PAGES_KEYS)
     if unknown_pages:
-        raise WikiError(f"--config {shown}: unknown key(s) in [pages]: {', '.join(unknown_pages)}")
+        allowed_pages = ", ".join(sorted(_TOML_PAGES_KEYS))
+        raise WikiError(f"--config {shown}: {len(unknown_pages)} unknown key(s) in [pages] (allowed: {allowed_pages})")
 
     raw_rule = raw_pages.get("rule", "capitalize")
     if not isinstance(raw_rule, str) or raw_rule not in PAGE_NAME_RULES:
@@ -874,6 +883,8 @@ def _walk_source_fd(
         rel = "/".join(entry_parts)
         if name == ".git":
             raise WikiError(f"{rel} is a hidden .git entry; refusing to traverse it")
+        if _has_ctrl(name):
+            raise WikiError(f"{_sanitize_log(rel)} contains a control character; refusing to traverse it")
         found = _lstat(name, dir_fd)
         if found is None:
             continue
@@ -884,6 +895,12 @@ def _walk_source_fd(
                 raise WikiError(f"{rel} is a hidden directory; refusing to traverse it")
             if name.endswith(".md"):
                 raise WikiError(f"{rel} is not a regular file; refusing to publish it")
+            dir_excluded = _is_excluded_path(entry_parts, compiled_excludes)
+            if not dir_excluded and (len(name) > MAX_FILENAME_LEN or not _SAFE_SEGMENT.fullmatch(name)):
+                raise WikiError(
+                    f"{_sanitize_log(rel)} has a disallowed directory name "
+                    "(must match [A-Za-z0-9][A-Za-z0-9._-]*, max 200 chars); refusing to traverse it"
+                )
             sub_fd = _open_dir(name, dir_fd)
             try:
                 _walk_source_fd(
@@ -2164,6 +2181,10 @@ def _repo_url_from_env(
     slug = validate_repo_slug(repo_raw, "GITHUB_REPOSITORY") if repo_raw is not None else None
     if server_clean is not None and slug is not None:
         return validate_repo_url(f"{server_clean}/{slug[0]}/{slug[1]}")
+    if server_clean is not None:
+        raise WikiError("GITHUB_SERVER_URL/--server-url requires GITHUB_REPOSITORY (or --owner and --repo)")
+    if slug is not None:
+        raise WikiError("GITHUB_REPOSITORY requires GITHUB_SERVER_URL or --server-url")
     return None
 
 
@@ -2197,7 +2218,11 @@ def _build_config_from_args(
     )
 
     if args.sources is not None:
-        sources: tuple[Path, ...] = tuple(args.sources)
+        validated_sources: list[Path] = []
+        for raw_src in args.sources:
+            sp = validate_relative_dir(Path(raw_src), "--source", strict_raw=raw_src)
+            validated_sources.append(Path(*sp))
+        sources: tuple[Path, ...] = tuple(validated_sources)
     elif toml_cfg is not None:
         sources = toml_cfg.sources
     else:
@@ -2254,7 +2279,7 @@ def main(
         "--source",
         dest="sources",
         action="append",
-        type=Path,
+        type=str,
         default=None,
         help="source docs dir relative to --root (repeatable; defaults to docs or wiki.toml sources)",
     )

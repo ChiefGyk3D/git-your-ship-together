@@ -1915,3 +1915,57 @@ def test_env_driven_repo_ref_and_sha_validation_and_hostile_rejection(
         )
         == 1
     )
+
+
+def test_daybreak_r1_unknown_toml_keys_partial_env_dir_names_and_cli_source_canonical(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression tests for Daybreak Round 1 findings R1-1 through R1-4."""
+    # R1-1: Unknown top-level and [pages] keys never echo secret-shaped key names in errors.
+    secret_val = "SECRET_TOKEN_VALUE_4242"
+    r_k1 = _make_tree(
+        tmp_path / "r1_1_top",
+        {"wiki.toml": f'sources = ["docs"]\n"token={secret_val}" = 1\n', "docs/home.md": "# H\n"},
+    )
+    assert wb.main(["--config", "wiki.toml", "--check"], root=r_k1, env={}) == 1
+    captured = capsys.readouterr()
+    assert "unknown top-level key" in captured.err
+    assert secret_val not in captured.err and secret_val not in captured.out
+
+    r_k2 = _make_tree(
+        tmp_path / "r1_1_pages",
+        {"wiki.toml": f'sources = ["docs"]\n[pages]\n"api_key={secret_val}" = 1\n', "docs/home.md": "# H\n"},
+    )
+    assert wb.main(["--config", "wiki.toml", "--check"], root=r_k2, env={}) == 1
+    captured = capsys.readouterr()
+    assert "unknown key" in captured.err
+    assert secret_val not in captured.err and secret_val not in captured.out
+
+    # R1-2: Partial GitHub environment fails closed even on intra-wiki builds.
+    intra = make_repo(tmp_path / "r1_2", {"home.md": "# H\n[a](alpha.md)\n", "alpha.md": "# A\n"})
+    assert wb.main(["--check"], root=intra, env={"GITHUB_SERVER_URL": "https://forge.example"}) == 1
+    assert "GITHUB_REPOSITORY" in capsys.readouterr().err
+    assert wb.main(["--check"], root=intra, env={"GITHUB_REPOSITORY": "acme/widgets"}) == 1
+    assert "GITHUB_SERVER_URL" in capsys.readouterr().err
+    assert wb.main(["--check", "--server-url", "https://forge.example"], root=intra, env={}) == 1
+    assert "GITHUB_REPOSITORY" in capsys.readouterr().err
+
+    # R1-3: Directory names with control characters or unsafe Markdown syntax cannot forge notice headings.
+    r_ctrl_dir = _make_tree(tmp_path / "r1_3_ctrl", {"docs/home.md": "# H\n"})
+    (r_ctrl_dir / "docs" / "a\n# Forged").mkdir()
+    (r_ctrl_dir / "docs" / "a\n# Forged" / "evil.md").write_text("# Evil\n", encoding="utf-8")
+    with pytest.raises(wb.WikiError, match="control character"):
+        wb.render(wb.BuildConfig(root=r_ctrl_dir, recursive=True))
+
+    r_space_dir = _make_tree(tmp_path / "r1_3_space", {"docs/home.md": "# H\n"})
+    (r_space_dir / "docs" / "a # Forged").mkdir()
+    (r_space_dir / "docs" / "a # Forged" / "evil.md").write_text("# Evil\n", encoding="utf-8")
+    with pytest.raises(wb.WikiError, match="disallowed directory name"):
+        wb.render(wb.BuildConfig(root=r_space_dir, recursive=True))
+
+    # R1-4: CLI --source enforces canonical relative paths matching wiki.toml.
+    r_src = _make_tree(tmp_path / "r1_4", {"docs/sub/home.md": "# H\n"})
+    for bad_src in ("docs//sub", "./docs/sub", "docs/sub/"):
+        assert wb.main(["--check", "--source", bad_src], root=r_src, env={}) == 1
+        assert "canonical relative" in capsys.readouterr().err
+    assert wb.main(["--check", "--source", "docs/sub"], root=r_src, env={}) == 0
