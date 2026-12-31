@@ -1,0 +1,300 @@
+# External documentation link check for README.md, SECURITY.md, and docs/wiki/ (issue #124).
+# Internal wiki links are enforced on every pull request by tests/test_wiki.py. External links
+# run weekly and on manual dispatch so transient third-party outages do not block pull requests.
+# NOT a reusable workflow; no caller uses it.
+#
+# Runs a pinned, SHA-256-verified lychee binary (lychee-v0.24.2, published 2026-05-01T15:41:38Z)
+# downloaded through fetch_release with a digest-keyed cache (no restore-keys). Holds read-only
+# contents permission only, no secrets, no OIDC token, and never runs on pull requests.
+# Egress is `audit` by construction because checking external documentation links reaches
+# arbitrary third-party hosts linked from README.md, SECURITY.md, and docs/wiki/.
+name: Link check
+
+on:
+  schedule:
+    - cron: "17 6 * * 0"  # Sunday 06:17 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: link-check
+  cancel-in-progress: false
+
+jobs:
+  link-check:
+    name: Check external documentation links
+    runs-on: ubuntu-24.04
+    # normal: ~1 min (pinned binary install plus ~20 external links; no fixture history)
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+          disable-sudo: true
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the cached lychee archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tool-cache/lychee
+          key: tool-lychee-0.24.2-sha256-73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install lychee at the pinned version
+        shell: bash
+        env:
+          VERSION: "0.24.2"
+          SHA256: "73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5"
+          CACHE_DIR: ${{ runner.temp }}/tool-cache/lychee
+        run: |
+          set -euo pipefail
+          # BEGIN fetch_release
+          fetch_release() {
+            local xt=0 rc
+            case $- in *x*) xt=1 ;; esac
+            set +x
+            if _fetch_release "$@"; then rc=0; else rc=$?; fi
+            if [ "$xt" = 1 ]; then set -x; fi
+            return "$rc"
+          }
+          _fetch_release() {
+            local url=${1:-} out=${2:-} want=${3:-} token=${FETCH_RELEASE_TOKEN:-}
+            local tries=5 budget=${FETCH_RELEASE_BUDGET:-170} delay=${FETCH_RELEASE_BASE_DELAY:-2}
+            local start=$SECONDS n=0 left cap pause step tmp code rc have want_lc
+            local parent rtemp real_temp real_parent walk walk_real rel seg
+            case $url in https://?*) ;; *)
+              echo "::error title=fetch_release::the URL must start with https://"
+              return 2
+              ;;
+            esac
+            case $url in
+              *[[:cntrl:][:space:]]*)
+                echo "::error title=fetch_release::the URL contains whitespace or control characters"
+                return 2
+                ;;
+            esac
+            if [ -z "$out" ]; then
+              echo "::error title=fetch_release::no output file given"
+              return 2
+            fi
+            case $out in
+              *[[:cntrl:]]* | -* | / | . | .. | */ | */. | */.. | ../* | */../*)
+                echo "::error title=fetch_release::invalid output file path"
+                return 2
+                ;;
+            esac
+            case $want in *[!0-9a-fA-F]*) want="" ;; esac
+            if [ "${#want}" -ne 64 ]; then
+              echo "::error title=fetch_release::a SHA-256 of exactly 64 hex digits is required for $url"
+              return 2
+            fi
+            want_lc=$(printf '%s' "$want" | tr 'A-F' 'a-f')
+            case $budget in '' | *[!0-9]*) budget=170 ;; esac
+            case $delay in '' | *[!0-9]*) delay=2 ;; esac
+            if [ "$budget" -gt 170 ]; then budget=170; fi
+            case $url in https://github.com/*) ;; *) token="" ;; esac
+            case $token in *[!A-Za-z0-9_.-]*) token="" ;; esac
+            case $out in
+              */*) parent=${out%/*} ;;
+              *) parent="." ;;
+            esac
+            if [ -z "$parent" ]; then parent="/"; fi
+            if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+              echo "::error title=fetch_release::output parent directory must be a non-symlink directory"
+              return 2
+            fi
+            case $parent in
+              /*)
+                walk=""
+                rel=${parent#/}
+                ;;
+              *)
+                walk="."
+                rel=$parent
+                ;;
+            esac
+            while [ -n "$rel" ]; do
+              seg=${rel%%/*}
+              if [ -n "$seg" ]; then
+                walk="$walk/$seg"
+                if [ -L "$walk" ]; then
+                  case $walk in
+                    /tmp | /var | /etc)
+                      walk_real=$(cd -P -- "$walk" 2>/dev/null && pwd -P) || walk_real=""
+                      if [ "$walk_real" != "/private$walk" ]; then
+                        echo "::error title=fetch_release::output directory component must not be a symlink"
+                        return 2
+                      fi
+                      ;;
+                    *)
+                      echo "::error title=fetch_release::output directory component must not be a symlink"
+                      return 2
+                      ;;
+                  esac
+                elif [ ! -d "$walk" ]; then
+                  echo "::error title=fetch_release::output directory component is not a directory"
+                  return 2
+                fi
+              fi
+              case $rel in
+                */*) rel=${rel#*/} ;;
+                *) rel="" ;;
+              esac
+            done
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              rtemp=${RUNNER_TEMP%/}
+              if [ -z "$rtemp" ]; then rtemp="/"; fi
+              if ! real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P); then
+                echo "::error title=fetch_release::RUNNER_TEMP is not a readable directory"
+                return 2
+              fi
+              if ! real_parent=$(cd -P -- "$parent" 2>/dev/null && pwd -P); then
+                echo "::error title=fetch_release::output parent directory cannot be resolved"
+                return 2
+              fi
+              case $real_parent in
+                "$real_temp" | "$real_temp"/*) ;;
+                *)
+                  echo "::error title=fetch_release::output parent directory must be inside RUNNER_TEMP"
+                  return 2
+                  ;;
+              esac
+            fi
+            if [ -f "$out" ] && [ ! -L "$out" ]; then
+              if have=$(sha256sum <"$out" 2>/dev/null | cut -d' ' -f1) && [ "$have" = "$want_lc" ]; then
+                return 0
+              fi
+              echo "fetch_release: cached file did not match expected SHA-256; removing and re-downloading" >&2
+              rm -f -- "$out"
+            elif [ -L "$out" ]; then
+              echo "fetch_release: cached path is a symlink; removing and re-downloading" >&2
+              rm -f -- "$out"
+            elif [ -d "$out" ]; then
+              echo "::error title=fetch_release::output path is a directory"
+              return 2
+            elif [ -e "$out" ]; then
+              echo "fetch_release: cached path is not a regular file; removing and re-downloading" >&2
+              rm -f -- "$out"
+            fi
+            tmp=$(mktemp "${out}.XXXXXX") || return 1
+            step=$delay
+            while [ "$n" -lt "$tries" ]; do
+              n=$((n + 1))
+              left=$((budget - (SECONDS - start)))
+              if [ "$left" -lt 1 ]; then break; fi
+              cap=$((left < 45 ? left : 45))
+              if [ -n "$token" ]; then have="header = \"Authorization: Bearer ${token}\""; else have="# anonymous"; fi
+              if code=$(printf '%s\n' "$have" | curl -q -sSfL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+                --connect-timeout 10 --max-time "$cap" -K - -w '%{http_code}' -o "$tmp" "$url"); then
+                rc=0
+              else
+                rc=$?
+              fi
+              if [ "$rc" -eq 0 ]; then
+                have=$(sha256sum <"$tmp" | cut -d' ' -f1)
+                if [ "$have" != "$want_lc" ]; then
+                  rm -f -- "$tmp"
+                  echo "::error title=fetch_release::SHA-256 mismatch for $url: expected $want, got $have"
+                  return 1
+                fi
+                mv -f -- "$tmp" "$out"
+                return 0
+              fi
+              echo "fetch_release: attempt $n of $tries failed for $url (curl exit $rc, HTTP ${code:-none})" >&2
+              case $code in 401 | 403) token="" ;; esac
+              if [ "$n" -ge "$tries" ]; then break; fi
+              pause=$((step + RANDOM % (step / 2 + 1)))
+              left=$((budget - (SECONDS - start)))
+              if [ "$pause" -ge "$left" ]; then break; fi
+              echo "fetch_release: waiting ${pause}s before the next try" >&2
+              sleep "$pause"
+              step=$((step * 2))
+            done
+            rm -f -- "$tmp"
+            echo "::error title=fetch_release::could not download $url after $n tries (last curl exit ${rc:-none}); nothing was written to the output file"
+            return 1
+          }
+          # END fetch_release
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error title=link-check::lychee version must match X.Y.Z"
+            exit 2
+          fi
+          url="https://github.com/lycheeverse/lychee/releases/download/lychee-v${VERSION}/lychee-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p -- "$CACHE_DIR"
+          fetch_release "$url" "$CACHE_DIR/lychee.tar.gz" "${SHA256}"
+          echo "${SHA256}  $CACHE_DIR/lychee.tar.gz" | sha256sum -c -
+          expected_member="lychee-x86_64-unknown-linux-musl/lychee"
+          listing=$(tar -tzf "$CACHE_DIR/lychee.tar.gz")
+          member=""
+          while IFS= read -r entry; do
+            if [ "$entry" = "$expected_member" ] || [ "$entry" = "./$expected_member" ]; then
+              member="$entry"
+            fi
+          done <<< "$listing"
+          if [ -z "$member" ]; then
+            echo "::error title=link-check::lychee binary not found at $expected_member in archive"
+            exit 2
+          fi
+          extract_dir=$(mktemp -d "$RUNNER_TEMP/lychee-bin.XXXXXX")
+          tar -xzf "$CACHE_DIR/lychee.tar.gz" -C "$extract_dir" --no-same-owner --no-same-permissions -- "$member"
+          bin_path="$extract_dir/$expected_member"
+          if [ -L "$bin_path" ] || [ ! -f "$bin_path" ]; then
+            echo "::error title=link-check::extracted lychee binary is missing or not a regular file"
+            exit 2
+          fi
+          chmod 0755 -- "$bin_path"
+          install_dir="$RUNNER_TEMP/lychee-install"
+          if [ -L "$install_dir" ]; then
+            echo "::error title=link-check::install directory must not be a symlink"
+            exit 2
+          fi
+          mkdir -p -- "$install_dir"
+          mv -f -- "$bin_path" "$install_dir/lychee"
+          rm -rf -- "$extract_dir"
+          "$install_dir/lychee" --version
+
+      - name: Check external links in README.md, SECURITY.md, and docs/wiki
+        shell: bash
+        env:
+          LYCHEE_BIN: ${{ runner.temp }}/lychee-install/lychee
+          REPORT_FILE: ${{ runner.temp }}/lychee-report.txt
+        run: |
+          set -euo pipefail
+          if [ -L .lychee.toml ] || [ ! -f .lychee.toml ]; then
+            echo "::error title=link-check::.lychee.toml is missing or not a regular file"
+            exit 2
+          fi
+          if [ -L README.md ] || [ ! -f README.md ] || [ -L SECURITY.md ] || [ ! -f SECURITY.md ]; then
+            echo "::error title=link-check::README.md or SECURITY.md is missing or not a regular file"
+            exit 2
+          fi
+          if [ -L docs/wiki ] || [ ! -d docs/wiki ]; then
+            echo "::error title=link-check::docs/wiki is missing or not a directory"
+            exit 2
+          fi
+          rc=0
+          timeout -k 5 300 "$LYCHEE_BIN" \
+            --config .lychee.toml \
+            --format compact \
+            --output "$REPORT_FILE" \
+            -- README.md SECURITY.md docs/wiki || rc=$?
+          if [ -f "$REPORT_FILE" ] && [ ! -L "$REPORT_FILE" ] && [ -s "$REPORT_FILE" ]; then
+            bt=$'\x60'
+            sanitized=$(LC_ALL=C tr -d '\000-\010\013-\037\177' < "$REPORT_FILE" | sed -e 's/::/: :/g' -e "s/${bt}${bt}${bt}/${bt} ${bt} ${bt}/g")
+            printf '%s\n' "$sanitized"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo '### External link check (lychee)'
+                echo
+                printf '%s%s%stext\n' "$bt" "$bt" "$bt"
+                printf '%s\n' "$sanitized"
+                printf '%s%s%s\n' "$bt" "$bt" "$bt"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          exit "$rc"
