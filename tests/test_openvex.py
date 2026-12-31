@@ -588,6 +588,24 @@ def test_duplicate_json_keys_and_deep_json_rejected_by_vex_validator(tmp_path):
     with pytest.raises(gen_openvex.OpenVEXError, match="nesting depth"):
         gen_openvex.validate_openvex_file("deep.json", root=tmp_path)
 
+    # Escaped quotes followed by braces inside a string must not trip nesting depth.
+    escaped = tmp_path / "escaped.json"
+    escaped.write_text(
+        json.dumps(
+            {
+                "@context": "https://openvex.dev/ns/v0.2.0",
+                "@id": "urn:openvex:test:escaped-quotes",
+                "author": 'Author "quoted" ' + "{" * 40,
+                "timestamp": "2026-12-31T00:00:00Z",
+                "version": 1,
+                "statements": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    digest = gen_openvex.validate_openvex_file("escaped.json", root=tmp_path)
+    assert len(digest) == 64
+
 
 def test_statements_without_review_by_expiry_fail_closed(tmp_path):
     """OV-01 regression: statements without review_by expiry metadata must be refused."""
