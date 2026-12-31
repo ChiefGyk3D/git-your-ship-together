@@ -1136,6 +1136,14 @@ def test_multiline_html_attribute_at_column_zero_is_checked_and_rewritten(tmp_pa
     with pytest.raises(wb.WikiError, match="multi-line HTML attribute"):
         wb.render(make_config(split_blank))
 
+    split_lone_eq = home_with(tmp_path / "split_lone", '<a\nhref\n=\n"javascript:alert(1)">x</a>')
+    with pytest.raises(wb.WikiError, match="multi-line HTML attribute"):
+        wb.render(make_config(split_lone_eq))
+
+    split_quote = home_with(tmp_path / "split_quote", '> <a\n> href\n> =\n> "javascript:alert(1)">x</a>')
+    with pytest.raises(wb.WikiError, match="multi-line HTML attribute"):
+        wb.render(make_config(split_quote))
+
     ok = home_with(tmp_path / "ok", '<a\nhref="alpha.md#sec">x</a>')
     out = run_build(ok)["Home.md"]
     assert '<a\nhref="Alpha#sec">x</a>' in out

@@ -63,7 +63,7 @@ _DANGLING_ATTR = re.compile(
     r"(?:^|(?<=[\s<\"']))((?:xlink:)?(?:href|src|srcset|poster|formaction|action))[ \t]*$",
     re.IGNORECASE,
 )
-_SETEXT_EQ = re.compile(r"=+[ \t]*")
+_SETEXT_EQ = re.compile(r"={2,}[ \t]*")
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _FENCE_CLOSE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*")
 _QUOTE = re.compile(r" {0,3}>[ ]?")
@@ -927,7 +927,10 @@ def rewrite_links(
             prev_dangling_attr = None
             out.append(line)
             continue
-        stripped = line.lstrip(" \t")
+        probe = line
+        while qm := _QUOTE.match(probe):
+            probe = probe[qm.end() :]
+        stripped = probe.lstrip(" \t")
         if prev_dangling_attr is not None and stripped:
             if stripped.startswith("=") and not _SETEXT_EQ.fullmatch(stripped):
                 raise fail(
@@ -936,7 +939,7 @@ def rewrite_links(
                 )
             prev_dangling_attr = None
         if stripped:
-            dangling = _DANGLING_ATTR.search(_mask_code(line))
+            dangling = _DANGLING_ATTR.search(_mask_code(probe))
             prev_dangling_attr = dangling.group(1).lower() if dangling is not None else None
         out.append(_rewrite_line(line, ctx))
     return "\n".join(out)
