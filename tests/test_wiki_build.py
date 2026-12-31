@@ -1007,6 +1007,7 @@ def test_invalid_commit_refused(tmp_path: Path, bad_sha: str) -> None:
         "https://github.com/org/repo/extra",
         "https://github.com/org/repo/a/b",
         "https://github.com/org/repo/extra/",
+        f"https://{'a' * 500}.example.com/org/repo",
         "https://github.com/org/repo?x=1",
         "https://github.com/org/repo#frag",
         "https://github.com/../repo",
@@ -1244,8 +1245,25 @@ def test_total_size_cap_accounts_for_all_regular_files_under_source(tmp_path: Pa
     with pytest.raises(wb.WikiError, match="total size limit"):
         wb.render(make_config(r2, max_total_bytes=250))
 
-    # Within cap: no double-counting of top-level pages.
+    # Within cap: no double-counting of top-level pages (150B page + 50B asset <= 250B; rendered <= 250B).
     r3 = make_repo(tmp_path / "within", {"home.md": "# H\n" + ("a" * 146)})
     (r3 / "docs" / "assets").mkdir()
     (r3 / "docs" / "assets" / "small.bin").write_bytes(b"x" * 50)
-    assert "Home.md" in wb.render(make_config(r3, max_total_bytes=250))
+    assert "Home.md" in wb.render(make_config(r3, max_total_bytes=250, include_notice=False))
+
+
+def test_rendered_output_expansion_is_bounded_by_file_and_total_caps(tmp_path: Path) -> None:
+    """Daybreak W7: link URL expansion cannot blow past max_file_bytes or max_total_bytes."""
+    repo = home_with(
+        tmp_path,
+        "\n".join("[x](../f)" for _ in range(10)),
+        {"f": b"ok\n"},
+    )
+    # Input home.md is ~104 bytes, but expanded blob URLs are ~900+ bytes.
+    with pytest.raises(wb.WikiError, match="rendered output exceeds"):
+        wb.generate(make_config(repo, max_file_bytes=400, max_total_bytes=2000, include_notice=False))
+    assert not (repo / "wiki-out").exists()
+
+    with pytest.raises(wb.WikiError, match="rendered output exceeds"):
+        wb.generate(make_config(repo, max_file_bytes=2000, max_total_bytes=500, include_notice=False))
+    assert not (repo / "wiki-out").exists()

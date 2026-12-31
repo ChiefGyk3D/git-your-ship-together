@@ -56,6 +56,7 @@ def _record_size_limit(max_files: int) -> int:
 MAX_RECORD_BYTES = _record_size_limit(MAX_FILES)
 MAX_FRONTMATTER_LINES = 100
 MAX_BRANCH_LEN = 256
+MAX_REPO_URL_LEN = 512
 _READ_CHUNK = 65_536
 
 SIDEBAR_SOURCE = "_sidebar.md"
@@ -145,7 +146,7 @@ def validate_commit(commit: str) -> str:
 def validate_repo_url(repo_url: str) -> str:
     """Validate an https:// repository URL without echoing credentials or raw values on error."""
     cleaned = repo_url.rstrip("/")
-    if not cleaned or _has_ctrl(cleaned) or not _REPO_URL_RE.fullmatch(cleaned):
+    if not cleaned or len(cleaned) > MAX_REPO_URL_LEN or _has_ctrl(cleaned) or not _REPO_URL_RE.fullmatch(cleaned):
         raise WikiError("--repo-url must be a valid https://host/owner/repo URL (no credentials, query, or fragment)")
     path_part = cleaned.split("://", 1)[1].split("/", 1)[1]
     if any(seg in (".", "..") for seg in path_part.split("/")):
@@ -932,10 +933,13 @@ def rewrite_links(
     source_rel: str,
     repo_url: str | None,
     ref: str | None,
+    *,
+    max_output_bytes: int = MAX_FILE_BYTES,
 ) -> str:
     """Rewrite links, images, reference definitions, and href/src attributes outside code."""
     ctx = _Ctx(source, pages, root_fd, source_rel, repo_url, ref)
     out: list[str] = []
+    out_bytes = 0
     number = 0
 
     def fail(why: str) -> WikiError:
@@ -948,23 +952,27 @@ def rewrite_links(
             raise ctx.fail(f"line {number} is longer than {MAX_LINE} characters; refusing to scan it")
         if blocks.is_code(line):
             prev_dangling_attr = None
-            out.append(line)
-            continue
-        probe = line
-        while qm := _QUOTE.match(probe):
-            probe = probe[qm.end() :]
-        stripped = probe.lstrip(" \t")
-        if prev_dangling_attr is not None and stripped:
-            if stripped.startswith("=") and not _SETEXT_EQ.fullmatch(stripped):
-                raise fail(
-                    f"multi-line HTML attribute {prev_dangling_attr}= is not supported; "
-                    "keep the attribute name and quoted value on one line"
-                )
-            prev_dangling_attr = None
-        if stripped:
-            dangling = _DANGLING_ATTR.search(_mask_code(probe))
-            prev_dangling_attr = dangling.group(1).lower() if dangling is not None else None
-        out.append(_rewrite_line(line, ctx))
+            rewritten = line
+        else:
+            probe = line
+            while qm := _QUOTE.match(probe):
+                probe = probe[qm.end() :]
+            stripped = probe.lstrip(" \t")
+            if prev_dangling_attr is not None and stripped:
+                if stripped.startswith("=") and not _SETEXT_EQ.fullmatch(stripped):
+                    raise fail(
+                        f"multi-line HTML attribute {prev_dangling_attr}= is not supported; "
+                        "keep the attribute name and quoted value on one line"
+                    )
+                prev_dangling_attr = None
+            if stripped:
+                dangling = _DANGLING_ATTR.search(_mask_code(probe))
+                prev_dangling_attr = dangling.group(1).lower() if dangling is not None else None
+            rewritten = _rewrite_line(line, ctx)
+        out_bytes += len(rewritten.encode("utf-8")) + (1 if out else 0)
+        if out_bytes > max_output_bytes:
+            raise ctx.fail(f"rendered output exceeds the {max_output_bytes}-byte limit")
+        out.append(rewritten)
     return "\n".join(out)
 
 
@@ -1063,6 +1071,7 @@ def render(config: BuildConfig) -> dict[str, str]:
 
         result: dict[str, str] = {}
         titles: dict[str, str] = {}
+        rendered_total_bytes = 0
         for filename in sorted(pages):
             name = pages[filename]
             raw_text = texts[filename]
@@ -1071,22 +1080,48 @@ def render(config: BuildConfig) -> dict[str, str]:
             titles[name] = _title(body_src, fallback_title)
             if config.drop_h1:
                 body_src = _drop_first_h1(body_src)
-            body = rewrite_links(body_src, filename, pages, root_fd, source_rel, repo_url, ref)
-            if config.include_notice:
-                notice = (
-                    f"> Generated from {source_rel}/{filename} at {short}. Edit the repository file, not the wiki.\n\n"
-                )
-                result[f"{name}.md"] = notice + body
-            else:
-                result[f"{name}.md"] = body
+            notice = (
+                f"> Generated from {source_rel}/{filename} at {short}. Edit the repository file, not the wiki.\n\n"
+                if config.include_notice
+                else ""
+            )
+            notice_bytes = len(notice.encode("utf-8"))
+            remaining = config.max_total_bytes - rendered_total_bytes - notice_bytes
+            page_budget = min(config.max_file_bytes - notice_bytes, remaining)
+            if page_budget < 0:
+                raise WikiError(f"rendered output exceeds total size limit ({config.max_total_bytes} bytes)")
+            body = rewrite_links(
+                body_src,
+                filename,
+                pages,
+                root_fd,
+                source_rel,
+                repo_url,
+                ref,
+                max_output_bytes=page_budget,
+            )
+            rendered = notice + body
+            rendered_bytes = len(rendered.encode("utf-8"))
+            if rendered_bytes > config.max_file_bytes:
+                raise WikiError(f"{name}.md exceeds the {config.max_file_bytes}-byte rendered file size limit")
+            rendered_total_bytes += rendered_bytes
+            if rendered_total_bytes > config.max_total_bytes:
+                raise WikiError(f"rendered output exceeds total size limit ({config.max_total_bytes} bytes)")
+            result[f"{name}.md"] = rendered
 
         if sidebar_source is not None:
-            result["_Sidebar.md"] = _grouped_sidebar(sidebar_source, pages, source_rel)
-            return result
-
-        ordered = ["Home", *[n for n in _reading_order(result["Home.md"], set(pages.values())) if n != "Home"]]
-        ordered += sorted(n for n in pages.values() if n not in ordered)
-        result["_Sidebar.md"] = "".join(f"- [{_escape_label(titles[n])}]({n})\n" for n in ordered)
+            sidebar = _grouped_sidebar(sidebar_source, pages, source_rel)
+        else:
+            ordered = ["Home", *[n for n in _reading_order(result["Home.md"], set(pages.values())) if n != "Home"]]
+            ordered += sorted(n for n in pages.values() if n not in ordered)
+            sidebar = "".join(f"- [{_escape_label(titles[n])}]({n})\n" for n in ordered)
+        sidebar_bytes = len(sidebar.encode("utf-8"))
+        if sidebar_bytes > config.max_file_bytes:
+            raise WikiError(f"_Sidebar.md exceeds the {config.max_file_bytes}-byte rendered file size limit")
+        rendered_total_bytes += sidebar_bytes
+        if rendered_total_bytes > config.max_total_bytes:
+            raise WikiError(f"rendered output exceeds total size limit ({config.max_total_bytes} bytes)")
+        result["_Sidebar.md"] = sidebar
         return result
     finally:
         os.close(root_fd)
