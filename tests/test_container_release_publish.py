@@ -1132,7 +1132,7 @@ def test_the_signing_steps_are_gated_exactly_on_their_inputs():
     assert step(ATTEST)["if"] == f"{GATE} && inputs.sbom"
     assert step("Generate the SBOM with syft")["if"] == f"{GATE} && inputs.sbom"
     assert step("Record build provenance")["if"] == f"{GATE} && inputs.provenance"
-    assert step(VERIFY)["if"] == f"{GATE} && (inputs.sign || inputs.sbom)"
+    assert step(VERIFY)["if"] == f"{GATE} && (inputs.sign || inputs.sbom || inputs.vex-file != '')"
     assert step(PUBLISH)["if"] == GATE
 
 

@@ -364,7 +364,7 @@ Filed 2026-10-07 after #109, as epic **#115** (nine items, in order), each to cl
 - **#120** Fuzz corpus persistence outside anything a pull request can write.
 - **#121** Block-mode egress for this repository's own CI jobs (`security-self.yml` moved to `block` in v1.45.0 (#511,
   #516); `ci.yml` direct `harden-runner` jobs remain open).
-- **#122** OpenVEX generated from the risk register, attached to releases, consumed by Trivy.
+- **#122** OpenVEX generated from the risk register, attached to releases, consumed by Trivy. Implemented with `scripts/gen_openvex.py` (deterministic OpenVEX v0.2.0 generation with strict YAML safety and fail-closed expiry/justification checks), opt-in `vex-file` in `container-release.yml` (forwarded by `python-docker-release.yml`, feeding `TRIVY_VEX`, archiving `openvex.json`, and attaching/verifying a cosign `--type openvex` attestation beside the SPDX SBOM), and opt-in `rescan-vex-file` (`--vex`) in `verify-published.yml`.
 - **#123** Image hardening probes: `cap-drop ALL`, `no-new-privileges`, reproducible build. Implemented in PR #615 (opt-in `probe-cap-drop-all`, `probe-no-new-privileges`, and `probe-reproducible-build` in `container-release.yml`, dogfooded in `fixture-release`).
 - **#124** Docs hygiene: `SECURITY.md` releases, a lychee link check, badges.
 

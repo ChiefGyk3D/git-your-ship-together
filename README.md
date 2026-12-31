@@ -133,6 +133,7 @@ And what keeps the callers honest:
 | `baseline/SECURITY.template.md` | The private vulnerability reporting policy copied and filled in as `SECURITY.md` in each calling repository |
 | `baseline/selected-actions.json` | The allowed-actions policy every repository sets: GitHub-owned plus the named third parties these workflows use, subdirectory forms included |
 | `baseline/risk-register.yaml` | Every advisory a pipeline is told to ignore, with the reason, the mitigation, an owner and an expiry. See [Risk register](#risk-register) |
+| `scripts/gen_openvex.py` | Generates deterministic OpenVEX v0.2.0 JSON documents (`https://openvex.dev/ns/v0.2.0`) from a risk-register YAML file (failing closed on malformed YAML, missing justifications, or expired advisories) and holds the stdlib validator inlined into `container-release.yml` and `verify-published.yml` |
 | `baseline/severity-policy.yaml` | Maximum age in days for open Dependabot and code-scanning alerts by severity (`critical`, `high`, `medium`, `low`), shared by `scripts/audit_baseline.py` (`open-alerts`) and SAFO |
 | `baseline/ruff.toml` | Canonical shared Ruff baseline configuration (`target-version = "py312"`, `line-length = 100`, unified rules `E, F, B, I, UP, S, SIM, RUF`, `S101` test ignores). Extended directly by this repository's `pyproject.toml`, or vendored by callers with `vendored-drift.yml` and passed via `python-ci.yml`'s `ruff-config` input |
 | `baseline/mypy.toml` | Canonical shared mypy baseline template (`python_version = "3.12"`, `check_untyped_defs`, `warn_redundant_casts`, `warn_unused_ignores`). Vendored by callers with `vendored-drift.yml` and passed via `mypy --config-file` in `typecheck-command`, or copied into `pyproject.toml` |
@@ -1334,6 +1335,7 @@ Inputs of `container-release.yml`:
 | `trivy-exit-code` | `"1"` | `"1"` makes a finding fail the job, `"0"` reports only. A caller with a fixable high or critical goes red until its base image or dependency moves |
 | `trivy-ignore-unfixed` | `true` | Skip an advisory that has no fix in the distribution, so it does not block |
 | `trivyignores` | empty | Path to the caller's `.trivyignore`, passed to trivy-action's `trivyignores` input. Give each entry a reason and a review date |
+| `vex-file` | empty | Path to the caller's OpenVEX v0.2.0 JSON document (for example generated from `baseline/risk-register.yaml` with `scripts/gen_openvex.py`), relative to the repository. Validated fail-closed (confined regular file, no symlinks, strict OpenVEX v0.2.0 schema, unexpired `review_by`), passed to Trivy via `TRIVY_VEX` (`--vex`), kept as an `openvex.json` workflow artifact on publishing runs, and attached to the published image as a cosign OpenVEX attestation beside the SPDX SBOM |
 | `skip-secret-scan-in-site-packages` | `false` | Suppress all Trivy secret findings (every secret rule, not one rule id; Trivy still reads the files, so this is not a performance boundary) from files under a short fixed list of roots: `usr/lib`, `usr/lib64`, `usr/local/lib`, `usr/local/lib64` and `opt/venv/lib`, each followed by `pythonX.Y/site-packages/` (numeric version), anchored at the image root (so `home/x/lib/python3.12/site-packages/` and `app/cache/lib/...` are still scanned). Why: a package's docstring text can match a secret rule with no credential in it; Boon-Tube-Daemon's image failed on 11 CRITICAL `gcp-service-account` findings inside the installed `anthropic` SDK, text about an API enum value, present in the newest version with no fix. Tradeoff: a genuine secret shipped by a dependency under those roots will NOT be detected. The vulnerability scan, `trivy-severity`, `trivy-ignore-unfixed` and `trivy-exit-code` are unchanged, and every other path is still scanned. Mechanism: one global `allow-rules` entry with a `path` in a `trivy-secret.yaml` written to the runner temp directory and passed through `TRIVY_SECRET_CONFIG` (Trivy secret scanning docs, "Allow Rules"). It is path-wide, not limited to the `gcp-service-account` rule: Trivy documents per-rule `allow-rules` only inside a custom rule, and a custom rule with a built-in's id runs beside the built-in instead of replacing it (measured, Trivy 0.76.2), so limiting it to one rule would need `disable-rules`, which rewrites a built-in. Fork pull requests: a caller that passes this input on `pull_request` events lets an untrusted pull request's image weaken only its own secret detection; publishing is already gated off for pull requests. |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner enforces the allow-list by default |
 | `egress-policy-secretless` | `block` | harden-runner policy for the jobs that hold no stored secret, no OIDC token and no write-scoped token, and whose output no privileged job consumes; exactly `audit` or `block`. Security exception EX-0001 is closed (2026-11-02), see [Known CI platform issue: westus2 (EX-0001)](#known-ci-platform-issue-westus2-ex-0001). `audit` opts out if the defect recurs |
@@ -1449,6 +1451,7 @@ Inputs of `verify-published.yml`:
 | `rescan-exit-code` | `1` | Trivy's exit code on a finding; `0` reports only. Same meaning as `trivy-exit-code` in `container-release.yml` |
 | `rescan-ignore-unfixed` | `true` | Skip advisories with no fixed version yet |
 | `rescan-ignore-advisories` | empty | Comma-separated CVE or GHSA IDs the rescan does not fail on; each needs a `where: trivy` entry for the repository in `baseline/risk-register.yaml`, which the weekly audit checks |
+| `rescan-vex-file` | empty | Path to the caller's OpenVEX v0.2.0 JSON document (generated with `scripts/gen_openvex.py`), relative to the repository. Checked out read-only, validated fail-closed, and passed to Trivy via `--vex` alongside any `rescan-ignore-advisories` |
 | `rescan-artifact-name` | `verify-published-rescan` | Workflow artifact holding the SARIF and text reports |
 | `trivy-version`, `trivy-sha256` | `0.76.1`, its hash | The one pinned Trivy binary; change both together |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `block`, the measured list, empty | harden-runner; the list covers the GHCR pull, Sigstore, and GitHub's attestation store |
@@ -3792,6 +3795,15 @@ exception is three steps, in this order:
 
 When the fix ships, remove both the caller's line and the entry. Renewing an
 entry means moving `review_by` and saying why in the reason.
+
+For Trivy image scans and post-release rescans, `scripts/gen_openvex.py`
+generates a deterministic OpenVEX v0.2.0 JSON document from the risk register
+(failing closed on malformed YAML, duplicate keys, aliases, invalid statuses,
+missing `not_affected` justifications, or expired `review_by` dates). Pass the
+generated file to `container-release.yml` via `vex-file` (which feeds Trivy via
+`TRIVY_VEX`, archives `openvex.json`, and attaches a cosign `--type openvex`
+attestation verified before tags move) or to `verify-published.yml` via
+`rescan-vex-file` (passed to Trivy via `--vex`).
 
 ## Troubleshooting
 
