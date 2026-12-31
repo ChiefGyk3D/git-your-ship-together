@@ -766,10 +766,10 @@ def _resolve_destination(page: str, new_path: str, subfolder: str, action: str, 
         raise DocMoveError(
             f"row for {q(repo_path)} specifies conflicting new_path {q(dest_from_new)} and page {q(dest_from_page)}"
         )
-    dest = dest_from_new or dest_from_page
-    if not dest:
+    resolved = dest_from_new or dest_from_page
+    if not resolved:
         raise DocMoveError(f"row for {q(repo_path)} (action={q(action)}) requires a destination")
-    return dest
+    return resolved
 
 
 def load_registry_csv(map_path: str, *, subfolder: str) -> list[RegistryRow]:
