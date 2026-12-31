@@ -284,8 +284,9 @@ follows one to another host. `examples/dependabot-template.yml` is the starting
 point (GitHub Actions, pip, docker, npm and gomod).
 
 **Dependency manifests are pinned.** `dependencies-pinned` walks the repository
-tree, fetches every recognized dependency manifest at `?ref=<default_branch>`,
-and verifies each file's Git blob SHA-1 against the tree snapshot:
+tree, fetches every recognized dependency manifest and lockfile at
+`?ref=<default_branch>`, and verifies each Contents API response's blob `sha`
+and decoded `size` against the tree snapshot:
 - `requirements*.txt` and `requirements/*.txt`: every requirement uses an exact
   `==` or `===` pin without wildcards, a 40-hex commit-SHA HTTPS `git+https://`
   reference, a SHA-256-hashed `https://` archive URL, or a local path confined
@@ -294,12 +295,13 @@ and verifies each file's Git blob SHA-1 against the tree snapshot:
 - `pyproject.toml`: `[project].dependencies`, `[project.optional-dependencies]`,
   `[dependency-groups]` and `[tool.poetry]` dependencies must be exact-pinned
   (or use a repository-confined non-symlink local `path`) unless every unpinned
-  version-range dependency is pinned in a fetched, parsed, blob-SHA-verified
+  version-range dependency is pinned in a fetched, parsed, snapshot-verified
   sibling lockfile (`uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`, or a
   pinned `requirements.txt` / `requirements-lock.txt`) in the same directory;
-  unpinned direct URLs and VCS refs fail even beside a lockfile
-  (`[build-system].requires`, `requires-python` and Poetry's `python` constraint
-  are not flagged).
+  unpinned direct URLs and VCS refs fail even beside a lockfile, and discovered
+  sibling lockfiles are validated even when `pyproject.toml` already uses exact
+  pins (`[build-system].requires`, `requires-python` and Poetry's `python`
+  constraint are not flagged).
 - `package.json`: `dependencies`, `devDependencies` and `optionalDependencies`
   must use exact SemVer versions (no `^`, `~`, `*`, `x`, ranges or `latest`),
   exact `npm:` aliases, 40-hex git SHAs, or repository-confined non-symlink
@@ -307,15 +309,17 @@ and verifies each file's Git blob SHA-1 against the tree snapshot:
 - `Dockerfile` and `Containerfile` (including `Dockerfile.*`, `Dockerfile-*`,
   `Containerfile.*`, `Containerfile-*`, `*.dockerfile` and `*.containerfile`):
   every external image in `FROM`, `COPY --from=` and `RUN --mount=...,from=`
-  must be pinned by literal `@sha256:` digest (`scratch` and previously defined
-  build stages pass; build-time `$ARG` variables in image references fail).
+  (including `ONBUILD` triggers) must be pinned by literal `@sha256:` digest
+  (`scratch` and previously defined build stages pass for non-`ONBUILD`
+  instructions; build-time `$ARG` variables in image references fail).
 Repositories with no recognized dependency manifests pass. Missing tree
-metadata (`type`, `mode`, `size`, `sha`), duplicate tree paths, symlink or
-submodule manifests or lockfiles, empty lockfiles, blob SHA mismatches since
-the tree snapshot, manifests over 512 KiB (or lockfiles over 2 MiB), more than
-100 manifests, NUL bytes, duplicate JSON keys, deep JSON nesting (>32),
-truncated trees, and malformed manifests or lockfiles report `UNKNOWN`, never
-`PASS`. URLs and query strings in failure messages are redacted so credentials
+metadata (`type`, `mode`, `size`, `sha`), duplicate tree paths, directory,
+symlink or submodule entries at manifest or lockfile paths, empty lockfiles,
+blob `sha` or decoded `size` mismatches since the tree snapshot, manifests over
+512 KiB (or lockfiles over 2 MiB), more than 100 manifests or lockfiles, NUL
+bytes, duplicate JSON keys, deep JSON nesting (>32), truncated trees, and
+malformed manifests or lockfiles report `UNKNOWN`, never `PASS`. URLs, query
+strings, and untrusted API error bodies are excluded or redacted so credentials
 never appear in audit logs.
 
 Checked: `workflows-pinned`, `uses-shared-workflows`, `dependabot-config`,

@@ -42,7 +42,6 @@ import binascii
 import contextlib
 import datetime as dt
 import email.utils
-import hashlib
 import http.client
 import io
 import json
@@ -2485,7 +2484,7 @@ MAX_MANIFEST_FILES = 100
 MAX_PIN_PROBLEMS = 20
 MAX_JSON_DEPTH = 32
 
-REQUIREMENTS_FILE_RE = re.compile(r"requirements(?:[-_.][a-z0-9._-]+)?\.txt")
+REQUIREMENTS_FILE_RE = re.compile(r"requirements[^/]*\.txt")
 PYTHON_LOCKFILE_NAMES = frozenset({"uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock"})
 PYTHON_REQ_LOCK_NAMES = frozenset({"requirements.txt", "requirements-lock.txt"})
 _PIP_NO_VALUE_OPTIONS = frozenset(
@@ -2595,11 +2594,6 @@ class _BoundedIssues:
         if self.has_more:
             return [*self.items, f"... and more {label}"]
         return list(self.items)
-
-
-def _git_blob_sha(raw: bytes) -> str:
-    """Git's blob object ID for `raw`, used to bind Contents API reads to the tree snapshot."""
-    return hashlib.sha1(f"blob {len(raw)}\x00".encode("ascii") + raw, usedforsecurity=False).hexdigest()
 
 
 def _normalize_py_name(name: str) -> str:
@@ -2958,7 +2952,7 @@ def _pyproject_unpinned_entries(
                 if not isinstance(group, str) or not _list_of_str(items):
                     raise _MalformedManifest("project.optional-dependencies group is not a list of strings")
                 for item in items:
-                    record_pep508(f"project.optional-dependencies.{shown(group)}", item)
+                    record_pep508(f"project.optional-dependencies.{_safe_spec_for_report(group)}", item)
 
     dep_groups = data.get("dependency-groups")
     if dep_groups is not None:
@@ -2969,7 +2963,7 @@ def _pyproject_unpinned_entries(
                 raise _MalformedManifest("dependency-groups entry is not a list")
             for item in items:
                 if type(item) is str:
-                    record_pep508(f"dependency-groups.{shown(group)}", item)
+                    record_pep508(f"dependency-groups.{_safe_spec_for_report(group)}", item)
                 elif isinstance(item, dict) and set(item) == {"include-group"} and type(item["include-group"]) is str:
                     continue
                 else:
@@ -2995,7 +2989,10 @@ def _pyproject_unpinned_entries(
                     if not isinstance(group_name, str) or not isinstance(group_val, dict):
                         raise _MalformedManifest("tool.poetry.group entry is not a table")
                     poetry_tables.append(
-                        (f"tool.poetry.group.{shown(group_name)}.dependencies", group_val.get("dependencies"))
+                        (
+                            f"tool.poetry.group.{_safe_spec_for_report(group_name)}.dependencies",
+                            group_val.get("dependencies"),
+                        )
                     )
             for table_name, table in poetry_tables:
                 if table is None:
@@ -3008,12 +3005,13 @@ def _pyproject_unpinned_entries(
                     if pkg.lower() == "python":
                         continue
                     status = _poetry_spec_status(path, spec, non_regular_paths=non_regular_paths)
+                    safe_pkg = _safe_spec_for_report(pkg)
                     if status == "escape":
-                        always_fail.append(f"{label}: {table_name}.{shown(pkg)} path escapes repository")
+                        always_fail.append(f"{label}: {table_name}.{safe_pkg} path escapes repository")
                     elif status == "always_fail":
-                        always_fail.append(f"{label}: {table_name}.{shown(pkg)} is unpinned")
+                        always_fail.append(f"{label}: {table_name}.{safe_pkg} is unpinned")
                     elif status == "unpinned":
-                        unpinned.append((f"{label}: {table_name}.{shown(pkg)} is unpinned", _normalize_py_name(pkg)))
+                        unpinned.append((f"{label}: {table_name}.{safe_pkg} is unpinned", _normalize_py_name(pkg)))
     return always_fail, unpinned
 
 
@@ -3194,11 +3192,12 @@ def package_json_pin_problems(
         for pkg, spec in mapping.items():
             if not isinstance(pkg, str):
                 raise _MalformedManifest(f"{section} has non-string key")
+            safe_pkg = _safe_spec_for_report(pkg)
             if type(spec) is not str:
-                if not sink.add(f"{label}: {section}.{shown(pkg)} has non-string version"):
+                if not sink.add(f"{label}: {section}.{safe_pkg} has non-string version"):
                     return sink.items[before_count:]
             elif not _is_pinned_npm_spec(path, spec, non_regular_paths=non_regular_paths) and not sink.add(
-                f"{label}: {section}.{shown(pkg)} is unpinned ({_safe_spec_for_report(spec)})"
+                f"{label}: {section}.{safe_pkg} is unpinned ({_safe_spec_for_report(spec)})"
             ):
                 return sink.items[before_count:]
     return sink.items[before_count:]
@@ -3271,7 +3270,15 @@ def dockerfile_pin_problems(path: str, text: str, *, issues: _BoundedIssues | No
         parts = line.split(None, 1)
         instruction = parts[0].upper()
         rest = parts[1] if len(parts) > 1 else ""
+        is_onbuild = False
+        while instruction == "ONBUILD" and rest:
+            is_onbuild = True
+            parts = rest.split(None, 1)
+            instruction = parts[0].upper()
+            rest = parts[1] if len(parts) > 1 else ""
         if instruction == "FROM":
+            if is_onbuild:
+                raise _MalformedManifest(f"line {number}: invalid ONBUILD FROM instruction")
             seen_from = True
             tokens = rest.split()
             while tokens and tokens[0].startswith("--"):
@@ -3300,6 +3307,8 @@ def dockerfile_pin_problems(path: str, text: str, *, issues: _BoundedIssues | No
                 stages.add(new_stage)
             continue
         if instruction == "COPY":
+            copy_stages = set() if is_onbuild else stages
+            copy_stage_count = 0 if is_onbuild else stage_count
             for token in rest.split():
                 if not token.startswith("--"):
                     break
@@ -3311,15 +3320,17 @@ def dockerfile_pin_problems(path: str, text: str, *, issues: _BoundedIssues | No
                         label,
                         number,
                         from_val,
-                        stages,
-                        stage_count,
+                        copy_stages,
+                        copy_stage_count,
                         allow_scratch=False,
-                        allow_stage_index=True,
+                        allow_stage_index=not is_onbuild,
                     )
                     if problem and not sink.add(problem):
                         return sink.items[before_count:]
             continue
         if instruction == "RUN":
+            run_stages = set() if is_onbuild else stages
+            run_stage_count = 0 if is_onbuild else stage_count
             for token in rest.split():
                 if not token.startswith("--"):
                     break
@@ -3334,10 +3345,10 @@ def dockerfile_pin_problems(path: str, text: str, *, issues: _BoundedIssues | No
                                 label,
                                 number,
                                 val,
-                                stages,
-                                stage_count,
+                                run_stages,
+                                run_stage_count,
                                 allow_scratch=False,
-                                allow_stage_index=True,
+                                allow_stage_index=not is_onbuild,
                             )
                             if problem and not sink.add(problem):
                                 return sink.items[before_count:]
@@ -3352,13 +3363,14 @@ def _fetch_verified_tree_text(
     branch: str,
     path: str,
     expected_sha: str,
+    expected_size: int,
     max_bytes: int,
 ) -> tuple[str | None, str]:
-    """Fetch a repository file at `branch`, verifying base64, size cap, UTF-8, and exact tree blob SHA."""
+    """Fetch a repository file at `branch`, verifying base64, size cap, UTF-8, and tree blob sha/size."""
     ref_q = urllib.parse.quote(branch, safe="")
     f_code, file = fetch(f"/repos/{repo}/contents/{urllib.parse.quote(path)}?ref={ref_q}")
     if f_code != 200:
-        return None, f"{shown(path)}: could not read file ({unreadable(f_code, file)})"
+        return None, f"{shown(path)}: could not read file (HTTP {f_code})"
     raw = plain_file_bytes(file, path)
     if raw is None:
         return None, f"{shown(path)}: the contents answer is not a plain base64 file"
@@ -3367,7 +3379,7 @@ def _fetch_verified_tree_text(
     if b"\x00" in raw:
         return None, f"{shown(path)}: file contains NUL bytes"
     file_sha = file.get("sha") if isinstance(file, dict) else None
-    if file_sha != expected_sha or _git_blob_sha(raw) != expected_sha:
+    if type(file_sha) is not str or file_sha != expected_sha or len(raw) != expected_size:
         return None, f"{shown(path)}: file contents changed since repository tree snapshot"
     try:
         return raw.decode("utf-8"), ""
@@ -3390,14 +3402,14 @@ def check_dependencies_pinned(
         else fetch(f"/repos/{repo}/git/trees/{urllib.parse.quote(branch, safe='')}?recursive=1")
     )
     if code != 200 or not isinstance(body, dict) or not isinstance(body.get("tree"), list):
-        return Result(repo, check, UNKNOWN, f"could not read repository tree ({unreadable(code, body)})")
+        return Result(repo, check, UNKNOWN, f"could not read repository tree (HTTP {code})")
 
     unread = _BoundedIssues()
     problems = _BoundedIssues()
     if body.get("truncated") is not False:
         unread.add("repository tree may be incomplete")
 
-    manifests: dict[str, tuple[str, str]] = {}  # path -> (kind, blob_sha)
+    manifests: dict[str, tuple[str, str, int]] = {}  # path -> (kind, blob_sha, size)
     sibling_lockfiles: dict[str, list[tuple[str, str, int]]] = {}  # dir -> [(path, blob_sha, size)]
     seen_tree_paths: set[str] = set()
     non_regular_paths: set[str] = set()
@@ -3420,11 +3432,15 @@ def check_dependencies_pinned(
             continue
         seen_tree_paths.add(path)
         item_type = item.get("type")
-        if item_type == "tree":
-            continue
         kind = manifest_kind(path)
         parent_dir, _, basename = path.rpartition("/")
         is_lockfile_name = basename in PYTHON_LOCKFILE_NAMES
+        if item_type == "tree":
+            if kind is not None:
+                unread.add(f"{shown(path)}: manifest is not a regular file")
+            elif is_lockfile_name:
+                unread.add(f"{shown(path)}: lockfile is not a regular file")
+            continue
         if item_type == "commit":
             non_regular_paths.add(path)
             if kind is not None or is_lockfile_name:
@@ -3468,12 +3484,21 @@ def check_dependencies_pinned(
         if size > MAX_MANIFEST_BYTES:
             unread.add(f"{shown(path)}: manifest exceeds {MAX_MANIFEST_BYTES} bytes")
             continue
-        manifests[path] = (kind, blob_sha)
+        manifests[path] = (kind, blob_sha, size)
 
     sorted_paths = sorted(manifests)
     if len(sorted_paths) > MAX_MANIFEST_FILES:
         unread.add(f"repository has {len(sorted_paths)} dependency manifests, exceeding limit of {MAX_MANIFEST_FILES}")
         sorted_paths = sorted_paths[:MAX_MANIFEST_FILES]
+
+    all_lockfiles = sorted(
+        (lock_path, parent_dir, lock_sha, lock_size)
+        for parent_dir, entries in sibling_lockfiles.items()
+        for lock_path, lock_sha, lock_size in entries
+    )
+    if len(all_lockfiles) > MAX_MANIFEST_FILES:
+        unread.add(f"repository has {len(all_lockfiles)} dependency lockfiles, exceeding limit of {MAX_MANIFEST_FILES}")
+        all_lockfiles = all_lockfiles[:MAX_MANIFEST_FILES]
 
     checked_req_paths = {p for p in sorted_paths if manifests[p][0] == "requirements"}
     ordered_paths = [p for p in sorted_paths if manifests[p][0] != "pyproject"] + [
@@ -3493,9 +3518,15 @@ def check_dependencies_pinned(
             )
             parsed_lockfile_cache[lock_path] = res
             return res
-        lock_text, err_msg = _fetch_verified_tree_text(repo, fetch, branch, lock_path, lock_sha, MAX_LOCKFILE_BYTES)
+        lock_text, err_msg = _fetch_verified_tree_text(
+            repo, fetch, branch, lock_path, lock_sha, lock_size, MAX_LOCKFILE_BYTES
+        )
         if lock_text is None:
             res = (None, err_msg)
+            parsed_lockfile_cache[lock_path] = res
+            return res
+        if not lock_text:
+            res = (None, f"{shown(lock_path)}: empty lockfile")
             parsed_lockfile_cache[lock_path] = res
             return res
         try:
@@ -3507,14 +3538,28 @@ def check_dependencies_pinned(
         parsed_lockfile_cache[lock_path] = res
         return res
 
+    # Validate every discovered sibling lockfile independently so malformed or oversized lockfiles
+    # always fail closed to UNKNOWN, even when pyproject.toml already uses exact pins.
+    validated_lockfiles_by_dir: dict[str, list[tuple[str, str, int]]] = {}
+    for lock_path, parent_dir, lock_sha, lock_size in all_lockfiles:
+        validated_lockfiles_by_dir.setdefault(parent_dir, []).append((lock_path, lock_sha, lock_size))
+        names, lock_err = load_sibling_lockfile(lock_path, lock_sha, lock_size)
+        if names is None:
+            unread.add(lock_err)
+
     for path in ordered_paths:
         if problems.is_full:
             problems.has_more = True
             break
-        kind, blob_sha = manifests[path]
-        text, err_msg = _fetch_verified_tree_text(repo, fetch, branch, path, blob_sha, MAX_MANIFEST_BYTES)
+        kind, blob_sha, expected_size = manifests[path]
+        text, err_msg = _fetch_verified_tree_text(
+            repo, fetch, branch, path, blob_sha, expected_size, MAX_MANIFEST_BYTES
+        )
         if text is None:
             unread.add(err_msg)
+            continue
+        if path.rpartition("/")[2].lower() == "requirements-lock.txt" and len(text.encode("utf-8")) == 0:
+            unread.add(f"{shown(path)}: empty lockfile")
             continue
         checked_count += 1
         try:
@@ -3542,10 +3587,9 @@ def check_dependencies_pinned(
                     parent_dir = path.rpartition("/")[0]
                     locked_names: set[str] = set(req_locked_names.get(parent_dir, set()))
                     lockfile_unreadable = False
-                    for lock_path, lock_sha, lock_size in sorted(sibling_lockfiles.get(parent_dir, [])):
-                        names, lock_err = load_sibling_lockfile(lock_path, lock_sha, lock_size)
+                    for lock_path, lock_sha, lock_size in validated_lockfiles_by_dir.get(parent_dir, []):
+                        names, _ = load_sibling_lockfile(lock_path, lock_sha, lock_size)
                         if names is None:
-                            unread.add(lock_err)
                             lockfile_unreadable = True
                         else:
                             locked_names.update(names)

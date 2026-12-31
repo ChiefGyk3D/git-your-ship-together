@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -33,12 +34,16 @@ DIGEST = "sha256:" + "a" * 64
 COMMIT_SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
+def _test_blob_sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()[:40]
+
+
 def file_payload(path: str, content: str | bytes, **overrides: object) -> dict[str, object]:
     raw = content.encode("utf-8") if isinstance(content, str) else content
     body: dict[str, object] = {
         "type": "file",
         "path": path,
-        "sha": audit._git_blob_sha(raw),
+        "sha": _test_blob_sha(raw),
         "encoding": "base64",
         "size": len(raw),
         "content": base64.b64encode(raw).decode("ascii"),
@@ -54,7 +59,7 @@ def blob_entry(path: str, content: str | bytes = b"x", **overrides: object) -> d
         "type": "blob",
         "mode": "100644",
         "size": len(raw),
-        "sha": audit._git_blob_sha(raw),
+        "sha": _test_blob_sha(raw),
     }
     entry.update(overrides)
     return entry
@@ -120,6 +125,7 @@ def run_check(
         ("requirements-dev.txt", "requirements"),
         ("requirements_prod.txt", "requirements"),
         ("requirements.lock.txt", "requirements"),
+        ("requirementsfoo.txt", "requirements"),
         (".github/requirements/pip-audit.txt", "requirements"),
         ("requirements/base.txt", "requirements"),
         ("pyproject.toml", "pyproject"),
@@ -240,6 +246,11 @@ def test_malformed_requirements_are_unknown(bad_text: str):
 # --- Dockerfile / Containerfile -----------------------------------------------
 
 
+def test_requirements_wildcard_names_like_requirementsfoo_txt_are_checked():
+    res = run_check({"requirementsfoo.txt": "requests>=2.0\n"})
+    assert res.status == audit.FAIL and "requirementsfoo.txt:1:" in res.detail
+
+
 def test_pinned_dockerfiles_pass():
     df = (
         "# syntax=docker/dockerfile:1\n"
@@ -249,6 +260,7 @@ def test_pinned_dockerfiles_pass():
         "COPY --chown=1000:1000 --from=builder /out /out\n"
         "COPY --from=0 /a /b\n"
         "RUN --mount=type=bind,from=builder,source=/src,target=/mnt ls /mnt\n"
+        f"ONBUILD COPY --from=mirror.gcr.io/library/alpine:3.25@{DIGEST} /etc/os-release /release\n"
         "FROM builder AS stage2\n"
         "FROM scratch\n"
         f"FROM alpine@{DIGEST}\n"
@@ -273,6 +285,10 @@ def test_pinned_dockerfiles_pass():
         ("Dockerfile", f"FROM alpine:3.25@{DIGEST}\nCOPY --from=golang:1.22 /bin/go /bin/go\n"),
         ("Dockerfile", f"FROM alpine:3.25@{DIGEST}\nCOPY --from=1 /a /b\n"),
         ("Dockerfile", f"FROM alpine:3.25@{DIGEST}\nRUN --mount=type=bind,from=alpine:3.25,target=/m ls\n"),
+        ("Dockerfile", "FROM scratch\nONBUILD COPY --from=alpine:latest /etc/os-release /release\n"),
+        ("Dockerfile", f"FROM alpine:3.25@{DIGEST} AS builder\nONBUILD COPY --from=builder /a /b\n"),
+        ("Dockerfile", f"FROM alpine:3.25@{DIGEST}\nONBUILD COPY --from=0 /a /b\n"),
+        ("Dockerfile", "FROM scratch\nONBUILD RUN --mount=type=bind,from=alpine:latest,target=/m ls\n"),
         ("Dockerfile.txt", "FROM alpine:latest\n"),
     ],
     ids=[
@@ -289,6 +305,10 @@ def test_pinned_dockerfiles_pass():
         "copy-from-unpinned-image",
         "copy-from-invalid-stage-index",
         "run-mount-from-unpinned",
+        "onbuild-copy-from-unpinned",
+        "onbuild-copy-from-local-stage",
+        "onbuild-copy-from-stage-index",
+        "onbuild-run-mount-from-unpinned",
         "dockerfile-dot-txt",
     ],
 )
@@ -307,6 +327,7 @@ def test_unpinned_dockerfile_fails(filename: str, dockerfile: str):
         "# escape=`\nFROM scratch\n",
         "# syntax=docker/dockerfile:1\n# escape=`\nFROM scratch\n",
         f"FROM alpine:3.25@{DIGEST}\nCOPY --from= /a /b\n",
+        "FROM scratch\nONBUILD FROM scratch\n",
     ],
     ids=[
         "no-from",
@@ -315,6 +336,7 @@ def test_unpinned_dockerfile_fails(filename: str, dockerfile: str):
         "backtick-escape",
         "second-line-backtick-escape",
         "empty-copy-from",
+        "onbuild-from",
     ],
 )
 def test_malformed_dockerfile_is_unknown(bad_df: str):
@@ -503,6 +525,22 @@ def test_lockfile_bypasses_are_rejected():
         extra_tree=[blob_entry("requirements-lock.txt", b"")],
     )
     assert res_empty_req_lock.status == audit.UNKNOWN and "empty lockfile" in res_empty_req_lock.detail
+    # Lying tree size=1 for an empty 0-byte requirements-lock.txt also fails closed as UNKNOWN
+    res_lying_empty_req_lock = run_check(
+        {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["requests==2.32.3"]\n'},
+        extra_tree=[blob_entry("requirements-lock.txt", b"", size=1)],
+        raw_responses={"requirements-lock.txt": (200, file_payload("requirements-lock.txt", b""))},
+    )
+    assert res_lying_empty_req_lock.status == audit.UNKNOWN
+    # Malformed or oversized uv.lock beside an exact-pinned pyproject.toml STILL returns UNKNOWN
+    pinned_pyproject = '[project]\nname = "a"\ndependencies = ["requests==2.32.3"]\n'
+    res_bad_lock_exact = run_check({"pyproject.toml": pinned_pyproject, "uv.lock": "not valid toml ["})
+    assert res_bad_lock_exact.status == audit.UNKNOWN and "malformed lockfile" in res_bad_lock_exact.detail
+    res_huge_lock_exact = run_check(
+        {"pyproject.toml": pinned_pyproject},
+        extra_tree=[blob_entry("uv.lock", "x", size=audit.MAX_LOCKFILE_BYTES + 1)],
+    )
+    assert res_huge_lock_exact.status == audit.UNKNOWN and "exceeds" in res_huge_lock_exact.detail
     # Mutable direct URL or unpinned VCS ref in pyproject.toml FAILS even beside a valid lockfile
     url_toml = '[project]\nname = "a"\ndependencies = ["requests @ https://example.com/mutable.whl"]\n'
     res_url = run_check({"pyproject.toml": url_toml, "uv.lock": UV_LOCK_VALID})
@@ -561,6 +599,17 @@ def test_malformed_pyproject_is_unknown_even_with_sibling_lockfile():
                 {"dependencies": {"pkg": "https://alice:SUPERSECRET_TOKEN@example.com/pkg.tgz?token=ANOTHER_SECRET"}}
             )
         },
+        {
+            "package.json": json.dumps(
+                {"dependencies": {"https://alice:SUPERSECRET_TOKEN@example.com/pkg?token=ANOTHER_SECRET": "^1.0.0"}}
+            )
+        },
+        {
+            "pyproject.toml": (
+                "[tool.poetry.dependencies]\n"
+                '"https://alice:SUPERSECRET_TOKEN@example.com/pkg?token=ANOTHER_SECRET" = "^1.0.0"\n'
+            )
+        },
         {"Dockerfile": "FROM https://alice:SUPERSECRET_TOKEN@example.com/img:latest\n"},
     ],
     ids=[
@@ -571,6 +620,8 @@ def test_malformed_pyproject_is_unknown_even_with_sibling_lockfile():
         "req-e",
         "pyproject-url",
         "package-json-url",
+        "package-json-key-url",
+        "poetry-key-url",
         "dockerfile-url",
     ],
 )
@@ -581,8 +632,46 @@ def test_url_credentials_are_redacted_from_failure_reports(files: dict[str, str]
         assert leaked not in result.detail, result.detail
 
 
-def test_tree_snapshot_blob_sha_mismatch_is_unknown():
-    # Tree advertises unpinned file sha, but Contents API returns a pinned replacement (moving branch race).
+def test_api_error_messages_never_leak_untrusted_urls_or_credentials():
+    secret_msg = "denied at https://alice:SUPERSECRET_TOKEN@example.com/api?token=ANOTHER_SECRET"
+    res_tree = audit.check_dependencies_pinned(
+        REPO_NAME,
+        make_fetcher([], {}, tree_code=403, tree_body={"message": secret_msg}),
+        "main",
+    )
+    assert res_tree.status == audit.UNKNOWN and "HTTP 403" in res_tree.detail
+    for leaked in ("SUPERSECRET_TOKEN", "ANOTHER_SECRET", "alice"):
+        assert leaked not in res_tree.detail
+
+    res_file = run_check(
+        {},
+        extra_tree=[blob_entry("requirements.txt", "a==1\n")],
+        raw_responses={"requirements.txt": (403, {"message": secret_msg})},
+    )
+    assert res_file.status == audit.UNKNOWN and "HTTP 403" in res_file.detail
+    for leaked in ("SUPERSECRET_TOKEN", "ANOTHER_SECRET", "alice"):
+        assert leaked not in res_file.detail
+
+
+@pytest.mark.parametrize(
+    "dir_path",
+    ["package.json", "requirements.txt", "pyproject.toml", "Dockerfile", "uv.lock"],
+)
+def test_directory_at_manifest_or_lockfile_path_is_unknown(dir_path: str):
+    res = run_check({}, extra_tree=[{"path": dir_path, "type": "tree", "mode": "040000"}])
+    assert res.status == audit.UNKNOWN and dir_path in res.detail
+
+
+def test_normal_requirements_directory_still_passes():
+    res = run_check(
+        {"requirements/base.txt": "requests==2.32.3\n"},
+        extra_tree=[{"path": "requirements", "type": "tree", "mode": "040000"}],
+    )
+    assert res.status == audit.PASS, res.detail
+
+
+def test_tree_snapshot_blob_sha_and_size_mismatch_is_unknown():
+    # Tree advertises unpinned file sha/size, but Contents API returns a pinned replacement (moving branch race).
     unpinned = b"requests>=2.0\n"
     pinned = b"requests==2.32.3\n"
     tree = [blob_entry("requirements.txt", unpinned)]
@@ -593,8 +682,8 @@ def test_tree_snapshot_blob_sha_mismatch_is_unknown():
         "main",
     )
     assert res_new_sha.status == audit.UNKNOWN and "changed since repository tree snapshot" in res_new_sha.detail
-    # Case 2: Contents API spoofs the old sha header while returning different bytes
-    spoofed = file_payload("requirements.txt", pinned, sha=audit._git_blob_sha(unpinned))
+    # Case 2: Contents API spoofs the old sha header while returning different length bytes
+    spoofed = file_payload("requirements.txt", pinned, sha=_test_blob_sha(unpinned))
     res_spoof = audit.check_dependencies_pinned(
         REPO_NAME,
         make_fetcher(tree, {"requirements.txt": (200, spoofed)}),
