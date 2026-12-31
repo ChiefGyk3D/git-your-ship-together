@@ -1995,3 +1995,37 @@ def test_daybreak_f05_yaml_block_scalar_boundary_under_dash_run_matches_yaml12()
     # Indent 8 (== key col 8 of `      - run: |`) is a sibling YAML mapping key and must be detected.
     sibling_key = f"steps:\n      - run: |\n          echo hi\n        uses: step-security/harden-runner@{old_sha}\n"
     assert fs.workflow_action_uses(sibling_key) == [("step-security/harden-runner", old_sha, None)]
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "      - uses : step-security/harden-runner@v2.24.1\n",
+        "      - 'uses': step-security/harden-runner@v2.24.1\n",
+        '      - "uses": step-security/harden-runner@v2.24.1\n',
+        '      - uses:"step-security/harden-runner@v2.24.1"\n',
+        "      - { uses: step-security/harden-runner@v2.24.1 }\n",
+        "      - uses: |\n          step-security/harden-runner@v2.24.1\n",
+        "      - uses:\n          step-security/harden-runner@v2.24.1\n",
+    ],
+    ids=[
+        "space-before-colon",
+        "single-quoted-key",
+        "double-quoted-key",
+        "no-space-quoted-value",
+        "flow-mapping",
+        "block-scalar-uses",
+        "multiline-uses",
+    ],
+)
+def test_daybreak_f06_yaml_uses_key_variants_cannot_bypass_pin_checks(tmp_path, snippet):
+    wf_dir = tmp_path / "bypass-wf"
+    wf_dir.mkdir()
+    (wf_dir / "ci.yml").write_text(f"name: CI\njobs:\n  j:\n    steps:\n{snippet}", encoding="utf-8")
+    with pytest.raises(fs.LocalReadError):
+        fs.load_canonical_action_pins(wf_dir)
+
+    # Also verify non-block-scalar forms are detected in remote workflow scanning.
+    if "|\n" not in snippet and "uses:\n" not in snippet:
+        found = fs.workflow_action_uses(f"jobs:\n  j:\n    steps:\n{snippet}")
+        assert found == [("step-security/harden-runner", "v2.24.1", None)]

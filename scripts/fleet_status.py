@@ -99,14 +99,21 @@ EXCEPTION_FILE = re.compile(r"^(EX-\d{4})(?:-[A-Za-z0-9._-]+)?\.md$")
 GYST_USES = re.compile(
     r"^\s*(?:-\s*)?uses:\s*" + re.escape(SHARED_REPO) + r"/\.github/(?:workflows|actions)/[^@\s]+@\S+(?P<rest>.*)$"
 )
-ACTION_USES = re.compile(
-    r"""^\s*(?:-\s*)?uses:\s*(?:(?P<q>['"])(?P<quoted>[^'"\s]+)(?P=q)|(?P<bare>[^\s#]+))(?P<rest>.*)$"""
+USES_KEY_LINE = re.compile(r"""^\s*(?:-\s*)?(?:uses|'uses'|"uses")\s*:(?P<after>.*)$""")
+USES_VALUE = re.compile(r"""^(?:\s*(?P<q>['"])(?P<quoted>[^'"\s]+)(?P=q)|\s+(?P<bare>[^\s#]+))(?P<rest>.*)$""")
+FLOW_MAPPING_LINE = re.compile(r"^\s*(?:-\s*|[A-Za-z0-9_.-]+\s*:\s*)\{(?P<flow>.*)\}\s*(?:#.*)?$")
+FLOW_USES_KEY = re.compile(r"""(?:^|[\s,])(?:uses|'uses'|"uses")\s*:""")
+FLOW_USES_ENTRY = re.compile(
+    r"""(?:^|[\s,])(?:uses|'uses'|"uses")\s*:(?:\s*(?P<q>['"])(?P<quoted>[^'"\s,}]+)(?P=q)|\s+(?P<bare>[^\s#,}]+))"""
 )
 ACTION_REF = re.compile(
     r"^(?P<owner>[A-Za-z0-9][A-Za-z0-9._-]{0,99})/(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]{0,99})"
     r"(?:/[A-Za-z0-9._/-]{1,200})?$"
 )
-BLOCK_SCALAR_LINE = re.compile(r"^(?P<prefix>\s*(?:-\s+)?)[A-Za-z0-9_.-]+\s*:\s*[|>](?:[+-]?\d?|\d[+-]?)\s*(?:#.*)?$")
+BLOCK_SCALAR_LINE = re.compile(
+    r"""^(?P<prefix>\s*(?:-\s+)?)(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")"""
+    r"\s*:\s*[|>](?:[+-]?\d?|\d[+-]?)\s*(?:#.*)?$"
+)
 BLOCK_SCALAR_VALUE = re.compile(r"^[|>](?:[+-]?\d?|\d[+-]?)$")
 COMMENT_VERSION = re.compile(r"^\s*#\s*(v\d+\.\d+\.\d+)\s*$")
 LINK_SEGMENT = re.compile(r"<[^>]+>([^<]*)")
@@ -382,11 +389,35 @@ def _read_regular_file(path: Path, *, confine_to: Path | None = None) -> str:
         os.close(dfd)
 
 
-def workflow_action_uses(text: str) -> list[tuple[str, str, str | None]]:
+def _parse_uses_target(target: str, rest: str, *, strict: bool) -> tuple[str, str, str | None] | None:
+    if target.startswith("./"):
+        return None
+    if "@" not in target:
+        if strict:
+            raise LocalReadError(f"unpinned or malformed uses: target {target!r}")
+        return None
+    action_path, ref = target.split("@", 1)
+    if ".." in action_path or not ref:
+        if strict:
+            raise LocalReadError(f"invalid uses: target {target!r}")
+        return None
+    ref_match = ACTION_REF.match(action_path)
+    if not ref_match:
+        if strict:
+            raise LocalReadError(f"invalid action reference in uses: {target!r}")
+        return None
+    action_repo = f"{ref_match.group('owner')}/{ref_match.group('repo')}"
+    if action_repo.lower() == SHARED_REPO.lower():
+        return None
+    comment = COMMENT_VERSION.match(rest)
+    version = comment.group(1) if comment else None
+    return action_repo, ref, version
+
+
+def workflow_action_uses(text: str, *, strict: bool = False) -> list[tuple[str, str, str | None]]:
     """Return (action_repo, ref, version_comment) for direct external `uses:` lines, skipping block scalars."""
     found: list[tuple[str, str, str | None]] = []
     block_indent: int | None = None
-    shared_lower = SHARED_REPO.lower()
     for line in text.splitlines():
         if block_indent is not None:
             if not line.strip():
@@ -395,28 +426,42 @@ def workflow_action_uses(text: str) -> list[tuple[str, str, str | None]]:
             if indent > block_indent:
                 continue
             block_indent = None
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        uses_match = USES_KEY_LINE.match(line)
+        if uses_match:
+            val_match = USES_VALUE.match(uses_match.group("after"))
+            if not val_match:
+                if strict:
+                    raise LocalReadError("unparseable or multiline uses: value in workflow")
+                continue
+            target = val_match.group("quoted") if val_match.group("quoted") is not None else val_match.group("bare")
+            if BLOCK_SCALAR_VALUE.fullmatch(target):
+                if strict:
+                    raise LocalReadError("block-scalar uses: value is not allowed in canonical workflow")
+                continue
+            parsed = _parse_uses_target(target, val_match.group("rest"), strict=strict)
+            if parsed is not None:
+                found.append(parsed)
+            continue
+        flow_match = FLOW_MAPPING_LINE.match(line)
+        if flow_match:
+            flow = flow_match.group("flow")
+            matched_any = False
+            for entry in FLOW_USES_ENTRY.finditer(flow):
+                matched_any = True
+                target = entry.group("quoted") if entry.group("quoted") is not None else entry.group("bare")
+                parsed = _parse_uses_target(target, "", strict=strict)
+                if parsed is not None:
+                    found.append(parsed)
+            if strict and not matched_any and FLOW_USES_KEY.search(flow):
+                raise LocalReadError("unparseable flow-mapping uses: value in canonical workflow")
+            continue
         block_match = BLOCK_SCALAR_LINE.match(line)
         if block_match:
             block_indent = len(block_match.group("prefix"))
             continue
-        match = ACTION_USES.match(line)
-        if not match:
-            continue
-        target = match.group("quoted") if match.group("quoted") is not None else match.group("bare")
-        if "@" not in target:
-            continue
-        action_path, ref = target.split("@", 1)
-        if ".." in action_path or not ref:
-            continue
-        ref_match = ACTION_REF.match(action_path)
-        if not ref_match:
-            continue
-        action_repo = f"{ref_match.group('owner')}/{ref_match.group('repo')}"
-        if action_repo.lower() == shared_lower:
-            continue
-        comment = COMMENT_VERSION.match(match.group("rest"))
-        version = comment.group(1) if comment else None
-        found.append((action_repo, ref, version))
     return found
 
 
@@ -430,7 +475,7 @@ def load_canonical_action_pins(workflows_dir: Path, *, confine_to: Path | None =
         pins: dict[str, dict] = {}
         for name in names:
             text = _read_file_in_dirfd(dfd, name)
-            for action_repo, ref, version in workflow_action_uses(text):
+            for action_repo, ref, version in workflow_action_uses(text, strict=True):
                 if not SHA40.fullmatch(ref):
                     raise LocalReadError(f"unpinned canonical action in {name}: {action_repo}@{ref}")
                 sha = ref.lower()
