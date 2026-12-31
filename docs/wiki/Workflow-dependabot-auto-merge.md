@@ -10,13 +10,22 @@ all three had cleared. This workflow removes that click and nothing else.
 ## Jobs and trust boundaries
 
 One job, `auto-merge`, with `contents: write` and `pull-requests: write`. A write permission on a pull-request trigger is
-normally the shape to avoid. It is safe here because **the job never checks the pull request out**: it runs two pinned actions and
+normally the shape to avoid. It is safe here because **the job never checks the pull request out**: it runs pinned actions and
 the `gh` CLI against the API, so none of the proposed code executes beside the grant. `dependabot/fetch-metadata` verifies the
-commits really are Dependabot's before reporting what they change, the job is gated on the pull request's author, and GitHub gives a
-fork's pull request a read-only token whatever the workflow asks for. No `pull_request_target`, no checkout, no code.
+commits really are Dependabot's before reporting what they change, the job is gated on the pull request's author and
+same-repository head, and GitHub gives a fork's pull request a read-only token and no secrets whatever the workflow asks for.
+No `pull_request_target`, no checkout, no code.
 
 A major bump, or a pull request whose update type Dependabot did not report, is left open with a notice. The decision **fails closed**:
 an update type the workflow does not recognise is never merged.
+
+**Optional GitHub App for workflow updates.** When a Dependabot pull request touches `.github/workflows/` and falls behind the
+base branch, GitHub refuses `enablePullRequestAutoMerge` with `GITHUB_TOKEN` because `GITHUB_TOKEN` cannot hold the `workflows`
+permission. A caller may pass an optional GitHub App's `client-id` and `AUTO_MERGE_APP_PRIVATE_KEY` secret (never a PAT); the
+workflow inspects the pull request's changed files with `GITHUB_TOKEN` and mints a one-hour repository-scoped installation token
+(`contents: write`, `pull-requests: write`, `workflows: write`, revoked at job end) only when a verified bump within
+`max-update-type` touches `.github/workflows/`. On a `pull_request` trigger from Dependabot, store `AUTO_MERGE_APP_PRIVATE_KEY`
+under Dependabot secrets rather than Actions secrets. Callers that omit both stay unchanged on `GITHUB_TOKEN`.
 
 ## A minimal caller
 
@@ -45,4 +54,6 @@ defaults to `audit` until a real Dependabot bump confirms it.
 
 ## What it refuses to do
 
-It never merges a major bump by default, never merges something it could not classify, and never checks out or runs a pull request.
+It never merges a major bump by default, never merges something it could not classify, never mints the optional GitHub App token
+for pull requests that do not touch `.github/workflows/`, never accepts a personal access token, and never checks out or runs a
+pull request.

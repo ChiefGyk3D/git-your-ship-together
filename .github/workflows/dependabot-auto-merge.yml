@@ -18,13 +18,27 @@
 #         contents: write        # enable auto-merge on the pull request
 #         pull-requests: write   # and read its metadata
 #
+# If a Dependabot pull request touches `.github/workflows/` and falls behind
+# the base branch, GitHub refuses `enablePullRequestAutoMerge` with
+# `GITHUB_TOKEN` because `GITHUB_TOKEN` cannot carry the `workflows`
+# permission. Callers that want stale workflow-touching bumps to auto-merge
+# without a manual `@dependabot rebase` may pass an optional GitHub App
+# (`client-id` plus the `AUTO_MERGE_APP_PRIVATE_KEY` secret; never a personal
+# access token). The App needs `contents: write`, `pull-requests: write` and
+# `workflows: write` on the repository, and the workflow mints a one-hour
+# installation token limited to this repository only when a verified
+# Dependabot bump within `max-update-type` touches `.github/workflows/`, then
+# revokes it when the job ends. On a `pull_request` trigger from Dependabot,
+# store `AUTO_MERGE_APP_PRIVATE_KEY` under Dependabot secrets (not Actions
+# secrets). Without the App, behavior is unchanged.
+#
 # The repository must have auto-merge enabled (Settings -> General -> Allow
 # auto-merge, or `gh api -X PATCH repos/OWNER/REPO -F allow_auto_merge=true`),
 # and a required status check, or there is nothing for the merge to wait on.
 #
-# This workflow never checks the pull request out. It runs two pinned actions
-# and the `gh` CLI against the API, so none of the proposed code executes
-# here, which is what makes `contents: write` on a pull-request trigger safe.
+# This workflow never checks the pull request out. It runs pinned actions and
+# the `gh` CLI against the API, so none of the proposed code executes here,
+# which is what makes `contents: write` on a pull-request trigger safe.
 # dependabot/fetch-metadata verifies the commits really are Dependabot's
 # before reporting what they change; a pull request that merely claims the
 # name gets no metadata and no merge.
@@ -48,6 +62,17 @@ on:
           commit.
         type: string
         default: squash
+      client-id:
+        description: >-
+          Optional Client ID of a GitHub App (never a personal access token)
+          installed on this repository with `contents: write`,
+          `pull-requests: write` and `workflows: write`. Paired with the
+          `AUTO_MERGE_APP_PRIVATE_KEY` secret to mint a one-hour installation
+          token limited to this repository only when a verified Dependabot
+          pull request touches `.github/workflows/`. Empty (the default) uses
+          `GITHUB_TOKEN` for every pull request.
+        type: string
+        default: ""
       egress-policy:
         description: harden-runner egress policy, `audit` or `block`.
         type: string
@@ -57,7 +82,7 @@ on:
           Hosts this job may reach under `block`, space-separated `host:port`
           on one line. The default is the GitHub subset of the list measured
           for the CI workflow: the API this job calls, plus where the runner
-          downloads the two actions from.
+          downloads the pinned actions from.
         type: string
         default: api.github.com:443 github.com:443 release-assets.githubusercontent.com:443
       extra-allowed-endpoints:
@@ -68,6 +93,16 @@ on:
         description: Job timeout.
         type: number
         default: 10
+    secrets:
+      AUTO_MERGE_APP_PRIVATE_KEY:
+        description: >-
+          Optional private key of the GitHub App named by `client-id`. Used
+          only when a verified Dependabot pull request touches
+          `.github/workflows/`, to mint a one-hour installation token limited
+          to this repository (revoked at job end). Never pass a personal
+          access token. For a `pull_request` caller triggered by Dependabot,
+          store this as a Dependabot secret rather than an Actions secret.
+        required: false
 
 permissions:
   contents: read
@@ -75,10 +110,11 @@ permissions:
 jobs:
   auto-merge:
     name: Dependabot auto-merge
-    # Dependabot's pull requests only. GitHub gives a fork's pull request a
-    # read-only token whatever this workflow asks for, so the grant below
-    # cannot reach one even if the login somehow matched.
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    # Dependabot's own same-repository pull requests only. GitHub gives a
+    # fork's pull request a read-only token and no secrets whatever this
+    # workflow asks for, and checking `head.repo.full_name` keeps fork pull
+    # requests out even if a caller uses `pull_request_target`.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     # normal: ~1 min (p50 0.2, p95 0.3; last ~30 green runs)
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -115,7 +151,6 @@ jobs:
           # The agent may only stop reporting to StepSecurity in block mode.
           disable-telemetry: ${{ (inputs.egress-policy == 'audit' && 'audit' || 'block') == 'block' }}
 
-
       - name: Read what Dependabot is proposing
         id: metadata
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
@@ -124,6 +159,8 @@ jobs:
 
       - name: Decide whether this bump may merge on its own
         id: decide
+        timeout-minutes: 2
+        shell: bash
         env:
           # `update-type` is the largest change in the pull request, so a
           # grouped bump is judged by its biggest step, not its smallest.
@@ -131,12 +168,24 @@ jobs:
           NAMES: ${{ steps.metadata.outputs.dependency-names }}
           MAX: ${{ inputs.max-update-type }}
           METHOD: ${{ inputs.merge-method }}
+          CLIENT_ID: ${{ inputs.client-id }}
+          APP_KEY_SET: ${{ secrets.AUTO_MERGE_APP_PRIVATE_KEY != '' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           case "$METHOD" in
             squash|merge|rebase) ;;
             *) echo "::error title=Auto-merge::merge-method must be squash, merge or rebase, not '$METHOD'"; exit 1 ;;
           esac
+          if [ -n "$CLIENT_ID" ]; then
+            if [ "${#CLIENT_ID}" -gt 128 ] || [[ ! "$CLIENT_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error title=Auto-merge::client-id contains unexpected characters or exceeds 128 characters"
+              exit 1
+            fi
+          fi
           rank() {
             case "$1" in
               patch) echo 1 ;;
@@ -156,26 +205,104 @@ jobs:
           if [ "$level" -eq 0 ]; then
             echo "::notice title=Auto-merge::update type '${UPDATE_TYPE:-none reported}' is not a semver bump; leaving ${NAMES:-this pull request} for a human"
             echo "merge=false" >> "$GITHUB_OUTPUT"
+            echo "mint-app-token=false" >> "$GITHUB_OUTPUT"
+            exit 0
           elif [ "$level" -gt "$max" ]; then
             echo "::notice title=Auto-merge::${UPDATE_TYPE#version-update:semver-} is larger than max-update-type=$MAX; leaving ${NAMES:-this pull request} for a human"
             echo "merge=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "merge=true" >> "$GITHUB_OUTPUT"
-            echo "auto-merging ${NAMES:-this pull request} (${UPDATE_TYPE#version-update:semver-}) once the required checks pass"
+            echo "mint-app-token=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          mint_app_token=false
+          if [ -n "$CLIENT_ID" ] && [ "$APP_KEY_SET" = "true" ]; then
+            if [[ ! "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo "::error title=Auto-merge::unexpected repository identifier"
+              exit 1
+            fi
+            if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              echo "::error title=Auto-merge::unexpected pull request number"
+              exit 1
+            fi
+            page_results=$(
+              timeout -k 5 60 gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" \
+                --jq 'if type != "array" then error("expected file list array") else "\(length) \(any(.[]; ((.filename // "") | ascii_downcase | startswith(".github/workflows/")) or ((.previous_filename // "") | ascii_downcase | startswith(".github/workflows/"))))" end'
+            )
+            total_files=0
+            touches_workflows=false
+            saw_page=false
+            while IFS=' ' read -r count hit extra; do
+              [ -z "${count}${hit}${extra}" ] && continue
+              if [ -n "$extra" ] || [[ ! "$count" =~ ^[0-9]+$ ]] || { [ "$hit" != "true" ] && [ "$hit" != "false" ]; }; then
+                echo "::error title=Auto-merge::unexpected output while inspecting pull request files"
+                exit 1
+              fi
+              saw_page=true
+              total_files=$((total_files + count))
+              if [ "$hit" = "true" ]; then
+                touches_workflows=true
+              fi
+            done <<< "$page_results"
+            if [ "$saw_page" != "true" ] || [ "$total_files" -eq 0 ]; then
+              echo "::error title=Auto-merge::pull request reported no changed files; refusing to guess whether workflows changed"
+              exit 1
+            fi
+            if [ "$touches_workflows" != "true" ] && [ "$total_files" -ge 3000 ]; then
+              echo "::error title=Auto-merge::pull request reached the 3000-file API limit without a workflow match; leaving for a human"
+              exit 1
+            fi
+            if [ "$touches_workflows" = "true" ]; then
+              mint_app_token=true
+            fi
+          elif [ -n "$CLIENT_ID" ]; then
+            echo "::warning title=Auto-merge::client-id is set without AUTO_MERGE_APP_PRIVATE_KEY (a pull_request trigger from Dependabot reads Dependabot secrets, not Actions secrets); falling back to GITHUB_TOKEN"
+          elif [ "$APP_KEY_SET" = "true" ]; then
+            echo "::warning title=Auto-merge::AUTO_MERGE_APP_PRIVATE_KEY is set without client-id; falling back to GITHUB_TOKEN"
+          fi
+
+          echo "merge=true" >> "$GITHUB_OUTPUT"
+          echo "mint-app-token=$mint_app_token" >> "$GITHUB_OUTPUT"
+          echo "auto-merging ${NAMES:-this pull request} (${UPDATE_TYPE#version-update:semver-}) once the required checks pass"
+
+      - name: Mint a one-hour installation token for workflow updates
+        id: app
+        if: steps.decide.outputs.merge == 'true' && steps.decide.outputs.mint-app-token == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.client-id }}
+          private-key: ${{ secrets.AUTO_MERGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write  # enable auto-merge on the pull request
+          permission-pull-requests: write  # enable auto-merge on the pull request
+          permission-workflows: write  # allow auto-merging a stale Dependabot branch touching .github/workflows/
 
       - name: Merge it when the required checks pass
         if: steps.decide.outputs.merge == 'true'
+        timeout-minutes: 2
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
+          MINT_APP_TOKEN: ${{ steps.decide.outputs.mint-app-token }}
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           METHOD: ${{ inputs.merge-method }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
+          if [ "$MINT_APP_TOKEN" = "true" ] && [ "$APP_TOKEN_SET" != "true" ]; then
+            echo "::error title=Auto-merge::expected a GitHub App installation token for a workflow-touching pull request, but none was minted"
+            exit 1
+          fi
+          if [[ ! "$PR_URL" =~ ^https://[^[:space:]]+/pull/[0-9]+$ ]]; then
+            echo "::error title=Auto-merge::unexpected pull request URL"
+            exit 1
+          fi
           # --auto queues the merge behind branch protection; it does not
           # merge now, and a red check leaves the pull request open.
           case "$METHOD" in
-            squash) gh pr merge --auto --squash "$PR_URL" ;;
-            merge) gh pr merge --auto --merge "$PR_URL" ;;
-            rebase) gh pr merge --auto --rebase "$PR_URL" ;;
+            squash) timeout -k 5 60 gh pr merge --auto --squash "$PR_URL" ;;
+            merge) timeout -k 5 60 gh pr merge --auto --merge "$PR_URL" ;;
+            rebase) timeout -k 5 60 gh pr merge --auto --rebase "$PR_URL" ;;
+            *) echo "::error title=Auto-merge::merge-method must be squash, merge or rebase, not '$METHOD'"; exit 1 ;;
           esac

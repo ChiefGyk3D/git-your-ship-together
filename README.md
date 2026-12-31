@@ -3028,8 +3028,40 @@ required status check for the merge to wait on. Both are in
 |---|---|---|
 | `max-update-type` | `minor` | The largest semver change that may merge on its own: `patch`, `minor` or `major`. A grouped bump is judged by its largest step |
 | `merge-method` | `squash` | `squash`, `merge` or `rebase`. Squash is the default because a repository that requires linear history refuses a merge commit |
+| `client-id` | empty | Optional Client ID of a GitHub App (never a PAT) with `contents: write`, `pull-requests: write` and `workflows: write`, paired with the `AUTO_MERGE_APP_PRIVATE_KEY` secret to mint a one-hour repository-scoped installation token only when a verified Dependabot PR touches `.github/workflows/` |
 | `egress-policy`, `allowed-endpoints`, `extra-allowed-endpoints` | `audit`, three GitHub hosts, empty | harden-runner, as in `python-ci.yml`. The default is the GitHub subset of the CI measurement: `api.github.com`, `github.com` and `release-assets.githubusercontent.com`. It is not measured from a run of this workflow, so it stays in `audit` until a real Dependabot bump confirms it |
 | `timeout-minutes` | `10` | Job timeout |
+
+**Optional GitHub App for stale workflow-touching PRs.** If a Dependabot pull
+request updates `.github/workflows/` and falls behind the base branch, GitHub
+refuses `enablePullRequestAutoMerge` with `GITHUB_TOKEN` because `GITHUB_TOKEN`
+cannot hold the `workflows` permission. Callers that want those pull requests
+to auto-merge without a manual `@dependabot rebase` can install a scoped GitHub
+App (`contents: write`, `pull-requests: write`, `workflows: write`, never a
+PAT), pass its Client ID in `client-id` and its private key in the optional
+`AUTO_MERGE_APP_PRIVATE_KEY` secret:
+
+```yaml
+jobs:
+  auto-merge:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.4.0
+    permissions:
+      contents: write        # enable auto-merge on the pull request
+      pull-requests: write   # read its Dependabot metadata
+    with:
+      client-id: ${{ vars.AUTO_MERGE_APP_CLIENT_ID }}
+    secrets:
+      AUTO_MERGE_APP_PRIVATE_KEY: ${{ secrets.AUTO_MERGE_APP_PRIVATE_KEY }}
+```
+
+On a `pull_request` trigger from Dependabot, GitHub injects **Dependabot
+secrets** (Settings -> Secrets and variables -> Dependabot), not regular
+Actions secrets, so store `AUTO_MERGE_APP_PRIVATE_KEY` as a Dependabot secret.
+The workflow mints the one-hour installation token (limited to the calling
+repository and revoked at job end) only when a verified Dependabot bump within
+`max-update-type` changes a file under `.github/workflows/`; every other pull
+request keeps using `GITHUB_TOKEN`. A repository that omits `client-id` and
+`AUTO_MERGE_APP_PRIVATE_KEY` is unchanged.
 
 A major bump, or a pull request whose update type Dependabot did not report,
 is left open with a notice saying so. The decision fails closed: an update
@@ -3037,12 +3069,12 @@ type the workflow does not recognise is never merged.
 
 Why this is safe to give `contents: write` on a pull-request trigger, which
 is normally the shape to avoid: **the job never checks the pull request out**.
-It runs two pinned actions and the `gh` CLI against the API, so none of the
+It runs pinned actions and the `gh` CLI against the API, so none of the
 proposed code executes beside the grant. `dependabot/fetch-metadata` verifies
 the commits really are Dependabot's before reporting what they change, the job
-is gated on the pull request's author, and GitHub gives a fork's pull request
-a read-only token whatever the workflow asks for. No `pull_request_target`, no
-checkout, no code.
+is gated on the pull request's author and same-repository head, and GitHub
+gives a fork's pull request a read-only token and no secrets whatever the
+workflow asks for. No `pull_request_target`, no checkout, no code.
 
 ### Keeping a project current
 
