@@ -1,0 +1,22 @@
+# External documentation link-checker configuration for .github/workflows/link-check.yml (issue #124).
+# Internal links in docs/wiki/ are verified on every pull request by tests/test_wiki.py;
+# lychee checks external HTTP/HTTPS links on a weekly schedule and on manual dispatch.
+
+scheme = ["https", "http"]
+exclude_all_private = true
+min_tls = "TLSv1_2"
+max_redirects = 5
+timeout = 20
+max_retries = 2
+retry_wait_time = 2
+max_concurrency = 8
+host_concurrency = 2
+no_progress = true
+mode = "plain"
+
+exclude = [
+  '^https?://(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/|$)',
+  '^https?://(?:[^/]+\.)?example\.(?:com|net|org|invalid)(?::\d+)?(?:/|$)',
+  '^https://github\.com/settings/apps/new$',
+  '^https://github\.com/ChiefGyk3D/git-your-ship-together/security/advisories/new$',
+]
