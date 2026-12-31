@@ -58,26 +58,32 @@ if __name__ == "__main__":
   runner. It publishes x86_64 manylinux wheels for CPython 3.12 to 3.14 only, so the default Python is `3.14` and `runner`
   must be x86_64 Linux. A test fails when the workflow's pin and `requirements-dev.in` disagree.
 - **Corpus persistence stays outside anything a pull request can write (issue #120).** With `corpus-persist: true` (default),
-  the corpus is stored as `<corpus-asset-prefix>.tar.gz` and `<corpus-asset-prefix>.tar.gz.sha256` on a dedicated non-SemVer
-  GitHub prerelease (default tag `fuzz-corpus`), never in the GitHub Actions cache. `fuzz` holds `contents: read` only,
-  verifies the SHA-256 sidecar and every archive member (regular files only, strict `<64-hex>/<64-hex>` paths, content hash
-  matching filename, no symlinks/hardlinks/traversal) before seeding, and starts from an empty corpus on HTTP 404 or missing
-  assets. Only on an exact case-sensitive match of the default branch (`refs/heads/<default_branch>`) for `push`, `schedule`,
-  or `workflow_dispatch` (never `pull_request`) does `fuzz` run `libFuzzer -merge=1` per target (carrying forward prior
-  sanitized seeds if a target's merge fails or returns empty), apply per-target file and fair-share round-robin byte bounds,
-  and stage a 1-day artifact bound by its SHA-256 job output. The separate checkout-free `persist-corpus` job (`contents: write`,
-  fixed GitHub-only egress allow-list, serialized per `corpus-release-tag` with `cancel-in-progress: false`) re-verifies the
-  exact default-branch check, rejects SemVer tags (`^[Vv]?[0-9]+\.`) and non-prerelease releases, re-validates the archive,
-  and updates the rolling prerelease. Set a distinct `corpus-asset-prefix` per caller job or matrix leg when invoking
-  `python-fuzz.yml` more than once in the same repository.
+  the corpus is stored as content-addressed `<corpus-asset-prefix>-<sha256>.tar.gz` referenced by an atomic pointer sidecar
+  `<corpus-asset-prefix>.tar.gz.sha256` on a dedicated non-SemVer GitHub prerelease (default tag `fuzz-corpus`), never in the
+  GitHub Actions cache. `fuzz` holds `contents: read` only, verifies the pointer digest and every USTAR archive member under a
+  strict decompressed-stream byte cap (regular files only, zero PAX headers, strict `<64-hex>/<64-hex>` paths, content hash
+  matching filename, no symlinks/hardlinks/traversal) before seeding, and starts from an empty corpus on verified HTTP 404 JSON
+  or missing pointer. Only on an exact case-sensitive match of the default branch (`refs/heads/<default_branch>`) for `push`,
+  `schedule`, or `workflow_dispatch` (never `pull_request`) does `fuzz` run `libFuzzer -merge=1` per target (carrying forward
+  prior sanitized seeds if a target's merge fails or returns empty), apply per-target file and fair-share round-robin byte
+  bounds, and stage a 1-day artifact bound by its SHA-256 job output. The separate checkout-free `persist-corpus` job
+  (`contents: write`, fixed GitHub-only egress allow-list, serialized per `corpus-release-tag` with `cancel-in-progress: false`)
+  re-verifies the exact default-branch check, rejects SemVer tags (`^[Vv]?[0-9]+\.`) and non-prerelease releases, re-validates
+  the bounded archive, unions any concurrently published default-branch seeds, uploads the immutable archive first, swaps the
+  pointer sidecar second, and prunes superseded archives. Set a distinct `corpus-asset-prefix` per caller job or matrix leg
+  when invoking `python-fuzz.yml` more than once in the same repository.
 - Add the job to the caller's `CI green` `needs:` (or run it on a schedule) so a crash cannot merge unseen. The Hammunition suite's callers run
-  it for 30 seconds on a pull request and 600 seconds weekly.
+  it for 30 seconds on a pull request and 600 seconds weekly. Because fork pull requests receive a read-only `GITHUB_TOKEN` and
+  cannot satisfy the static `contents: write` grant declared by `persist-corpus`, keep the fork `if:` guard below on any
+  `pull_request`-triggered caller (callers that need fork PR fuzz coverage can pair a default-branch/scheduled call with a
+  read-only fuzz check).
 
 ## A minimal caller
 
 ```yaml
 jobs:
   fuzz:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-fuzz.yml@<sha> # vX.Y.Z
     permissions:
       contents: write  # persist-corpus updates the dedicated corpus prerelease on default-branch runs only

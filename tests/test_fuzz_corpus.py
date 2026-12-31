@@ -2,15 +2,21 @@
 
 Verifies the dedicated GitHub prerelease asset design (zero Actions cache):
 - `fuzz` holds `contents: read` only, seeds read-only from the rolling prerelease
-  archive, and stages a digest-bound 1-day artifact only on trusted default-branch
-  `push`, `schedule`, or `workflow_dispatch` runs (never `pull_request`).
+  content-addressed archive referenced by its atomic pointer sidecar, and stages
+  a digest-bound 1-day artifact only on trusted default-branch `push`, `schedule`,
+  or `workflow_dispatch` runs (never `pull_request`).
 - `persist-corpus` checks out nothing, runs no caller code, uses a fixed
   GitHub-only egress allow-list and tag-scoped non-cancelling concurrency, and
-  holds `contents: write` strictly to update a dedicated non-SemVer prerelease.
+  holds `contents: write` strictly to update a dedicated non-SemVer prerelease:
+  it unions concurrently published seeds under the lock, uploads the immutable
+  content-addressed archive first, swaps the pointer sidecar second, and prunes
+  superseded archives for that prefix.
 - Every bash/Python script is executed against stub `gh` and `python` binaries to
   prove trust boundaries, case-sensitive default-branch checks, SemVer and
-  non-prerelease refusals, SHA-256 verification, tar extraction safety,
-  fair-share round-robin bounding, and per-target merge carry-forward.
+  non-prerelease refusals, strict 404/exit-code validation, SHA-256 verification,
+  bounded streaming tar/USTAR extraction safety (rejecting PAX headers, symlinks,
+  traversal, and content-hash mismatches), fair-share round-robin bounding, and
+  per-target merge carry-forward.
 """
 
 from __future__ import annotations
@@ -139,8 +145,7 @@ def _eval_actions_if(expr: str, ctx: dict[str, object]) -> bool:
             consume("RPAREN")
             return val
         if t[0] == "STR":
-            raw = consume("STR")[1][1:-1].replace("''", "'")
-            return raw
+            return consume("STR")[1][1:-1].replace("''", "'")
         if t[0] == "IDENT":
             ident = consume("IDENT")[1]
             if ident == "true":
@@ -158,11 +163,15 @@ def _eval_actions_if(expr: str, ctx: dict[str, object]) -> bool:
 
 
 def _build_corpus_tar_gz(
-    entries: list[tuple[str, bytes]], *, extra_members: list[tarfile.TarInfo] | None = None
+    entries: list[tuple[str, bytes]],
+    *,
+    extra_members: list[tarfile.TarInfo] | None = None,
+    tar_format: int = tarfile.USTAR_FORMAT,
+    pax_headers: dict[str, str] | None = None,
 ) -> bytes:
     buf = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
-        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        with tarfile.open(fileobj=gz, mode="w", format=tar_format, pax_headers=pax_headers or {}) as tf:
             for name, data in entries:
                 info = tarfile.TarInfo(name=name)
                 info.size = len(data)
@@ -170,6 +179,8 @@ def _build_corpus_tar_gz(
                 info.mode = 0o600
                 info.uid = 0
                 info.gid = 0
+                info.uname = ""
+                info.gname = ""
                 tf.addfile(info, io.BytesIO(data))
             for member in extra_members or []:
                 tf.addfile(member)
@@ -215,11 +226,9 @@ def test_least_privilege_separation_between_fuzz_and_persist_corpus():
         "cancel-in-progress": False,
     }
 
-    # persist-corpus must never check out caller code.
     for step in persist["steps"]:
         assert not str(step.get("uses", "")).startswith("actions/checkout@")
 
-    # Both jobs enforce harden-runner with disable-sudo: true and follow egress-policy (block by default).
     inputs = doc[True]["workflow_call"]["inputs"]
     assert inputs["egress-policy"]["default"] == "block"
     for job_name in ("fuzz", "persist-corpus"):
@@ -230,7 +239,6 @@ def test_least_privilege_separation_between_fuzz_and_persist_corpus():
         assert with_["disable-sudo"] is True
         assert with_["egress-policy"] == "${{ inputs.egress-policy == 'audit' && 'audit' || 'block' }}"
 
-    # persist-corpus uses a fixed literal GitHub-only allow-list (never caller extra-allowed-endpoints or PyPI).
     persist_hr = next(s for s in persist["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
     persist_eps = persist_hr["with"]["allowed-endpoints"]
     assert "${{" not in persist_eps
@@ -239,11 +247,23 @@ def test_least_privilege_separation_between_fuzz_and_persist_corpus():
     assert "uploads.github.com:443" in persist_eps.split()
     assert "api.github.com:443" in persist_eps.split()
 
-    # Staged artifact upload is 1-day retention and wired to digest output.
     stage_upload = _step_by_name(fuzz, "Upload staged fuzz corpus artifact")
     assert stage_upload["with"]["retention-days"] == 1
     assert fuzz["outputs"]["persist"] == "${{ steps.corpus-pack.outputs.persist }}"
     assert fuzz["outputs"]["archive-sha256"] == "${{ steps.corpus-pack.outputs.archive_sha256 }}"
+    assert fuzz["outputs"]["seed-sha256"] == "${{ steps.corpus-seed.outputs.seed_sha256 }}"
+
+
+def test_documented_callers_include_fork_guard():
+    fork_guard = (
+        "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+    )
+    for doc_path in (REPO / "README.md", REPO / "docs" / "wiki" / "Workflow-python-fuzz.md"):
+        text = doc_path.read_text(encoding="utf-8")
+        blocks = re.findall(r"```yaml\s*\n(.*?)```", text, re.DOTALL)
+        fuzz_blocks = [b for b in blocks if ".github/workflows/python-fuzz.yml@" in b]
+        assert len(fuzz_blocks) == 1, f"{doc_path.name} must contain one python-fuzz.yml caller block"
+        assert fork_guard in fuzz_blocks[0], f"{doc_path.name} caller block must guard fork pull requests"
 
 
 @pytest.mark.parametrize(
@@ -282,7 +302,6 @@ def test_trust_boundary_if_conditions(
     pack_step = _step_by_name(fuzz, "Minimize, bound, and pack fuzz corpus")
     upload_step = _step_by_name(fuzz, "Upload staged fuzz corpus artifact")
 
-    # Pack runs before persist output is produced, so it matches expected whenever pack_persist is ignored.
     pack_expected = (
         fuzz_ok
         and corpus_persist
@@ -292,7 +311,6 @@ def test_trust_boundary_if_conditions(
     )
     assert _eval_actions_if(pack_step["if"], ctx) is pack_expected
     assert _eval_actions_if(upload_step["if"], ctx) is expected
-    # persist-corpus depends on `needs: [fuzz]` (which already enforces fuzz success) plus its own `if:`.
     persist_expected = (
         corpus_persist
         and pack_persist == "true"
@@ -313,12 +331,15 @@ def _run_download_step(tmp_path: Path, gh_script: str, extra_env: dict[str, str]
     bindir.mkdir(exist_ok=True)
     _write_stub_gh(bindir, gh_script)
 
+    gh_out = tmp_path / "dl_github_output.txt"
+    gh_out.write_text("", encoding="utf-8")
     work = tmp_path / "work"
     seed = tmp_path / "seed"
     dl = tmp_path / "dl"
     env = {
         **os.environ,
         "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "GITHUB_OUTPUT": str(gh_out),
         "GH_TOKEN": "test-token",
         "REPO": "owner/repo",
         "CORPUS_TAG": "fuzz-corpus",
@@ -339,28 +360,48 @@ def _run_download_step(tmp_path: Path, gh_script: str, extra_env: dict[str, str]
         text=True,
         timeout=30,
     )
-    return res, work, seed
+    outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    return res, work, seed, outputs
 
 
 def test_download_404_seeds_empty_cleanly(tmp_path):
-    res, work, seed = _run_download_step(
+    res, work, seed, outputs = _run_download_step(
         tmp_path,
         'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{\\"message\\":\\"Not Found\\"}\\n"\nexit 1',
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert "starting from an empty corpus" in res.stdout
+    assert outputs.get("seed_sha256") == ""
     assert list(work.iterdir()) == []
     assert list(seed.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "gh_script",
+    [
+        # Timeout exit code 124 after printing 404 header must FAIL CLOSED (never treat as empty 404).
+        'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{\\"message\\":\\"Not Found\\"}\\n"\nexit 124',
+        # Truncated non-JSON 404 body must FAIL CLOSED.
+        'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{\\"mess"\nexit 1',
+        # Non-GitHub proxy 404 body must FAIL CLOSED.
+        'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n<html>404</html>\\n"\nexit 1',
+    ],
+)
+def test_download_refuses_timeout_or_truncated_404(tmp_path, gh_script):
+    res, work, _, _ = _run_download_step(tmp_path, gh_script)
+    assert res.returncode != 0, res.stdout + res.stderr
+    assert list(work.iterdir()) == []
+
+
 def test_download_existing_release_without_matching_prefix_seeds_empty(tmp_path):
     body = json.dumps({"tag_name": "fuzz-corpus", "draft": False, "prerelease": True, "assets": []})
-    res, work, _ = _run_download_step(
+    res, work, _, outputs = _run_download_step(
         tmp_path,
         f"printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{body}'",
     )
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "No corpus assets for prefix" in res.stdout
+    assert "No corpus pointer" in res.stdout
+    assert outputs.get("seed_sha256") == ""
     assert list(work.iterdir()) == []
 
 
@@ -382,91 +423,94 @@ def test_download_existing_release_without_matching_prefix_seeds_empty(tmp_path)
 )
 def test_download_rejects_invalid_inputs_before_calling_gh(tmp_path, bad_env):
     marker = tmp_path / "gh-called"
-    res, _, _ = _run_download_step(tmp_path, f"touch '{marker}'\nexit 0", extra_env=bad_env)
+    res, _, _, _ = _run_download_step(tmp_path, f"touch '{marker}'\nexit 0", extra_env=bad_env)
     assert res.returncode != 0
     assert not marker.exists(), "gh should never be invoked on invalid inputs"
 
 
 def test_download_rejects_non_prerelease_and_500(tmp_path):
     stable = json.dumps({"tag_name": "fuzz-corpus", "draft": False, "prerelease": False, "assets": []})
-    res1, _, _ = _run_download_step(tmp_path, f"printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{stable}'")
+    res1, _, _, _ = _run_download_step(tmp_path, f"printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{stable}'")
     assert res1.returncode != 0
 
-    res2, _, _ = _run_download_step(tmp_path, 'printf "HTTP/2.0 500 Internal Server Error\\r\\n\\r\\n{}\\n"\nexit 1')
+    res2, _, _, _ = _run_download_step(tmp_path, 'printf "HTTP/2.0 500 Internal Server Error\\r\\n\\r\\n{}\\n"\nexit 1')
     assert res2.returncode != 0
+
+
+def _make_download_gh_stub(fixture_dir: Path, meta: dict) -> str:
+    meta_json = json.dumps(meta)
+    return f"""
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta_json}'
+  exit 0
+fi
+if [ "$1" = "release" ] && [ "$2" = "download" ]; then
+  outdir=""
+  pat=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir) outdir="$2"; shift 2 ;;
+      --pattern) pat="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  cp "{fixture_dir}/$pat" "$outdir/"
+  exit 0
+fi
+exit 99
+"""
 
 
 def test_download_extracts_verified_archive_with_fair_share_round_robin(tmp_path):
     t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
     t2 = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
-    # Target 1 has three 40-byte files; target 2 has three 40-byte files.
-    # Total budget = 160 bytes -> fair-share round-robin keeps 2 from t1 and 2 from t2 (never 3 from t1 + 1 from t2).
     entries = []
     for i in range(3):
         b1 = f"t1-seed-{i}-".encode() + b"A" * 30
         b2 = f"t2-seed-{i}-".encode() + b"B" * 30
         entries.append((f"{t1}/{hashlib.sha256(b1).hexdigest()}", b1))
         entries.append((f"{t2}/{hashlib.sha256(b2).hexdigest()}", b2))
-    # Plus one legitimately oversized file (> MAX_FILE_BYTES=50) that must be skipped cleanly.
     big = b"Z" * 80
     entries.append((f"{t1}/{hashlib.sha256(big).hexdigest()}", big))
 
     archive_bytes = _build_corpus_tar_gz(entries)
     digest = hashlib.sha256(archive_bytes).hexdigest()
+    arch_name = f"fuzz-corpus-{digest}.tar.gz"
     fixture_dir = tmp_path / "remote"
     fixture_dir.mkdir()
-    (fixture_dir / "fuzz-corpus.tar.gz").write_bytes(archive_bytes)
-    (fixture_dir / "fuzz-corpus.tar.gz.sha256").write_text(f"{digest}  fuzz-corpus.tar.gz\n", encoding="utf-8")
+    (fixture_dir / arch_name).write_bytes(archive_bytes)
+    pointer_text = f"{digest}  {arch_name}\n"
+    (fixture_dir / "fuzz-corpus.tar.gz.sha256").write_text(pointer_text, encoding="utf-8")
 
-    meta = json.dumps(
-        {
-            "tag_name": "fuzz-corpus",
-            "draft": False,
-            "prerelease": True,
-            "assets": [
-                {"name": "fuzz-corpus.tar.gz", "state": "uploaded", "size": len(archive_bytes)},
-                {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": 85},
-            ],
-        }
-    )
-    gh_script = f"""
-if [ "$1" = "api" ]; then
-  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta}'
-  exit 0
-fi
-if [ "$1" = "release" ] && [ "$2" = "download" ]; then
-  while [ "$#" -gt 0 ]; do
-    if [ "$1" = "--dir" ]; then
-      outdir="$2"
-      shift 2
-    else
-      shift
-    fi
-  done
-  cp '{fixture_dir}/fuzz-corpus.tar.gz' "$outdir/"
-  cp '{fixture_dir}/fuzz-corpus.tar.gz.sha256' "$outdir/"
-  exit 0
-fi
-exit 99
-"""
-    res, work, seed = _run_download_step(
+    meta = {
+        "tag_name": "fuzz-corpus",
+        "draft": False,
+        "prerelease": True,
+        "assets": [
+            {"name": arch_name, "state": "uploaded", "size": len(archive_bytes)},
+            {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": len(pointer_text)},
+        ],
+    }
+    res, work, seed, outputs = _run_download_step(
         tmp_path,
-        gh_script,
+        _make_download_gh_stub(fixture_dir, meta),
         extra_env={"MAX_FILE_BYTES": "50", "MAX_TOTAL_BYTES": "160", "MAX_FILES": "10"},
     )
     assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs.get("seed_sha256") == digest
     t1_files = list((work / t1).iterdir())
     t2_files = list((work / t2).iterdir())
     assert len(t1_files) == 2, f"expected 2 fair-share files for t1, got {len(t1_files)}"
     assert len(t2_files) == 2, f"expected 2 fair-share files for t2, got {len(t2_files)}"
-    # Seed backup directory mirrors work directory with 0600 regular files.
     assert len(list((seed / t1).iterdir())) == 2
     assert len(list((seed / t2).iterdir())) == 2
     for f in t1_files + t2_files:
         assert stat.S_IMODE(f.lstat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize("kind", ["sha_mismatch", "symlink", "traversal", "content_hash_mismatch"])
+@pytest.mark.parametrize(
+    "kind", ["sha_mismatch", "symlink", "traversal", "content_hash_mismatch", "pax_headers", "non_content_addressed"]
+)
 def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
     t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
     payload = b"hello"
@@ -481,47 +525,34 @@ def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
         archive_bytes = _build_corpus_tar_gz([("../escape.txt", payload)])
     elif kind == "content_hash_mismatch":
         archive_bytes = _build_corpus_tar_gz([(f"{t1}/{'0' * 64}", payload)])
+    elif kind == "pax_headers":
+        archive_bytes = _build_corpus_tar_gz(
+            [(good_name, payload)],
+            tar_format=tarfile.PAX_FORMAT,
+            pax_headers={"comment": "X" * 4096},
+        )
     else:
         archive_bytes = _build_corpus_tar_gz([(good_name, payload)])
 
-    digest = "f" * 64 if kind == "sha_mismatch" else hashlib.sha256(archive_bytes).hexdigest()
+    real_digest = hashlib.sha256(archive_bytes).hexdigest()
+    pointer_digest = "f" * 64 if kind == "sha_mismatch" else real_digest
+    arch_name = "fuzz-corpus.tar.gz" if kind == "non_content_addressed" else f"fuzz-corpus-{pointer_digest}.tar.gz"
     fixture_dir = tmp_path / "remote"
     fixture_dir.mkdir()
-    (fixture_dir / "fuzz-corpus.tar.gz").write_bytes(archive_bytes)
-    (fixture_dir / "fuzz-corpus.tar.gz.sha256").write_text(f"{digest}  fuzz-corpus.tar.gz\n", encoding="utf-8")
+    (fixture_dir / arch_name).write_bytes(archive_bytes)
+    pointer_text = f"{pointer_digest}  {arch_name}\n"
+    (fixture_dir / "fuzz-corpus.tar.gz.sha256").write_text(pointer_text, encoding="utf-8")
 
-    meta = json.dumps(
-        {
-            "tag_name": "fuzz-corpus",
-            "draft": False,
-            "prerelease": True,
-            "assets": [
-                {"name": "fuzz-corpus.tar.gz", "state": "uploaded", "size": len(archive_bytes)},
-                {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": 85},
-            ],
-        }
-    )
-    gh_script = f"""
-if [ "$1" = "api" ]; then
-  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta}'
-  exit 0
-fi
-if [ "$1" = "release" ] && [ "$2" = "download" ]; then
-  while [ "$#" -gt 0 ]; do
-    if [ "$1" = "--dir" ]; then
-      outdir="$2"
-      shift 2
-    else
-      shift
-    fi
-  done
-  cp '{fixture_dir}/fuzz-corpus.tar.gz' "$outdir/"
-  cp '{fixture_dir}/fuzz-corpus.tar.gz.sha256' "$outdir/"
-  exit 0
-fi
-exit 99
-"""
-    res, work, seed = _run_download_step(tmp_path, gh_script)
+    meta = {
+        "tag_name": "fuzz-corpus",
+        "draft": False,
+        "prerelease": True,
+        "assets": [
+            {"name": arch_name, "state": "uploaded", "size": len(archive_bytes)},
+            {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": len(pointer_text)},
+        ],
+    }
+    res, work, seed, _ = _run_download_step(tmp_path, _make_download_gh_stub(fixture_dir, meta))
     assert res.returncode != 0, f"expected failure for {kind}, got 0: {res.stdout}"
     assert list(work.iterdir()) == [], f"no files should be extracted on {kind}"
     assert list(seed.iterdir()) == []
@@ -534,7 +565,6 @@ def _run_pack_step(tmp_path: Path, extra_env: dict[str, str] | None = None, fail
     doc = _load_workflow()
     step = _step_by_name(doc["jobs"]["fuzz"], "Minimize, bound, and pack fuzz corpus")
 
-    # Stub python that implements libFuzzer -merge=1 for regular files.
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     stub_py = bindir / "python"
@@ -603,7 +633,7 @@ if "-merge=1" in sys.argv:
     [
         {"EVENT_NAME": "pull_request"},
         {"EVENT_NAME": "pull_request_target"},
-        {"GITHUB_REF_VALUE": "refs/heads/Main", "DEFAULT_BRANCH": "main"},  # case-sensitive refusal!
+        {"GITHUB_REF_VALUE": "refs/heads/Main", "DEFAULT_BRANCH": "main"},
         {"GITHUB_REF_VALUE": "refs/heads/feature", "DEFAULT_BRANCH": "main"},
         {"REF_TYPE": "tag", "GITHUB_REF_VALUE": "refs/tags/v1.0.0"},
     ],
@@ -626,7 +656,6 @@ def test_pack_sanitizes_carries_forward_failed_merge_and_fair_shares(tmp_path):
     ka = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
     kb = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
 
-    # Target A has fresh seeds + a symlink + an oversized file in work dir.
     work_a = tmp_path / "work" / ka
     work_a.mkdir(parents=True)
     (work_a / "s1").write_bytes(b"A" * 20)
@@ -635,13 +664,12 @@ def test_pack_sanitizes_carries_forward_failed_merge_and_fair_shares(tmp_path):
     (work_a / "oversized").write_bytes(b"X" * 200)
     (work_a / "evil_link").symlink_to("/etc/passwd")
 
-    # Target B's -merge=1 will fail, so its prior sanitized seed in seed_dir MUST carry forward.
     work_b = tmp_path / "work" / kb
     work_b.mkdir(parents=True)
     (work_b / "fresh").write_bytes(b"N" * 20)
     seed_b = tmp_path / "seed" / kb
     seed_b.mkdir(parents=True)
-    prior_bytes = b"PRIOR_SEED_B_1234567"  # 20 bytes
+    prior_bytes = b"PRIOR_SEED_B_1234567"
     (seed_b / hashlib.sha256(prior_bytes).hexdigest()).write_bytes(prior_bytes)
 
     res, outputs, artifact = _run_pack_step(
@@ -651,18 +679,19 @@ def test_pack_sanitizes_carries_forward_failed_merge_and_fair_shares(tmp_path):
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert outputs["persist"] == "true"
-    assert re.fullmatch(r"[0-9a-f]{64}", outputs["archive_sha256"])
+    sha = outputs["archive_sha256"]
+    assert re.fullmatch(r"[0-9a-f]{64}", sha)
 
-    archive_path = artifact / "fuzz-corpus.tar.gz"
+    archive_name = f"fuzz-corpus-{sha}.tar.gz"
+    archive_path = artifact / archive_name
     sha_path = artifact / "fuzz-corpus.tar.gz.sha256"
-    assert sha_path.read_text(encoding="utf-8") == f"{outputs['archive_sha256']}  fuzz-corpus.tar.gz\n"
-    assert hashlib.sha256(archive_path.read_bytes()).hexdigest() == outputs["archive_sha256"]
+    assert sha_path.read_text(encoding="utf-8") == f"{sha}  {archive_name}\n"
+    assert hashlib.sha256(archive_path.read_bytes()).hexdigest() == sha
 
     with tarfile.open(archive_path, "r:gz") as tf:
         members = tf.getmembers()
         names = [m.name for m in members]
-        assert all(m.isreg() for m in members)
-        # Budget 60 bytes: 20 bytes each -> 2 from target A + 1 carried forward from target B = 3 files.
+        assert all(m.isreg() and not m.pax_headers for m in members)
         assert len(members) == 3, names
         assert f"{kb}/{hashlib.sha256(prior_bytes).hexdigest()}" in names
         assert sum(1 for n in names if n.startswith(f"{ka}/")) == 2
@@ -693,6 +722,7 @@ def _run_publish_step(tmp_path: Path, gh_script: str, in_dir: Path, expected_sha
         "CORPUS_TAG": "fuzz-corpus",
         "ASSET_PREFIX": "fuzz-corpus",
         "EXPECTED_SHA256": expected_sha,
+        "SEED_SHA256": "",
         "IN_DIR": str(in_dir),
         "MAX_FILES": "10",
         "MAX_FILE_BYTES": "1024",
@@ -709,15 +739,25 @@ def _run_publish_step(tmp_path: Path, gh_script: str, in_dir: Path, expected_sha
     )
 
 
-def _stage_valid_artifact(tmp_path: Path, prefix: str = "fuzz-corpus") -> tuple[Path, str]:
+def _stage_valid_artifact(
+    tmp_path: Path,
+    prefix: str = "fuzz-corpus",
+    *,
+    entries: list[tuple[str, bytes]] | None = None,
+    tar_format: int = tarfile.USTAR_FORMAT,
+    pax_headers: dict[str, str] | None = None,
+) -> tuple[Path, str]:
     in_dir = tmp_path / "in"
-    in_dir.mkdir(exist_ok=True)
-    t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
-    payload = b"seed-data"
-    arch = _build_corpus_tar_gz([(f"{t1}/{hashlib.sha256(payload).hexdigest()}", payload)])
+    in_dir.mkdir(parents=True, exist_ok=True)
+    if entries is None:
+        t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+        payload = b"seed-data"
+        entries = [(f"{t1}/{hashlib.sha256(payload).hexdigest()}", payload)]
+    arch = _build_corpus_tar_gz(entries, tar_format=tar_format, pax_headers=pax_headers)
     sha = hashlib.sha256(arch).hexdigest()
-    (in_dir / f"{prefix}.tar.gz").write_bytes(arch)
-    (in_dir / f"{prefix}.tar.gz.sha256").write_text(f"{sha}  {prefix}.tar.gz\n", encoding="utf-8")
+    arch_name = f"{prefix}-{sha}.tar.gz"
+    (in_dir / arch_name).write_bytes(arch)
+    (in_dir / f"{prefix}.tar.gz.sha256").write_text(f"{sha}  {arch_name}\n", encoding="utf-8")
     return in_dir, sha
 
 
@@ -738,22 +778,105 @@ exit 0
     assert "release create fuzz-corpus --repo owner/repo --target main --prerelease" in log
 
 
-def test_publish_uploads_with_clobber_to_existing_prerelease(tmp_path):
+def test_publish_uploads_immutable_archive_before_pointer_and_prunes_stale(tmp_path):
     in_dir, sha = _stage_valid_artifact(tmp_path)
+    old_sha = "1" * 64
+    other_prefix_sha = "2" * 64
     calls_log = tmp_path / "calls.log"
-    meta = json.dumps({"tag_name": "fuzz-corpus", "draft": False, "prerelease": True})
+    meta = {
+        "tag_name": "fuzz-corpus",
+        "draft": False,
+        "prerelease": True,
+        "assets": [
+            {"name": f"fuzz-corpus-{old_sha}.tar.gz", "state": "uploaded", "size": 100},
+            {"name": f"other-prefix-{other_prefix_sha}.tar.gz", "state": "uploaded", "size": 100},
+        ],
+    }
     gh_script = f"""
 echo "$@" >> '{calls_log}'
 if [ "$1" = "api" ]; then
-  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta}'
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{json.dumps(meta)}'
   exit 0
 fi
 exit 0
 """
-    res = _run_publish_step(tmp_path, gh_script, in_dir, sha)
+    res = _run_publish_step(tmp_path, gh_script, in_dir, sha, extra_env={"SEED_SHA256": old_sha})
     assert res.returncode == 0, res.stdout + res.stderr
-    log = calls_log.read_text(encoding="utf-8")
-    assert "release upload fuzz-corpus --repo owner/repo --clobber" in log
+    lines = calls_log.read_text(encoding="utf-8").splitlines()
+    uploads = [ln for ln in lines if ln.startswith("release upload ")]
+    assert len(uploads) == 2, uploads
+    assert f"fuzz-corpus-{sha}.tar.gz" in uploads[0]
+    assert "fuzz-corpus.tar.gz.sha256" in uploads[1]
+    deletes = [ln for ln in lines if ln.startswith("release delete-asset ")]
+    assert any(f"fuzz-corpus-{old_sha}.tar.gz" in d for d in deletes)
+    assert not any(f"other-prefix-{other_prefix_sha}.tar.gz" in d for d in deletes)
+
+
+def test_publish_unions_concurrent_default_branch_seeds_without_lost_update(tmp_path):
+    t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+    seed_a = b"concurrent-run-A-seed"
+    seed_b = b"staged-run-B-seed"
+    live_bytes = _build_corpus_tar_gz([(f"{t1}/{hashlib.sha256(seed_a).hexdigest()}", seed_a)])
+    live_sha = hashlib.sha256(live_bytes).hexdigest()
+    live_arch = f"fuzz-corpus-{live_sha}.tar.gz"
+
+    in_dir, staged_sha = _stage_valid_artifact(
+        tmp_path, entries=[(f"{t1}/{hashlib.sha256(seed_b).hexdigest()}", seed_b)]
+    )
+
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    (remote_dir / live_arch).write_bytes(live_bytes)
+    live_ptr = f"{live_sha}  {live_arch}\n"
+    (remote_dir / "fuzz-corpus.tar.gz.sha256").write_text(live_ptr, encoding="utf-8")
+
+    uploaded_dir = tmp_path / "uploaded"
+    uploaded_dir.mkdir()
+    meta = {
+        "tag_name": "fuzz-corpus",
+        "draft": False,
+        "prerelease": True,
+        "assets": [
+            {"name": live_arch, "state": "uploaded", "size": len(live_bytes)},
+            {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": len(live_ptr)},
+        ],
+    }
+    gh_script = f"""
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{json.dumps(meta)}'
+  exit 0
+fi
+if [ "$1" = "release" ] && [ "$2" = "download" ]; then
+  outdir=""
+  pat=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir) outdir="$2"; shift 2 ;;
+      --pattern) pat="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  cp "{remote_dir}/$pat" "$outdir/"
+  exit 0
+fi
+if [ "$1" = "release" ] && [ "$2" = "upload" ]; then
+  cp "${{@: -1}}" "{uploaded_dir}/"
+  exit 0
+fi
+exit 0
+"""
+    # Run B seeded from an earlier snapshot ("0"*64), while run A published live_sha in the meantime.
+    res = _run_publish_step(tmp_path, gh_script, in_dir, staged_sha, extra_env={"SEED_SHA256": "0" * 64})
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Merged concurrent live corpus" in res.stdout
+
+    ptr = (uploaded_dir / "fuzz-corpus.tar.gz.sha256").read_text(encoding="utf-8").strip()
+    merged_sha, merged_name = ptr.split("  ", 1)
+    assert merged_sha not in (live_sha, staged_sha)
+    with tarfile.open(uploaded_dir / merged_name, "r:gz") as tf:
+        names = {m.name for m in tf.getmembers()}
+    assert f"{t1}/{hashlib.sha256(seed_a).hexdigest()}" in names, "concurrent run A seed was lost"
+    assert f"{t1}/{hashlib.sha256(seed_b).hexdigest()}" in names, "staged run B seed was lost"
 
 
 @pytest.mark.parametrize(
@@ -774,11 +897,37 @@ def test_publish_refuses_untrusted_context_semver_or_digest_mismatch(tmp_path, b
     assert not marker.exists(), "gh must never be invoked when guard fails"
 
 
+def test_publish_refuses_pax_headers_and_timeout_404(tmp_path):
+    # A 6 MiB PAX header compresses to a few kilobytes but exceeds both the PAX refusal
+    # and the bounded decompressed stream cap (~4 MiB for MAX_TOTAL_BYTES=4096).
+    in_dir_pax, sha_pax = _stage_valid_artifact(
+        tmp_path / "pax",
+        tar_format=tarfile.PAX_FORMAT,
+        pax_headers={"comment": "X" * (6 * 1024 * 1024)},
+    )
+    marker = tmp_path / "gh-called"
+    res_pax = _run_publish_step(tmp_path, f"touch '{marker}'\nexit 0", in_dir_pax, sha_pax)
+    assert res_pax.returncode != 0
+    assert "safety cap" in res_pax.stderr or "PAX" in res_pax.stderr
+    assert not marker.exists()
+
+    in_dir_ok, sha_ok = _stage_valid_artifact(tmp_path / "ok")
+    calls_log = tmp_path / "timeout_calls.log"
+    gh_timeout = f"""
+echo "$@" >> '{calls_log}'
+printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{{"message":"Not Found"}}\\n'
+exit 124
+"""
+    res_to = _run_publish_step(tmp_path, gh_timeout, in_dir_ok, sha_ok)
+    assert res_to.returncode != 0
+    assert "release create" not in calls_log.read_text(encoding="utf-8")
+
+
 def test_publish_refuses_stable_or_draft_release(tmp_path):
     in_dir, sha = _stage_valid_artifact(tmp_path)
     for meta in (
-        {"tag_name": "fuzz-corpus", "draft": False, "prerelease": False},
-        {"tag_name": "fuzz-corpus", "draft": True, "prerelease": True},
+        {"tag_name": "fuzz-corpus", "draft": False, "prerelease": False, "assets": []},
+        {"tag_name": "fuzz-corpus", "draft": True, "prerelease": True, "assets": []},
     ):
         calls_log = tmp_path / "calls.log"
         calls_log.unlink(missing_ok=True)
@@ -820,7 +969,6 @@ def test_all_run_steps_use_bash_no_template_interpolation_and_pass_shellcheck():
 
 
 def test_zizmor_pedantic_gate_in_ci_and_local_cli():
-    # Unconditionally verify ci.yml's required pedantic zizmor gate covers python-fuzz.yml.
     ci = _load_workflow("ci.yml")
     zizmor_job = ci["jobs"]["zizmor"]
     assert "if" not in zizmor_job
