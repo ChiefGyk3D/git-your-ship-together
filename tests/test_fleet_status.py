@@ -2041,12 +2041,18 @@ def test_daybreak_f06_yaml_uses_key_variants_cannot_bypass_pin_checks(tmp_path, 
         assert found == [("step-security/harden-runner", "v2.24.1", None)]
 
 
-def test_daybreak_f06_flow_sequence_of_mappings_cannot_bypass_strict_canonical_loader(tmp_path):
+@pytest.mark.parametrize(
+    "steps_block",
+    [
+        "    steps: [{ uses: step-security/harden-runner@v2.24.1 }]\n",
+        "    steps:\n      [{ uses: step-security/harden-runner@v2.24.1 }]\n",
+        '    steps:\n      [\n        "a", { uses: step-security/harden-runner@v2.24.1 }\n      ]\n',
+    ],
+    ids=["inline-flow-seq", "continuation-flow-seq", "multiline-flow-seq"],
+)
+def test_daybreak_f06_flow_sequence_of_mappings_cannot_bypass_strict_canonical_loader(tmp_path, steps_block):
     wf_dir = tmp_path / "flow-seq-wf"
     wf_dir.mkdir()
-    (wf_dir / "ci.yml").write_text(
-        "name: CI\njobs:\n  j:\n    steps: [{ uses: step-security/harden-runner@v2.24.1 }]\n",
-        encoding="utf-8",
-    )
+    (wf_dir / "ci.yml").write_text(f"name: CI\njobs:\n  j:\n{steps_block}", encoding="utf-8")
     with pytest.raises(fs.LocalReadError):
         fs.load_canonical_action_pins(wf_dir)

@@ -105,7 +105,7 @@ FLOW_MAP_START = re.compile(
     r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)?\{(?P<rest>.*)$"""
 )
 FLOW_SEQ_START = re.compile(
-    r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)\[(?P<rest>.*)$"""
+    r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)?\[(?P<rest>.*)$"""
 )
 EXPLICIT_YAML_KEY = re.compile(r"^\s*(?:-\s*)?\?(?:\s|$)")
 YAML_COMPLEX_CONSTRUCT = re.compile(
@@ -423,16 +423,18 @@ def _parse_uses_target(target: str, rest: str, *, strict: bool) -> tuple[str, st
     return action_repo, ref, version
 
 
-def _has_unquoted_brace(text: str) -> bool:
+def _flow_seq_unsafe(rest: str) -> bool:
+    """Return True if a flow sequence after `[` contains an unquoted `{` or is not closed on this line."""
     in_single = False
     in_double = False
+    depth = 1
     i = 0
-    n = len(text)
+    n = len(rest)
     while i < n:
-        ch = text[i]
+        ch = rest[i]
         if in_single:
             if ch == "'":
-                if i + 1 < n and text[i + 1] == "'":
+                if i + 1 < n and rest[i + 1] == "'":
                     i += 2
                     continue
                 in_single = False
@@ -447,12 +449,18 @@ def _has_unquoted_brace(text: str) -> bool:
                 in_single = True
             elif ch == '"':
                 in_double = True
-            elif ch == "#" and (i == 0 or text[i - 1].isspace()):
-                return False
+            elif ch == "#" and (i == 0 or rest[i - 1].isspace()):
+                break
             elif ch == "{":
                 return True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    return False
         i += 1
-    return False
+    return depth != 0 or in_single or in_double
 
 
 def workflow_action_uses(text: str, *, strict: bool = False) -> list[tuple[str, str, str | None]]:
@@ -507,8 +515,10 @@ def workflow_action_uses(text: str, *, strict: bool = False) -> list[tuple[str, 
         if flow_seq:
             rest = flow_seq.group("rest")
             if strict:
-                if _has_unquoted_brace(rest):
-                    raise LocalReadError("flow mapping inside flow sequence is not allowed in canonical workflow")
+                if _flow_seq_unsafe(rest):
+                    raise LocalReadError(
+                        "multiline or mapping-containing flow sequence is not allowed in canonical workflow"
+                    )
                 continue
             for entry in FLOW_USES_ENTRY.finditer(rest):
                 target = entry.group("quoted") if entry.group("quoted") is not None else entry.group("bare")
