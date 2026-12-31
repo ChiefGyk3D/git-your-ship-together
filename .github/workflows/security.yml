@@ -187,7 +187,7 @@ on:
         type: boolean
         default: true
       semgrep-config:
-        description: Space-separated Semgrep configs, each passed as `--config` (registry packs or repository paths). Empty selects `p/github-actions p/secrets`, adding `p/python` when tracked Python files (`*.py`) exist, `p/dockerfile` when tracked Dockerfiles (`Dockerfile`, `Dockerfile.*`, `*.dockerfile`) exist, and `p/terraform` when tracked Terraform/OpenTofu files (`*.tf`) exist. Services can opt in to `p/owasp-top-ten` by passing it here alongside the desired packs (a nonempty value replaces the defaults).
+        description: Space- or newline-separated Semgrep configs, each passed as `--config` (registry packs or repository paths). Empty or whitespace-only selects `p/github-actions p/secrets`, adding `p/python` when tracked Python files (`*.py`) exist, `p/dockerfile` when tracked Dockerfiles (`Dockerfile`, `Dockerfile.*`, `*.dockerfile`) exist, and `p/terraform` when tracked Terraform/OpenTofu files (`*.tf`) exist. Services can opt in to `p/owasp-top-ten` by passing it here alongside the desired packs (a non-whitespace value replaces the defaults).
         type: string
         default: ""
       semgrep-version:
