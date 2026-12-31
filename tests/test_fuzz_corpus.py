@@ -568,6 +568,7 @@ exit 99
         "pax_headers",
         "gnu_longname",
         "single_eof_block",
+        "zero_eof_blocks",
     ],
 )
 def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
@@ -593,10 +594,10 @@ def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
     elif kind == "gnu_longname":
         # 129-char `<64-hex>/<64-hex>` under GNU_FORMAT emits a GNU 'L' long-name header.
         archive_bytes = _build_corpus_tar_gz([(good_name, payload)], tar_format=tarfile.GNU_FORMAT)
-    elif kind == "single_eof_block":
-        # Valid USTAR member followed by only ONE 512-byte zero block instead of two.
+    elif kind in ("single_eof_block", "zero_eof_blocks"):
         raw_tar = gzip.decompress(_build_corpus_tar_gz([(good_name, payload)]))
-        truncated = raw_tar[: 512 + 512] + (b"\x00" * 512)
+        eof_blocks = (b"\x00" * 512) if kind == "single_eof_block" else b""
+        truncated = raw_tar[: 512 + 512] + eof_blocks
         buf = io.BytesIO()
         with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
             gz.write(truncated)

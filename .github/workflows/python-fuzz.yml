@@ -523,7 +523,7 @@ jobs:
               while True:
                   hdr = read_exact(stream, 512)
                   if not hdr:
-                      break
+                      raise ValueError("truncated USTAR archive (missing two zero EOF blocks)")
                   if len(hdr) != 512:
                       raise ValueError("truncated USTAR header")
                   if hdr == b"\x00" * 512:
@@ -1342,7 +1342,7 @@ jobs:
                       while True:
                           hdr = read_exact(bounded, 512)
                           if not hdr:
-                              break
+                              raise ValueError("truncated USTAR archive (missing two zero EOF blocks)")
                           if len(hdr) != 512:
                               raise ValueError("truncated USTAR header")
                           if hdr == b"\x00" * 512:
@@ -1700,7 +1700,7 @@ jobs:
                       while True:
                           hdr = read_exact(bounded, 512)
                           if not hdr:
-                              break
+                              raise ValueError("truncated USTAR archive (missing two zero EOF blocks)")
                           if len(hdr) != 512:
                               raise ValueError("truncated USTAR header")
                           if hdr == b"\x00" * 512:
