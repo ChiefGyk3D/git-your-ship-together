@@ -399,3 +399,71 @@ def test_ref_dest_unbalanced_parens_does_not_mask_changed_content(tmp_path: Path
     res_ctrl = _run_cli("--source", str(src), "--out", str(out))
     assert res_ctrl.returncode == 1
     assert "MISSING" in res_ctrl.stdout
+
+
+def test_prose_wrapped_in_code_fence_or_code_unwrapped_fails(tmp_path: Path) -> None:
+    src = tmp_path / "src.md"
+    out = tmp_path / "out.md"
+
+    # Prose line accidentally wrapped inside a fenced code block must fail!
+    src.write_text("important\n", encoding="utf-8")
+    out.write_text("```\nimportant\n```\n", encoding="utf-8")
+    res_fenced = _run_cli("--source", str(src), "--out", str(out))
+    assert res_fenced.returncode == 1
+    assert "MISSING" in res_fenced.stdout
+    assert "important" in res_fenced.stdout
+
+    # Prose line accidentally indented into a code block must fail!
+    out.write_text("    important\n", encoding="utf-8")
+    res_indented = _run_cli("--source", str(src), "--out", str(out))
+    assert res_indented.returncode == 1
+    assert "MISSING" in res_indented.stdout
+
+    # Code block line accidentally unwrapped into prose must fail!
+    src.write_text("```\nimportant\n```\n", encoding="utf-8")
+    out.write_text("important\n", encoding="utf-8")
+    res_unwrapped = _run_cli("--source", str(src), "--out", str(out))
+    assert res_unwrapped.returncode == 1
+    assert "MISSING" in res_unwrapped.stdout
+
+
+@pytest.mark.parametrize(
+    ("csv_body", "err_match"),
+    [
+        (
+            "repo_path,page,action,order\ndocs/a.md,Same,move,\ndocs/b.md,Same,move,\n",
+            "multiple sources cannot 'move'",
+        ),
+        (
+            "repo_path,page,action,order\ndocs/a.md,Same,move,\ndocs/b.md,Same,merge-into,1\n",
+            "incompatible actions",
+        ),
+        (
+            "repo_path,page,action,order\ndocs/a.md,Same,merge-into,\ndocs/b.md,Same,merge-into,2\n",
+            "explicit positive integer 'order'",
+        ),
+        (
+            "repo_path,page,action,order\ndocs/a.md,Same,merge-into,1\ndocs/b.md,Same,merge-into,1\n",
+            "duplicate order",
+        ),
+        (
+            "repo_path,page,action,order\ndocs/a.md,One,move,\ndocs/a.md,Two,move,\n",
+            "ambiguous multiple non-split rows",
+        ),
+        (
+            "repo_path,page,action,order\ndocs/a.md,Same,move,\ndocs/b.md,Same,split-into,\n",
+            "collides",
+        ),
+    ],
+)
+def test_registry_mode_enforces_docmove_action_and_order_validation(
+    tmp_path: Path, csv_body: str, err_match: str
+) -> None:
+    repo = _init_repo(tmp_path, {"docs/a.md": "# A\n", "docs/b.md": "# B\n"})
+    (repo / "wiki").mkdir()
+    (repo / "wiki/Same.md").write_text("# A\n# B\n", encoding="utf-8")
+    reg = tmp_path / "registry.csv"
+    reg.write_text(csv_body, encoding="utf-8")
+    res = _run_cli("--repo", str(repo), "--map", str(reg), "--ref", "HEAD")
+    assert res.returncode == 2
+    assert err_match in res.stderr.lower()

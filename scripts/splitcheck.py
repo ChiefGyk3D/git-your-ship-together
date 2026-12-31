@@ -132,6 +132,7 @@ class RegistryRow:
     action: str
     order: int | None
     section: str
+    row_num: int = 0
 
 
 def q(value: object) -> str:
@@ -863,10 +864,14 @@ def _is_ref_dest_line(line: str) -> bool:
     return stripped[i:].strip(" \t") == ""
 
 
-def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
-    """Extract (1-based line number, normalized line) pairs for every non-blank content line."""
+def extract_normalized_lines(text: str) -> list[tuple[int, str, str]]:
+    """Extract (1-based line number, block_kind, normalized_line) for every non-blank content line.
+
+    ``block_kind`` is ``"code"`` inside fenced/indented code blocks and ``"prose"`` otherwise so
+    prose wrapped into a code fence (or code unwrapped into prose) never compares equal.
+    """
     lines = text.splitlines()
-    results: list[tuple[int, str]] = []
+    results: list[tuple[int, str, str]] = []
     fence: tuple[str, int] | None = None
     in_indented_code = False
     in_paragraph = False
@@ -883,7 +888,7 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
                 fence = None
                 in_paragraph = False
             if stripped:
-                results.append((lineno, raw_line.rstrip()))
+                results.append((lineno, "code", raw_line.rstrip()))
             continue
 
         # Blank line resets paragraph and pending two-line ref dest
@@ -897,7 +902,7 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
         indent = _leading_indent(raw_line) if first_ch in (" ", "\t") else 0
         if in_indented_code:
             if indent >= 4:
-                results.append((lineno, raw_line.rstrip()))
+                results.append((lineno, "code", raw_line.rstrip()))
                 continue
             in_indented_code = False
 
@@ -905,7 +910,7 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
             is_indented = indent >= (list_indent + 4) if list_indent is not None else indent >= 4
             if is_indented:
                 in_indented_code = True
-                results.append((lineno, raw_line.rstrip()))
+                results.append((lineno, "code", raw_line.rstrip()))
                 continue
 
         # Reset list_indent if a non-indented non-list line begins
@@ -925,7 +930,7 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
                 fence = opened
                 in_paragraph = False
                 awaiting_ref_dest = False
-                results.append((lineno, raw_line.rstrip()))
+                results.append((lineno, "code", raw_line.rstrip()))
                 continue
 
         # Strip HTML comments outside code blocks
@@ -939,7 +944,7 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
             awaiting_ref_dest = False
             if _is_ref_dest_line(cleaned):
                 in_paragraph = False
-                results.append((lineno, "<LINK>"))
+                results.append((lineno, "prose", "<LINK>"))
                 continue
 
         # Check single-line or two-line reference definition: "[ref]: dest" or "[ref]:"
@@ -948,9 +953,9 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
             label_part, rest = ref_hdr
             if rest.strip() == "":
                 awaiting_ref_dest = True
-                results.append((lineno, label_part.strip()))
+                results.append((lineno, "prose", label_part.strip()))
             else:
-                results.append((lineno, f"{label_part.strip()} <LINK>"))
+                results.append((lineno, "prose", f"{label_part.strip()} <LINK>"))
             in_paragraph = False
             continue
 
@@ -962,7 +967,7 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
 
         normalized = _normalize_inline_links(cleaned).strip()
         if normalized:
-            results.append((lineno, normalized))
+            results.append((lineno, "prose", normalized))
 
     return results
 
@@ -974,27 +979,28 @@ def compare_documents(
     label: str = "splitcheck",
     allow_duplicates: bool = False,
 ) -> CheckResult:
-    """Compare non-blank normalized lines from source documents against output documents."""
-    src_map: dict[str, list[tuple[str, int]]] = {}
+    """Compare non-blank normalized (block_kind, line) entries from sources against outputs."""
+    src_map: dict[tuple[str, str], list[tuple[str, int]]] = {}
     total_src_lines = 0
     for src_name, src_text in sources:
-        for lineno, norm in extract_normalized_lines(src_text):
-            src_map.setdefault(norm, []).append((src_name, lineno))
+        for lineno, block_kind, norm in extract_normalized_lines(src_text):
+            src_map.setdefault((block_kind, norm), []).append((src_name, lineno))
             total_src_lines += 1
 
-    out_map: dict[str, list[tuple[str, int]]] = {}
+    out_map: dict[tuple[str, str], list[tuple[str, int]]] = {}
     for out_name, out_text in outputs:
-        for lineno, norm in extract_normalized_lines(out_text):
-            out_map.setdefault(norm, []).append((out_name, lineno))
+        for lineno, block_kind, norm in extract_normalized_lines(out_text):
+            out_map.setdefault((block_kind, norm), []).append((out_name, lineno))
 
     missing: list[LineIssue] = []
     duplicated: list[LineIssue] = []
-    for norm, src_locs in src_map.items():
-        out_locs = out_map.get(norm, [])
+    for (block_kind, norm), src_locs in src_map.items():
+        out_locs = out_map.get((block_kind, norm), [])
+        display_text = f"[{block_kind}] {norm}" if block_kind == "code" else norm
         if len(out_locs) < len(src_locs):
             missing.append(
                 LineIssue(
-                    text=norm,
+                    text=display_text,
                     source_locs=tuple(src_locs),
                     output_locs=tuple(out_locs),
                     delta=len(src_locs) - len(out_locs),
@@ -1003,7 +1009,7 @@ def compare_documents(
         elif not allow_duplicates and len(out_locs) > len(src_locs):
             duplicated.append(
                 LineIssue(
-                    text=norm,
+                    text=display_text,
                     source_locs=tuple(src_locs),
                     output_locs=tuple(out_locs),
                     delta=len(out_locs) - len(src_locs),
@@ -1108,11 +1114,116 @@ def load_registry_csv(map_path: str, *, subfolder: str) -> list[RegistryRow]:
             order_val = int(order_raw)
         dest = _resolve_destination(_cell("page"), _cell("new_path"), subfolder, action, repo_path)
         section = _cell("section")
-        rows.append(RegistryRow(repo_path=repo_path, destination=dest, action=action, order=order_val, section=section))
+        rows.append(
+            RegistryRow(
+                repo_path=repo_path,
+                destination=dest,
+                action=action,
+                order=order_val,
+                section=section,
+                row_num=row_num,
+            )
+        )
 
     if not rows:
         raise SplitCheckError(f"registry {q(map_path)} contains no data rows")
     return rows
+
+
+def _validate_registry_groups(
+    rows: list[RegistryRow],
+) -> tuple[dict[str, list[RegistryRow]], dict[str, list[str]]]:
+    """Enforce per-source, destination-action, order, and case-collision rules matching docmove.py."""
+    by_source: dict[str, list[RegistryRow]] = {}
+    for row in rows:
+        by_source.setdefault(row.repo_path, []).append(row)
+
+    dst_groups: dict[str, list[RegistryRow]] = {}
+    split_groups: dict[str, list[str]] = {}
+    for src, src_rows in sorted(by_source.items()):
+        non_stub = [r for r in src_rows if r.action != "stub"]
+        stubs = [r for r in src_rows if r.action == "stub"]
+        if len(stubs) > 1:
+            raise SplitCheckError(f"duplicate stub rows for {q(src)}")
+        if stubs and stubs[0].destination == src:
+            raise SplitCheckError(f"stub for {q(src)} cannot point to itself")
+        if not non_stub:
+            continue
+
+        actions = {r.action for r in non_stub}
+        if actions == {"split-into"}:
+            if stubs:
+                raise SplitCheckError(f"split-into source {q(src)} cannot also declare a stub row")
+            seen_dests: set[str] = set()
+            dest_list: list[str] = []
+            for r in non_stub:
+                if r.destination in seen_dests:
+                    raise SplitCheckError(f"split-into source {q(src)} lists duplicate destination {q(r.destination)}")
+                seen_dests.add(r.destination)
+                dest_list.append(r.destination)
+            split_groups[src] = dest_list
+        else:
+            if len(non_stub) > 1:
+                raise SplitCheckError(f"ambiguous multiple non-split rows for source {q(src)}")
+            only = non_stub[0]
+            if only.action == "keep" and stubs:
+                raise SplitCheckError(f"keep source {q(src)} cannot also declare a stub row")
+            if stubs and only.destination == src:
+                raise SplitCheckError(f"cannot create stub at {q(src)} when file stays in place")
+            dst_groups.setdefault(only.destination, []).append(only)
+
+    # Validate destination-action compatibility and deterministic ordering for multi-source merges.
+    validated_dst_groups: dict[str, list[RegistryRow]] = {}
+    for dst, grp in sorted(dst_groups.items()):
+        grp_actions = {r.action for r in grp}
+        if len(grp_actions) > 1:
+            raise SplitCheckError(
+                f"destination {q(dst)} mixes incompatible actions: {', '.join(sorted(q(a) for a in grp_actions))}"
+            )
+        action = next(iter(grp_actions))
+        if action == "move" and len(grp) > 1:
+            srcs = ", ".join(q(r.repo_path) for r in grp)
+            raise SplitCheckError(f"multiple sources cannot 'move' to the same destination {q(dst)}: {srcs}")
+        if action == "keep" and len(grp) > 1:
+            raise SplitCheckError(f"multiple 'keep' rows cannot target the same destination {q(dst)}")
+        if action in ("merge-into", "archive-into") and len(grp) > 1:
+            seen_orders: set[int] = set()
+            for r in grp:
+                if r.order is None:
+                    raise SplitCheckError(
+                        f"{action} destination {q(dst)} has multiple sources; row {r.row_num} ({q(r.repo_path)}) "
+                        "requires an explicit positive integer 'order'"
+                    )
+                if r.order in seen_orders:
+                    raise SplitCheckError(f"{action} destination {q(dst)} has duplicate order {r.order}")
+                seen_orders.add(r.order)
+            validated_dst_groups[dst] = sorted(grp, key=lambda r: (r.order if r.order is not None else 0, r.repo_path))
+        else:
+            validated_dst_groups[dst] = sorted(grp, key=lambda r: (r.order if r.order is not None else 1, r.repo_path))
+
+    # Refuse overlap between split-into destinations and move/merge/keep destinations.
+    split_dest_owners: dict[str, str] = {}
+    for src, dests in sorted(split_groups.items()):
+        for d in dests:
+            if d in validated_dst_groups:
+                raise SplitCheckError(f"split-into destination {q(d)} collides with another registry destination")
+            if d in split_dest_owners:
+                raise SplitCheckError(
+                    f"split-into destination {q(d)} is targeted by multiple sources: "
+                    f"{q(split_dest_owners[d])} and {q(src)}"
+                )
+            split_dest_owners[d] = src
+
+    # Ensure case-folded destination keys do not collide across distinct destinations.
+    folded: dict[str, str] = {}
+    all_dests = sorted(set(validated_dst_groups) | set(split_dest_owners))
+    for d in all_dests:
+        key = unicodedata.normalize("NFC", d).casefold()
+        if key in folded and folded[key] != d:
+            raise SplitCheckError(f"case-colliding destinations in registry: {q(folded[key])} and {q(d)}")
+        folded[key] = d
+
+    return (validated_dst_groups, split_groups)
 
 
 def check_registry_against_ref(
@@ -1130,27 +1241,7 @@ def check_registry_against_ref(
     root_fd = open_root_fd(repo)
     try:
         rows = load_registry_csv(map_path, subfolder=clean_sub)
-        # Validate no case-insensitive collisions among destination groups.
-        dst_groups: dict[str, list[RegistryRow]] = {}
-        split_groups: dict[str, list[str]] = {}
-        for row in rows:
-            if row.action == "stub":
-                continue
-            if row.action == "split-into":
-                split_groups.setdefault(row.repo_path, [])
-                if row.destination not in split_groups[row.repo_path]:
-                    split_groups[row.repo_path].append(row.destination)
-            else:
-                dst_groups.setdefault(row.destination, []).append(row)
-
-        # Ensure case-folded destination keys do not collide across distinct destinations.
-        folded: dict[str, str] = {}
-        all_dests = sorted(set(dst_groups) | {d for ds in split_groups.values() for d in ds})
-        for d in all_dests:
-            key = unicodedata.normalize("NFC", d).casefold()
-            if key in folded and folded[key] != d:
-                raise SplitCheckError(f"case-colliding destinations in registry: {q(folded[key])} and {q(d)}")
-            folded[key] = d
+        dst_groups, split_groups = _validate_registry_groups(rows)
 
         total_bytes = 0
         results: list[CheckResult] = []

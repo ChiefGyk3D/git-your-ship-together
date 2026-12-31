@@ -171,6 +171,12 @@ def escape_md_cell(text: str) -> str:
     return cleaned.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
 
 
+def escape_md_link_label(text: str) -> str:
+    """Escape characters that break a CommonMark inline link label ([...])."""
+    cleaned = sanitize_log_text(text, limit=MAX_PATH_LEN)
+    return cleaned.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
 def validate_relpath(raw: str, label: str = "path") -> str:
     """Validate a strict repository-relative POSIX path."""
     if not raw or len(raw) > MAX_PATH_LEN:
@@ -717,10 +723,10 @@ def verify_git_repo_root(git_bin: str, repo: Path, root_fd: int) -> None:
         raise DocMoveError(f"--repo {q(str(repo))} must be the git repository top-level directory")
 
 
-def list_tracked_files(git_bin: str, repo: Path) -> dict[str, str]:
-    """Return mapping of tracked repo-relative path -> git index mode (e.g. '100644')."""
+def list_tracked_index_entries(git_bin: str, repo: Path) -> dict[str, tuple[str, str]]:
+    """Return mapping of tracked repo-relative path -> (git index mode, blob sha)."""
     out = run_git(git_bin, repo, ["ls-files", "-s", "-z"])
-    tracked: dict[str, str] = {}
+    tracked: dict[str, tuple[str, str]] = {}
     for entry in out.split(b"\x00"):
         if not entry:
             continue
@@ -730,15 +736,20 @@ def list_tracked_files(git_bin: str, repo: Path) -> dict[str, str]:
         meta_parts = meta.decode("ascii", errors="replace").split(" ")
         if len(meta_parts) < 3:
             raise DocMoveError("malformed git ls-files metadata")
-        mode = meta_parts[0]
+        mode, blob_sha = meta_parts[0], meta_parts[1]
         try:
             rel_path = path_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise DocMoveError(f"tracked path is not valid UTF-8: {exc}") from exc
         if len(tracked) >= MAX_TRACKED_FILES:
             raise DocMoveError(f"tracked file count exceeds limit ({MAX_TRACKED_FILES})")
-        tracked[rel_path] = mode
+        tracked[rel_path] = (mode, blob_sha)
     return tracked
+
+
+def list_tracked_files(git_bin: str, repo: Path) -> dict[str, str]:
+    """Return mapping of tracked repo-relative path -> git index mode (e.g. '100644')."""
+    return {path: mode for path, (mode, _sha) in list_tracked_index_entries(git_bin, repo).items()}
 
 
 # ---------------------------------------------------------------------------
@@ -963,6 +974,8 @@ def build_plan(
             raise DocMoveError(f"--report path {q(report_path)} collides with a registry source, destination, or stub")
         if report_path in kept_paths or report_path in split_paths:
             raise DocMoveError(f"--report path {q(report_path)} collides with a registry entry")
+        if report_path in tracked or path_exists_confined(root_fd, report_path):
+            raise DocMoveError(f"--report path {q(report_path)} already exists on disk")
 
     # Topologically order groups so chained moves (A->B, B->C) vacate destinations first and cycles fail closed.
     ordered_groups = _toposort_groups(groups_by_dst)
@@ -2038,9 +2051,9 @@ def _is_ref_dest_line(line: str) -> bool:
     return stripped[i:].strip(" \t") == ""
 
 
-def _extract_normalized_counts(text: str) -> dict[str, int]:
-    """Return multiset of normalized non-blank content lines for lossless verification."""
-    counts: dict[str, int] = {}
+def _extract_normalized_counts(text: str) -> dict[tuple[str, str], int]:
+    """Return multiset of (block_kind, normalized_line) for lossless verification."""
+    counts: dict[tuple[str, str], int] = {}
     fence: tuple[str, int] | None = None
     in_indented_code = False
     in_paragraph = False
@@ -2055,7 +2068,7 @@ def _extract_normalized_counts(text: str) -> dict[str, int]:
                 fence = None
                 in_paragraph = False
             if stripped:
-                key = raw_line.rstrip()
+                key = ("code", raw_line.rstrip())
                 counts[key] = counts.get(key, 0) + 1
             continue
         if not stripped:
@@ -2065,7 +2078,7 @@ def _extract_normalized_counts(text: str) -> dict[str, int]:
         indent = _leading_indent(raw_line)
         if in_indented_code:
             if indent >= 4:
-                key = raw_line.rstrip()
+                key = ("code", raw_line.rstrip())
                 counts[key] = counts.get(key, 0) + 1
                 continue
             in_indented_code = False
@@ -2073,7 +2086,7 @@ def _extract_normalized_counts(text: str) -> dict[str, int]:
             is_indented = indent >= (list_indent + 4) if list_indent is not None else indent >= 4
             if is_indented:
                 in_indented_code = True
-                key = raw_line.rstrip()
+                key = ("code", raw_line.rstrip())
                 counts[key] = counts.get(key, 0) + 1
                 continue
         list_match = LIST_MARKER_RE.match(raw_line)
@@ -2087,7 +2100,7 @@ def _extract_normalized_counts(text: str) -> dict[str, int]:
                 fence = opened
                 in_paragraph = False
                 awaiting_ref_dest = False
-                key = raw_line.rstrip()
+                key = ("code", raw_line.rstrip())
                 counts[key] = counts.get(key, 0) + 1
                 continue
         cleaned, in_html_comment = _strip_html_comments_line(raw_line, in_html_comment)
@@ -2098,38 +2111,40 @@ def _extract_normalized_counts(text: str) -> dict[str, int]:
             awaiting_ref_dest = False
             if _is_ref_dest_line(cleaned):
                 in_paragraph = False
-                counts["<LINK>"] = counts.get("<LINK>", 0) + 1
+                ref_key = ("prose", "<LINK>")
+                counts[ref_key] = counts.get(ref_key, 0) + 1
                 continue
         ref_hdr = _match_ref_def_header(cleaned)
         if ref_hdr is not None and not in_paragraph:
             label_part, rest = ref_hdr
             if rest.strip() == "":
                 awaiting_ref_dest = True
-                key = label_part.strip()
+                key = ("prose", label_part.strip())
             else:
-                key = f"{label_part.strip()} <LINK>"
+                key = ("prose", f"{label_part.strip()} <LINK>")
             counts[key] = counts.get(key, 0) + 1
             in_paragraph = False
             continue
         in_paragraph = not (HEADING_RE.match(cleaned) or THEMATIC_BREAK_RE.match(cleaned))
         norm = _normalize_inline_links_for_check(cleaned).strip()
         if norm:
-            counts[norm] = counts.get(norm, 0) + 1
+            key = ("prose", norm)
+            counts[key] = counts.get(key, 0) + 1
     return counts
 
 
 def verify_no_lines_lost(source_texts: list[str], output_text: str, *, destination: str) -> None:
     """Fail closed if any non-blank normalized source line is missing from output_text."""
-    expected: dict[str, int] = {}
+    expected: dict[tuple[str, str], int] = {}
     for src_text in source_texts:
-        for line, count in _extract_normalized_counts(src_text).items():
-            expected[line] = expected.get(line, 0) + count
+        for line_key, count in _extract_normalized_counts(src_text).items():
+            expected[line_key] = expected.get(line_key, 0) + count
     actual = _extract_normalized_counts(output_text)
     missing: list[str] = []
-    for line, exp_count in expected.items():
-        got = actual.get(line, 0)
+    for (block_kind, line), exp_count in expected.items():
+        got = actual.get((block_kind, line), 0)
         if got < exp_count:
-            missing.append(f"(lost {exp_count - got}) {sanitize_log_text(line, limit=80)}")
+            missing.append(f"(lost {exp_count - got} [{block_kind}]) {sanitize_log_text(line, limit=80)}")
     if missing:
         detail = "; ".join(missing[:5])
         raise DocMoveError(f"lossless check failed for {q(destination)}: {detail}")
@@ -2179,12 +2194,88 @@ def _merge_rewritten_sources(entries: list[tuple[str, str]]) -> str:
 
 
 def _build_stub_content(stub_path: str, target_path: str) -> str:
-    """Build a deterministic one-line redirect stub with RFC 3986 percent-encoded link destination."""
+    """Build a deterministic one-line redirect stub with escaped label and RFC 3986 link destination."""
     stub_dir = posixpath.dirname(stub_path) or "."
     rel_target = posixpath.relpath(target_path, start=stub_dir)
     safe_target = urllib.parse.quote(rel_target, safe="/-_.~")
     label = posixpath.basename(target_path).removesuffix(".md")
-    return f"Moved to [{escape_md_cell(label)}]({safe_target}).\n"
+    return f"Moved to [{escape_md_link_label(label)}]({safe_target}).\n"
+
+
+def _rmdir_empty_parents_confined(root_fd: int, rel_path: str) -> None:
+    """Best-effort removal of empty newly-created parent directories under root_fd with O_NOFOLLOW."""
+    parts = rel_path.split("/")[:-1]
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    for depth in range(len(parts), 0, -1):
+        cur_fd = root_fd
+        opened_dirs: list[int] = []
+        try:
+            for seg in parts[: depth - 1]:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                opened_dirs.append(next_fd)
+                cur_fd = next_fd
+            os.rmdir(parts[depth - 1], dir_fd=cur_fd)
+        except OSError:
+            break
+        finally:
+            for dfd in reversed(opened_dirs):
+                os.close(dfd)
+
+
+def _rollback_mutations(
+    *,
+    root_fd: int,
+    git_bin: str,
+    repo: Path,
+    written_paths: list[str],
+    unlinked_paths: list[str],
+    prior_files: dict[str, tuple[bytes, int]],
+    index_updated: bool,
+    index_touched: set[str],
+    prior_index: dict[str, tuple[str, str]],
+) -> list[str]:
+    """Restore working-tree files and git index to pre-run state after a mid-migration failure."""
+    warnings: list[str] = []
+    newly_created: list[str] = []
+
+    for rel_path in reversed(written_paths):
+        try:
+            if rel_path in prior_files:
+                orig_bytes, orig_mode = prior_files[rel_path]
+                atomic_write_confined(root_fd, rel_path, orig_bytes, mode=orig_mode)
+            else:
+                newly_created.append(rel_path)
+                if path_exists_confined(root_fd, rel_path):
+                    unlink_confined(root_fd, rel_path)
+        except DocMoveError as exc:
+            warnings.append(f"restore {q(rel_path)}: {exc}")
+
+    for rel_path in reversed(unlinked_paths):
+        try:
+            if rel_path in prior_files:
+                orig_bytes, orig_mode = prior_files[rel_path]
+                atomic_write_confined(root_fd, rel_path, orig_bytes, mode=orig_mode)
+        except DocMoveError as exc:
+            warnings.append(f"restore unlinked {q(rel_path)}: {exc}")
+
+    for rel_path in newly_created:
+        _rmdir_empty_parents_confined(root_fd, rel_path)
+
+    if index_updated:
+        restore_removals: list[str] = []
+        restore_additions: list[tuple[str, str, str]] = []
+        for path in sorted(index_touched):
+            if path in prior_index:
+                old_mode, old_sha = prior_index[path]
+                restore_additions.append((old_mode, old_sha, path))
+            else:
+                restore_removals.append(path)
+        try:
+            update_git_index(git_bin, repo, removals=restore_removals, additions=restore_additions)
+        except DocMoveError as exc:
+            warnings.append(f"restore git index: {exc}")
+
+    return warnings
 
 
 def execute_docmove(
@@ -2203,7 +2294,8 @@ def execute_docmove(
     root_fd = open_root_fd(repo)
     try:
         verify_git_repo_root(git_bin, repo, root_fd)
-        tracked = list_tracked_files(git_bin, repo)
+        tracked_index = list_tracked_index_entries(git_bin, repo)
+        tracked = {path: mode for path, (mode, _sha) in tracked_index.items()}
         rows = load_registry_csv(map_path, subfolder=clean_sub)
         plan = build_plan(rows, tracked, root_fd, report_path=clean_report, strict=strict)
 
@@ -2223,6 +2315,7 @@ def execute_docmove(
         src_originals: dict[str, tuple[str, int]] = {}
         md_unmoved: dict[str, tuple[str, int]] = {}
         non_md_files: dict[str, tuple[str, int]] = {}
+        prior_files: dict[str, tuple[bytes, int]] = {}
 
         for rel_path, git_mode in sorted(tracked.items()):
             if git_mode not in ("100644", "100755"):
@@ -2232,6 +2325,7 @@ def execute_docmove(
                 total_read += len(raw)
                 if total_read > MAX_TOTAL_READ_BYTES:
                     raise DocMoveError(f"cumulative bytes read exceeded limit ({MAX_TOTAL_READ_BYTES})")
+                prior_files[rel_path] = (raw, mode)
                 src_originals[rel_path] = (decode_utf8(raw, label=f"source {q(rel_path)}"), mode)
             elif rel_path.endswith(".md"):
                 if rel_path == clean_report:
@@ -2240,6 +2334,7 @@ def execute_docmove(
                 total_read += len(raw)
                 if total_read > MAX_TOTAL_READ_BYTES:
                     raise DocMoveError(f"cumulative bytes read exceeded limit ({MAX_TOTAL_READ_BYTES})")
+                prior_files[rel_path] = (raw, mode)
                 md_unmoved[rel_path] = (decode_utf8(raw, label=f"markdown {q(rel_path)}"), mode)
             else:
                 if posixpath.basename(rel_path) in SKIP_LITERAL_BASENAMES:
@@ -2256,6 +2351,7 @@ def execute_docmove(
                     decoded = raw.decode("utf-8")
                 except UnicodeDecodeError:
                     continue  # skip non-UTF-8 files cleanly
+                prior_files[rel_path] = (raw, mode)
                 non_md_files[rel_path] = (decoded, mode)
 
         # Step 2: Compute all rewritten/merged contents in memory and check strict links + lossless invariant.
@@ -2338,39 +2434,77 @@ def execute_docmove(
         if dry_run:
             return stats
 
-        # Step 3: Perform all working-tree mutations through descriptor-confined dir_fd operations
-        # and update the git index directly via plumbing (git never writes working-tree paths).
+        # Step 3a: Pre-hash all staged blobs (destinations, stubs, and report) before mutating
+        # the working tree or git index, so any git object-db error fails with zero tree changes.
+        staged_writes: list[tuple[str, bytes, int]] = []
         index_additions: list[tuple[str, str, str]] = []
         for dst, (content, mode) in sorted(dest_contents.items()):
             encoded = content.encode("utf-8")
-            atomic_write_confined(root_fd, dst, encoded, mode=mode)
             blob_sha = hash_object_bytes(git_bin, repo, encoded)
             git_mode = "100755" if (mode & 0o111) else "100644"
+            staged_writes.append((dst, encoded, mode))
             index_additions.append((git_mode, blob_sha, dst))
 
-        removed_sources = sorted(set(plan.move_map) - set(dest_contents))
-        update_git_index(git_bin, repo, removals=removed_sources, additions=index_additions)
-
-        for src_path in removed_sources:
-            unlink_confined(root_fd, src_path)
-
-        for rel_path, (content, mode) in sorted(rewritten_unmoved_md.items()):
-            atomic_write_confined(root_fd, rel_path, content.encode("utf-8"), mode=mode)
-
-        for rel_path, (content, mode) in sorted(rewritten_non_md.items()):
-            atomic_write_confined(root_fd, rel_path, content.encode("utf-8"), mode=mode)
-
         for stub_src, content in sorted(stub_contents.items()):
-            atomic_write_confined(root_fd, stub_src, content.encode("utf-8"), mode=0o644)
+            encoded = content.encode("utf-8")
+            blob_sha = hash_object_bytes(git_bin, repo, encoded)
+            staged_writes.append((stub_src, encoded, 0o644))
+            index_additions.append(("100644", blob_sha, stub_src))
 
         if clean_report is not None and report_content is not None:
-            atomic_write_confined(root_fd, clean_report, report_content.encode("utf-8"), mode=0o644)
+            encoded = report_content.encode("utf-8")
+            blob_sha = hash_object_bytes(git_bin, repo, encoded)
+            staged_writes.append((clean_report, encoded, 0o644))
+            index_additions.append(("100644", blob_sha, clean_report))
 
-        # Step 4: Post-write read-back lossless verification from disk.
-        for dst, raw_list in sorted(group_raw_sources.items()):
-            on_disk_bytes, _ = read_confined_file(root_fd, dst, max_bytes=MAX_FILE_BYTES, label="verified output")
-            on_disk_text = decode_utf8(on_disk_bytes, label=f"verified output {q(dst)}")
-            verify_no_lines_lost(raw_list, on_disk_text, destination=dst)
+        # Only remove/unlink moving sources that are not reused as a destination or redirect stub.
+        removed_sources = sorted(set(plan.move_map) - set(dest_contents) - set(stub_contents))
+        index_touched = set(removed_sources) | {path for _m, _s, path in index_additions}
+
+        # Step 3b: Apply working-tree mutations and git index update with full rollback on error.
+        written_paths: list[str] = []
+        unlinked_paths: list[str] = []
+        index_updated = False
+        try:
+            for rel_path, encoded, mode in staged_writes:
+                atomic_write_confined(root_fd, rel_path, encoded, mode=mode)
+                written_paths.append(rel_path)
+
+            for rel_path, (content, mode) in sorted(rewritten_unmoved_md.items()):
+                atomic_write_confined(root_fd, rel_path, content.encode("utf-8"), mode=mode)
+                written_paths.append(rel_path)
+
+            for rel_path, (content, mode) in sorted(rewritten_non_md.items()):
+                atomic_write_confined(root_fd, rel_path, content.encode("utf-8"), mode=mode)
+                written_paths.append(rel_path)
+
+            update_git_index(git_bin, repo, removals=removed_sources, additions=index_additions)
+            index_updated = True
+
+            for src_path in removed_sources:
+                unlink_confined(root_fd, src_path)
+                unlinked_paths.append(src_path)
+
+            # Step 4: Post-write read-back lossless verification from disk.
+            for dst, raw_list in sorted(group_raw_sources.items()):
+                on_disk_bytes, _ = read_confined_file(root_fd, dst, max_bytes=MAX_FILE_BYTES, label="verified output")
+                on_disk_text = decode_utf8(on_disk_bytes, label=f"verified output {q(dst)}")
+                verify_no_lines_lost(raw_list, on_disk_text, destination=dst)
+        except Exception as exc:
+            rollback_warnings = _rollback_mutations(
+                root_fd=root_fd,
+                git_bin=git_bin,
+                repo=repo,
+                written_paths=written_paths,
+                unlinked_paths=unlinked_paths,
+                prior_files=prior_files,
+                index_updated=index_updated,
+                index_touched=index_touched,
+                prior_index=tracked_index,
+            )
+            if rollback_warnings:
+                raise DocMoveError(f"{exc} (rollback warnings: {'; '.join(rollback_warnings[:5])})") from exc
+            raise
 
         return stats
     finally:

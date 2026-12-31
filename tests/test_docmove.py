@@ -37,7 +37,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def _init_repo(tmp_path: Path, files: dict[str, str | bytes], *, executables: set[str] | None = None) -> Path:
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.name", "Test User")
     _git(repo, "config", "user.email", "test@example.com")
@@ -806,11 +806,124 @@ def test_stub_url_encodes_hash_question_percent_and_spaces() -> None:
     assert stub == "Moved to [New#Page?v%1 (final)](../wiki/New%23Page%3Fv%251%20%28final%29.md).\n"
 
 
+def test_stub_escapes_link_label_brackets_and_backslashes() -> None:
+    stub = docmove._build_stub_content("docs/old.md", "wiki/A]B[C.md")
+    assert stub == "Moved to [A\\]B\\[C](../wiki/A%5DB%5BC.md).\n"
+
+
+def test_rejects_existing_on_disk_report_file_tracked_or_untracked(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"docs/a.md": "# A\n", "existing.md": "# Keep Me\n"})
+    (repo / "untracked-report.md").write_text("# Untracked\n", encoding="utf-8")
+    reg = tmp_path / "registry.csv"
+    reg.write_text("repo_path,page,action,order\ndocs/a.md,Page-A,move,\n", encoding="utf-8")
+
+    res_tracked = _run_cli("--repo", str(repo), "--map", str(reg), "--report", "existing.md")
+    assert res_tracked.returncode == 2
+    assert "already exists" in res_tracked.stderr
+    assert (repo / "existing.md").read_text(encoding="utf-8") == "# Keep Me\n"
+    assert (repo / "docs/a.md").is_file()
+
+    res_untracked = _run_cli("--repo", str(repo), "--map", str(reg), "--report", "untracked-report.md")
+    assert res_untracked.returncode == 2
+    assert "already exists" in res_untracked.stderr
+    assert (repo / "untracked-report.md").read_text(encoding="utf-8") == "# Untracked\n"
+    assert (repo / "docs/a.md").is_file()
+
+
+def test_moving_source_with_stub_and_report_are_staged_in_git_index(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"docs/old.md": "# Old\n\nBody.\n"})
+    reg = tmp_path / "registry.csv"
+    reg.write_text(
+        "repo_path,page,action,order\ndocs/old.md,New-Page,move,\ndocs/old.md,New-Page,stub,\n",
+        encoding="utf-8",
+    )
+    res = _run_cli("--repo", str(repo), "--map", str(reg), "--report", "where-did-it-go.md")
+    assert res.returncode == 0, res.stderr
+
+    tracked_files = set(_git(repo, "ls-files").stdout.splitlines())
+    assert "docs/old.md" in tracked_files
+    assert "wiki/New-Page.md" in tracked_files
+    assert "where-did-it-go.md" in tracked_files
+
+    status = _git(repo, "status", "--porcelain").stdout
+    assert "?? docs/old.md" not in status
+    assert "?? where-did-it-go.md" not in status
+    cached_diff = _git(repo, "diff", "--cached", "--", "docs/old.md").stdout
+    assert "+Moved to [New-Page](../wiki/New-Page.md)." in cached_diff
+
+
+def test_rollback_restores_working_tree_and_git_index_on_mid_migration_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Case A: git update-index fails after files were written to working tree.
+    repo_a = _init_repo(
+        tmp_path / "case_a",
+        {
+            "docs/a.md": "# A\n",
+            "README.md": "See [A](docs/a.md).\n",
+        },
+    )
+    reg_a = tmp_path / "reg_a.csv"
+    reg_a.write_text("repo_path,page,action,order\ndocs/a.md,Page-A,move,\n", encoding="utf-8")
+
+    def _boom_index(*_args: object, **_kwargs: object) -> None:
+        raise docmove.DocMoveError("simulated index write error")
+
+    monkeypatch.setattr(docmove, "update_git_index", _boom_index)
+    with pytest.raises(docmove.DocMoveError, match="simulated index write error"):
+        docmove.execute_docmove(repo_a, str(reg_a), report_path="where-did-it-go.md")
+
+    assert (repo_a / "docs/a.md").read_text(encoding="utf-8") == "# A\n"
+    assert (repo_a / "README.md").read_text(encoding="utf-8") == "See [A](docs/a.md).\n"
+    assert not (repo_a / "wiki/Page-A.md").exists()
+    assert not (repo_a / "wiki").exists()
+    assert not (repo_a / "where-did-it-go.md").exists()
+    assert _git(repo_a, "status", "--porcelain").stdout == ""
+    monkeypatch.undo()
+
+    # Case B: unlink_confined fails on the second source AFTER git index was updated and first source unlinked.
+    repo_b = _init_repo(
+        tmp_path / "case_b",
+        {
+            "docs/a.md": "# A\n",
+            "docs/b.md": "# B\n",
+            "README.md": "Links: [A](docs/a.md) and [B](docs/b.md).\n",
+        },
+    )
+    reg_b = tmp_path / "reg_b.csv"
+    reg_b.write_text(
+        "repo_path,page,action,order\ndocs/a.md,Page-A,move,\ndocs/b.md,Page-B,move,\n",
+        encoding="utf-8",
+    )
+
+    real_unlink = docmove.unlink_confined
+    calls = {"count": 0}
+
+    def _fail_second_unlink(root_fd: int, rel_path: str) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise docmove.DocMoveError("simulated unlink failure")
+        real_unlink(root_fd, rel_path)
+
+    monkeypatch.setattr(docmove, "unlink_confined", _fail_second_unlink)
+    with pytest.raises(docmove.DocMoveError, match="simulated unlink failure"):
+        docmove.execute_docmove(repo_b, str(reg_b))
+
+    assert (repo_b / "docs/a.md").read_text(encoding="utf-8") == "# A\n"
+    assert (repo_b / "docs/b.md").read_text(encoding="utf-8") == "# B\n"
+    assert (repo_b / "README.md").read_text(encoding="utf-8") == "Links: [A](docs/a.md) and [B](docs/b.md).\n"
+    assert not (repo_b / "wiki/Page-A.md").exists()
+    assert not (repo_b / "wiki/Page-B.md").exists()
+    assert _git(repo_b, "status", "--porcelain").stdout == ""
+
+
 def test_lossless_check_rejects_unbalanced_paren_ref_dest_masking() -> None:
     with pytest.raises(docmove.DocMoveError, match="lossless check failed"):
         docmove.verify_no_lines_lost(["[ref]:\nfoo)\n"], "[ref]:\nbar)\n", destination="wiki/Out.md")
     with pytest.raises(docmove.DocMoveError, match="lossless check failed"):
         docmove.verify_no_lines_lost(["[ref]:\nfoo\\\x01\n"], "[ref]:\nbar\\\x01\n", destination="wiki/Out.md")
+    with pytest.raises(docmove.DocMoveError, match="lossless check failed"):
+        docmove.verify_no_lines_lost(["important\n"], "```\nimportant\n```\n", destination="wiki/Out.md")
 
 
 def test_execute_docmove_never_invokes_git_mv_or_git_rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
