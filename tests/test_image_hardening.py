@@ -19,11 +19,12 @@ DIGEST_1 = "sha256:" + "1" * 64
 DIGEST_2 = "sha256:" + "2" * 64
 TIMEOUT = 30
 
+RO_STEP = "Probe with a read-only root filesystem"
 CAP_DROP_STEP = "Probe with all capabilities dropped"
 NNP_STEP = "Probe with no-new-privileges"
 SDE_STEP = "Resolve SOURCE_DATE_EPOCH"
 REPRO_STEP = "Probe reproducible build"
-NEW_PROBE_STEPS = (CAP_DROP_STEP, NNP_STEP, SDE_STEP, REPRO_STEP)
+NEW_PROBE_STEPS = (RO_STEP, CAP_DROP_STEP, NNP_STEP, SDE_STEP, REPRO_STEP)
 
 
 def build_steps(job_name: str = "build") -> dict:
@@ -170,6 +171,9 @@ def test_the_fixture_exercises_the_hardening():
     assert re.search(r"^ARG SOURCE_DATE_EPOCH\s*$", dockerfile, re.M), (
         "fixture/Dockerfile must declare SOURCE_DATE_EPOCH"
     )
+    assert "PIP_DISABLE_PIP_VERSION_CHECK=1" in dockerfile and "PIP_NO_CACHE_DIR=1" in dockerfile, (
+        "fixture/Dockerfile must disable pip selfcheck/cache so uninstall does not write wall-clock timestamps"
+    )
 
 
 def test_the_cache_is_restored_only_outside_the_job_that_pushes_the_image():
@@ -311,6 +315,9 @@ def test_source_date_epoch_is_resolved_before_and_wired_into_candidate_builds():
     )
 
     push_step = build_steps("build")["Build and push this platform's image"]
+    assert push_step["with"]["push"] == "${{ !inputs.probe-reproducible-build }}", (
+        "push must be false when explicit registry outputs is active so build-push-action emits only one exporter"
+    )
     assert push_step["with"]["build-args"] == expected_arg
     assert push_step["with"]["outputs"] == expected_out
     build_names = [s.get("name") for s in steps_of(jobs(load(RELEASE))["build"])]
@@ -341,6 +348,7 @@ def test_hardening_probe_steps_pass_shellcheck(step_name, tmp_path):
 
 
 RUNTIME_PROBES = [
+    ("probe-read-only", RO_STEP, "--read-only --tmpfs /tmp"),
     ("probe-cap-drop-all", CAP_DROP_STEP, "--cap-drop ALL"),
     ("probe-no-new-privileges", NNP_STEP, "--security-opt no-new-privileges:true"),
 ]

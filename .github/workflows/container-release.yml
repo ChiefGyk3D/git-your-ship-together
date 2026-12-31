@@ -1073,7 +1073,7 @@ jobs:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
           platforms: ${{ matrix.platform }}
-          push: true
+          push: ${{ !inputs.probe-reproducible-build }}
           tags: ${{ needs.plan.outputs.ghcr }}:${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: ${{ inputs.probe-reproducible-build && format('SOURCE_DATE_EPOCH={0}', steps.source_date_epoch.outputs.epoch) || '' }}
@@ -1176,17 +1176,47 @@ jobs:
 
       - name: Probe with a read-only root filesystem
         if: inputs.probe-read-only
+        shell: bash
         env:
           PROBE_COMMAND: ${{ inputs.probe-command }}
         run: |
           set -euo pipefail
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-read-only::timeout command is required"
+            exit 1
+          fi
+          probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
+            echo "::error title=probe-read-only::invalid PROBE_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          case "$PROBE_COMMAND" in
+            *$'\n'* | *$'\r'*)
+              echo "::error title=probe-read-only::probe-command must be a single line"
+              exit 1
+              ;;
+          esac
           if [ -z "$PROBE_COMMAND" ]; then
             echo "::error title=probe-read-only::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
             exit 1
           fi
           read -r -a args <<< "$PROBE_COMMAND"
-          if ! docker run --rm --read-only --tmpfs /tmp release-candidate:local "${args[@]}"; then
-            echo "::error title=probe-read-only::the image fails with a read-only root filesystem; it writes outside /tmp. Point its writable paths at a tmpfs or a volume, or leave probe-read-only off"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error title=probe-read-only::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          cname="gyst-probe-ro-$$"
+          start_s=$SECONDS
+          rc=0
+          timeout -k 10 "$probe_timeout" docker run --rm --name "$cname" --read-only --tmpfs /tmp release-candidate:local "${args[@]}" || rc=$?
+          elapsed=$((SECONDS - start_s))
+          if [ "$rc" -ne 0 ]; then
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$probe_timeout" ]; then
+              echo "::error title=probe-read-only::the probe timed out after ${probe_timeout}s; probe-command must exit on its own"
+            else
+              echo "::error title=probe-read-only::the image fails with --read-only --tmpfs /tmp; it writes outside /tmp. Point its writable paths at a tmpfs or a volume, or leave probe-read-only off"
+            fi
             exit 1
           fi
 
@@ -2013,17 +2043,47 @@ jobs:
 
       - name: Probe with a read-only root filesystem
         if: inputs.probe-read-only
+        shell: bash
         env:
           PROBE_COMMAND: ${{ inputs.probe-command }}
         run: |
           set -euo pipefail
+          if ! command -v timeout >/dev/null 2>&1; then
+            echo "::error title=probe-read-only::timeout command is required"
+            exit 1
+          fi
+          probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
+            echo "::error title=probe-read-only::invalid PROBE_TIMEOUT_SECONDS"
+            exit 1
+          fi
+          case "$PROBE_COMMAND" in
+            *$'\n'* | *$'\r'*)
+              echo "::error title=probe-read-only::probe-command must be a single line"
+              exit 1
+              ;;
+          esac
           if [ -z "$PROBE_COMMAND" ]; then
             echo "::error title=probe-read-only::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
             exit 1
           fi
           read -r -a args <<< "$PROBE_COMMAND"
-          if ! docker run --rm --read-only --tmpfs /tmp release-candidate:local "${args[@]}"; then
-            echo "::error title=probe-read-only::the image fails with a read-only root filesystem; it writes outside /tmp. Point its writable paths at a tmpfs or a volume, or leave probe-read-only off"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error title=probe-read-only::probe-command is empty; give it the arguments that make the image exit on its own, such as --version"
+            exit 1
+          fi
+          cname="gyst-probe-ro-$$"
+          start_s=$SECONDS
+          rc=0
+          timeout -k 10 "$probe_timeout" docker run --rm --name "$cname" --read-only --tmpfs /tmp release-candidate:local "${args[@]}" || rc=$?
+          elapsed=$((SECONDS - start_s))
+          if [ "$rc" -ne 0 ]; then
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$probe_timeout" ]; then
+              echo "::error title=probe-read-only::the probe timed out after ${probe_timeout}s; probe-command must exit on its own"
+            else
+              echo "::error title=probe-read-only::the image fails with --read-only --tmpfs /tmp; it writes outside /tmp. Point its writable paths at a tmpfs or a volume, or leave probe-read-only off"
+            fi
             exit 1
           fi
 
