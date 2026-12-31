@@ -850,29 +850,36 @@ exit 0
     assert "--clobber" not in log
 
 
-def test_publish_create_path_rechecks_and_merges_sibling_gen1_race(tmp_path):
-    # R4-01: A runs `gh release create` with gen 1 (seed_a); while creating, B uploaded a
-    # sibling gen 1 (seed_b). A's post-create re-read detects sibling gen 1 and converges
-    # to gen 2 containing both seed_a and seed_b.
+def test_publish_create_path_rechecks_and_merges_two_consecutive_races(tmp_path):
+    # R4-01 + R5-01: A runs `gh release create` with gen 1 (seed_a); post-create recheck
+    # sees sibling gen 1 (seed_b), merges A+B into gen 2; post-upload recheck on gen 2 sees
+    # sibling gen 2 (seed_c), merges A+B+C into gen 3 without wiping attempt 2's candidate.
     t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
     t2 = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
+    t3 = hashlib.sha256(b"fuzz/fuzz_c.py").hexdigest()
     seed_a = b"creator-A-seed"
     seed_b = b"concurrent-B-gen1-seed"
+    seed_c = b"concurrent-C-gen2-seed"
 
-    sib_bytes = _build_corpus_tar_gz([(f"{t2}/{hashlib.sha256(seed_b).hexdigest()}", seed_b)])
-    sib_sha = hashlib.sha256(sib_bytes).hexdigest()
-    sib_arch = f"fuzz-corpus-000000000001-{sib_sha}.tar.gz"
+    sib_b_bytes = _build_corpus_tar_gz([(f"{t2}/{hashlib.sha256(seed_b).hexdigest()}", seed_b)])
+    sib_b_sha = hashlib.sha256(sib_b_bytes).hexdigest()
+    sib_b_arch = f"fuzz-corpus-000000000001-{sib_b_sha}.tar.gz"
+
+    sib_c_bytes = _build_corpus_tar_gz([(f"{t3}/{hashlib.sha256(seed_c).hexdigest()}", seed_c)])
+    sib_c_sha = hashlib.sha256(sib_c_bytes).hexdigest()
+    sib_c_arch = f"fuzz-corpus-000000000002-{sib_c_sha}.tar.gz"
 
     in_dir, sha_a = _stage_valid_artifact(tmp_path, entries=[(f"{t1}/{hashlib.sha256(seed_a).hexdigest()}", seed_a)])
     remote_dir = tmp_path / "remote"
     remote_dir.mkdir()
-    (remote_dir / sib_arch).write_bytes(sib_bytes)
+    (remote_dir / sib_b_arch).write_bytes(sib_b_bytes)
+    (remote_dir / sib_c_arch).write_bytes(sib_c_bytes)
     uploaded_dir = tmp_path / "uploaded"
     uploaded_dir.mkdir()
 
     state_file = tmp_path / "create_race.json"
     now_ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    state_file.write_text(json.dumps({"exists": False, "assets": []}), encoding="utf-8")
+    state_file.write_text(json.dumps({"exists": False, "assets": [], "injected_c": False}), encoding="utf-8")
 
     gh_script = f"""
 python3 - "$@" <<'PY'
@@ -882,8 +889,10 @@ args = sys.argv[1:]
 state_path = {str(state_file)!r}
 remote_dir = {str(remote_dir)!r}
 uploaded_dir = {str(uploaded_dir)!r}
-sib_arch = {sib_arch!r}
-sib_size = {len(sib_bytes)}
+sib_b_arch = {sib_b_arch!r}
+sib_b_size = {len(sib_b_bytes)}
+sib_c_arch = {sib_c_arch!r}
+sib_c_size = {len(sib_c_bytes)}
 now_ts = {now_ts!r}
 
 st = json.load(open(state_path, encoding="utf-8"))
@@ -901,7 +910,7 @@ if args[0] == "release" and args[1] == "create":
     st["exists"] = True
     st["assets"] = [
         {{"id": 1, "name": name, "state": "uploaded", "size": os.path.getsize(src), "created_at": now_ts}},
-        {{"id": 2, "name": sib_arch, "state": "uploaded", "size": sib_size, "created_at": now_ts}},
+        {{"id": 2, "name": sib_b_arch, "state": "uploaded", "size": sib_b_size, "created_at": now_ts}},
     ]
     json.dump(st, open(state_path, "w", encoding="utf-8"))
     sys.exit(0)
@@ -921,6 +930,15 @@ if args[0] == "release" and args[1] == "upload":
         "size": os.path.getsize(src),
         "created_at": now_ts,
     }})
+    if not st["injected_c"] and name.startswith("fuzz-corpus-000000000002-"):
+        st["assets"].append({{
+            "id": len(st["assets"]) + 1,
+            "name": sib_c_arch,
+            "state": "uploaded",
+            "size": sib_c_size,
+            "created_at": now_ts,
+        }})
+        st["injected_c"] = True
     json.dump(st, open(state_path, "w", encoding="utf-8"))
     sys.exit(0)
 sys.exit(0)
@@ -929,12 +947,14 @@ PY
     res = _run_publish_step(tmp_path, gh_script, in_dir, sha_a)
     assert res.returncode == 0, res.stdout + res.stderr
     assert "Detected concurrent generation at or above 000000000001" in res.stdout
-    gen2 = sorted(p for p in uploaded_dir.iterdir() if p.name.startswith("fuzz-corpus-000000000002-"))
-    assert len(gen2) == 1
-    with tarfile.open(gen2[0], "r:gz") as tf:
+    assert "Detected concurrent generation at or above 000000000002" in res.stdout
+    gen3 = sorted(p for p in uploaded_dir.iterdir() if p.name.startswith("fuzz-corpus-000000000003-"))
+    assert len(gen3) == 1
+    with tarfile.open(gen3[0], "r:gz") as tf:
         names = {m.name for m in tf.getmembers()}
     assert f"{t1}/{hashlib.sha256(seed_a).hexdigest()}" in names
     assert f"{t2}/{hashlib.sha256(seed_b).hexdigest()}" in names
+    assert f"{t3}/{hashlib.sha256(seed_c).hexdigest()}" in names
 
 
 def test_publish_merges_five_siblings_and_fails_closed_above_cap(tmp_path):
@@ -1030,8 +1050,9 @@ exit 0
 
 
 def test_publish_unchanged_keeps_all_three_generations_even_when_expired(tmp_path):
-    # R4-03: When staged digest equals the sole latest generation and all 3 generations
-    # are older than 15 minutes, the unchanged path MUST retain all 3 generations.
+    # R4-03 + R5-02: When staged digest equals the sole latest uploaded generation and
+    # all 3 uploaded generations are older than 15 minutes (even with an orphaned higher
+    # `starter` asset present), the unchanged path MUST retain all 3 uploaded generations.
     in_dir, sha = _stage_valid_artifact(tmp_path)
     old_ts = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta = {
@@ -1057,6 +1078,13 @@ def test_publish_unchanged_keeps_all_three_generations_even_when_expired(tmp_pat
                 "id": 3,
                 "name": f"fuzz-corpus-000000000003-{sha}.tar.gz",
                 "state": "uploaded",
+                "size": 100,
+                "created_at": old_ts,
+            },
+            {
+                "id": 4,
+                "name": f"fuzz-corpus-000000000004-{'4' * 64}.tar.gz",
+                "state": "starter",
                 "size": 100,
                 "created_at": old_ts,
             },

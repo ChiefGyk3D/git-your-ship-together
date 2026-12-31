@@ -1820,8 +1820,12 @@ jobs:
                   read -r msha _ <<< "$entry"
                   merged_shas="${merged_shas:+$merged_shas,}$msha"
                 done
+                saved_cand="$pub_dir/candidate-attempt-${attempt}-${new_sha}.tar.gz"
+                rm -f "$saved_cand"
+                mv "$new_path" "$saved_cand"
+                chmod 0600 "$saved_cand"
                 candidate_sha="$new_sha"
-                candidate_path="$new_path"
+                candidate_path="$saved_cand"
                 echo "Merged concurrent live corpus ($merge_count generation(s)) -> $candidate_sha."
               fi
 
@@ -1917,7 +1921,7 @@ jobs:
 
           gens: list[tuple[int, str, str]] = []
           for item in assets:
-              if not isinstance(item, dict):
+              if not isinstance(item, dict) or item.get("state") != "uploaded":
                   continue
               name = item.get("name")
               if not isinstance(name, str):
