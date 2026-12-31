@@ -536,6 +536,7 @@ def test_legacy_classifiers_headers_dual_license_and_contradiction(tmp_path):
         ({"license_expression": "MIT WITH Unknown-Exception"}, "unrecognized"),
         ({"license_expression": ["MIT", "Apache-2.0"]}, "duplicate License-Expression"),
         ({"license_header": ["MIT", "Apache-2.0"]}, "duplicate License"),
+        ({"license_header": ["UNKNOWN", "MIT"]}, "duplicate License"),
         ({"classifiers": ["License :: Other/Proprietary License"]}, "unrecognized"),
         ({"classifiers": ["License :: OSI Approved"]}, "unrecognized"),
     ],

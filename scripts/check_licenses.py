@@ -612,7 +612,8 @@ def evaluate_metadata(
     if extra_license_expressions:
         all_exprs.extend(extra_license_expressions)
 
-    all_hdrs = [h for h in ([license_header, *(extra_license_headers or [])]) if not _is_placeholder_license(h)]
+    raw_hdrs = [h for h in ([license_header, *(extra_license_headers or [])]) if h is not None and h.strip()]
+    all_hdrs = [h for h in raw_hdrs if not _is_placeholder_license(h)]
 
     # Parse legacy headers and classifiers up front so contradictory legacy
     # metadata is never silently ignored when License-Expression is also present.
@@ -732,7 +733,7 @@ def evaluate_metadata(
                 source="License-Expression",
                 detail=str(err),
             )
-        if len(all_hdrs) > 1:
+        if len(raw_hdrs) > 1:
             expr_st, expr_denied, _ = evaluate_ast(ast, deny_set)
             all_denied = list(legacy_denied) + (expr_denied if expr_st == "DENIED" else [])
             if all_denied:
@@ -742,7 +743,7 @@ def evaluate_metadata(
                     version=version,
                     status="DENIED",
                     exempt=exempt,
-                    license_display=sanitize(f"{expr_text}; {'; '.join(all_hdrs)}", limit=80),
+                    license_display=sanitize(f"{expr_text}; {'; '.join(raw_hdrs)}", limit=80),
                     source="License-Expression+License",
                     detail=_format_detail("DENIED", all_denied, []),
                 )
@@ -752,7 +753,7 @@ def evaluate_metadata(
                 version=version,
                 status="UNKNOWN",
                 exempt=exempt,
-                license_display=sanitize(f"{expr_text}; {'; '.join(all_hdrs)}", limit=80),
+                license_display=sanitize(f"{expr_text}; {'; '.join(raw_hdrs)}", limit=80),
                 source="License-Expression+License",
                 detail="duplicate License headers",
             )
@@ -795,7 +796,7 @@ def evaluate_metadata(
         )
 
     # 2. Legacy metadata: reject duplicate non-empty License headers (fail closed).
-    if len(all_hdrs) > 1:
+    if len(raw_hdrs) > 1:
         if legacy_denied:
             return AuditResult(
                 name=name,
@@ -803,7 +804,7 @@ def evaluate_metadata(
                 version=version,
                 status="DENIED",
                 exempt=exempt,
-                license_display=sanitize("; ".join(all_hdrs), limit=80),
+                license_display=sanitize("; ".join(raw_hdrs), limit=80),
                 source="License",
                 detail=_format_detail("DENIED", legacy_denied, []),
             )
@@ -813,7 +814,7 @@ def evaluate_metadata(
             version=version,
             status="UNKNOWN",
             exempt=exempt,
-            license_display=sanitize("; ".join(all_hdrs), limit=80),
+            license_display=sanitize("; ".join(raw_hdrs), limit=80),
             source="License",
             detail="duplicate License headers",
         )
