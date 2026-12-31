@@ -3229,7 +3229,7 @@ def _iter_docker_logical_lines(text: str) -> Iterator[tuple[int, str]]:
         if full:
             yield start, full
     if pending.strip():
-        yield start, pending.strip()
+        raise _MalformedManifest(f"line {start}: incomplete line continuation")
 
 
 def _check_docker_external_ref(
@@ -3271,7 +3271,9 @@ def dockerfile_pin_problems(path: str, text: str, *, issues: _BoundedIssues | No
         instruction = parts[0].upper()
         rest = parts[1] if len(parts) > 1 else ""
         is_onbuild = False
-        while instruction == "ONBUILD" and rest:
+        while instruction == "ONBUILD":
+            if not rest:
+                raise _MalformedManifest(f"line {number}: bare ONBUILD instruction")
             is_onbuild = True
             parts = rest.split(None, 1)
             instruction = parts[0].upper()
@@ -3436,6 +3438,10 @@ def check_dependencies_pinned(
         parent_dir, _, basename = path.rpartition("/")
         is_lockfile_name = basename in PYTHON_LOCKFILE_NAMES
         if item_type == "tree":
+            tree_mode = item.get("mode")
+            if tree_mode != "040000":
+                non_regular_paths.add(path)
+                unread.add(f"{shown(path)}: missing or invalid directory mode in repository tree")
             if kind is not None:
                 unread.add(f"{shown(path)}: manifest is not a regular file")
             elif is_lockfile_name:

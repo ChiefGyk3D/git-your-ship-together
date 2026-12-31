@@ -328,6 +328,8 @@ def test_unpinned_dockerfile_fails(filename: str, dockerfile: str):
         "# syntax=docker/dockerfile:1\n# escape=`\nFROM scratch\n",
         f"FROM alpine:3.25@{DIGEST}\nCOPY --from= /a /b\n",
         "FROM scratch\nONBUILD FROM scratch\n",
+        "FROM scratch\nONBUILD\n",
+        "FROM scratch\nRUN echo hi \\\n",
     ],
     ids=[
         "no-from",
@@ -337,6 +339,8 @@ def test_unpinned_dockerfile_fails(filename: str, dockerfile: str):
         "second-line-backtick-escape",
         "empty-copy-from",
         "onbuild-from",
+        "bare-onbuild",
+        "trailing-continuation",
     ],
 )
 def test_malformed_dockerfile_is_unknown(bad_df: str):
@@ -668,6 +672,16 @@ def test_normal_requirements_directory_still_passes():
         extra_tree=[{"path": "requirements", "type": "tree", "mode": "040000"}],
     )
     assert res.status == audit.PASS, res.detail
+
+
+def test_directory_with_missing_or_symlink_mode_fails_closed():
+    res_missing_mode = run_check({}, extra_tree=[{"path": "vendor", "type": "tree"}])
+    assert res_missing_mode.status == audit.UNKNOWN and "directory mode" in res_missing_mode.detail
+    res_symlink_mode = run_check(
+        {"package.json": json.dumps({"dependencies": {"x": "file:vendor"}})},
+        extra_tree=[{"path": "vendor", "type": "tree", "mode": "120000"}],
+    )
+    assert res_symlink_mode.status == audit.FAIL and "directory mode" in res_symlink_mode.detail
 
 
 def test_tree_snapshot_blob_sha_and_size_mismatch_is_unknown():
