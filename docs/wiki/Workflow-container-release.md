@@ -81,9 +81,10 @@ jobs:
   (`require-non-root`, default on; fix is a `USER` instruction); opt-in runtime hardening probes (`probe-read-only` with
   `--read-only --tmpfs /tmp`, `probe-cap-drop-all` with `--cap-drop ALL`, and `probe-no-new-privileges` with
   `--security-opt no-new-privileges:true`, all running `probe-command` with bounded timeouts and failing closed on empty
-  or multi-line commands); an opt-in reproducible-build check (`probe-reproducible-build`, which rebuilds the image twice
-  locally with `--no-cache`, `SOURCE_DATE_EPOCH` pinned to the checked-out commit timestamp, and BuildKit's OCI exporter
-  with `rewrite-timestamp=true`, failing if the two resulting `containerimage.digest` values differ); and
+  or multi-line commands); an opt-in reproducible-build check (`probe-reproducible-build`, which pins `SOURCE_DATE_EPOCH`
+  to the checked-out commit timestamp before building, applies `oci-mediatypes=true,rewrite-timestamp=true` to publishing
+  builds and compares the pushed candidate digest against a `--no-cache` OCI rebuild, and compares two `--no-cache` OCI
+  builds on non-publishing runs); and
   `trivy-exit-code` defaulting to `"1"`, with `trivy-ignore-unfixed` so an advisory with no fix does not block. A caller with a
   fixable high or critical goes red until its base image or dependency moves; `trivyignores` takes a `.trivyignore` whose entries
   each carry a reason and a review date.

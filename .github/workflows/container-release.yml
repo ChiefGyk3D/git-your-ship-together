@@ -168,7 +168,7 @@ on:
         type: boolean
         default: false
       probe-reproducible-build:
-        description: Rebuild the image twice locally with a pinned `SOURCE_DATE_EPOCH` (the checked-out commit timestamp) and `--no-cache` using BuildKit's OCI exporter (`rewrite-timestamp=true`), and fail if the two resulting manifest digests differ.
+        description: Verify reproducible builds with a pinned `SOURCE_DATE_EPOCH` (the checked-out commit timestamp) and BuildKit OCI timestamp rewriting (`oci-mediatypes=true,rewrite-timestamp=true`). Publishing runs apply those settings to the pushed candidate and compare its digest against a `--no-cache` rebuild; non-publishing runs compare two `--no-cache` OCI builds. Fails if digests differ.
         type: boolean
         default: false
       probe-command:
@@ -1049,6 +1049,22 @@ jobs:
           images: ${{ needs.plan.outputs.ghcr }}
           tags: ${{ inputs.tags }}
 
+      - name: Resolve SOURCE_DATE_EPOCH
+        id: source_date_epoch
+        if: inputs.probe-reproducible-build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! epoch="$(git log -1 --format=%ct 2>/dev/null)"; then
+            echo "::error title=probe-reproducible-build::could not read commit timestamp for SOURCE_DATE_EPOCH"
+            exit 1
+          fi
+          if ! [[ "$epoch" =~ ^(0|[1-9][0-9]{0,19})$ ]]; then
+            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH derived from git commit timestamp"
+            exit 1
+          fi
+          echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push this platform's image
         if: needs.plan.outputs.publish == 'true'
         id: push
@@ -1060,6 +1076,8 @@ jobs:
           push: true
           tags: ${{ needs.plan.outputs.ghcr }}:${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ inputs.probe-reproducible-build && format('SOURCE_DATE_EPOCH={0}', steps.source_date_epoch.outputs.epoch) || '' }}
+          outputs: ${{ inputs.probe-reproducible-build && 'type=registry,oci-mediatypes=true,rewrite-timestamp=true' || '' }}
           # No cache here: a publishing build never reads the Actions cache.
           # Signing, the SBOM and provenance are produced by `merge` as
           # explicit, verifiable artefacts; BuildKit's own attestation
@@ -1184,7 +1202,7 @@ jobs:
             exit 1
           fi
           probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
-          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]*$ ]] || [ "$probe_timeout" -gt 600 ]; then
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
             echo "::error title=probe-cap-drop-all::invalid PROBE_TIMEOUT_SECONDS"
             exit 1
           fi
@@ -1230,7 +1248,7 @@ jobs:
             exit 1
           fi
           probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
-          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]*$ ]] || [ "$probe_timeout" -gt 600 ]; then
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
             echo "::error title=probe-no-new-privileges::invalid PROBE_TIMEOUT_SECONDS"
             exit 1
           fi
@@ -1272,6 +1290,9 @@ jobs:
           CONTEXT: ${{ inputs.context }}
           PLATFORM: ${{ matrix.platform }}
           LABELS: ${{ steps.meta.outputs.labels }}
+          SOURCE_DATE_EPOCH: ${{ steps.source_date_epoch.outputs.epoch }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          CANDIDATE_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
           shopt -u nocasematch
@@ -1305,25 +1326,30 @@ jobs:
             echo "::error title=probe-reproducible-build::invalid platform"
             exit 1
           fi
+          if [ "$PUBLISH" != "true" ] && [ "$PUBLISH" != "false" ]; then
+            echo "::error title=probe-reproducible-build::invalid publish decision"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && ! [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=probe-reproducible-build::missing or malformed candidate digest for publishing build"
+            exit 1
+          fi
           if [ -z "${RUNNER_TEMP:-}" ] || [ -L "$RUNNER_TEMP" ] || [ ! -d "$RUNNER_TEMP" ]; then
             echo "::error title=probe-reproducible-build::RUNNER_TEMP must be a non-symlink directory"
             exit 1
           fi
-          if ! epoch="$(git log -1 --format=%ct 2>/dev/null)"; then
-            echo "::error title=probe-reproducible-build::could not read commit timestamp for SOURCE_DATE_EPOCH"
-            exit 1
-          fi
+          epoch="${SOURCE_DATE_EPOCH:-}"
           if ! [[ "$epoch" =~ ^(0|[1-9][0-9]{0,19})$ ]]; then
-            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH derived from git commit timestamp"
+            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH"
             exit 1
           fi
           build_timeout="${REPRO_BUILD_TIMEOUT_SECONDS:-1800}"
-          if ! [[ "$build_timeout" =~ ^[1-9][0-9]*$ ]] || [ "$build_timeout" -gt 3600 ]; then
+          if ! [[ "$build_timeout" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$build_timeout" -gt 3600 ]; then
             echo "::error title=probe-reproducible-build::invalid REPRO_BUILD_TIMEOUT_SECONDS"
             exit 1
           fi
           delay="${REPRO_DELAY_SECONDS:-1}"
-          if ! [[ "$delay" =~ ^[0-9]+$ ]] || [ "$delay" -gt 10 ]; then
+          if ! [[ "$delay" =~ ^(0|[1-9][0-9]?)$ ]] || [ "$delay" -gt 10 ]; then
             echo "::error title=probe-reproducible-build::invalid REPRO_DELAY_SECONDS"
             exit 1
           fi
@@ -1335,9 +1361,6 @@ jobs:
                 *$'\r'*)
                   echo "::error title=probe-reproducible-build::label line contains carriage return"
                   exit 1
-                  ;;
-                org.opencontainers.image.created=*)
-                  continue
                   ;;
                 -* | =*)
                   echo "::error title=probe-reproducible-build::invalid label line"
@@ -1379,7 +1402,7 @@ jobs:
               --provenance=false \
               --sbom=false \
               "${label_args[@]}" \
-              --output "type=oci,dest=${tar_path},rewrite-timestamp=true" \
+              --output "type=oci,dest=${tar_path},oci-mediatypes=true,rewrite-timestamp=true" \
               --metadata-file "$meta_path" \
               -- "$CONTEXT"; then
               echo "::error title=probe-reproducible-build::reproducible build pass ${idx} failed"
@@ -1400,18 +1423,31 @@ jobs:
             fi
             REPRO_DIGEST="$digest"
           }
-          run_repro_build 1
-          digest1="$REPRO_DIGEST"
-          if [ "$delay" -gt 0 ]; then
-            sleep "$delay"
+          if [ "$PUBLISH" = "true" ]; then
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
+            fi
+            run_repro_build 1
+            digest1="$REPRO_DIGEST"
+            if [ "$CANDIDATE_DIGEST" != "$digest1" ]; then
+              echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): candidate=${CANDIDATE_DIGEST}, rebuild=${digest1}"
+              exit 1
+            fi
+            echo "reproducible build verified against pushed candidate for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
+          else
+            run_repro_build 1
+            digest1="$REPRO_DIGEST"
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
+            fi
+            run_repro_build 2
+            digest2="$REPRO_DIGEST"
+            if [ "$digest1" != "$digest2" ]; then
+              echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): pass 1=${digest1}, pass 2=${digest2}"
+              exit 1
+            fi
+            echo "reproducible build verified for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
           fi
-          run_repro_build 2
-          digest2="$REPRO_DIGEST"
-          if [ "$digest1" != "$digest2" ]; then
-            echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): pass 1=${digest1}, pass 2=${digest2}"
-            exit 1
-          fi
-          echo "reproducible build verified for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
 
       - name: Suppress Trivy secret findings under installed Python package roots
         if: inputs.trivy && inputs.skip-secret-scan-in-site-packages
@@ -1921,6 +1957,22 @@ jobs:
           images: ${{ needs.plan.outputs.ghcr }}
           tags: ${{ inputs.tags }}
 
+      - name: Resolve SOURCE_DATE_EPOCH
+        id: source_date_epoch
+        if: inputs.probe-reproducible-build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! epoch="$(git log -1 --format=%ct 2>/dev/null)"; then
+            echo "::error title=probe-reproducible-build::could not read commit timestamp for SOURCE_DATE_EPOCH"
+            exit 1
+          fi
+          if ! [[ "$epoch" =~ ^(0|[1-9][0-9]{0,19})$ ]]; then
+            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH derived from git commit timestamp"
+            exit 1
+          fi
+          echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
+
       - name: Build for this platform and load it
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -1931,6 +1983,7 @@ jobs:
           load: true
           tags: release-candidate:local
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ inputs.probe-reproducible-build && format('SOURCE_DATE_EPOCH={0}', steps.source_date_epoch.outputs.epoch) || '' }}
           # The Actions cache is writable by anyone who can open a pull
           # request; a publishing build must not read it. One scope per
           # platform so the architectures do not overwrite each other.
@@ -1986,7 +2039,7 @@ jobs:
             exit 1
           fi
           probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
-          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]*$ ]] || [ "$probe_timeout" -gt 600 ]; then
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
             echo "::error title=probe-cap-drop-all::invalid PROBE_TIMEOUT_SECONDS"
             exit 1
           fi
@@ -2032,7 +2085,7 @@ jobs:
             exit 1
           fi
           probe_timeout="${PROBE_TIMEOUT_SECONDS:-120}"
-          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]*$ ]] || [ "$probe_timeout" -gt 600 ]; then
+          if ! [[ "$probe_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$probe_timeout" -gt 600 ]; then
             echo "::error title=probe-no-new-privileges::invalid PROBE_TIMEOUT_SECONDS"
             exit 1
           fi
@@ -2074,6 +2127,9 @@ jobs:
           CONTEXT: ${{ inputs.context }}
           PLATFORM: ${{ matrix.platform }}
           LABELS: ${{ steps.meta.outputs.labels }}
+          SOURCE_DATE_EPOCH: ${{ steps.source_date_epoch.outputs.epoch }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          CANDIDATE_DIGEST: ""
         run: |
           set -euo pipefail
           shopt -u nocasematch
@@ -2107,25 +2163,30 @@ jobs:
             echo "::error title=probe-reproducible-build::invalid platform"
             exit 1
           fi
+          if [ "$PUBLISH" != "true" ] && [ "$PUBLISH" != "false" ]; then
+            echo "::error title=probe-reproducible-build::invalid publish decision"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && ! [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=probe-reproducible-build::missing or malformed candidate digest for publishing build"
+            exit 1
+          fi
           if [ -z "${RUNNER_TEMP:-}" ] || [ -L "$RUNNER_TEMP" ] || [ ! -d "$RUNNER_TEMP" ]; then
             echo "::error title=probe-reproducible-build::RUNNER_TEMP must be a non-symlink directory"
             exit 1
           fi
-          if ! epoch="$(git log -1 --format=%ct 2>/dev/null)"; then
-            echo "::error title=probe-reproducible-build::could not read commit timestamp for SOURCE_DATE_EPOCH"
-            exit 1
-          fi
+          epoch="${SOURCE_DATE_EPOCH:-}"
           if ! [[ "$epoch" =~ ^(0|[1-9][0-9]{0,19})$ ]]; then
-            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH derived from git commit timestamp"
+            echo "::error title=probe-reproducible-build::invalid SOURCE_DATE_EPOCH"
             exit 1
           fi
           build_timeout="${REPRO_BUILD_TIMEOUT_SECONDS:-1800}"
-          if ! [[ "$build_timeout" =~ ^[1-9][0-9]*$ ]] || [ "$build_timeout" -gt 3600 ]; then
+          if ! [[ "$build_timeout" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$build_timeout" -gt 3600 ]; then
             echo "::error title=probe-reproducible-build::invalid REPRO_BUILD_TIMEOUT_SECONDS"
             exit 1
           fi
           delay="${REPRO_DELAY_SECONDS:-1}"
-          if ! [[ "$delay" =~ ^[0-9]+$ ]] || [ "$delay" -gt 10 ]; then
+          if ! [[ "$delay" =~ ^(0|[1-9][0-9]?)$ ]] || [ "$delay" -gt 10 ]; then
             echo "::error title=probe-reproducible-build::invalid REPRO_DELAY_SECONDS"
             exit 1
           fi
@@ -2137,9 +2198,6 @@ jobs:
                 *$'\r'*)
                   echo "::error title=probe-reproducible-build::label line contains carriage return"
                   exit 1
-                  ;;
-                org.opencontainers.image.created=*)
-                  continue
                   ;;
                 -* | =*)
                   echo "::error title=probe-reproducible-build::invalid label line"
@@ -2181,7 +2239,7 @@ jobs:
               --provenance=false \
               --sbom=false \
               "${label_args[@]}" \
-              --output "type=oci,dest=${tar_path},rewrite-timestamp=true" \
+              --output "type=oci,dest=${tar_path},oci-mediatypes=true,rewrite-timestamp=true" \
               --metadata-file "$meta_path" \
               -- "$CONTEXT"; then
               echo "::error title=probe-reproducible-build::reproducible build pass ${idx} failed"
@@ -2202,18 +2260,31 @@ jobs:
             fi
             REPRO_DIGEST="$digest"
           }
-          run_repro_build 1
-          digest1="$REPRO_DIGEST"
-          if [ "$delay" -gt 0 ]; then
-            sleep "$delay"
+          if [ "$PUBLISH" = "true" ]; then
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
+            fi
+            run_repro_build 1
+            digest1="$REPRO_DIGEST"
+            if [ "$CANDIDATE_DIGEST" != "$digest1" ]; then
+              echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): candidate=${CANDIDATE_DIGEST}, rebuild=${digest1}"
+              exit 1
+            fi
+            echo "reproducible build verified against pushed candidate for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
+          else
+            run_repro_build 1
+            digest1="$REPRO_DIGEST"
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
+            fi
+            run_repro_build 2
+            digest2="$REPRO_DIGEST"
+            if [ "$digest1" != "$digest2" ]; then
+              echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): pass 1=${digest1}, pass 2=${digest2}"
+              exit 1
+            fi
+            echo "reproducible build verified for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
           fi
-          run_repro_build 2
-          digest2="$REPRO_DIGEST"
-          if [ "$digest1" != "$digest2" ]; then
-            echo "::error title=probe-reproducible-build::non-reproducible build for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): pass 1=${digest1}, pass 2=${digest2}"
-            exit 1
-          fi
-          echo "reproducible build verified for ${PLATFORM} (SOURCE_DATE_EPOCH=${epoch}): ${digest1}"
 
       - name: Suppress Trivy secret findings under installed Python package roots
         if: inputs.trivy && inputs.skip-secret-scan-in-site-packages

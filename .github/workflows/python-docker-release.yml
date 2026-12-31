@@ -110,7 +110,7 @@ on:
         type: boolean
         default: false
       probe-reproducible-build:
-        description: Rebuild the image twice locally with a pinned `SOURCE_DATE_EPOCH` (the checked-out commit timestamp) and `--no-cache` using BuildKit's OCI exporter (`rewrite-timestamp=true`), and fail if the two resulting manifest digests differ.
+        description: Verify reproducible builds with a pinned `SOURCE_DATE_EPOCH` (the checked-out commit timestamp) and BuildKit OCI timestamp rewriting (`oci-mediatypes=true,rewrite-timestamp=true`). Publishing runs apply those settings to the pushed candidate and compare its digest against a `--no-cache` rebuild; non-publishing runs compare two `--no-cache` OCI builds. Fails if digests differ.
         type: boolean
         default: false
       probe-command:

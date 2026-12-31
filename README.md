@@ -1321,7 +1321,7 @@ Inputs of `container-release.yml`:
 | `probe-read-only` | `false` | Also run the image with `--read-only --tmpfs /tmp` and fail if it breaks. Enable once the image writes only under tmpfs or volumes |
 | `probe-cap-drop-all` | `false` | Also run the image with `--cap-drop ALL` and fail if it breaks. Uses `probe-command`, which is required when `probe-cap-drop-all` is true |
 | `probe-no-new-privileges` | `false` | Also run the image with `--security-opt no-new-privileges:true` and fail if it breaks. Uses `probe-command`, which is required when `probe-no-new-privileges` is true |
-| `probe-reproducible-build` | `false` | Rebuild the image twice locally with a pinned `SOURCE_DATE_EPOCH` (the checked-out commit timestamp) and `--no-cache` using BuildKit's OCI exporter (`rewrite-timestamp=true`), and fail if the two resulting manifest digests differ |
+| `probe-reproducible-build` | `false` | Verify reproducible builds with a pinned `SOURCE_DATE_EPOCH` (the checked-out commit timestamp) and BuildKit OCI timestamp rewriting (`oci-mediatypes=true,rewrite-timestamp=true`). Publishing runs apply those settings to the pushed candidate and compare its digest against a `--no-cache` rebuild; non-publishing runs compare two `--no-cache` OCI builds |
 | `probe-command` | empty | Arguments for the runtime hardening probes (`probe-read-only`, `probe-cap-drop-all`, `probe-no-new-privileges`), passed to the image's own entrypoint. Must exit by itself, such as `--version`; required when any of those probes is true |
 | `dockerhub` | `false` | Also publish to Docker Hub, credentials from Doppler |
 | `dockerhub-repository` | repository name, lower-cased | Docker Hub repository name |

@@ -21,8 +21,9 @@ TIMEOUT = 30
 
 CAP_DROP_STEP = "Probe with all capabilities dropped"
 NNP_STEP = "Probe with no-new-privileges"
+SDE_STEP = "Resolve SOURCE_DATE_EPOCH"
 REPRO_STEP = "Probe reproducible build"
-NEW_PROBE_STEPS = (CAP_DROP_STEP, NNP_STEP, REPRO_STEP)
+NEW_PROBE_STEPS = (CAP_DROP_STEP, NNP_STEP, SDE_STEP, REPRO_STEP)
 
 
 def build_steps(job_name: str = "build") -> dict:
@@ -224,10 +225,20 @@ def test_the_fixture_has_no_unregistered_trivyignore():
 
 
 @pytest.mark.parametrize(
-    ("input_name", "step_name", "expected_env"),
+    ("input_name", "step_name", "expected_build_env", "expected_local_env"),
     [
-        ("probe-cap-drop-all", CAP_DROP_STEP, {"PROBE_COMMAND": "${{ inputs.probe-command }}"}),
-        ("probe-no-new-privileges", NNP_STEP, {"PROBE_COMMAND": "${{ inputs.probe-command }}"}),
+        (
+            "probe-cap-drop-all",
+            CAP_DROP_STEP,
+            {"PROBE_COMMAND": "${{ inputs.probe-command }}"},
+            {"PROBE_COMMAND": "${{ inputs.probe-command }}"},
+        ),
+        (
+            "probe-no-new-privileges",
+            NNP_STEP,
+            {"PROBE_COMMAND": "${{ inputs.probe-command }}"},
+            {"PROBE_COMMAND": "${{ inputs.probe-command }}"},
+        ),
         (
             "probe-reproducible-build",
             REPRO_STEP,
@@ -236,11 +247,23 @@ def test_the_fixture_has_no_unregistered_trivyignore():
                 "CONTEXT": "${{ inputs.context }}",
                 "PLATFORM": "${{ matrix.platform }}",
                 "LABELS": "${{ steps.meta.outputs.labels }}",
+                "SOURCE_DATE_EPOCH": "${{ steps.source_date_epoch.outputs.epoch }}",
+                "PUBLISH": "${{ needs.plan.outputs.publish }}",
+                "CANDIDATE_DIGEST": "${{ steps.push.outputs.digest }}",
+            },
+            {
+                "DOCKERFILE": "${{ inputs.dockerfile }}",
+                "CONTEXT": "${{ inputs.context }}",
+                "PLATFORM": "${{ matrix.platform }}",
+                "LABELS": "${{ steps.meta.outputs.labels }}",
+                "SOURCE_DATE_EPOCH": "${{ steps.source_date_epoch.outputs.epoch }}",
+                "PUBLISH": "${{ needs.plan.outputs.publish }}",
+                "CANDIDATE_DIGEST": "",
             },
         ),
     ],
 )
-def test_hardening_probe_inputs_and_step_contracts(input_name, step_name, expected_env):
+def test_hardening_probe_inputs_and_step_contracts(input_name, step_name, expected_build_env, expected_local_env):
     inputs = triggers(load(RELEASE))["workflow_call"]["inputs"]
     spec = inputs[input_name]
     assert spec["type"] == "boolean" and spec["default"] is False
@@ -248,11 +271,12 @@ def test_hardening_probe_inputs_and_step_contracts(input_name, step_name, expect
 
     build_step = build_steps("build")[step_name]
     local_step = build_steps("build-local")[step_name]
-    assert build_step == local_step, f"{step_name} drifted between build and build-local"
-    assert build_step["if"] == f"inputs.{input_name}"
-    assert build_step.get("shell") == "bash"
-    assert not build_step.get("continue-on-error")
-    assert build_step["env"] == expected_env
+    assert build_step["run"] == local_step["run"], f"{step_name} run script drifted between build and build-local"
+    assert build_step["if"] == local_step["if"] == f"inputs.{input_name}"
+    assert build_step.get("shell") == local_step.get("shell") == "bash"
+    assert not build_step.get("continue-on-error") and not local_step.get("continue-on-error")
+    assert build_step["env"] == expected_build_env
+    assert local_step["env"] == expected_local_env
     assert "${{" not in build_step["run"], "all inputs must pass via env:, never ${{ }} in run:"
     assert "set -euo pipefail" in build_step["run"]
 
@@ -267,6 +291,35 @@ def test_hardening_probe_inputs_and_step_contracts(input_name, step_name, expect
         )
     build_names = [s.get("name") for s in steps_of(jobs(load(RELEASE))["build"])]
     assert build_names.index(step_name) < build_names.index("Record this platform's digest")
+
+
+def test_source_date_epoch_is_resolved_before_and_wired_into_candidate_builds():
+    build_sde = build_steps("build")[SDE_STEP]
+    local_sde = build_steps("build-local")[SDE_STEP]
+    assert build_sde == local_sde
+    assert build_sde["id"] == "source_date_epoch"
+    assert build_sde["if"] == "inputs.probe-reproducible-build"
+    assert build_sde.get("shell") == "bash"
+    assert "${{" not in build_sde["run"]
+
+    expected_arg = (
+        "${{ inputs.probe-reproducible-build && "
+        "format('SOURCE_DATE_EPOCH={0}', steps.source_date_epoch.outputs.epoch) || '' }}"
+    )
+    expected_out = (
+        "${{ inputs.probe-reproducible-build && 'type=registry,oci-mediatypes=true,rewrite-timestamp=true' || '' }}"
+    )
+
+    push_step = build_steps("build")["Build and push this platform's image"]
+    assert push_step["with"]["build-args"] == expected_arg
+    assert push_step["with"]["outputs"] == expected_out
+    build_names = [s.get("name") for s in steps_of(jobs(load(RELEASE))["build"])]
+    assert build_names.index(SDE_STEP) < build_names.index("Build and push this platform's image")
+
+    load_step = build_steps("build-local")["Build for this platform and load it"]
+    assert load_step["with"]["build-args"] == expected_arg
+    local_names = [s.get("name") for s in steps_of(jobs(load(RELEASE))["build-local"])]
+    assert local_names.index(SDE_STEP) < local_names.index("Build for this platform and load it")
 
 
 @pytest.mark.parametrize("step_name", NEW_PROBE_STEPS)
@@ -397,7 +450,7 @@ def test_runtime_probe_rejects_empty_or_multiline_probe_command(tmp_path, input_
 
 
 @pytest.mark.parametrize(("input_name", "step_name", "flag"), RUNTIME_PROBES)
-@pytest.mark.parametrize("bad_timeout", ["0", "-5", "abc", "601"])
+@pytest.mark.parametrize("bad_timeout", ["0", "-5", "abc", "601", "999999999999999999999"])
 def test_runtime_probe_rejects_invalid_timeout(tmp_path, input_name, step_name, flag, bad_timeout):
     bindir, calls_log = _make_runtime_docker_stub(tmp_path, exit_code=0)
     result = _run_runtime_probe(
@@ -483,6 +536,8 @@ def _setup_repro_env(
     commit_epoch: str = "1700000000",
     digest1: str = DIGEST_1,
     digest2: str = DIGEST_1,
+    publish: str = "false",
+    candidate_digest: str = "",
 ) -> tuple[Path, Path, Path, dict[str, str]]:
     repo = _make_git_repo(tmp_path, commit_epoch=commit_epoch)
     bindir = tmp_path / "bin"
@@ -504,6 +559,9 @@ def _setup_repro_env(
             "org.opencontainers.image.created=2026-12-31T00:00:00.000Z\n"
             "org.opencontainers.image.source=https://github.com/ChiefGyk3D/git-your-ship-together\n"
         ),
+        "SOURCE_DATE_EPOCH": commit_epoch,
+        "PUBLISH": publish,
+        "CANDIDATE_DIGEST": candidate_digest,
         "REPRO_DELAY_SECONDS": "0",
         "DIGEST_PASS_1": digest1,
         "DIGEST_PASS_2": digest2,
@@ -522,6 +580,38 @@ def _run_repro(repo: Path, env: dict[str, str]) -> subprocess.CompletedProcess[s
     )
 
 
+def test_resolve_source_date_epoch_reads_commit_timestamp_and_fails_outside_git(tmp_path):
+    repo = _make_git_repo(tmp_path, commit_epoch="1700000000")
+    out = tmp_path / "gh_out"
+    out.write_text("", encoding="utf-8")
+    res = subprocess.run(
+        [BASH, "-c", build_steps()[SDE_STEP]["run"]],
+        cwd=repo,
+        env={**os.environ, "GITHUB_OUTPUT": str(out)},
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert out.read_text(encoding="utf-8").strip() == "epoch=1700000000"
+
+    non_git = tmp_path / "non_git"
+    non_git.mkdir()
+    out_bad = tmp_path / "gh_out_bad"
+    out_bad.write_text("", encoding="utf-8")
+    res_bad = subprocess.run(
+        [BASH, "-c", build_steps()[SDE_STEP]["run"]],
+        cwd=non_git,
+        env={**os.environ, "GITHUB_OUTPUT": str(out_bad)},
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    assert res_bad.returncode == 1
+    assert "SOURCE_DATE_EPOCH" in res_bad.stdout
+    assert out_bad.read_text(encoding="utf-8") == ""
+
+
 def test_reproducible_build_passes_on_matching_digests_and_cleans_up(tmp_path):
     repo, stub_dir, runner_temp, env = _setup_repro_env(tmp_path, digest1=DIGEST_1, digest2=DIGEST_1)
     result = _run_repro(repo, env)
@@ -538,14 +628,55 @@ def test_reproducible_build_passes_on_matching_digests_and_cleans_up(tmp_path):
         assert "--build-arg SOURCE_DATE_EPOCH=1700000000" in line
         assert "--provenance=false" in line
         assert "--sbom=false" in line
-        assert f"build{idx}.tar,rewrite-timestamp=true" in line
+        assert f"build{idx}.tar,oci-mediatypes=true,rewrite-timestamp=true" in line
         assert f"meta{idx}.json" in line
         assert "-- ." in line
         assert "--label org.opencontainers.image.title=fixture" in line
+        assert "--label org.opencontainers.image.created=2026-12-31T00:00:00.000Z" in line
         assert "--label org.opencontainers.image.source=https://github.com/ChiefGyk3D/git-your-ship-together" in line
-        assert "org.opencontainers.image.created=" not in line
 
     assert list(runner_temp.iterdir()) == [], "temporary build directory must be cleaned up on exit"
+
+
+def test_reproducible_build_publishing_mode_verifies_pushed_candidate_digest(tmp_path):
+    repo, stub_dir, runner_temp, env = _setup_repro_env(
+        tmp_path,
+        digest1=DIGEST_1,
+        publish="true",
+        candidate_digest=DIGEST_1,
+    )
+    result = _run_repro(repo, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        f"reproducible build verified against pushed candidate for linux/amd64 "
+        f"(SOURCE_DATE_EPOCH=1700000000): {DIGEST_1}"
+    ) in result.stdout
+    calls = (stub_dir / "calls").read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 1, calls
+    assert list(runner_temp.iterdir()) == []
+
+
+def test_reproducible_build_publishing_mode_fails_when_candidate_differs_from_rebuild(tmp_path):
+    repo, _, runner_temp, env = _setup_repro_env(
+        tmp_path,
+        digest1=DIGEST_2,
+        publish="true",
+        candidate_digest=DIGEST_1,
+    )
+    result = _run_repro(repo, env)
+    assert result.returncode == 1
+    assert "::error title=probe-reproducible-build::non-reproducible build" in result.stdout
+    assert f"candidate={DIGEST_1}, rebuild={DIGEST_2}" in result.stdout
+    assert list(runner_temp.iterdir()) == []
+
+
+@pytest.mark.parametrize("bad_candidate", ["", "sha256:short", "sha256:" + "A" * 64])
+def test_reproducible_build_publishing_mode_fails_closed_on_missing_or_bad_candidate_digest(tmp_path, bad_candidate):
+    repo, stub_dir, _, env = _setup_repro_env(tmp_path, publish="true", candidate_digest=bad_candidate)
+    result = _run_repro(repo, env)
+    assert result.returncode == 1
+    assert "missing or malformed candidate digest" in result.stdout
+    assert not (stub_dir / "calls").exists()
 
 
 def test_reproducible_build_fails_when_digests_differ(tmp_path):
@@ -613,11 +744,20 @@ def test_reproducible_build_fails_closed_on_missing_symlink_or_malformed_metadat
         ("LABELS", "-bad=1"),
         ("LABELS", "=empty-key"),
         ("LABELS", "k=v\r"),
+        ("PUBLISH", ""),
+        ("PUBLISH", "yes"),
+        ("SOURCE_DATE_EPOCH", ""),
+        ("SOURCE_DATE_EPOCH", "0123"),
+        ("SOURCE_DATE_EPOCH", "not-a-number"),
         ("REPRO_BUILD_TIMEOUT_SECONDS", "0"),
         ("REPRO_BUILD_TIMEOUT_SECONDS", "3601"),
+        ("REPRO_BUILD_TIMEOUT_SECONDS", "999999999999999999999"),
         ("REPRO_BUILD_TIMEOUT_SECONDS", "abc"),
         ("REPRO_DELAY_SECONDS", "-1"),
+        ("REPRO_DELAY_SECONDS", "00"),
+        ("REPRO_DELAY_SECONDS", "01"),
         ("REPRO_DELAY_SECONDS", "11"),
+        ("REPRO_DELAY_SECONDS", "999999999999999999999"),
         ("REPRO_DELAY_SECONDS", "abc"),
     ],
 )
@@ -630,7 +770,7 @@ def test_reproducible_build_rejects_hostile_inputs_before_calling_docker(tmp_pat
     assert not (stub_dir / "calls").exists()
 
 
-def test_reproducible_build_rejects_symlink_or_comma_runner_temp_and_non_git_dir(tmp_path):
+def test_reproducible_build_rejects_symlink_or_comma_runner_temp(tmp_path):
     repo, stub_dir, runner_temp, env = _setup_repro_env(tmp_path)
 
     # Symlinked RUNNER_TEMP refused.
@@ -647,14 +787,6 @@ def test_reproducible_build_rejects_symlink_or_comma_runner_temp_and_non_git_dir
     res_comma = _run_repro(repo, {**env, "RUNNER_TEMP": str(comma_temp)})
     assert res_comma.returncode == 1
     assert "disallowed characters" in res_comma.stdout
-    assert not (stub_dir / "calls").exists()
-
-    # Non-git directory fails closed when deriving SOURCE_DATE_EPOCH.
-    non_git = tmp_path / "non_git"
-    non_git.mkdir()
-    res_nogit = _run_repro(non_git, env)
-    assert res_nogit.returncode == 1
-    assert "SOURCE_DATE_EPOCH" in res_nogit.stdout
     assert not (stub_dir / "calls").exists()
 
 
