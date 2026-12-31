@@ -171,9 +171,14 @@ def test_the_fixture_exercises_the_hardening():
     assert re.search(r"^ARG SOURCE_DATE_EPOCH\s*$", dockerfile, re.M), (
         "fixture/Dockerfile must declare SOURCE_DATE_EPOCH"
     )
-    assert "PIP_DISABLE_PIP_VERSION_CHECK=1" in dockerfile and "PIP_NO_CACHE_DIR=1" in dockerfile, (
-        "fixture/Dockerfile must disable pip selfcheck/cache so uninstall does not write wall-clock timestamps"
-    )
+    assert re.search(
+        r"PIP_DISABLE_PIP_VERSION_CHECK=1\s+PIP_NO_CACHE_DIR=1\s+PYTHONDONTWRITEBYTECODE=1\s+\\\n\s*pip install\b",
+        dockerfile,
+    ), "fixture/Dockerfile must disable pip selfcheck/cache on pip install"
+    assert re.search(
+        r"PIP_DISABLE_PIP_VERSION_CHECK=1\s+PIP_NO_CACHE_DIR=1\s+PYTHONDONTWRITEBYTECODE=1\s+\\\n\s*pip uninstall\b",
+        dockerfile,
+    ), "fixture/Dockerfile must disable pip selfcheck/cache on pip uninstall"
 
 
 def test_the_cache_is_restored_only_outside_the_job_that_pushes_the_image():
