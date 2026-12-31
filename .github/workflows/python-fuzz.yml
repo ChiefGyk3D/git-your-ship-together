@@ -29,10 +29,10 @@
 # only and seeds read-only on every run. Only on trusted default-branch `push`,
 # `schedule`, or `workflow_dispatch` runs (never `pull_request`) does `fuzz`
 # minimize, bound, and stage the corpus as a 1-day workflow artifact, and only
-# then does the separate checkout-free `persist-corpus` job (`contents: write`,
-# serialized per release tag) verify the artifact digest and archive bounds,
-# union any concurrently published seeds across all targets, publish the next
-# immutable generation, and prune archives older than the retention window.
+# then does the separate checkout-free `persist-corpus` job (`contents: write`)
+# verify the artifact digest and POSIX USTAR bounds, publish the next immutable
+# generation via a bounded 3-attempt compare-and-recheck union loop (avoiding
+# `concurrency:` queue cancellation), and prune expired generations.
 #
 # Atheris is installed from a pinned version under --require-hashes. It
 # publishes manylinux wheels for x86_64 only (CPython 3.12 to 3.14 at 3.1.0,
@@ -505,45 +505,94 @@ jobs:
               sys.stderr.write("corpus archive SHA-256 digest mismatch\n")
               sys.exit(3)
 
-          member_re = re.compile(r"^([0-9a-f]{64})/([0-9a-f]{64})$")
+          def read_exact(stream, n: int) -> bytes:
+              out = bytearray()
+              while len(out) < n:
+                  chunk = stream.read(n - len(out))
+                  if not chunk:
+                      break
+                  out.extend(chunk)
+              return bytes(out)
+
+          def iter_ustar(stream, max_members: int, cap: int, *, read_payload: bool):
+              count = 0
+              seen: set[str] = set()
+              hex64 = re.compile(r"^[0-9a-f]{64}$")
+              while True:
+                  hdr = read_exact(stream, 512)
+                  if not hdr:
+                      break
+                  if len(hdr) != 512:
+                      raise ValueError("truncated USTAR header")
+                  if hdr == b"\x00" * 512:
+                      while True:
+                          tail = read_exact(stream, 512)
+                          if not tail:
+                              return
+                          if len(tail) != 512 or tail != b"\x00" * 512:
+                              raise ValueError("trailing non-zero data after tar EOF block")
+                  count += 1
+                  if count > max_members:
+                      raise ValueError("archive exceeds member count cap")
+                  if hdr[257:265] != b"ustar\x0000":
+                      raise ValueError("non-USTAR tar header rejected")
+                  if hdr[156:157] != b"0":
+                      raise ValueError(f"disallowed tar member typeflag: {hdr[156:157]!r}")
+                  chksum_field = hdr[148:156].rstrip(b"\x00 ")
+                  if not re.fullmatch(rb"[0-7]+", chksum_field):
+                      raise ValueError("malformed USTAR checksum")
+                  expected_sum = int(chksum_field, 8)
+                  actual_sum = sum(hdr[:148]) + (8 * 32) + sum(hdr[156:])
+                  if actual_sum != expected_sum:
+                      raise ValueError("USTAR header checksum mismatch")
+                  size_field = hdr[124:136].rstrip(b"\x00 ")
+                  if not re.fullmatch(rb"[0-7]+", size_field):
+                      raise ValueError("malformed USTAR member size")
+                  size = int(size_field, 8)
+                  prefix = hdr[345:500].split(b"\x00", 1)[0].decode("ascii")
+                  name = hdr[0:100].split(b"\x00", 1)[0].decode("ascii")
+                  if not hex64.fullmatch(prefix) or not hex64.fullmatch(name):
+                      raise ValueError(f"disallowed USTAR member path: {prefix}/{name}")
+                  relpath = f"{prefix}/{name}"
+                  if relpath in seen:
+                      raise ValueError(f"duplicate USTAR member: {relpath}")
+                  seen.add(relpath)
+                  pad = (512 - (size % 512)) % 512
+                  if read_payload and size <= cap:
+                      data = read_exact(stream, size)
+                      if len(data) != size:
+                          raise ValueError("truncated USTAR member payload")
+                      if pad:
+                          padding = read_exact(stream, pad)
+                          if len(padding) != pad or padding != b"\x00" * pad:
+                              raise ValueError("invalid USTAR padding")
+                      yield prefix, name, size, data
+                  else:
+                      to_skip = size + pad
+                      while to_skip > 0:
+                          chunk = stream.read(min(65536, to_skip))
+                          if not chunk:
+                              raise ValueError("truncated USTAR member payload")
+                          to_skip -= len(chunk)
+                      yield prefix, name, size, None
+
           per_target_meta: dict[str, list[tuple[int, str]]] = {}
-          seen_paths: set[str] = set()
           max_members = 200000
 
-          # Pass 1: streaming metadata validation under a strict decompressed byte cap.
+          # Pass 1: strict POSIX USTAR-only metadata validation under a decompressed byte cap
+          # (rejects PAX x/g headers, GNU L/K long-name headers, links, devices, and traversal).
           try:
               arch_fd2 = open_regular(arch_path, max_compressed)
               with os.fdopen(arch_fd2, "rb") as raw_fh:
                   with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz:
                       bounded = BoundedStream(gz, max_decompressed)
-                      with tarfile.open(fileobj=bounded, mode="r|") as tf:
-                          count = 0
-                          for member in tf:
-                              count += 1
-                              if count > max_members:
-                                  sys.stderr.write("archive exceeds member count cap\n")
-                                  sys.exit(2)
-                              if tf.pax_headers or member.pax_headers:
-                                  sys.stderr.write("archive contains disallowed PAX headers\n")
-                                  sys.exit(2)
-                              if not member.isreg() or member.issym() or member.islnk():
-                                  sys.stderr.write(f"archive contains non-regular member: {member.name!r}\n")
-                                  sys.exit(2)
-                              match = member_re.fullmatch(member.name)
-                              if not match:
-                                  sys.stderr.write(f"archive contains disallowed member path: {member.name!r}\n")
-                                  sys.exit(2)
-                              if member.name in seen_paths:
-                                  sys.stderr.write(f"archive contains duplicate member: {member.name!r}\n")
-                                  sys.exit(2)
-                              seen_paths.add(member.name)
-                              if member.size < 0:
-                                  sys.stderr.write("archive contains negative member size\n")
-                                  sys.exit(2)
-                              if member.size > effective_file_cap:
-                                  continue
-                              per_target_meta.setdefault(match.group(1), []).append((member.size, match.group(2)))
-          except (ValueError, OSError, EOFError, tarfile.TarError) as exc:
+                      for target_key, seed_name, size, _ in iter_ustar(
+                          bounded, max_members, effective_file_cap, read_payload=False
+                      ):
+                          if size > effective_file_cap:
+                              continue
+                          per_target_meta.setdefault(target_key, []).append((size, seed_name))
+          except (ValueError, UnicodeDecodeError, OSError, EOFError) as exc:
               sys.stderr.write(f"archive validation failed: {exc}\n")
               sys.exit(2)
 
@@ -592,7 +641,7 @@ jobs:
                   if fd >= 0:
                       os.close(fd)
 
-          # Pass 2: stream only selected members to disk under the same decompressed byte cap.
+          # Pass 2: stream only selected USTAR members to disk under the same decompressed byte cap.
           total_files = 0
           written_bytes = 0
           if kept_paths:
@@ -601,30 +650,26 @@ jobs:
                   with os.fdopen(arch_fd3, "rb") as raw_fh:
                       with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz:
                           bounded = BoundedStream(gz, max_decompressed)
-                          with tarfile.open(fileobj=bounded, mode="r|") as tf:
-                              for member in tf:
-                                  if member.name not in kept_paths:
-                                      continue
-                                  stream = tf.extractfile(member)
-                                  if stream is None:
-                                      sys.stderr.write(f"unreadable member: {member.name!r}\n")
-                                      sys.exit(2)
-                                  data = stream.read(effective_file_cap + 1)
-                                  if len(data) != member.size or len(data) > effective_file_cap:
-                                      sys.stderr.write(f"member size mismatch or overflow: {member.name!r}\n")
-                                      sys.exit(2)
-                                  if written_bytes + len(data) > max_total_bytes:
-                                      sys.stderr.write("archive total bytes exceeded cap during extraction\n")
-                                      sys.exit(2)
-                                  target_key, seed_name = member.name.split("/", 1)
-                                  if hashlib.sha256(data).hexdigest() != seed_name:
-                                      sys.stderr.write(f"member content hash mismatch: {member.name!r}\n")
-                                      sys.exit(2)
-                                  write_seed(work_dir, target_key, seed_name, data)
-                                  write_seed(seed_dir, target_key, seed_name, data)
-                                  written_bytes += len(data)
-                                  total_files += 1
-              except (ValueError, OSError, EOFError, tarfile.TarError) as exc:
+                          for target_key, seed_name, size, data in iter_ustar(
+                              bounded, max_members, effective_file_cap, read_payload=True
+                          ):
+                              relpath = f"{target_key}/{seed_name}"
+                              if relpath not in kept_paths:
+                                  continue
+                              if data is None or len(data) != size or len(data) > effective_file_cap:
+                                  sys.stderr.write(f"member size mismatch or overflow: {relpath!r}\n")
+                                  sys.exit(2)
+                              if written_bytes + len(data) > max_total_bytes:
+                                  sys.stderr.write("archive total bytes exceeded cap during extraction\n")
+                                  sys.exit(2)
+                              if hashlib.sha256(data).hexdigest() != seed_name:
+                                  sys.stderr.write(f"member content hash mismatch: {relpath!r}\n")
+                                  sys.exit(2)
+                              write_seed(work_dir, target_key, seed_name, data)
+                              write_seed(seed_dir, target_key, seed_name, data)
+                              written_bytes += len(data)
+                              total_files += 1
+              except (ValueError, UnicodeDecodeError, OSError, EOFError) as exc:
                   sys.stderr.write(f"archive extraction failed: {exc}\n")
                   sys.exit(2)
           with open(gh_out, "a", encoding="utf-8") as out:
@@ -1067,11 +1112,11 @@ jobs:
 
   # No checkout and no caller code: holds `contents: write` solely to update
   # the dedicated rolling non-SemVer corpus prerelease on trusted default-branch
-  # runs after verifying the staged artifact's digest and tar member bounds.
-  # Unions concurrently published seeds across all targets under the per-tag
-  # concurrency lock, publishes one immutable generation asset
-  # (`<prefix>-<12-digit-gen>-<sha256>.tar.gz`) without `--clobber`, and prunes
-  # only generations outside the 3-generation / 15-minute retention window.
+  # runs after verifying the staged artifact's digest and strict POSIX USTAR
+  # bounds. Uses a bounded 3-attempt compare-and-recheck union loop over
+  # immutable numbered generations (no `concurrency:` block, so GitHub's
+  # single-pending queue never cancels overlapping publishers), and prunes only
+  # generations outside the 3-generation / 15-minute retention window.
   persist-corpus:
     name: Persist fuzz corpus
     needs: [fuzz]
@@ -1085,9 +1130,6 @@ jobs:
     runs-on: ubuntu-latest
     # normal: ~1 min (artifact verify, optional union, and release asset upload)
     timeout-minutes: ${{ inputs.timeout-minutes }}
-    concurrency:
-      group: fuzz-corpus-${{ inputs.corpus-release-tag }}
-      cancel-in-progress: false
     permissions:
       contents: write  # updates only the dedicated non-SemVer corpus prerelease on trusted default-branch runs
     steps:
@@ -1188,9 +1230,9 @@ jobs:
           export ARCHIVE_NAME="$archive_name"
           export SHA_NAME="$sha_name"
 
-          # Verify staged artifact integrity, digest binding, and streaming tar/USTAR safety bounds.
+          # Verify staged artifact integrity, digest binding, and strict POSIX USTAR bounds.
           python3 - <<'PY'
-          import gzip, hashlib, os, re, stat, sys, tarfile
+          import gzip, hashlib, os, re, stat, sys
 
           in_dir = os.environ["IN_DIR"]
           archive_name = os.environ["ARCHIVE_NAME"]
@@ -1243,6 +1285,15 @@ jobs:
                       raise ValueError("decompressed tar stream exceeds safety cap")
                   return chunk
 
+          def read_exact(stream, n: int) -> bytes:
+              out = bytearray()
+              while len(out) < n:
+                  chunk = stream.read(n - len(out))
+                  if not chunk:
+                      break
+                  out.extend(chunk)
+              return bytes(out)
+
           sfd = open_regular(os.path.join(in_dir, sha_name), 1024)
           with os.fdopen(sfd, "rb") as sf:
               sha_text = sf.read(1025).decode("ascii")
@@ -1269,7 +1320,7 @@ jobs:
               sys.stderr.write("archive SHA-256 mismatch against expected digest\n")
               sys.exit(1)
 
-          member_re = re.compile(r"^([0-9a-f]{64})/([0-9a-f]{64})$")
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
           seen: set[str] = set()
           per_target_counts: dict[str, int] = {}
           total_uncompressed = 0
@@ -1278,49 +1329,62 @@ jobs:
               with os.fdopen(afd2, "rb") as raw_fh:
                   with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz:
                       bounded = BoundedStream(gz, max_decompressed)
-                      with tarfile.open(fileobj=bounded, mode="r|") as tf:
-                          for member in tf:
-                              if len(seen) >= 200000:
-                                  sys.stderr.write("archive exceeds member cap\n")
-                                  sys.exit(1)
-                              if tf.pax_headers or member.pax_headers:
-                                  sys.stderr.write("archive contains disallowed PAX headers\n")
-                                  sys.exit(1)
-                              if not member.isreg() or member.issym() or member.islnk():
-                                  sys.stderr.write(f"archive contains non-regular member: {member.name!r}\n")
-                                  sys.exit(1)
-                              match = member_re.fullmatch(member.name)
-                              if not match:
-                                  sys.stderr.write(f"archive contains disallowed member path: {member.name!r}\n")
-                                  sys.exit(1)
-                              if member.name in seen:
-                                  sys.stderr.write(f"archive contains duplicate member: {member.name!r}\n")
-                                  sys.exit(1)
-                              seen.add(member.name)
-                              if member.size < 0 or member.size > effective_cap:
-                                  sys.stderr.write(f"member size out of bounds: {member.name!r}\n")
-                                  sys.exit(1)
-                              stream = tf.extractfile(member)
-                              if stream is None:
-                                  sys.stderr.write(f"unreadable member: {member.name!r}\n")
-                                  sys.exit(1)
-                              data = stream.read(effective_cap + 1)
-                              if len(data) != member.size or len(data) > effective_cap:
-                                  sys.stderr.write(f"member byte count mismatch: {member.name!r}\n")
-                                  sys.exit(1)
-                              if hashlib.sha256(data).hexdigest() != match.group(2):
-                                  sys.stderr.write(f"member content hash mismatch: {member.name!r}\n")
-                                  sys.exit(1)
-                              tkey = match.group(1)
-                              per_target_counts[tkey] = per_target_counts.get(tkey, 0) + 1
-                              if per_target_counts[tkey] > max_files:
-                                  sys.stderr.write(f"target {tkey} exceeds corpus-max-files\n")
-                                  sys.exit(1)
-                              total_uncompressed += len(data)
-                              if total_uncompressed > max_total_bytes:
-                                  sys.stderr.write("archive exceeds corpus-max-total-bytes\n")
-                                  sys.exit(1)
-          except (ValueError, OSError, EOFError, tarfile.TarError) as exc:
+                      while True:
+                          hdr = read_exact(bounded, 512)
+                          if not hdr:
+                              break
+                          if len(hdr) != 512:
+                              raise ValueError("truncated USTAR header")
+                          if hdr == b"\x00" * 512:
+                              while True:
+                                  tail = read_exact(bounded, 512)
+                                  if not tail:
+                                      break
+                                  if len(tail) != 512 or tail != b"\x00" * 512:
+                                      raise ValueError("trailing non-zero data after tar EOF block")
+                              break
+                          if len(seen) >= 200000:
+                              raise ValueError("archive exceeds member cap")
+                          if hdr[257:265] != b"ustar\x0000":
+                              raise ValueError("non-USTAR tar header rejected")
+                          if hdr[156:157] != b"0":
+                              raise ValueError(f"disallowed tar member typeflag: {hdr[156:157]!r}")
+                          chksum_field = hdr[148:156].rstrip(b"\x00 ")
+                          if not re.fullmatch(rb"[0-7]+", chksum_field):
+                              raise ValueError("malformed USTAR checksum")
+                          if sum(hdr[:148]) + (8 * 32) + sum(hdr[156:]) != int(chksum_field, 8):
+                              raise ValueError("USTAR header checksum mismatch")
+                          size_field = hdr[124:136].rstrip(b"\x00 ")
+                          if not re.fullmatch(rb"[0-7]+", size_field):
+                              raise ValueError("malformed USTAR member size")
+                          size = int(size_field, 8)
+                          if size > effective_cap:
+                              raise ValueError("member size out of bounds")
+                          tkey = hdr[345:500].split(b"\x00", 1)[0].decode("ascii")
+                          seed_sha = hdr[0:100].split(b"\x00", 1)[0].decode("ascii")
+                          if not hex64.fullmatch(tkey) or not hex64.fullmatch(seed_sha):
+                              raise ValueError(f"disallowed USTAR member path: {tkey}/{seed_sha}")
+                          relpath = f"{tkey}/{seed_sha}"
+                          if relpath in seen:
+                              raise ValueError(f"duplicate USTAR member: {relpath}")
+                          seen.add(relpath)
+                          data = read_exact(bounded, size)
+                          if len(data) != size:
+                              raise ValueError("truncated USTAR member payload")
+                          pad = (512 - (size % 512)) % 512
+                          if pad:
+                              padding = read_exact(bounded, pad)
+                              if len(padding) != pad or padding != b"\x00" * pad:
+                                  raise ValueError("invalid USTAR padding")
+                          if hashlib.sha256(data).hexdigest() != seed_sha:
+                              raise ValueError(f"member content hash mismatch: {relpath}")
+                          per_target_counts[tkey] = per_target_counts.get(tkey, 0) + 1
+                          if per_target_counts[tkey] > max_files:
+                              raise ValueError(f"target {tkey} exceeds corpus-max-files")
+                          total_uncompressed += len(data)
+                          if total_uncompressed > max_total_bytes:
+                              raise ValueError("archive exceeds corpus-max-total-bytes")
+          except (ValueError, UnicodeDecodeError, OSError, EOFError) as exc:
               sys.stderr.write(f"staged archive validation failed: {exc}\n")
               sys.exit(1)
           if not seen:
@@ -1331,15 +1395,22 @@ jobs:
 
           resp_file="$RUNNER_TEMP/persist-release-response.http"
           live_assets_json="$RUNNER_TEMP/persist-live-assets.json"
-          rm -f "$resp_file" "$live_assets_json"
-          set +e
-          timeout --kill-after=10 60 gh api --include "repos/$REPO/releases/tags/$CORPUS_TAG" > "$resp_file" 2>&1
-          api_rc=$?
-          set -e
-          export RESP_FILE="$resp_file"
           export LIVE_ASSETS_JSON="$live_assets_json"
-          export API_RC="$api_rc"
-          release_state=$(python3 - <<'PY'
+          pub_dir="$RUNNER_TEMP/persist-pub"
+          live_dir="$RUNNER_TEMP/persist-live-dl"
+          union_dir="$RUNNER_TEMP/persist-union"
+          rm -rf "$pub_dir" "$live_dir" "$union_dir" "$resp_file" "$live_assets_json"
+          mkdir -p "$pub_dir" "$live_dir" "$union_dir"
+          chmod 0700 "$pub_dir" "$live_dir" "$union_dir"
+
+          inspect_release() {
+            rm -f "$resp_file" "$live_assets_json"
+            api_rc=0
+            timeout --kill-after=10 60 gh api --include "repos/$REPO/releases/tags/$CORPUS_TAG" > "$resp_file" 2>&1 || api_rc=$?
+            export RESP_FILE="$resp_file"
+            export LIVE_ASSETS_JSON="$live_assets_json"
+            export API_RC="$api_rc"
+            python3 - <<'PY'
           import json, os, re, sys
 
           api_rc = int(os.environ["API_RC"])
@@ -1392,53 +1463,64 @@ jobs:
               json.dump(assets, out)
           print("UPLOAD")
           PY
-          )
-          rm -f "$resp_file"
+            rm -f "$resp_file"
+          }
 
-          final_archive_path="$IN_DIR/$archive_name"
-          final_sha="$EXPECTED_SHA256"
-          pub_dir="$RUNNER_TEMP/persist-pub"
-          rm -rf "$pub_dir"
-          mkdir -p "$pub_dir"
-          chmod 0700 "$pub_dir"
+          candidate_path="$IN_DIR/$archive_name"
+          candidate_sha="$EXPECTED_SHA256"
+          merged_shas="$SEED_SHA256"
+          last_published_gen=0
+          published_ok=0
+          final_pub_name=""
 
-          if [ "$release_state" = "CREATE" ]; then
-            pub_name="${ASSET_PREFIX}-000000000001-${final_sha}.tar.gz"
-            pub_path="$pub_dir/$pub_name"
-            cp "$final_archive_path" "$pub_path"
-            chmod 0600 "$pub_path"
-            timeout --kill-after=10 120 gh release create "$CORPUS_TAG" \
-              --repo "$REPO" \
-              --target "$DEFAULT_BRANCH" \
-              --prerelease \
-              --title "Fuzz corpus ($CORPUS_TAG)" \
-              --notes "Automated rolling fuzz corpus archive managed by python-fuzz.yml." \
-              "$pub_path"
-            rm -rf "$pub_dir" "$live_assets_json"
-            echo "Created corpus release '$CORPUS_TAG' with generation '$pub_name' (sha256=$final_sha)."
-            exit 0
-          fi
+          # Bounded 3-attempt optimistic compare-and-recheck loop: avoids `concurrency:`
+          # single-pending cancellation while preserving every concurrent run's seeds.
+          for attempt in 1 2 3; do
+            release_state=$(inspect_release)
 
-          # Existing prerelease: inspect the newest uploaded generation for this prefix.
-          # If another default-branch run published since `fuzz` seeded, download and union
-          # all targets' verified seeds under this concurrency lock so no discoveries are lost.
-          live_dir="$RUNNER_TEMP/persist-live-dl"
-          union_dir="$RUNNER_TEMP/persist-union"
-          rm -rf "$live_dir" "$union_dir"
-          mkdir -p "$live_dir" "$union_dir"
-          chmod 0700 "$live_dir" "$union_dir"
-          export LIVE_DIR="$live_dir"
-          export UNION_DIR="$union_dir"
+            if [ "$release_state" = "CREATE" ]; then
+              pub_name="${ASSET_PREFIX}-000000000001-${candidate_sha}.tar.gz"
+              pub_path="$pub_dir/$pub_name"
+              rm -f "$pub_path"
+              cp "$candidate_path" "$pub_path"
+              chmod 0600 "$pub_path"
+              create_rc=0
+              timeout --kill-after=10 120 gh release create "$CORPUS_TAG" \
+                --repo "$REPO" \
+                --target "$DEFAULT_BRANCH" \
+                --prerelease \
+                --title "Fuzz corpus ($CORPUS_TAG)" \
+                --notes "Automated rolling fuzz corpus archive managed by python-fuzz.yml." \
+                "$pub_path" || create_rc=$?
+              if [ "$create_rc" -ne 0 ]; then
+                echo "::warning title=fuzz corpus::release create raced (exit $create_rc) on attempt $attempt; retrying as update"
+                sleep 1
+                continue
+              fi
+              final_pub_name="$pub_name"
+              published_ok=1
+              break
+            fi
 
-          live_meta=$(python3 - <<'PY'
-          import json, os, re, sys
+            export CANDIDATE_SHA="$candidate_sha"
+            export MERGED_SHAS="$merged_shas"
+            export LAST_PUB_GEN="$last_published_gen"
+            plan_json="$RUNNER_TEMP/persist-plan.json"
+            rm -f "$plan_json"
+            export PLAN_JSON="$plan_json"
+            python3 - <<'PY'
+          import json, os, re
 
           with open(os.environ["LIVE_ASSETS_JSON"], "r", encoding="utf-8") as fh:
               assets = json.load(fh)
           prefix = os.environ["ASSET_PREFIX"]
           max_total = int(os.environ["MAX_TOTAL_BYTES"])
+          cand_sha = os.environ["CANDIDATE_SHA"]
+          merged_set = {s for s in os.environ["MERGED_SHAS"].split(",") if s}
+          last_pub_gen = int(os.environ["LAST_PUB_GEN"])
+
           pat = re.compile(rf"^{re.escape(prefix)}-([0-9]{{12}})-([0-9a-f]{{64}})\.tar\.gz$")
-          candidates: list[tuple[int, int, str, str]] = []
+          uploaded: list[tuple[int, int, str, str]] = []
           for item in assets:
               if not isinstance(item, dict) or item.get("state") != "uploaded":
                   continue
@@ -1453,49 +1535,95 @@ jobs:
                   continue
               aid = item.get("id")
               aid_num = aid if isinstance(aid, int) and not isinstance(aid, bool) else 0
-              candidates.append((int(m.group(1)), aid_num, m.group(2), name))
+              uploaded.append((int(m.group(1)), aid_num, m.group(2), name))
 
-          if not candidates:
-              print("0 NONE NONE")
-              sys.exit(0)
-          candidates.sort(key=lambda row: (row[0], row[1]))
-          max_gen, _, live_sha, live_arch = candidates[-1]
-          print(f"{max_gen} {live_sha} {live_arch}")
+          uploaded.sort(key=lambda row: (row[0], row[1]))
+          max_gen = uploaded[-1][0] if uploaded else 0
+          top_shas = {row[2] for row in uploaded if row[0] == max_gen}
+
+          # Collect unseen concurrent generations at max_gen (or >= last_pub_gen on retry), capped at 4.
+          floor_gen = last_pub_gen if last_pub_gen > 0 else max_gen
+          to_merge: list[dict[str, str]] = []
+          seen_shas: set[str] = {cand_sha, *merged_set}
+          for gen, _, sha, name in reversed(uploaded):
+              if gen < floor_gen:
+                  break
+              if sha in seen_shas:
+                  continue
+              seen_shas.add(sha)
+              to_merge.append({"sha": sha, "name": name})
+              if len(to_merge) >= 4:
+                  break
+
+          plan = {
+              "max_gen": max_gen,
+              "already_top": cand_sha in top_shas and len(top_shas) == 1 and not to_merge,
+              "to_merge": to_merge,
+          }
+          with open(os.environ["PLAN_JSON"], "w", encoding="utf-8") as out:
+              json.dump(plan, out)
           PY
-          )
-          read -r max_gen live_sha live_arch <<< "$live_meta"
 
-          if [ "$live_sha" != "NONE" ] && [ "$live_sha" != "$SEED_SHA256" ] && [ "$live_sha" != "$EXPECTED_SHA256" ]; then
-            timeout --kill-after=10 120 gh release download "$CORPUS_TAG" --repo "$REPO" \
-              --dir "$live_dir" \
-              --pattern "$live_arch"
+            read -r max_gen already_top merge_count <<< "$(python3 - <<'PY'
+          import json, os
+          p = json.load(open(os.environ["PLAN_JSON"], encoding="utf-8"))
+          print(p["max_gen"], "yes" if p["already_top"] else "no", len(p["to_merge"]))
+          PY
+            )"
 
-            export LIVE_SHA="$live_sha"
-            export LIVE_ARCH="$live_arch"
-            merged_info=$(python3 - <<'PY'
-          import gzip, hashlib, io, os, re, stat, sys, tarfile
+            if [ "$merge_count" -gt 0 ]; then
+              rm -rf "${live_dir:?}/"* "${union_dir:?}/"*
+              mapfile -t merge_entries < <(python3 - <<'PY'
+          import json, os
+          p = json.load(open(os.environ["PLAN_JSON"], encoding="utf-8"))
+          for item in p["to_merge"]:
+              print(f"{item['sha']} {item['name']}")
+          PY
+              )
+              dl_failed=0
+              for entry in "${merge_entries[@]}"; do
+                read -r msha mname <<< "$entry"
+                dl_rc=0
+                timeout --kill-after=10 120 gh release download "$CORPUS_TAG" --repo "$REPO" \
+                  --dir "$live_dir" \
+                  --pattern "$mname" || dl_rc=$?
+                if [ "$dl_rc" -ne 0 ]; then
+                  echo "::warning title=fuzz corpus::download of concurrent generation $mname exited $dl_rc; retrying attempt"
+                  dl_failed=1
+                  break
+                fi
+              done
+              if [ "$dl_failed" -ne 0 ]; then
+                sleep 1
+                continue
+              fi
 
-          in_dir = os.environ["IN_DIR"]
+              export CANDIDATE_PATH="$candidate_path"
+              export LIVE_DIR="$live_dir"
+              export UNION_DIR="$union_dir"
+              merged_info=$(python3 - <<'PY'
+          import gzip, hashlib, io, json, os, re, stat, sys, tarfile
+
+          cand_path = os.environ["CANDIDATE_PATH"]
           live_dir = os.environ["LIVE_DIR"]
           union_dir = os.environ["UNION_DIR"]
-          staged_arch = os.environ["ARCHIVE_NAME"]
-          live_arch = os.environ["LIVE_ARCH"]
-          live_sha = os.environ["LIVE_SHA"]
+          plan = json.load(open(os.environ["PLAN_JSON"], encoding="utf-8"))
           max_files = int(os.environ["MAX_FILES"])
           max_file_bytes = int(os.environ["MAX_FILE_BYTES"])
           max_total_bytes = int(os.environ["MAX_TOTAL_BYTES"])
           effective_cap = min(max_file_bytes, max_total_bytes)
           max_compressed = max_total_bytes + 1048576
           max_decompressed = min(max_total_bytes * 2 + 4 * 1024 * 1024, 268435456)
-          member_re = re.compile(r"^([0-9a-f]{64})/([0-9a-f]{64})$")
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
           flags_r = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
           flags_w = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 
-          def open_regular(path: str, limit: int) -> int:
+          def open_regular(path: str, limit: int, *, allow_empty: bool = False) -> int:
               fd = os.open(path, flags_r)
               try:
                   st = os.fstat(fd)
-                  if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > limit:
+                  min_sz = 0 if allow_empty else 1
+                  if not stat.S_ISREG(st.st_mode) or st.st_size < min_sz or st.st_size > limit:
                       raise ValueError("invalid regular file")
                   return fd
               except Exception:
@@ -1520,71 +1648,108 @@ jobs:
                       raise ValueError("decompressed tar stream exceeds safety cap")
                   return chunk
 
-          # Verify live archive digest first.
-          live_path = os.path.join(live_dir, live_arch)
-          lh = hashlib.sha256()
-          lfd = open_regular(live_path, max_compressed)
-          with os.fdopen(lfd, "rb") as fh:
-              while True:
-                  chunk = fh.read(65536)
+          def read_exact(stream, n: int) -> bytes:
+              out = bytearray()
+              while len(out) < n:
+                  chunk = stream.read(n - len(out))
                   if not chunk:
                       break
-                  lh.update(chunk)
-          if lh.hexdigest() != live_sha:
-              sys.stderr.write("live archive digest mismatch during concurrent union\n")
-              sys.exit(1)
+                  out.extend(chunk)
+              return bytes(out)
 
           extract_root = os.path.join(union_dir, "seeds")
           os.makedirs(extract_root, mode=0o700, exist_ok=True)
           per_target: dict[str, dict[str, tuple[int, str]]] = {}
 
-          def load_archive(path: str) -> None:
+          def load_ustar_archive(path: str, expected_sha: str | None = None) -> None:
+              if expected_sha is not None:
+                  lh = hashlib.sha256()
+                  lfd = open_regular(path, max_compressed)
+                  with os.fdopen(lfd, "rb") as fh:
+                      while True:
+                          chunk = fh.read(65536)
+                          if not chunk:
+                              break
+                          lh.update(chunk)
+                  if lh.hexdigest() != expected_sha:
+                      raise ValueError("live archive digest mismatch during concurrent union")
+
               seen_local: set[str] = set()
               fd = open_regular(path, max_compressed)
               with os.fdopen(fd, "rb") as raw_fh:
                   with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz:
                       bounded = BoundedStream(gz, max_decompressed)
-                      with tarfile.open(fileobj=bounded, mode="r|") as tf:
-                          for member in tf:
-                              if len(seen_local) >= 200000:
-                                  raise ValueError("member cap exceeded")
-                              if tf.pax_headers or member.pax_headers or not member.isreg() or member.issym() or member.islnk():
-                                  raise ValueError("disallowed tar member")
-                              m = member_re.fullmatch(member.name)
-                              if not m or member.name in seen_local:
-                                  raise ValueError("invalid or duplicate tar member path")
-                              seen_local.add(member.name)
-                              if member.size < 0 or member.size > effective_cap:
-                                  continue
-                              stream = tf.extractfile(member)
-                              if stream is None:
-                                  raise ValueError("unreadable tar member")
-                              data = stream.read(effective_cap + 1)
-                              if len(data) != member.size or len(data) > effective_cap:
-                                  raise ValueError("member size mismatch")
-                              tkey, sha = m.group(1), m.group(2)
-                              if hashlib.sha256(data).hexdigest() != sha:
-                                  raise ValueError("member content hash mismatch")
-                              tmap = per_target.setdefault(tkey, {})
-                              if sha in tmap:
-                                  continue
-                              tdir = os.path.join(extract_root, tkey)
-                              os.makedirs(tdir, mode=0o700, exist_ok=True)
-                              dst = os.path.join(tdir, sha)
-                              wfd = os.open(dst, flags_w, 0o600)
-                              try:
-                                  with os.fdopen(wfd, "wb") as out:
-                                      wfd = -1
-                                      out.write(data)
-                              finally:
-                                  if wfd >= 0:
-                                      os.close(wfd)
-                              tmap[sha] = (len(data), dst)
+                      while True:
+                          hdr = read_exact(bounded, 512)
+                          if not hdr:
+                              break
+                          if len(hdr) != 512:
+                              raise ValueError("truncated USTAR header")
+                          if hdr == b"\x00" * 512:
+                              while True:
+                                  tail = read_exact(bounded, 512)
+                                  if not tail:
+                                      return
+                                  if len(tail) != 512 or tail != b"\x00" * 512:
+                                      raise ValueError("trailing non-zero data after tar EOF block")
+                          if len(seen_local) >= 200000:
+                              raise ValueError("member cap exceeded")
+                          if hdr[257:265] != b"ustar\x0000" or hdr[156:157] != b"0":
+                              raise ValueError("disallowed non-USTAR tar member")
+                          chksum_field = hdr[148:156].rstrip(b"\x00 ")
+                          if not re.fullmatch(rb"[0-7]+", chksum_field):
+                              raise ValueError("malformed USTAR checksum")
+                          if sum(hdr[:148]) + (8 * 32) + sum(hdr[156:]) != int(chksum_field, 8):
+                              raise ValueError("USTAR header checksum mismatch")
+                          size_field = hdr[124:136].rstrip(b"\x00 ")
+                          if not re.fullmatch(rb"[0-7]+", size_field):
+                              raise ValueError("malformed USTAR member size")
+                          size = int(size_field, 8)
+                          tkey = hdr[345:500].split(b"\x00", 1)[0].decode("ascii")
+                          sha = hdr[0:100].split(b"\x00", 1)[0].decode("ascii")
+                          if not hex64.fullmatch(tkey) or not hex64.fullmatch(sha):
+                              raise ValueError("invalid USTAR member path")
+                          relpath = f"{tkey}/{sha}"
+                          if relpath in seen_local:
+                              raise ValueError("duplicate USTAR member path")
+                          seen_local.add(relpath)
+                          pad = (512 - (size % 512)) % 512
+                          if size > effective_cap:
+                              to_skip = size + pad
+                              while to_skip > 0:
+                                  chunk = bounded.read(min(65536, to_skip))
+                                  if not chunk:
+                                      raise ValueError("truncated USTAR payload")
+                                  to_skip -= len(chunk)
+                              continue
+                          data = read_exact(bounded, size)
+                          if len(data) != size:
+                              raise ValueError("truncated USTAR payload")
+                          if pad:
+                              padding = read_exact(bounded, pad)
+                              if len(padding) != pad or padding != b"\x00" * pad:
+                                  raise ValueError("invalid USTAR padding")
+                          if hashlib.sha256(data).hexdigest() != sha:
+                              raise ValueError("member content hash mismatch")
+                          tmap = per_target.setdefault(tkey, {})
+                          if sha in tmap:
+                              continue
+                          tdir = os.path.join(extract_root, tkey)
+                          os.makedirs(tdir, mode=0o700, exist_ok=True)
+                          dst = os.path.join(tdir, sha)
+                          wfd = os.open(dst, flags_w, 0o600)
+                          try:
+                              with os.fdopen(wfd, "wb") as out:
+                                  wfd = -1
+                                  out.write(data)
+                          finally:
+                              if wfd >= 0:
+                                  os.close(wfd)
+                          tmap[sha] = (len(data), dst)
 
-          # Union all targets across both staged and concurrently published live archives so
-          # a target that discovered seeds only in the concurrent run is never dropped.
-          load_archive(os.path.join(in_dir, staged_arch))
-          load_archive(live_path)
+          load_ustar_archive(cand_path)
+          for item in plan["to_merge"]:
+              load_ustar_archive(os.path.join(live_dir, item["name"]), expected_sha=item["sha"])
 
           queues: dict[str, list[tuple[int, str, str]]] = {}
           for tkey in sorted(per_target):
@@ -1621,7 +1786,7 @@ jobs:
                   with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz:
                       with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
                           for relpath, src_p, sz, sha in selected:
-                              rfd = open_regular(src_p, effective_cap)
+                              rfd = open_regular(src_p, effective_cap, allow_empty=True)
                               with os.fdopen(rfd, "rb") as sfh:
                                   data = sfh.read(effective_cap + 1)
                               info = tarfile.TarInfo(name=relpath)
@@ -1647,41 +1812,105 @@ jobs:
                   mh.update(chunk)
           print(f"{mh.hexdigest()} {tmp_out}")
           PY
+              )
+              read -r new_sha new_path <<< "$merged_info"
+              for entry in "${merge_entries[@]}"; do
+                read -r msha _ <<< "$entry"
+                merged_shas="${merged_shas:+$merged_shas,}$msha"
+              done
+              candidate_sha="$new_sha"
+              candidate_path="$new_path"
+              echo "Merged concurrent live corpus ($merge_count generation(s)) -> $candidate_sha."
+            fi
+
+            if [ "$already_top" = "yes" ]; then
+              echo "Corpus unchanged (sha256=$candidate_sha matches latest generation); skipping upload."
+              published_ok=1
+              break
+            fi
+
+            next_gen=$(printf '%012d' "$((10#$max_gen + 1))")
+            pub_name="${ASSET_PREFIX}-${next_gen}-${candidate_sha}.tar.gz"
+            pub_path="$pub_dir/$pub_name"
+            rm -f "$pub_path"
+            cp "$candidate_path" "$pub_path"
+            chmod 0600 "$pub_path"
+
+            upload_rc=0
+            timeout --kill-after=10 120 gh release upload "$CORPUS_TAG" \
+              --repo "$REPO" \
+              "$pub_path" || upload_rc=$?
+            if [ "$upload_rc" -ne 0 ]; then
+              echo "::warning title=fuzz corpus::generation upload $pub_name exited $upload_rc on attempt $attempt; re-checking release state"
+              last_published_gen="$((10#$next_gen))"
+              sleep 1
+              continue
+            fi
+
+            # Post-upload re-read: verify no concurrent sibling or newer generation landed alongside ours.
+            recheck_state=$(inspect_release)
+            if [ "$recheck_state" != "UPLOAD" ]; then
+              echo "::error title=fuzz corpus::release disappeared during post-upload verification"
+              exit 1
+            fi
+            export CHECK_GEN="$((10#$next_gen))"
+            export CHECK_SHA="$candidate_sha"
+            contended=$(python3 - <<'PY'
+          import json, os, re
+          with open(os.environ["LIVE_ASSETS_JSON"], "r", encoding="utf-8") as fh:
+              assets = json.load(fh)
+          prefix = os.environ["ASSET_PREFIX"]
+          check_gen = int(os.environ["CHECK_GEN"])
+          check_sha = os.environ["CHECK_SHA"]
+          pat = re.compile(rf"^{re.escape(prefix)}-([0-9]{{12}})-([0-9a-f]{{64}})\.tar\.gz$")
+          for item in assets:
+              if not isinstance(item, dict) or item.get("state") != "uploaded":
+                  continue
+              name = item.get("name")
+              if not isinstance(name, str):
+                  continue
+              m = pat.fullmatch(name)
+              if not m:
+                  continue
+              if int(m.group(1)) >= check_gen and m.group(2) != check_sha:
+                  print("yes")
+                  raise SystemExit(0)
+          print("no")
+          PY
             )
-            read -r final_sha final_archive_path <<< "$merged_info"
-            echo "Merged concurrent live corpus ($live_sha) with staged corpus ($EXPECTED_SHA256) -> $final_sha."
-          fi
+            if [ "$contended" = "yes" ]; then
+              echo "Detected concurrent generation at or above $next_gen; retrying union on next attempt."
+              last_published_gen="$((10#$next_gen))"
+              sleep 1
+              continue
+            fi
 
-          if [ "$live_sha" = "$final_sha" ]; then
-            echo "Corpus unchanged (sha256=$final_sha matches latest generation); skipping upload."
-            rm -rf "$live_dir" "$union_dir" "$pub_dir" "$live_assets_json"
-            exit 0
-          fi
+            final_pub_name="$pub_name"
+            published_ok=1
+            break
+          done
 
-          # Publish one immutable, monotonically numbered generation without overwriting existing assets.
-          next_gen=$(printf '%012d' "$((10#$max_gen + 1))")
-          pub_name="${ASSET_PREFIX}-${next_gen}-${final_sha}.tar.gz"
-          pub_path="$pub_dir/$pub_name"
-          cp "$final_archive_path" "$pub_path"
-          chmod 0600 "$pub_path"
-          timeout --kill-after=10 120 gh release upload "$CORPUS_TAG" \
-            --repo "$REPO" \
-            "$pub_path"
+          if [ "$published_ok" -ne 1 ]; then
+            echo "::error title=fuzz corpus::failed to converge corpus publish after 3 compare-and-recheck attempts"
+            exit 1
+          fi
 
           # Best-effort retention cleanup for this prefix: keep the newest 3 generations
-          # (the newly published one plus the 2 prior generations) AND never delete any
-          # generation created within the last 15 minutes so in-flight readers are never disrupted.
-          mapfile -t stale_assets < <(python3 - <<'PY'
+          # AND never delete any generation created within the last 15 minutes.
+          if [ -f "$live_assets_json" ]; then
+            export FINAL_PUB_NAME="$final_pub_name"
+            mapfile -t stale_assets < <(python3 - <<'PY'
           import datetime, json, os, re
 
           with open(os.environ["LIVE_ASSETS_JSON"], "r", encoding="utf-8") as fh:
               assets = json.load(fh)
           prefix = os.environ["ASSET_PREFIX"]
+          keep_name = os.environ["FINAL_PUB_NAME"]
           pat = re.compile(rf"^{re.escape(prefix)}-([0-9]{{12}})-([0-9a-f]{{64}})\.tar\.gz$")
           now = datetime.datetime.now(datetime.timezone.utc)
           grace = datetime.timedelta(minutes=15)
 
-          prior: list[tuple[int, str, str]] = []
+          gens: list[tuple[int, str, str]] = []
           for item in assets:
               if not isinstance(item, dict):
                   continue
@@ -1691,12 +1920,12 @@ jobs:
               m = pat.fullmatch(name)
               if not m:
                   continue
-              prior.append((int(m.group(1)), str(item.get("created_at") or ""), name))
+              gens.append((int(m.group(1)), str(item.get("created_at") or ""), name))
 
-          # Keep the 2 newest prior generations (plus the newly uploaded one = 3 total).
-          prior.sort(key=lambda row: row[0], reverse=True)
-          for _, created_raw, name in prior[2:]:
-              if not created_raw:
+          gens.sort(key=lambda row: row[0], reverse=True)
+          keep_count = 3 if any(row[2] == keep_name for row in gens[:3]) else 2
+          for _, created_raw, name in gens[keep_count:]:
+              if name == keep_name or not created_raw:
                   continue
               try:
                   created = datetime.datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
@@ -1705,10 +1934,11 @@ jobs:
               if now - created >= grace:
                   print(name)
           PY
-          )
-          for stale in "${stale_assets[@]}"; do
-            timeout --kill-after=10 60 gh release delete-asset "$CORPUS_TAG" "$stale" --repo "$REPO" --yes || \
-              echo "::warning title=fuzz corpus::failed to prune expired generation $stale"
-          done
-          rm -rf "$live_dir" "$union_dir" "$pub_dir" "$live_assets_json"
-          echo "Published corpus release '$CORPUS_TAG' generation '$pub_name' (sha256=$final_sha)."
+            )
+            for stale in "${stale_assets[@]}"; do
+              timeout --kill-after=10 60 gh release delete-asset "$CORPUS_TAG" "$stale" --repo "$REPO" --yes || \
+                echo "::warning title=fuzz corpus::failed to prune expired generation $stale"
+            done
+          fi
+          rm -rf "$live_dir" "$union_dir" "$pub_dir" "$live_assets_json" "$RUNNER_TEMP/persist-plan.json"
+          echo "Published corpus release '$CORPUS_TAG' generation '${final_pub_name:-unchanged}' (sha256=$candidate_sha)."

@@ -61,19 +61,20 @@ if __name__ == "__main__":
   corpus snapshots are stored as immutable, monotonically numbered, content-addressed assets
   `<corpus-asset-prefix>-<12-digit-gen>-<sha256>.tar.gz` (uploaded without `--clobber`) on a dedicated non-SemVer GitHub
   prerelease (default tag `fuzz-corpus`), never in the GitHub Actions cache. `fuzz` holds `contents: read` only, selects
-  the newest `uploaded` generation, verifies its SHA-256 digest and every USTAR archive member under a strict
-  decompressed-stream byte cap (regular files only, zero PAX headers, strict `<64-hex>/<64-hex>` paths, content hash
-  matching filename, no symlinks/hardlinks/traversal) before seeding, and starts from an empty corpus on verified HTTP 404 JSON
-  or no uploaded generation. Only on an exact case-sensitive match of the default branch (`refs/heads/<default_branch>`) for
-  `push`, `schedule`, or `workflow_dispatch` (never `pull_request`) does `fuzz` run `libFuzzer -merge=1` per target (carrying
-  forward prior sanitized seeds if a target's merge fails or returns empty), apply per-target file and fair-share round-robin
-  byte bounds, and stage a 1-day artifact bound by its SHA-256 job output. The separate checkout-free `persist-corpus` job
-  (`contents: write`, fixed GitHub-only egress allow-list, serialized per `corpus-release-tag` with `cancel-in-progress: false`)
-  re-verifies the exact default-branch check, rejects SemVer tags (`^[Vv]?[0-9]+\.`) and non-prerelease releases, re-validates
-  the bounded archive, unions any concurrently published default-branch seeds across all targets, publishes the next immutable
-  generation without `--clobber`, and prunes only generations older than the 3-generation and 15-minute retention window. Set a
-  distinct `corpus-asset-prefix` per caller job or matrix leg when invoking `python-fuzz.yml` more than once in the same
-  repository.
+  the newest `uploaded` generation, verifies its SHA-256 digest and every POSIX USTAR archive member under a strict
+  decompressed-stream byte cap (regular files only, strict `ustar\000` header and checksum, zero PAX or GNU extension headers,
+  strict `<64-hex>/<64-hex>` paths, content hash matching filename, no symlinks/hardlinks/traversal) before seeding, and
+  starts from an empty corpus on verified HTTP 404 JSON or no uploaded generation. Only on an exact case-sensitive match of
+  the default branch (`refs/heads/<default_branch>`) for `push`, `schedule`, or `workflow_dispatch` (never `pull_request`)
+  does `fuzz` run `libFuzzer -merge=1` per target (carrying forward prior sanitized seeds if a target's merge fails or returns
+  empty), apply per-target file and fair-share round-robin byte bounds, and stage a 1-day artifact bound by its SHA-256 job
+  output. The separate checkout-free `persist-corpus` job (`contents: write`, fixed GitHub-only egress allow-list) re-verifies
+  the exact default-branch check, rejects SemVer tags (`^[Vv]?[0-9]+\.`) and non-prerelease releases, re-validates the bounded
+  POSIX USTAR archive, publishes immutable generations without `--clobber` via a bounded 3-attempt compare-and-recheck union
+  loop (no `concurrency:` queue that would cancel pending publishers; overlapping runs union sibling generations across all
+  targets, including zero-byte seeds), and prunes only generations older than the 3-generation and 15-minute retention window.
+  Set a distinct `corpus-asset-prefix` per caller job or matrix leg when invoking `python-fuzz.yml` more than once in the
+  same repository.
 - Add the job to the caller's `CI green` `needs:` (or run it on a schedule) so a crash cannot merge unseen. The Hammunition suite's callers run
   it for 30 seconds on a pull request and 600 seconds weekly. Because fork pull requests receive a read-only `GITHUB_TOKEN` and
   cannot satisfy the static `contents: write` grant declared by `persist-corpus`, keep the fork `if:` guard below on any

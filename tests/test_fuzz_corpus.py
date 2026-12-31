@@ -222,10 +222,9 @@ def test_least_privilege_separation_between_fuzz_and_persist_corpus():
     assert persist["permissions"] == {"contents": "write"}
     assert persist["needs"] == ["fuzz"]
     assert persist["runs-on"] == "ubuntu-latest"
-    assert persist["concurrency"] == {
-        "group": "fuzz-corpus-${{ inputs.corpus-release-tag }}",
-        "cancel-in-progress": False,
-    }
+    assert "concurrency" not in persist, (
+        "persist-corpus must use compare-and-recheck union rather than concurrency (which cancels pending jobs)"
+    )
 
     for step in persist["steps"]:
         assert not str(step.get("uses", "")).startswith("actions/checkout@")
@@ -555,7 +554,9 @@ exit 99
     assert len(list((work / t1).iterdir())) == 1
 
 
-@pytest.mark.parametrize("kind", ["sha_mismatch", "symlink", "traversal", "content_hash_mismatch", "pax_headers"])
+@pytest.mark.parametrize(
+    "kind", ["sha_mismatch", "symlink", "traversal", "content_hash_mismatch", "pax_headers", "gnu_longname"]
+)
 def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
     t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
     payload = b"hello"
@@ -576,6 +577,9 @@ def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
             tar_format=tarfile.PAX_FORMAT,
             pax_headers={"comment": "X" * 4096},
         )
+    elif kind == "gnu_longname":
+        # 129-char `<64-hex>/<64-hex>` under GNU_FORMAT emits a GNU 'L' long-name header.
+        archive_bytes = _build_corpus_tar_gz([(good_name, payload)], tar_format=tarfile.GNU_FORMAT)
     else:
         archive_bytes = _build_corpus_tar_gz([(good_name, payload)])
 
@@ -867,15 +871,22 @@ exit 0
     assert not any(keep in " ".join(deletes) for keep in (g2, g3, g4, other))
 
 
-def test_publish_unions_concurrent_default_branch_seeds_across_disjoint_targets(tmp_path):
-    # Run A concurrently published a seed for Target B (t2); Run B staged seeds ONLY for Target A (t1).
-    # Union MUST preserve BOTH Target A and Target B seeds in the next immutable generation.
+def test_publish_unions_concurrent_default_branch_seeds_across_disjoint_targets_including_zero_byte(tmp_path):
+    # Run A concurrently published a zero-byte seed + non-empty seed for Target B (t2);
+    # Run B staged seeds ONLY for Target A (t1). Union MUST preserve Target A, Target B,
+    # and the zero-byte seed without failing `open_regular`.
     t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
     t2 = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
     seed_b_from_run_a = b"concurrent-run-A-target-B-seed"
+    zero_seed = b""
     seed_a_from_run_b = b"staged-run-B-target-A-seed"
 
-    live_bytes = _build_corpus_tar_gz([(f"{t2}/{hashlib.sha256(seed_b_from_run_a).hexdigest()}", seed_b_from_run_a)])
+    live_bytes = _build_corpus_tar_gz(
+        [
+            (f"{t2}/{hashlib.sha256(seed_b_from_run_a).hexdigest()}", seed_b_from_run_a),
+            (f"{t2}/{hashlib.sha256(zero_seed).hexdigest()}", zero_seed),
+        ]
+    )
     live_sha = hashlib.sha256(live_bytes).hexdigest()
     live_arch = f"fuzz-corpus-000000000001-{live_sha}.tar.gz"
 
@@ -931,6 +942,105 @@ exit 0
         names = {m.name for m in tf.getmembers()}
     assert f"{t1}/{hashlib.sha256(seed_a_from_run_b).hexdigest()}" in names, "staged target A seed missing"
     assert f"{t2}/{hashlib.sha256(seed_b_from_run_a).hexdigest()}" in names, "concurrent target B seed was lost"
+    assert f"{t2}/{hashlib.sha256(zero_seed).hexdigest()}" in names, "zero-byte seed was lost"
+
+
+def test_publish_converges_on_sibling_generation_race_via_cas_recheck(tmp_path):
+    # Attempt 1 sees gen 1 (seed) and uploads gen 2 (run B). Post-upload re-read reveals
+    # a concurrent sibling gen 2 (run A) that landed simultaneously. Attempt 2 MUST
+    # union sibling gen 2 (run A) with run B and upload gen 3 containing both.
+    t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+    t2 = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
+    seed_a = b"sibling-run-A-seed"
+    seed_b = b"local-run-B-seed"
+
+    sibling_bytes = _build_corpus_tar_gz([(f"{t2}/{hashlib.sha256(seed_a).hexdigest()}", seed_a)])
+    sibling_sha = hashlib.sha256(sibling_bytes).hexdigest()
+    sibling_arch = f"fuzz-corpus-000000000002-{sibling_sha}.tar.gz"
+
+    in_dir, staged_sha = _stage_valid_artifact(
+        tmp_path, entries=[(f"{t1}/{hashlib.sha256(seed_b).hexdigest()}", seed_b)]
+    )
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    (remote_dir / sibling_arch).write_bytes(sibling_bytes)
+
+    state_file = tmp_path / "state.json"
+    now_ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    seed_sha = "9" * 64
+    initial_assets = [
+        {
+            "id": 1,
+            "name": f"fuzz-corpus-000000000001-{seed_sha}.tar.gz",
+            "state": "uploaded",
+            "size": 50,
+            "created_at": now_ts,
+        }
+    ]
+    state_file.write_text(json.dumps({"assets": initial_assets, "injected": False}), encoding="utf-8")
+
+    uploaded_dir = tmp_path / "uploaded"
+    uploaded_dir.mkdir()
+
+    gh_script = f"""
+python3 - "$@" <<'PY'
+import json, os, shutil, sys
+
+args = sys.argv[1:]
+state_path = {str(state_file)!r}
+remote_dir = {str(remote_dir)!r}
+uploaded_dir = {str(uploaded_dir)!r}
+sibling_arch = {sibling_arch!r}
+sibling_size = {len(sibling_bytes)}
+now_ts = {now_ts!r}
+
+st = json.load(open(state_path, encoding="utf-8"))
+if args[0] == "api":
+    body = json.dumps({{"tag_name": "fuzz-corpus", "draft": False, "prerelease": True, "assets": st["assets"]}})
+    sys.stdout.write(f"HTTP/2.0 200 OK\\r\\n\\r\\n{{body}}\\n")
+    sys.exit(0)
+if args[0] == "release" and args[1] == "download":
+    outdir = args[args.index("--dir") + 1]
+    pat = args[args.index("--pattern") + 1]
+    shutil.copyfile(os.path.join(remote_dir, pat), os.path.join(outdir, pat))
+    sys.exit(0)
+if args[0] == "release" and args[1] == "upload":
+    src = args[-1]
+    name = os.path.basename(src)
+    shutil.copyfile(src, os.path.join(uploaded_dir, name))
+    shutil.copyfile(src, os.path.join(remote_dir, name))
+    st["assets"].append({{
+        "id": len(st["assets"]) + 1,
+        "name": name,
+        "state": "uploaded",
+        "size": os.path.getsize(src),
+        "created_at": now_ts,
+    }})
+    if not st["injected"]:
+        # Inject concurrent sibling at gen 2 right as our gen 2 upload completes.
+        st["assets"].append({{
+            "id": len(st["assets"]) + 1,
+            "name": sibling_arch,
+            "state": "uploaded",
+            "size": sibling_size,
+            "created_at": now_ts,
+        }})
+        st["injected"] = True
+    json.dump(st, open(state_path, "w", encoding="utf-8"))
+    sys.exit(0)
+sys.exit(0)
+PY
+"""
+    res = _run_publish_step(tmp_path, gh_script, in_dir, staged_sha, extra_env={"SEED_SHA256": seed_sha})
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Detected concurrent generation at or above 000000000002" in res.stdout
+
+    gen3_files = sorted(p for p in uploaded_dir.iterdir() if p.name.startswith("fuzz-corpus-000000000003-"))
+    assert len(gen3_files) == 1, [p.name for p in uploaded_dir.iterdir()]
+    with tarfile.open(gen3_files[0], "r:gz") as tf:
+        names = {m.name for m in tf.getmembers()}
+    assert f"{t1}/{hashlib.sha256(seed_b).hexdigest()}" in names
+    assert f"{t2}/{hashlib.sha256(seed_a).hexdigest()}" in names
 
 
 @pytest.mark.parametrize(
@@ -951,7 +1061,7 @@ def test_publish_refuses_untrusted_context_semver_or_digest_mismatch(tmp_path, b
     assert not marker.exists(), "gh must never be invoked when guard fails"
 
 
-def test_publish_refuses_pax_headers_and_timeout_404(tmp_path):
+def test_publish_refuses_pax_gnu_headers_and_timeout_404(tmp_path):
     in_dir_pax, sha_pax = _stage_valid_artifact(
         tmp_path / "pax",
         tar_format=tarfile.PAX_FORMAT,
@@ -960,7 +1070,12 @@ def test_publish_refuses_pax_headers_and_timeout_404(tmp_path):
     marker = tmp_path / "gh-called"
     res_pax = _run_publish_step(tmp_path, f"touch '{marker}'\nexit 0", in_dir_pax, sha_pax)
     assert res_pax.returncode != 0
-    assert "safety cap" in res_pax.stderr or "PAX" in res_pax.stderr
+    assert not marker.exists()
+
+    in_dir_gnu, sha_gnu = _stage_valid_artifact(tmp_path / "gnu", tar_format=tarfile.GNU_FORMAT)
+    res_gnu = _run_publish_step(tmp_path, f"touch '{marker}'\nexit 0", in_dir_gnu, sha_gnu)
+    assert res_gnu.returncode != 0
+    assert "non-USTAR" in res_gnu.stderr
     assert not marker.exists()
 
     in_dir_ok, sha_ok = _stage_valid_artifact(tmp_path / "ok")

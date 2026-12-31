@@ -532,12 +532,13 @@ or split-upload window:
   using its read-only token, selects the highest `uploaded` generation for its
   prefix, verifies the downloaded archive's SHA-256 against the digest in its
   name (retrying once against a fresh listing on a transient download error),
-  validates every USTAR archive member under a strict decompressed-stream byte
-  cap (regular files only, zero PAX headers, strict `<64-hex>/<64-hex>` paths,
-  content hash matching filename, no symlinks, hardlinks, traversal, or
-  oversize entries), and seeds each target. If the release or generation does
-  not exist yet (verified HTTP 404 JSON or no uploaded generation), the run
-  starts cleanly from an empty corpus.
+  validates every POSIX USTAR archive member under a strict decompressed-stream
+  byte cap (regular files only, strict `ustar\000` header and checksum, zero
+  PAX or GNU extension headers, strict `<64-hex>/<64-hex>` paths, content hash
+  matching filename, no symlinks, hardlinks, traversal, or oversize entries),
+  and seeds each target. If the release or generation does not exist yet
+  (verified HTTP 404 JSON or no uploaded generation), the run starts cleanly
+  from an empty corpus.
 - Only when `fuzz` succeeds on an exact case-sensitive match of the default
   branch (`refs/heads/<default_branch>`) on `push`, `schedule`, or
   `workflow_dispatch` (never `pull_request`), `fuzz` runs `libFuzzer -merge=1`
@@ -546,17 +547,17 @@ or split-upload window:
   and fair-share round-robin `corpus-max-total-bytes`, packs a deterministic
   USTAR tarball plus `.sha256`, and uploads a 1-day workflow artifact bound by
   its SHA-256 job output.
-- The separate checkout-free `persist-corpus` job (serialized per
-  `corpus-release-tag` with `cancel-in-progress: false`) re-verifies the exact
+- The separate checkout-free `persist-corpus` job re-verifies the exact
   default-branch trust boundary, rejects any SemVer-shaped tag (`^[Vv]?[0-9]+\.`)
-  or non-prerelease release, re-checks the artifact's SHA-256 and bounded
-  streaming tar members, unions any concurrently published default-branch seeds
-  across all targets under the concurrency lock so overlapping runs never lose
-  discoveries, publishes the next immutable generation without `--clobber`, and
-  prunes only generations outside the 3-generation and 15-minute retention
-  window. If a repository calls `python-fuzz.yml` from multiple jobs or a
-  matrix, set a distinct `corpus-asset-prefix` per job or matrix leg so
-  generations stay isolated per caller.
+  or non-prerelease release, re-checks the artifact's SHA-256 and strict
+  bounded POSIX USTAR members, publishes immutable numbered generations without
+  `--clobber` using a bounded 3-attempt compare-and-recheck union loop (no
+  `concurrency:` queue that would cancel pending publishers; overlapping runs
+  union sibling and concurrent generations across all targets, including
+  zero-byte seeds), and prunes only generations outside the 3-generation and
+  15-minute retention window. If a repository calls `python-fuzz.yml` from
+  multiple jobs or a matrix, set a distinct `corpus-asset-prefix` per job or
+  matrix leg so generations stay isolated per caller.
 
 Add the job to the caller's `CI green` gate (`needs:`), or run it on a
 schedule, so a crash cannot merge unseen. A caller that opts in without
@@ -4086,7 +4087,7 @@ The tests are the contract, one file per thing they hold still:
 | `tests/test_risk_register.py` | The register's shape, its dates, no duplicate advisory, every repository named is in the baseline list, and no entry has expired |
 | `tests/test_dast.py` | `dast.yml`'s contract, its steps run under bash (refusals, a service that blocks, detaches, dies or never answers; the `fail-on` threshold and the SARIF against canned ZAP reports; the scan step against a fake `docker`, so each `scan-type` is shown to run its ZAP script with its flags), and, in the `dast-live` CI job, the real ZAP image against `fixture/dast/server.py`: the baseline with and without its headers, the full scan against a page that reflects its query and one that escapes it, the api scan against its OpenAPI definition, the anonymous and the signed-in full scan against the login fixture |
 | `tests/test_fuzz.py` | `python-fuzz.yml`'s inputs and pin, and its run step executed under bash against tiny targets: a missing directory, no match, a passing target, a crashing one and a hanging one (which must fail the step and leave its `timeout-*` input) |
-| `tests/test_fuzz_corpus.py` | PR-unwritable release-asset corpus persistence in `python-fuzz.yml` (#120): zero Actions cache for corpus, least-privilege `fuzz` (`contents: read`) vs checkout-free `persist-corpus` (`contents: write`, fixed GitHub-only egress, tag-scoped concurrency), exact case-sensitive default-branch trust enforcement (rejecting `pull_request` and case-mismatched refs), SemVer tag and non-prerelease refusal, SHA-256 digest binding and tar extraction safety (symlinks, hardlinks, traversal, content-hash mismatch, 404 empty seed), fair-share round-robin bounding, per-target merge carry-forward, `shellcheck -s bash`, and `zizmor` pedantic gate checks |
+| `tests/test_fuzz_corpus.py` | PR-unwritable release-asset corpus persistence in `python-fuzz.yml` (#120): zero Actions cache and zero `--clobber`, least-privilege `fuzz` (`contents: read`) vs checkout-free `persist-corpus` (`contents: write`, fixed GitHub-only egress, bounded compare-and-recheck union without `concurrency:` queue cancellation), exact case-sensitive default-branch trust enforcement (rejecting `pull_request` and case-mismatched refs), SemVer tag and non-prerelease refusal, strict POSIX USTAR-only streaming validation (rejecting PAX headers, GNU long-name headers, symlinks, traversal, content-hash mismatches, and oversized decompressed streams while supporting zero-byte seeds), fair-share round-robin bounding, per-target merge carry-forward, retention grace pruning, `shellcheck -s bash`, and `zizmor` pedantic gate checks |
 | `tests/test_python_support.py` | `.github/python-support.json` is the one list of supported CPython versions with their security-support end dates; `python-ci.yml`'s default matrix, `scripts/new-repo.sh`'s fallback and the README row equal it; every `python-version` input default is a listed version; no listed version is past its end date (the clock is a parameter, so the tests name the date); the tool-lock newest minor and oldest floors come from it, and no expired grace entry is allowed |
 | `tests/test_tool_locks.py` | No `run:` step of any workflow or composite action runs a `pip install` without `--require-hashes`; `security.yml` carries `.github/requirements/*.txt` verbatim; every lock line has a hash; the Snyk install step, run under bash with a recording `pip`, installs a hashed lock under `--require-hashes` and refuses an unhashed one without calling pip |
 | `tests/test_advanced_security.py` | `advanced-security`: the validation job runs under bash against 26 invalid values (case variants, empty, whitespace, unicode lookalikes, substitution strings), each failing with a clear error and nothing executed; it always runs and has no checkout; no job has `needs`, so the scans always run; the job conditions skip only on `false` (every other value, invalid ones included, runs the scans and fails the check); the SARIF uploads are gated, the scans are not; the summary note runs for real; job count is pinned |
