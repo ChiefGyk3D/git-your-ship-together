@@ -1345,3 +1345,40 @@ def test_requirements_dev_without_pytest_appends_pytest_when_tests_use_pytest(tm
     out_daemon = tmp_path / "out_daemon"
     adopt(write(tmp_path / "daemon", DAEMON), out_daemon)
     assert "pip install pytest" not in workflow(out_daemon, "ci.yml")["jobs"]["ci"]["with"]["install-command"]
+
+
+def test_build_system_without_build_backend_stays_non_package(tmp_path):
+    requires_only = {
+        "pyproject.toml": (
+            '[build-system]\nrequires = ["setuptools"]\n'
+            '[project]\nname = "meta-only"\nversion = "0.1"\n'
+            "[tool.ruff]\nline-length = 100\n"
+        ),
+        "tests/test_u.py": "import unittest\n",
+    }
+    out = tmp_path / "out"
+    stdout = adopt(write(tmp_path / "tree", requires_only), out)
+    assert "package:      false" in stdout
+    assert workflow(out, "ci.yml")["jobs"]["ci"]["with"]["install-command"] == "true"
+    assert not (out / ".github" / "workflows" / "release.yml").exists()
+
+
+def test_dev_extra_without_pytest_appends_pytest_when_tests_use_pytest(tmp_path):
+    dev_ruff_only = {
+        "pyproject.toml": (
+            '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+            '[project]\nname = "pkg"\nversion = "1.0"\n'
+            '[project.optional-dependencies]\ndev = ["ruff"]\n'
+        ),
+        "tests/test_pkg.py": "import pytest\n",
+    }
+    out = tmp_path / "out"
+    adopt(write(tmp_path / "tree", dev_ruff_only), out)
+    install_cmd = workflow(out, "ci.yml")["jobs"]["ci"]["with"]["install-command"]
+    assert 'pip install -e ".[dev]"' in install_cmd
+    assert "pip install pytest" in install_cmd
+
+    # When optional-dependencies.dev already lists pytest (LIBRARY), do not append a duplicate install.
+    out_lib = tmp_path / "out_lib"
+    adopt(write(tmp_path / "lib", LIBRARY), out_lib)
+    assert "pip install pytest" not in workflow(out_lib, "ci.yml")["jobs"]["ci"]["with"]["install-command"]

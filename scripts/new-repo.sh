@@ -882,6 +882,7 @@ py_versions = ""
 declares_pkg = False
 flat_layout_ambiguous = False
 has_dev_extra = False
+dev_extra_has_pytest = False
 dev_extra_has_ruff = False
 dev_extra_has_mypy = False
 has_mypy_pp = False
@@ -931,6 +932,10 @@ if has_pp:
     opt_deps = project.get("optional-dependencies") if isinstance(project.get("optional-dependencies"), dict) else {}
     has_dev_extra = "dev" in opt_deps
     dev_deps = opt_deps.get("dev") if isinstance(opt_deps.get("dev"), list) else []
+    dev_extra_has_pytest = any(
+        isinstance(dep, str) and ";" not in dep and re.match(r"^\s*pytest(?:[^A-Za-z0-9_-]|$)", dep, re.I)
+        for dep in dev_deps
+    )
     dev_extra_has_ruff = any(
         isinstance(dep, str) and ";" not in dep and re.match(r"^\s*ruff(?:[^A-Za-z0-9_-]|$)", dep, re.I)
         for dep in dev_deps
@@ -959,7 +964,8 @@ if has_pp:
     if isinstance(first_script, str) and re.fullmatch(r"[A-Za-z0-9._-]+", first_script):
         smoke_script = first_script
 
-    has_build_sys = bool(build_sys.get("build-backend") or build_sys.get("requires"))
+    build_backend = build_sys.get("build-backend")
+    has_build_sys = isinstance(build_backend, str) and bool(build_backend.strip())
     poetry = tool.get("poetry") if isinstance(tool.get("poetry"), dict) else {}
     setuptools_cfg = tool.get("setuptools") if isinstance(tool.get("setuptools"), dict) else {}
     has_pkg_meta = (
@@ -1079,6 +1085,7 @@ for k, v in (
     ("declares_pkg", "true" if declares_pkg else "false"),
     ("flat_layout_ambiguous", "true" if flat_layout_ambiguous else "false"),
     ("has_dev_extra", "true" if has_dev_extra else "false"),
+    ("dev_extra_has_pytest", "true" if dev_extra_has_pytest else "false"),
     ("dev_extra_has_ruff", "true" if dev_extra_has_ruff else "false"),
     ("dev_extra_has_mypy", "true" if dev_extra_has_mypy else "false"),
     ("has_mypy_pp", "true" if has_mypy_pp else "false"),
@@ -1103,7 +1110,7 @@ PY
   ) || exit 1
 
   local declares_pkg=false flat_layout_ambiguous=false has_dev_extra=false
-  local dev_extra_has_ruff=false dev_extra_has_mypy=false
+  local dev_extra_has_pytest=false dev_extra_has_ruff=false dev_extra_has_mypy=false
   local has_mypy_pp=false smoke_script=""
   local test_runner="pytest" unittest_dir=""
   local req_hashed=false req_dev_hashed=false req_has_pytest=false
@@ -1115,6 +1122,7 @@ PY
       declares_pkg) declares_pkg=$v ;;
       flat_layout_ambiguous) flat_layout_ambiguous=$v ;;
       has_dev_extra) has_dev_extra=$v ;;
+      dev_extra_has_pytest) dev_extra_has_pytest=$v ;;
       dev_extra_has_ruff) dev_extra_has_ruff=$v ;;
       dev_extra_has_mypy) dev_extra_has_mypy=$v ;;
       has_mypy_pp) has_mypy_pp=$v ;;
@@ -1184,6 +1192,9 @@ PY
     fi
   elif $installable && $has_dev_extra; then
     install_cmd='pip install -e ".[dev]"'
+    if $uses_pytest && ! $dev_extra_has_pytest; then
+      install_cmd="$install_cmd"$'\n''pip install pytest'
+    fi
   elif $has_req; then
     if $req_hashed; then
       install_cmd='pip install --require-hashes -r requirements.txt'
