@@ -71,6 +71,7 @@ publish).
 | `token-drift.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a vendored file no longer matches its pin, or (opt-in) the pin no longer matches the source repository's file |
 | `node-typecheck.yml` | [Automation](Which-workflow-do-I-need.md) | `npm ci` with scripts off, then `tsc -p .` from one directory; fixed commands, fixed egress list |
 | `pr-title-lint.yml` | [Automation](Workflow-pr-title-lint.md) | Fail a pull request whose title breaks the configured pattern or length limit |
+| `require-linked-issue.yml` | [Automation](Workflow-require-linked-issue.md) | Fail a pull request that links no tracked issue in its title or body |
 | `markdown-lint.yml` | [Automation](Workflow-markdown-lint.md) | Lint repository-relative Markdown files with a pinned, SHA-256-verified `rvben/rumdl` binary and GitHub Actions annotations |
 | `vendored-drift.yml` | [Automation](Which-workflow-do-I-need.md) | Fail when a vendored file or its generated output no longer matches its lock |
 | `upstream-sync.yml` | [Automation](Workflow-upstream-sync.md) | Scheduled: pin an upstream release by commit SHA, hold it N days from when this job first saw it (record on the `upstream-seen` branch), build, open a pull request |
@@ -144,6 +145,7 @@ publish).
 | `scripts/check_release_tag.py` | The verification and changelog extraction logic of `release.yml`: checks strict `vMAJOR.MINOR.PATCH` tag format, GitHub-verified annotated tag signature, branch reachability (pinned to `main` by `release.yml`, or the repository's default branch when `--branch` is omitted), `CI green` on the exact SHA, release absence, and non-empty `## vX.Y.Z (YYYY-MM-DD)` extraction from `CHANGELOG.md`; stdlib only |
 | `scripts/check_token_drift.py` | The pin-and-source drift check `token-drift.yml` inlines byte for byte; also runnable locally |
 | `scripts/check_pr_title.py` | The bounded pull request title check `pr-title-lint.yml` inlines byte for byte; also runnable locally |
+| `scripts/check_linked_issue.py` | The bounded pull request issue-link check `require-linked-issue.yml` inlines byte for byte; also runnable locally |
 | `scripts/run_markdown_lint.py` | The confined Markdown glob runner and annotation sanitizer `markdown-lint.yml` inlines byte for byte; also runnable locally |
 | `scripts/changelog_fragments.py` | Shared stdlib-only changelog-fragment CLI (`validate`/`verify`, `check-pr`, `assemble`, `release`) for repositories wiring `fragment-check-command` in `python-ci.yml` or `bash-ci.yml` |
 | `scripts/check_vendored_drift.py` | The drift check `vendored-drift.yml` inlines byte for byte; also runnable locally |

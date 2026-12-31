@@ -1692,6 +1692,7 @@ EGRESS_POLICY_BASELINE = {
     "python-fuzz.yml": "audit",
     "python-package-release.yml": "block",
     "repin.yml": "block",
+    "require-linked-issue.yml": "block",
     "security.yml": "block",
     "stale-actions.yml": "block",
     "threat-model.yml": "audit",
@@ -1711,6 +1712,7 @@ SECRETLESS_BASELINE = {
     "container-release.yml", "dast.yml", "markdown-lint.yml", "node-ci.yml", "node-typecheck.yml", "pages-deploy.yml",
     "parallel-ci.yml", "pin-comments.yml", "pr-title-lint.yml",
     "python-ci.yml", "python-docker-release.yml", "python-fuzz.yml", "python-package-release.yml",
+    "require-linked-issue.yml",
     "security.yml", "stale-actions.yml", "threat-model.yml", "tofu-ci.yml", "token-drift.yml", "vendored-drift.yml",
     "verify-published.yml",
 }  # fmt: skip

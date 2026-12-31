@@ -42,9 +42,13 @@ APPROVED_TERMS = {
 # output that only a gated step sets. A new step must be gated or be added here on purpose.
 BUILD_UNGATED = {
     "Image metadata",
+    "Resolve SOURCE_DATE_EPOCH",
     "Require a non-root user",
     "Check the image",
     "Probe with a read-only root filesystem",
+    "Probe with all capabilities dropped",
+    "Probe with no-new-privileges",
+    "Probe reproducible build",
     "Suppress Trivy secret findings under installed Python package roots",
     "Scan the image with Trivy",
     "Summarize a failed Trivy scan",  # prints rule ids and paths from the scan's SARIF; holds no push ability
@@ -246,9 +250,12 @@ def test_the_local_only_job_has_no_package_write_and_no_publish_step():
 # The checks are one copy of text in two jobs; this holds them identical so they cannot drift.
 SHARED_STEPS = (
     "Image metadata",
+    "Resolve SOURCE_DATE_EPOCH",
     "Require a non-root user",
     "Check the image",
     "Probe with a read-only root filesystem",
+    "Probe with all capabilities dropped",
+    "Probe with no-new-privileges",
     "Suppress Trivy secret findings under installed Python package roots",
     "Scan the image with Trivy",
     "Upload Trivy results to the Security tab",
@@ -373,6 +380,9 @@ def test_a_publishing_leg_tests_the_pushed_image_and_a_non_publishing_leg_the_lo
             "Require a non-root user",
             "Check the image",
             "Probe with a read-only root filesystem",
+            "Probe with all capabilities dropped",
+            "Probe with no-new-privileges",
+            "Probe reproducible build",
             "Scan the image with Trivy",
         )
     ]

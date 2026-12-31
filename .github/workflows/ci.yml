@@ -565,13 +565,16 @@ jobs:
       attestations: write  # likewise: the SLSA provenance record
       security-events: write  # the Trivy SARIF upload, which does run
     with:
-      # normal: ~1 min (p50 1.1, p95 1.3; last ~30 green runs)
-      timeout-minutes: 5
+      # normal: ~3 min (includes two --no-cache reproducible-build passes alongside the primary build and probes)
+      timeout-minutes: 10
       push: false
       dockerfile: fixture/Dockerfile
       context: fixture
       docker-test-command: docker run --rm "$IMAGE" --version
       probe-read-only: true
+      probe-cap-drop-all: true
+      probe-no-new-privileges: true
+      probe-reproducible-build: true
       probe-command: --version
 
   # Which image the two jobs below check, read from ONE file: fixture/gyst-fixture/DIGEST. While it says
@@ -770,6 +773,24 @@ jobs:
       # Dependabot titles it generates from commit history (for example `build(deps-dev): bump ruff from 0.17.3 to
       # 0.17.6`) never match the imperative default. Only this self-call allows them; the default stays strict.
       allow-prefixes: "build(deps):,build(deps-dev):,docker:,ci(deps):,chore(deps):"
+
+  # require-linked-issue.yml at this ref reads this run's pull request title, body, number, author and repository
+  # without checking out the head. On push and workflow_dispatch it proves the documented no-op path.
+  # tests/test_require_linked_issue.py supplies the missing-link, self-reference, comment/code-fence, injection,
+  # oversized and misconfiguration cases that cannot be planted in a permanently green fixture job.
+  fixture-require-linked-issue:
+    name: fixture require linked issue
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
+    uses: ./.github/workflows/require-linked-issue.yml # zizmor: ignore[self-repository]
+    permissions: {}
+    with:
+      # normal: ~1 min
+      timeout-minutes: 5
+      egress-policy-secretless: block
+      # Dependabot pull requests carry no tracked issue link. Only this self-call exempts Dependabot; the reusable
+      # workflow's own default stays empty so callers opt into bot exemptions explicitly.
+      exempt-authors: "dependabot[bot]"
 
   # markdown-lint.yml at this ref in block mode: downloads the pinned rumdl binary through fetch_release with its
   # mandatory SHA-256 and lints fixture/markdown/sample.md (which is outside docs-only-patterns, so changes to the
@@ -1379,7 +1400,7 @@ jobs:
   ci-green:
     name: CI green
     if: always()
-    needs: [changes, actionlint, zizmor, test, coverage, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-pages-deploy, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-markdown-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-node-typecheck, fixture-node-ci, fixture-pin-comments, fixture-stale-actions, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, gyst-threat-model, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
+    needs: [changes, actionlint, zizmor, test, coverage, fixture-ci, fixture-bash, fixture-fuzz, fixture-tofu, fixture-arduino, fixture-package, fixture-sbom, fixture-artifact, fixture-pages, fixture-pages-deploy, fixture-wiki, fixture-release, fixture-pin, fixture-verify, fixture-rescan, fixture-drift, fixture-pr-title-lint, fixture-require-linked-issue, fixture-markdown-lint, fixture-token-drift, fixture-token-drift-live, fixture-token-drift-planted-pin, fixture-token-drift-planted-live, token-drift-control, fixture-node-typecheck, fixture-node-ci, fixture-pin-comments, fixture-stale-actions, fixture-base-image, fixture-repin, fixture-parallel, fixture-gate, fixture-ci-gate-action, fixture-classify-action, rescan-live, fixture-project-sync, fixture-dast, dast-live, gyst-threat-model, fixture-threat-model, fixture-agent-scan, fixture-agent-scan-planted, agent-scan-control]
     runs-on: ubuntu-latest
     # normal: ~1 min (p50 0.2, p95 0.4; last ~30 green runs)
     timeout-minutes: 5
@@ -1412,8 +1433,8 @@ jobs:
         uses: ./.github/actions/ci-gate # zizmor: ignore[self-repository]
         with:
           needs: ${{ toJSON(needs) }}
-          required-jobs: changes actionlint zizmor test coverage fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-markdown-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-node-ci fixture-pin-comments fixture-stale-actions fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
-          skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-markdown-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-node-ci fixture-pin-comments fixture-stale-actions fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
+          required-jobs: changes actionlint zizmor test coverage fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-require-linked-issue fixture-markdown-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-node-ci fixture-pin-comments fixture-stale-actions fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action rescan-live fixture-dast dast-live fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
+          skippable-jobs: fixture-ci fixture-bash fixture-fuzz fixture-package fixture-artifact fixture-tofu fixture-arduino fixture-pages fixture-pages-deploy fixture-wiki fixture-project-sync fixture-release fixture-pin fixture-verify fixture-rescan fixture-drift fixture-pr-title-lint fixture-require-linked-issue fixture-markdown-lint fixture-token-drift fixture-token-drift-live fixture-token-drift-planted-pin fixture-token-drift-planted-live token-drift-control fixture-node-typecheck fixture-node-ci fixture-pin-comments fixture-stale-actions fixture-repin fixture-base-image fixture-parallel fixture-gate fixture-ci-gate-action fixture-classify-action fixture-dast fixture-sbom gyst-threat-model fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control rescan-live dast-live
           classifier-job: changes
           fork-skippable-jobs: fixture-package fixture-artifact fixture-pages fixture-pages-deploy fixture-wiki fixture-release fixture-dast fixture-sbom fixture-threat-model fixture-agent-scan fixture-agent-scan-planted agent-scan-control
           fork-pull-request: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
