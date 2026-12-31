@@ -18,11 +18,20 @@
 #   where      which check names it: pip-audit, dependency-review, trivy
 #   reason     why it is accepted rather than fixed, in plain words
 #   mitigation what limits the exposure meanwhile
-#   accepted   the date the exception was taken (YYYY-MM-DD)
-#   review_by  the date it expires unless renewed; at most 90 days out
-#   owner      who renews or closes it
+#   accepted      the date the exception was taken (YYYY-MM-DD)
+#   review_by     the date it expires unless renewed; at most 90 days out
+#   owner         who renews or closes it
+#   status        optional OpenVEX status: not_affected (default) or under_investigation
+#   justification required for OpenVEX generation when status is not_affected
+#                 (component_not_present, vulnerable_code_not_present,
+#                 vulnerable_code_not_in_execute_path,
+#                 vulnerable_code_cannot_be_controlled_by_adversary,
+#                 inline_mitigations_already_exist)
+#   products      optional list of product PURLs (defaults to GHCR OCI PURLs from repos)
+#   subcomponents optional list of subcomponent PURLs for OpenVEX statements
 #
 # tests/test_risk_register.py checks the shape and the dates.
+# scripts/gen_openvex.py generates OpenVEX v0.2.0 JSON from this file.
 
 # An empty register is the goal. Remove each entry when its exception ends.
 #
