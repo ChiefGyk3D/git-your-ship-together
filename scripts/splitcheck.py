@@ -824,9 +824,26 @@ def _is_ref_dest_line(line: str) -> bool:
             return False
     else:
         limit = min(n, MAX_LINK_DEST_LEN)
-        while i < limit and stripped[i] not in (" ", "\t", "\n", "\r"):
+        depth = 0
+        while i < limit:
+            ch = stripped[i]
+            if ch in (" ", "\t", "\n", "\r"):
+                break
+            if ord(ch) < 0x20 or ord(ch) == 0x7F:
+                return False
+            if ch == "\\" and i + 1 < limit:
+                i += 2
+                continue
+            if ch == "(":
+                depth += 1
+                if depth > MAX_PAREN_DEPTH:
+                    return False
+            elif ch == ")":
+                if depth == 0:
+                    return False
+                depth -= 1
             i += 1
-        if i == 0:
+        if i == 0 or depth != 0:
             return False
     while i < n and stripped[i] in (" ", "\t"):
         i += 1

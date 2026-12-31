@@ -1399,10 +1399,27 @@ def _parse_ref_def(text: str, line_start: int) -> tuple[int, int, int, bool] | N
     else:
         dest_start = k
         limit = min(n, dest_start + MAX_LINK_DEST_LEN)
-        while k < limit and text[k] not in (" ", "\t", "\n", "\r"):
+        depth = 0
+        while k < limit:
+            ch = text[k]
+            if ch in (" ", "\t", "\n", "\r"):
+                break
+            if ord(ch) < 0x20 or ord(ch) == 0x7F:
+                return None
+            if ch == "\\" and k + 1 < limit:
+                k += 2
+                continue
+            if ch == "(":
+                depth += 1
+                if depth > MAX_PAREN_DEPTH:
+                    return None
+            elif ch == ")":
+                if depth == 0:
+                    return None
+                depth -= 1
             k += 1
         dest_end = k
-        if dest_end == dest_start:
+        if dest_end == dest_start or depth != 0:
             return None
 
     # Validate remainder of the destination line: only optional spaces and optional title allowed.
@@ -1941,9 +1958,26 @@ def _is_ref_dest_line(line: str) -> bool:
             return False
     else:
         limit = min(n, MAX_LINK_DEST_LEN)
-        while i < limit and stripped[i] not in (" ", "\t", "\n", "\r"):
+        depth = 0
+        while i < limit:
+            ch = stripped[i]
+            if ch in (" ", "\t", "\n", "\r"):
+                break
+            if ord(ch) < 0x20 or ord(ch) == 0x7F:
+                return False
+            if ch == "\\" and i + 1 < limit:
+                i += 2
+                continue
+            if ch == "(":
+                depth += 1
+                if depth > MAX_PAREN_DEPTH:
+                    return False
+            elif ch == ")":
+                if depth == 0:
+                    return False
+                depth -= 1
             i += 1
-        if i == 0:
+        if i == 0 or depth != 0:
             return False
     while i < n and stripped[i] in (" ", "\t"):
         i += 1

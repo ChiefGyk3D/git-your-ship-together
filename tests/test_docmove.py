@@ -802,6 +802,11 @@ def test_stub_url_encodes_hash_question_percent_and_spaces() -> None:
     assert stub == "Moved to [New#Page?v%1 (final)](../wiki/New%23Page%3Fv%251%20%28final%29.md).\n"
 
 
+def test_lossless_check_rejects_unbalanced_paren_ref_dest_masking() -> None:
+    with pytest.raises(docmove.DocMoveError, match="lossless check failed"):
+        docmove.verify_no_lines_lost(["[ref]:\nfoo)\n"], "[ref]:\nbar)\n", destination="wiki/Out.md")
+
+
 def test_execute_docmove_never_invokes_git_mv_or_git_rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Prove all working-tree writes/unlinks stay descriptor-confined (no git mv/rm path traversal)."""
     repo = _init_repo(tmp_path, {"docs/a.md": "# A\n\nHello.\n"})

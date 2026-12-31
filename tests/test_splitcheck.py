@@ -375,3 +375,20 @@ def test_ref_label_followed_by_heading_does_not_mask_changed_content(tmp_path: P
     assert res.returncode == 1
     assert "MISSING" in res.stdout
     assert "# Critical requirement" in res.stdout
+
+
+def test_ref_dest_unbalanced_parens_does_not_mask_changed_content(tmp_path: Path) -> None:
+    src = tmp_path / "src.md"
+    out = tmp_path / "out.md"
+    src.write_text("[ref]:\nfoo)\n", encoding="utf-8")
+    out.write_text("[ref]:\nbar)\n", encoding="utf-8")
+    res = _run_cli("--source", str(src), "--out", str(out))
+    assert res.returncode == 1
+    assert "MISSING" in res.stdout
+    assert "foo)" in res.stdout
+
+    # Balanced parentheses in a bare destination remain valid link destinations.
+    src.write_text("[ref]:\ndocs/note(1).md\n", encoding="utf-8")
+    out.write_text("[ref]:\nwiki/Note(1).md\n", encoding="utf-8")
+    res_ok = _run_cli("--source", str(src), "--out", str(out))
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
