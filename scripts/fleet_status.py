@@ -101,17 +101,12 @@ GYST_USES = re.compile(
 )
 USES_KEY_LINE = re.compile(r"""^\s*(?:-\s+)*(?:uses|'uses'|"uses")\s*:(?P<after>.*)$""")
 USES_VALUE = re.compile(r"""^(?:\s*(?P<q>['"])(?P<quoted>[^'"\s]+)(?P=q)|\s+(?P<bare>[^\s#]+))(?P<rest>.*)$""")
-FLOW_MAP_START = re.compile(
-    r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)?\{(?P<rest>.*)$"""
-)
-FLOW_SEQ_START = re.compile(
-    r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)?\[(?P<rest>.*)$"""
-)
-EXPLICIT_YAML_KEY = re.compile(r"^\s*(?:-\s*)?\?(?:\s|$)")
-YAML_COMPLEX_CONSTRUCT = re.compile(
-    r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)?(?:&|\*|!!|<<\s*:)"""
-)
-ESCAPED_QUOTED_KEY = re.compile(r"""^\s*(?:-\s*)?"[^"]*\\[^"]*"\s*:""")
+_YAML_KEY_PREFIX = r"""(?:-\s+)*(?:(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)?"""
+FLOW_MAP_START = re.compile(r"^\s*" + _YAML_KEY_PREFIX + r"\{(?P<rest>.*)$")
+FLOW_SEQ_START = re.compile(r"^\s*" + _YAML_KEY_PREFIX + r"\[(?P<rest>.*)$")
+EXPLICIT_YAML_KEY = re.compile(r"^\s*(?:-\s+)*\?(?:\s|$)")
+YAML_COMPLEX_CONSTRUCT = re.compile(r"^\s*" + _YAML_KEY_PREFIX + r"(?:&|\*|!|<<\s*:)")
+ESCAPED_QUOTED_KEY = re.compile(r"""^\s*(?:-\s+)*"[^"]*\\[^"]*"\s*:""")
 FLOW_USES_ENTRY = re.compile(
     r"""(?:^|[\s,{\[])(?:uses|'uses'|"uses")\s*:(?:\s*(?P<q>['"])(?P<quoted>[^'"\s,}\]]+)(?P=q)|\s+(?P<bare>[^\s#,}\]]+))"""
 )

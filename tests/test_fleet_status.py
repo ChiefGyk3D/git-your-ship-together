@@ -2140,3 +2140,32 @@ def test_remote_folded_or_multiline_uses_fails_closed_to_na(tmp_path, remote_use
     }
     assert doc["totals"]["action_pins_behind"] is None
     assert doc["totals"]["unreadable"]["action_pins"] == 1
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "      - name: *anchor\n",
+        "      - name: &anchor value\n",
+        "      - name: !tag value\n",
+        "      - name: !!str value\n",
+        "      - <<: *base\n",
+        "      - with: { uses: step-security/harden-runner@v2.24.1 }\n",
+        "      - steps: [uses: step-security/harden-runner@v2.24.1]\n",
+    ],
+    ids=[
+        "list-key-alias",
+        "list-key-anchor",
+        "list-key-tag",
+        "list-key-double-tag",
+        "list-merge-key",
+        "list-key-flow-map",
+        "list-key-flow-seq",
+    ],
+)
+def test_copilot_5105783339_list_key_anchors_aliases_tags_and_flow_fail_closed(tmp_path, line):
+    wf_dir = tmp_path / "complex-wf"
+    wf_dir.mkdir()
+    (wf_dir / "ci.yml").write_text(f"name: CI\njobs:\n  j:\n    steps:\n{line}", encoding="utf-8")
+    with pytest.raises(fs.LocalReadError):
+        fs.load_canonical_action_pins(wf_dir)
