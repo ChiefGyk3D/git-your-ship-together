@@ -236,6 +236,11 @@ def test_job_gate_permissions_no_checkout_and_harden_runner_intact():
         job["if"] == "github.event.pull_request.user.login == 'dependabot[bot]' "
         "&& github.event.pull_request.head.repo.full_name == github.repository"
     )
+    assert job["concurrency"] == {
+        "group": "dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}",
+        "cancel-in-progress": True,
+    }
+    assert "github.workflow" not in job["concurrency"]["group"]
 
     steps = job["steps"]
     assert not any("actions/checkout" in str(s.get("uses", "")) for s in steps)

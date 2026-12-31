@@ -3049,6 +3049,10 @@ on: pull_request
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   auto-merge:
     uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@<sha> # vX.Y.Z
@@ -3056,6 +3060,11 @@ jobs:
       contents: write        # enable auto-merge on the pull request
       pull-requests: write   # read its Dependabot metadata
 ```
+
+The reusable `auto-merge` job also declares its own per-pull-request
+`concurrency` group (`cancel-in-progress: true`), so an older run cannot race a
+newer run's auto-merge authorization even in callers without workflow-level
+concurrency.
 
 Two settings have to be on, or nothing happens: **Allow auto-merge** in the
 repository (`gh api -X PATCH repos/OWNER/REPO -F allow_auto_merge=true`) and a
@@ -3082,7 +3091,7 @@ PAT), pass its Client ID in `client-id` and its private key in the optional
 ```yaml
 jobs:
   auto-merge:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.4.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@<sha> # vX.Y.Z
     permissions:
       contents: write        # enable auto-merge on the pull request
       pull-requests: write   # read its Dependabot metadata

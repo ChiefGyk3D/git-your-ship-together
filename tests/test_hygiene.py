@@ -111,13 +111,26 @@ FIXED_GROUPS = {
 }
 
 
+# Pull-request automation that mutates PR state (enabling/disabling auto-merge)
+# must serialize per PR and cancel superseded runs so an older run cannot finish
+# cleanup after a newer run has already authorized the updated head. Keyed with
+# a fixed prefix rather than `github.workflow` so it never collides with the
+# caller's own concurrency group.
+PR_CONCURRENCY_GROUPS = {
+    (
+        "dependabot-auto-merge.yml",
+        "auto-merge",
+    ): "dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}",
+}
+
+
 @pytest.mark.parametrize("path", REUSABLE, ids=lambda p: p.name)
 def test_a_reusable_workflow_does_not_declare_concurrency(path):
     """In a called workflow `github.workflow` is the caller's name: the same group would cancel the caller."""
     doc = load(path)
     assert "concurrency" not in doc, f"{path.name}: concurrency belongs to the caller"
     for job_name, job in jobs(doc).items():
-        if (path.name, job_name) in FIXED_GROUPS:
+        if (path.name, job_name) in FIXED_GROUPS or (path.name, job_name) in PR_CONCURRENCY_GROUPS:
             continue
         assert "concurrency" not in job, f"{path.name}: job {job_name!r} declares concurrency"
 
@@ -127,6 +140,16 @@ def test_a_fixed_concurrency_group_is_a_literal_and_never_cancels(name, job_name
     declared = jobs(load(WORKFLOWS / name))[job_name]["concurrency"]
     assert declared == {"group": FIXED_GROUPS[(name, job_name)], "cancel-in-progress": False}, (
         f"{name}: job {job_name!r} must use the literal group {FIXED_GROUPS[(name, job_name)]!r} and never cancel"
+    )
+
+
+@pytest.mark.parametrize(("name", "job_name"), sorted(PR_CONCURRENCY_GROUPS))
+def test_a_pr_concurrency_group_serializes_per_pr_and_cancels_superseded_runs(name, job_name):
+    declared = jobs(load(WORKFLOWS / name))[job_name]["concurrency"]
+    expected = PR_CONCURRENCY_GROUPS[(name, job_name)]
+    assert "github.workflow" not in expected
+    assert declared == {"group": expected, "cancel-in-progress": True}, (
+        f"{name}: job {job_name!r} must serialize per PR with group {expected!r} and cancel-in-progress: true"
     )
 
 
