@@ -297,6 +297,7 @@ def test_a_compliant_repository_passes_every_check():
         "uses-shared-workflows",
         "caller-opt-outs",
         "trivyignore",
+        "dependencies-pinned",
         "risk-exceptions",
         "dependabot-config",
         "dependabot-ecosystem",
