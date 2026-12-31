@@ -2005,6 +2005,11 @@ def test_daybreak_f05_yaml_block_scalar_boundary_under_dash_run_matches_yaml12()
         '      - "uses": step-security/harden-runner@v2.24.1\n',
         '      - uses:"step-security/harden-runner@v2.24.1"\n',
         "      - { uses: step-security/harden-runner@v2.24.1 }\n",
+        "      - { uses: step-security/harden-runner@v2.24.1,\n        id: s1 }\n",
+        "      - {\n          uses: step-security/harden-runner@v2.24.1\n        }\n",
+        "      - ? uses\n        : step-security/harden-runner@v2.24.1\n",
+        "      - &step { uses: step-security/harden-runner@v2.24.1 }\n",
+        '      - "\\u0075ses": step-security/harden-runner@v2.24.1\n',
         "      - uses: |\n          step-security/harden-runner@v2.24.1\n",
         "      - uses:\n          step-security/harden-runner@v2.24.1\n",
     ],
@@ -2014,6 +2019,11 @@ def test_daybreak_f05_yaml_block_scalar_boundary_under_dash_run_matches_yaml12()
         "double-quoted-key",
         "no-space-quoted-value",
         "flow-mapping",
+        "multiline-flow-mapping",
+        "multiline-open-brace-flow",
+        "explicit-yaml-key",
+        "anchored-flow-mapping",
+        "escaped-quoted-key",
         "block-scalar-uses",
         "multiline-uses",
     ],
@@ -2025,7 +2035,18 @@ def test_daybreak_f06_yaml_uses_key_variants_cannot_bypass_pin_checks(tmp_path, 
     with pytest.raises(fs.LocalReadError):
         fs.load_canonical_action_pins(wf_dir)
 
-    # Also verify non-block-scalar forms are detected in remote workflow scanning.
-    if "|\n" not in snippet and "uses:\n" not in snippet:
+    # Also verify single-line and multiline flow-mapping variants are detected in remote workflow scanning.
+    if not any(m in snippet for m in ("|\n", "uses:\n", "? uses", "&step", "\\u0075")):
         found = fs.workflow_action_uses(f"jobs:\n  j:\n    steps:\n{snippet}")
         assert found == [("step-security/harden-runner", "v2.24.1", None)]
+
+
+def test_daybreak_f06_flow_sequence_of_mappings_cannot_bypass_strict_canonical_loader(tmp_path):
+    wf_dir = tmp_path / "flow-seq-wf"
+    wf_dir.mkdir()
+    (wf_dir / "ci.yml").write_text(
+        "name: CI\njobs:\n  j:\n    steps: [{ uses: step-security/harden-runner@v2.24.1 }]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(fs.LocalReadError):
+        fs.load_canonical_action_pins(wf_dir)

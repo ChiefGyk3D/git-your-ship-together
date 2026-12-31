@@ -101,10 +101,19 @@ GYST_USES = re.compile(
 )
 USES_KEY_LINE = re.compile(r"""^\s*(?:-\s*)?(?:uses|'uses'|"uses")\s*:(?P<after>.*)$""")
 USES_VALUE = re.compile(r"""^(?:\s*(?P<q>['"])(?P<quoted>[^'"\s]+)(?P=q)|\s+(?P<bare>[^\s#]+))(?P<rest>.*)$""")
-FLOW_MAPPING_LINE = re.compile(r"^\s*(?:-\s*|[A-Za-z0-9_.-]+\s*:\s*)\{(?P<flow>.*)\}\s*(?:#.*)?$")
-FLOW_USES_KEY = re.compile(r"""(?:^|[\s,])(?:uses|'uses'|"uses")\s*:""")
+FLOW_MAP_START = re.compile(
+    r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)?\{(?P<rest>.*)$"""
+)
+FLOW_SEQ_START = re.compile(
+    r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)\[(?P<rest>.*)$"""
+)
+EXPLICIT_YAML_KEY = re.compile(r"^\s*(?:-\s*)?\?(?:\s|$)")
+YAML_COMPLEX_CONSTRUCT = re.compile(
+    r"""^\s*(?:-\s*|(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")\s*:\s*)?(?:&|\*|!!|<<\s*:)"""
+)
+ESCAPED_QUOTED_KEY = re.compile(r"""^\s*(?:-\s*)?"[^"]*\\[^"]*"\s*:""")
 FLOW_USES_ENTRY = re.compile(
-    r"""(?:^|[\s,])(?:uses|'uses'|"uses")\s*:(?:\s*(?P<q>['"])(?P<quoted>[^'"\s,}]+)(?P=q)|\s+(?P<bare>[^\s#,}]+))"""
+    r"""(?:^|[\s,{])(?:uses|'uses'|"uses")\s*:(?:\s*(?P<q>['"])(?P<quoted>[^'"\s,}]+)(?P=q)|\s+(?P<bare>[^\s#,}]+))"""
 )
 ACTION_REF = re.compile(
     r"^(?P<owner>[A-Za-z0-9][A-Za-z0-9._-]{0,99})/(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]{0,99})"
@@ -414,6 +423,38 @@ def _parse_uses_target(target: str, rest: str, *, strict: bool) -> tuple[str, st
     return action_repo, ref, version
 
 
+def _has_unquoted_brace(text: str) -> bool:
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or text[i - 1].isspace()):
+                return False
+            elif ch == "{":
+                return True
+        i += 1
+    return False
+
+
 def workflow_action_uses(text: str, *, strict: bool = False) -> list[tuple[str, str, str | None]]:
     """Return (action_repo, ref, version_comment) for direct external `uses:` lines, skipping block scalars."""
     found: list[tuple[str, str, str | None]] = []
@@ -429,6 +470,10 @@ def workflow_action_uses(text: str, *, strict: bool = False) -> list[tuple[str, 
         stripped = line.lstrip(" ")
         if not stripped or stripped.startswith("#"):
             continue
+        if strict and (
+            EXPLICIT_YAML_KEY.match(line) or YAML_COMPLEX_CONSTRUCT.match(line) or ESCAPED_QUOTED_KEY.match(line)
+        ):
+            raise LocalReadError("unsupported YAML construct in canonical workflow")
         uses_match = USES_KEY_LINE.match(line)
         if uses_match:
             val_match = USES_VALUE.match(uses_match.group("after"))
@@ -445,18 +490,31 @@ def workflow_action_uses(text: str, *, strict: bool = False) -> list[tuple[str, 
             if parsed is not None:
                 found.append(parsed)
             continue
-        flow_match = FLOW_MAPPING_LINE.match(line)
-        if flow_match:
-            flow = flow_match.group("flow")
-            matched_any = False
-            for entry in FLOW_USES_ENTRY.finditer(flow):
-                matched_any = True
+        flow_map = FLOW_MAP_START.match(line)
+        if flow_map:
+            rest = flow_map.group("rest")
+            if strict:
+                if not re.fullmatch(r"\s*\}\s*(?:#.*)?", rest):
+                    raise LocalReadError("non-empty YAML flow mapping is not allowed in canonical workflow")
+                continue
+            for entry in FLOW_USES_ENTRY.finditer(rest):
                 target = entry.group("quoted") if entry.group("quoted") is not None else entry.group("bare")
-                parsed = _parse_uses_target(target, "", strict=strict)
+                parsed = _parse_uses_target(target, "", strict=False)
                 if parsed is not None:
                     found.append(parsed)
-            if strict and not matched_any and FLOW_USES_KEY.search(flow):
-                raise LocalReadError("unparseable flow-mapping uses: value in canonical workflow")
+            continue
+        flow_seq = FLOW_SEQ_START.match(line)
+        if flow_seq:
+            rest = flow_seq.group("rest")
+            if strict:
+                if _has_unquoted_brace(rest):
+                    raise LocalReadError("flow mapping inside flow sequence is not allowed in canonical workflow")
+                continue
+            for entry in FLOW_USES_ENTRY.finditer(rest):
+                target = entry.group("quoted") if entry.group("quoted") is not None else entry.group("bare")
+                parsed = _parse_uses_target(target, "", strict=False)
+                if parsed is not None:
+                    found.append(parsed)
             continue
         block_match = BLOCK_SCALAR_LINE.match(line)
         if block_match:
