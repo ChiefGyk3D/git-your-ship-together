@@ -159,6 +159,8 @@ publish).
 | `scripts/doppler-ci-set.sh` | Set one Doppler secret without the value touching a command line |
 | `.github/requirements/` | `pip-audit` and `semgrep`: the one-line `.in` and the hash lock `security.yml` carries inline |
 | `scripts/tool_locks.py` | Resolves those locks (`--relock`, enforcing a 7-day `--exclude-newer` cooldown by default; override with `--cooldown-days` or `--exclude-newer`) and copies them into their workflows; `--check` fails on a difference |
+| `scripts/docmove.py` | Registry-driven documentation mover, ordered merger, Markdown link rewriter (leaving fenced, inline, and indented code untouched while handling two-line reference definitions and wiki-style links), literal-path rewriter, deterministic report writer, and lossless verifier; stdlib only |
+| `scripts/splitcheck.py` | Lossless line-coverage verifier for split, moved, and merged Markdown documents (direct `--source`/`--out` or `--before`/`--after`, or registry-driven `--repo`/`--map`/`--ref` against git); ignores blank lines, provenance comments, and link-only edits outside code blocks; stdlib only |
 | `scripts/gen_wiki.py` | Builds this wiki from `docs/wiki/` and renders each workflow's inputs table from its YAML |
 | `fixture/` | The smallest project that exercises every job |
 | `tests/` | The [contract](Testing-and-the-contract.md), as pytest |
