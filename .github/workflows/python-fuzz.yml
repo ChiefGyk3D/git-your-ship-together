@@ -21,17 +21,18 @@
 # contract is in the README ("Fuzzing Python code").
 #
 # Corpus persistence (issue #120) uses a dedicated non-SemVer GitHub Release
-# asset (default tag `fuzz-corpus`) and never the Actions cache. Archives are
-# content-addressed (`<prefix>-<sha256>.tar.gz`) and referenced by a single
-# atomic pointer sidecar (`<prefix>.tar.gz.sha256`), preventing split-upload
-# mismatches. The `fuzz` job holds `contents: read` only and seeds read-only
-# from the release asset on every run. Only on trusted default-branch `push`,
+# (default tag `fuzz-corpus`) and never the Actions cache. Published snapshots
+# are immutable, monotonically numbered, content-addressed release assets
+# (`<prefix>-<12-digit-gen>-<sha256>.tar.gz`, uploaded without `--clobber`),
+# so readers atomically select the newest `uploaded` generation with zero
+# missing-pointer or split-asset window. The `fuzz` job holds `contents: read`
+# only and seeds read-only on every run. Only on trusted default-branch `push`,
 # `schedule`, or `workflow_dispatch` runs (never `pull_request`) does `fuzz`
 # minimize, bound, and stage the corpus as a 1-day workflow artifact, and only
 # then does the separate checkout-free `persist-corpus` job (`contents: write`,
 # serialized per release tag) verify the artifact digest and archive bounds,
-# union any concurrently published seeds, upload the immutable archive first,
-# swap the pointer sidecar second, and prune superseded archives.
+# union any concurrently published seeds across all targets, publish the next
+# immutable generation, and prune archives older than the retention window.
 #
 # Atheris is installed from a pinned version under --require-hashes. It
 # publishes manylinux wheels for x86_64 only (CPython 3.12 to 3.14 at 3.1.0,
@@ -91,7 +92,7 @@ on:
         type: string
         default: fuzz-corpus
       corpus-asset-prefix:
-        description: Asset filename prefix (`<prefix>-<sha256>.tar.gz` and `<prefix>.tar.gz.sha256`). Set a distinct value per caller job or matrix leg when invoking `python-fuzz.yml` more than once in the same repository. Must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+        description: Asset filename prefix (`<prefix>-<12-digit-gen>-<sha256>.tar.gz`). Set a distinct value per caller job or matrix leg when invoking `python-fuzz.yml` more than once in the same repository. Must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
         type: string
         default: fuzz-corpus
       corpus-max-files:
@@ -292,9 +293,7 @@ jobs:
           mkdir -p "$CORPUS_WORK_DIR" "$CORPUS_SEED_DIR" "$CORPUS_DL_DIR"
           chmod 0700 "$CORPUS_WORK_DIR" "$CORPUS_SEED_DIR" "$CORPUS_DL_DIR"
 
-          sha_name="${ASSET_PREFIX}.tar.gz.sha256"
           resp_file="$CORPUS_DL_DIR/release-response.http"
-          assets_json="$CORPUS_DL_DIR/release-assets.json"
 
           fetch_and_verify() {
             rm -rf "${CORPUS_DL_DIR:?}/"*
@@ -303,17 +302,15 @@ jobs:
             api_rc=$?
             set -e
             export RESP_FILE="$resp_file"
-            export ASSETS_JSON="$assets_json"
             export API_RC="$api_rc"
-            export SHA_NAME="$sha_name"
             set +e
             status_action=$(python3 - <<'PY'
           import json, os, re, sys
 
           resp_path = os.environ["RESP_FILE"]
-          assets_out = os.environ["ASSETS_JSON"]
           api_rc = int(os.environ["API_RC"])
-          sha_name = os.environ["SHA_NAME"]
+          prefix = os.environ["ASSET_PREFIX"]
+          max_total = int(os.environ["MAX_TOTAL_BYTES"])
 
           if api_rc not in (0, 1):
               sys.stderr.write(f"gh api failed with non-HTTP exit code {api_rc}\n")
@@ -367,41 +364,42 @@ jobs:
               sys.stderr.write("release JSON missing assets list\n")
               sys.exit(2)
 
-          by_name = {}
+          pat = re.compile(rf"^{re.escape(prefix)}-([0-9]{{12}})-([0-9a-f]{{64}})\.tar\.gz$")
+          candidates: list[tuple[int, int, str, str]] = []
+          seen_names: set[str] = set()
           for item in assets:
               if not isinstance(item, dict):
                   continue
               name = item.get("name")
               if not isinstance(name, str):
                   continue
-              if name in by_name:
+              if name in seen_names:
                   sys.stderr.write(f"duplicate asset {name} on corpus release\n")
                   sys.exit(2)
-              by_name[name] = item
+              seen_names.add(name)
+              m = pat.fullmatch(name)
+              if not m:
+                  continue
+              if item.get("state") != "uploaded":
+                  continue
+              sz = item.get("size")
+              if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0 or sz > max_total + 1048576:
+                  sys.stderr.write(f"corpus archive {name} size is out of bounds\n")
+                  sys.exit(2)
+              aid = item.get("id")
+              aid_num = aid if isinstance(aid, int) and not isinstance(aid, bool) else 0
+              candidates.append((int(m.group(1)), aid_num, m.group(2), name))
 
-          if sha_name not in by_name:
+          if not candidates:
               print("EMPTY_NO_ASSETS")
               sys.exit(0)
-
-          sha_item = by_name[sha_name]
-          if sha_item.get("state") != "uploaded":
-              sys.stderr.write("corpus sha256 pointer asset is not in uploaded state\n")
-              sys.exit(3)
-          sha_size = sha_item.get("size")
-          if not isinstance(sha_size, int) or isinstance(sha_size, bool) or sha_size <= 0 or sha_size > 1024:
-              sys.stderr.write("corpus sha256 pointer size is out of bounds\n")
-              sys.exit(2)
-
-          with open(assets_out, "w", encoding="utf-8") as fh:
-              json.dump(by_name, fh)
-          print("DOWNLOAD")
+          candidates.sort(key=lambda row: (row[0], row[1]))
+          _, _, digest, archive_name = candidates[-1]
+          print(f"DOWNLOAD {digest} {archive_name}")
           PY
             )
             inspect_rc=$?
             set -e
-            if [ "$inspect_rc" -eq 3 ]; then
-              return 3
-            fi
             if [ "$inspect_rc" -ne 0 ]; then
               echo "::error title=fuzz corpus::failed to inspect corpus release '$CORPUS_TAG'"
               return 2
@@ -412,75 +410,27 @@ jobs:
               return 0
             fi
             if [ "$status_action" = "EMPTY_NO_ASSETS" ]; then
-              echo "No corpus pointer '$sha_name' on '$CORPUS_TAG'; starting from an empty corpus."
+              echo "No uploaded corpus generation for prefix '$ASSET_PREFIX' on '$CORPUS_TAG'; starting from an empty corpus."
               echo "seed_sha256=" >> "$GITHUB_OUTPUT"
               return 0
             fi
 
-            # Step 1: download the atomic pointer sidecar first and resolve the immutable archive name.
-            timeout --kill-after=10 120 gh release download "$CORPUS_TAG" --repo "$REPO" \
-              --dir "$CORPUS_DL_DIR" \
-              --pattern "$sha_name" \
-              --clobber
+            read -r _ expected_digest archive_name <<< "$status_action"
+            rm -f "$resp_file"
 
+            # Download the single immutable content-addressed generation; a transient download
+            # failure returns 3 so the outer loop retries once against a fresh API listing.
             set +e
-            resolved=$(python3 - <<'PY'
-          import json, os, re, stat, sys
-
-          dl_dir = os.environ["CORPUS_DL_DIR"]
-          assets_path = os.environ["ASSETS_JSON"]
-          prefix = os.environ["ASSET_PREFIX"]
-          sha_name = os.environ["SHA_NAME"]
-          max_total = int(os.environ["MAX_TOTAL_BYTES"])
-
-          flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-          fd = os.open(os.path.join(dl_dir, sha_name), flags)
-          try:
-              st = os.fstat(fd)
-              if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 1024:
-                  sys.stderr.write("sha256 pointer file is invalid\n")
-                  sys.exit(2)
-              with os.fdopen(fd, "rb") as fh:
-                  fd = -1
-                  sha_text = fh.read(1025).decode("ascii")
-          finally:
-              if fd >= 0:
-                  os.close(fd)
-
-          pat = rf"^([0-9a-f]{{64}})  ({re.escape(prefix)}-\1\.tar\.gz)\r?\n?$"
-          m = re.fullmatch(pat, sha_text)
-          if not m:
-              sys.stderr.write("malformed sha256 pointer or non-content-addressed archive filename\n")
-              sys.exit(2)
-          digest, archive_name = m.group(1), m.group(2)
-
-          with open(assets_path, "r", encoding="utf-8") as fh:
-              by_name = json.load(fh)
-          arch = by_name.get(archive_name)
-          if not isinstance(arch, dict) or arch.get("state") != "uploaded":
-              sys.stderr.write(f"referenced immutable archive {archive_name} missing or not uploaded\n")
-              sys.exit(3)
-          arch_size = arch.get("size")
-          if not isinstance(arch_size, int) or isinstance(arch_size, bool) or arch_size <= 0 or arch_size > max_total + 1048576:
-              sys.stderr.write("referenced archive size is out of bounds\n")
-              sys.exit(2)
-          print(f"{digest} {archive_name}")
-          PY
-            )
-            resolve_rc=$?
-            set -e
-            if [ "$resolve_rc" -ne 0 ]; then
-              return "$resolve_rc"
-            fi
-            read -r expected_digest archive_name <<< "$resolved"
-
-            # Step 2: download the immutable content-addressed archive referenced by the pointer.
             timeout --kill-after=10 120 gh release download "$CORPUS_TAG" --repo "$REPO" \
               --dir "$CORPUS_DL_DIR" \
-              --pattern "$archive_name" \
-              --clobber
+              --pattern "$archive_name"
+            dl_rc=$?
+            set -e
+            if [ "$dl_rc" -ne 0 ]; then
+              echo "::warning title=fuzz corpus::download of $archive_name exited $dl_rc"
+              return 3
+            fi
 
-            rm -f "$resp_file" "$assets_json"
             export ARCHIVE_NAME="$archive_name"
             export EXPECTED_DIGEST="$expected_digest"
             set +e
@@ -491,7 +441,6 @@ jobs:
           work_dir = os.environ["CORPUS_WORK_DIR"]
           seed_dir = os.environ["CORPUS_SEED_DIR"]
           archive_name = os.environ["ARCHIVE_NAME"]
-          sha_name = os.environ["SHA_NAME"]
           expected_digest = os.environ["EXPECTED_DIGEST"]
           max_files = int(os.environ["MAX_FILES"])
           max_file_bytes = int(os.environ["MAX_FILE_BYTES"])
@@ -502,7 +451,7 @@ jobs:
           gh_out = os.environ["GITHUB_OUTPUT"]
 
           present = sorted(os.listdir(dl_dir))
-          if present != sorted([archive_name, sha_name]):
+          if present != [archive_name]:
               sys.stderr.write(f"unexpected files downloaded: {present}\n")
               sys.exit(2)
 
@@ -688,8 +637,8 @@ jobs:
           }
 
           set +e
-          fetch_and_verify
-          rc=$?
+          rc=0
+          fetch_and_verify || rc=$?
           set -e
           if [ "$rc" -eq 3 ]; then
             echo "::warning title=fuzz corpus::corpus asset state or digest mismatch; retrying once after 2s in case a publish is in flight"
@@ -697,8 +646,8 @@ jobs:
             rm -rf "$CORPUS_WORK_DIR" "$CORPUS_SEED_DIR" "$CORPUS_DL_DIR"
             mkdir -p "$CORPUS_WORK_DIR" "$CORPUS_SEED_DIR" "$CORPUS_DL_DIR"
             chmod 0700 "$CORPUS_WORK_DIR" "$CORPUS_SEED_DIR" "$CORPUS_DL_DIR"
-            fetch_and_verify
-            rc=$?
+            rc=0
+            fetch_and_verify || rc=$?
           fi
           rm -rf "$CORPUS_DL_DIR"
           exit "$rc"
@@ -1119,9 +1068,10 @@ jobs:
   # No checkout and no caller code: holds `contents: write` solely to update
   # the dedicated rolling non-SemVer corpus prerelease on trusted default-branch
   # runs after verifying the staged artifact's digest and tar member bounds.
-  # Uploads content-addressed `<prefix>-<sha256>.tar.gz` first, swaps the atomic
-  # `<prefix>.tar.gz.sha256` pointer second, and unions concurrently published
-  # seeds under the per-tag concurrency lock.
+  # Unions concurrently published seeds across all targets under the per-tag
+  # concurrency lock, publishes one immutable generation asset
+  # (`<prefix>-<12-digit-gen>-<sha256>.tar.gz`) without `--clobber`, and prunes
+  # only generations outside the 3-generation / 15-minute retention window.
   persist-corpus:
     name: Persist fuzz corpus
     needs: [fuzz]
@@ -1445,107 +1395,84 @@ jobs:
           )
           rm -f "$resp_file"
 
-          final_archive_name="$archive_name"
           final_archive_path="$IN_DIR/$archive_name"
-          final_sha_path="$IN_DIR/$sha_name"
           final_sha="$EXPECTED_SHA256"
+          pub_dir="$RUNNER_TEMP/persist-pub"
+          rm -rf "$pub_dir"
+          mkdir -p "$pub_dir"
+          chmod 0700 "$pub_dir"
 
           if [ "$release_state" = "CREATE" ]; then
+            pub_name="${ASSET_PREFIX}-000000000001-${final_sha}.tar.gz"
+            pub_path="$pub_dir/$pub_name"
+            cp "$final_archive_path" "$pub_path"
+            chmod 0600 "$pub_path"
             timeout --kill-after=10 120 gh release create "$CORPUS_TAG" \
               --repo "$REPO" \
               --target "$DEFAULT_BRANCH" \
               --prerelease \
               --title "Fuzz corpus ($CORPUS_TAG)" \
               --notes "Automated rolling fuzz corpus archive managed by python-fuzz.yml." \
-              "$final_archive_path" "$final_sha_path"
-          else
-            # Check for a concurrent default-branch publish since `fuzz` seeded; if one exists,
-            # union its verified seeds with our staged seeds under this concurrency lock so
-            # neither run's discoveries are lost.
-            live_dir="$RUNNER_TEMP/persist-live-dl"
-            union_dir="$RUNNER_TEMP/persist-union"
-            rm -rf "$live_dir" "$union_dir"
-            mkdir -p "$live_dir" "$union_dir"
-            chmod 0700 "$live_dir" "$union_dir"
-            export LIVE_DIR="$live_dir"
-            export UNION_DIR="$union_dir"
+              "$pub_path"
+            rm -rf "$pub_dir" "$live_assets_json"
+            echo "Created corpus release '$CORPUS_TAG' with generation '$pub_name' (sha256=$final_sha)."
+            exit 0
+          fi
 
-            has_live_pointer=$(python3 - <<'PY'
-          import json, os
+          # Existing prerelease: inspect the newest uploaded generation for this prefix.
+          # If another default-branch run published since `fuzz` seeded, download and union
+          # all targets' verified seeds under this concurrency lock so no discoveries are lost.
+          live_dir="$RUNNER_TEMP/persist-live-dl"
+          union_dir="$RUNNER_TEMP/persist-union"
+          rm -rf "$live_dir" "$union_dir"
+          mkdir -p "$live_dir" "$union_dir"
+          chmod 0700 "$live_dir" "$union_dir"
+          export LIVE_DIR="$live_dir"
+          export UNION_DIR="$union_dir"
+
+          live_meta=$(python3 - <<'PY'
+          import json, os, re, sys
+
           with open(os.environ["LIVE_ASSETS_JSON"], "r", encoding="utf-8") as fh:
               assets = json.load(fh)
-          sha_name = os.environ["SHA_NAME"]
-          found = any(isinstance(a, dict) and a.get("name") == sha_name and a.get("state") == "uploaded" for a in assets)
-          print("yes" if found else "no")
-          PY
-            )
-
-            if [ "$has_live_pointer" = "yes" ]; then
-              timeout --kill-after=10 120 gh release download "$CORPUS_TAG" --repo "$REPO" \
-                --dir "$live_dir" \
-                --pattern "$sha_name" \
-                --clobber
-
-              live_target=$(python3 - <<'PY'
-          import json, os, re, stat, sys
-
-          live_dir = os.environ["LIVE_DIR"]
           prefix = os.environ["ASSET_PREFIX"]
-          sha_name = os.environ["SHA_NAME"]
-          seed_sha = os.environ["SEED_SHA256"]
-          staged_sha = os.environ["EXPECTED_SHA256"]
           max_total = int(os.environ["MAX_TOTAL_BYTES"])
+          pat = re.compile(rf"^{re.escape(prefix)}-([0-9]{{12}})-([0-9a-f]{{64}})\.tar\.gz$")
+          candidates: list[tuple[int, int, str, str]] = []
+          for item in assets:
+              if not isinstance(item, dict) or item.get("state") != "uploaded":
+                  continue
+              name = item.get("name")
+              if not isinstance(name, str):
+                  continue
+              m = pat.fullmatch(name)
+              if not m:
+                  continue
+              sz = item.get("size")
+              if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0 or sz > max_total + 1048576:
+                  continue
+              aid = item.get("id")
+              aid_num = aid if isinstance(aid, int) and not isinstance(aid, bool) else 0
+              candidates.append((int(m.group(1)), aid_num, m.group(2), name))
 
-          flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-          fd = os.open(os.path.join(live_dir, sha_name), flags)
-          try:
-              st = os.fstat(fd)
-              if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 1024:
-                  print("SKIP")
-                  sys.exit(0)
-              with os.fdopen(fd, "rb") as fh:
-                  fd = -1
-                  txt = fh.read(1025).decode("ascii", errors="replace")
-          finally:
-              if fd >= 0:
-                  os.close(fd)
-
-          pat = rf"^([0-9a-f]{{64}})  ({re.escape(prefix)}-\1\.tar\.gz)\r?\n?$"
-          m = re.fullmatch(pat, txt)
-          if not m:
-              print("SKIP")
+          if not candidates:
+              print("0 NONE NONE")
               sys.exit(0)
-          live_sha, live_arch = m.group(1), m.group(2)
-          if live_sha == seed_sha or live_sha == staged_sha:
-              print("SKIP")
-              sys.exit(0)
-          with open(os.environ["LIVE_ASSETS_JSON"], "r", encoding="utf-8") as fh:
-              assets = json.load(fh)
-          match = next(
-              (a for a in assets if isinstance(a, dict) and a.get("name") == live_arch and a.get("state") == "uploaded"),
-              None,
-          )
-          if not match:
-              print("SKIP")
-              sys.exit(0)
-          sz = match.get("size")
-          if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0 or sz > max_total + 1048576:
-              print("SKIP")
-              sys.exit(0)
-          print(f"{live_sha} {live_arch}")
+          candidates.sort(key=lambda row: (row[0], row[1]))
+          max_gen, _, live_sha, live_arch = candidates[-1]
+          print(f"{max_gen} {live_sha} {live_arch}")
           PY
-              )
+          )
+          read -r max_gen live_sha live_arch <<< "$live_meta"
 
-              if [ "$live_target" != "SKIP" ]; then
-                read -r live_sha live_arch <<< "$live_target"
-                timeout --kill-after=10 120 gh release download "$CORPUS_TAG" --repo "$REPO" \
-                  --dir "$live_dir" \
-                  --pattern "$live_arch" \
-                  --clobber
+          if [ "$live_sha" != "NONE" ] && [ "$live_sha" != "$SEED_SHA256" ] && [ "$live_sha" != "$EXPECTED_SHA256" ]; then
+            timeout --kill-after=10 120 gh release download "$CORPUS_TAG" --repo "$REPO" \
+              --dir "$live_dir" \
+              --pattern "$live_arch"
 
-                export LIVE_SHA="$live_sha"
-                export LIVE_ARCH="$live_arch"
-                merged_info=$(python3 - <<'PY'
+            export LIVE_SHA="$live_sha"
+            export LIVE_ARCH="$live_arch"
+            merged_info=$(python3 - <<'PY'
           import gzip, hashlib, io, os, re, stat, sys, tarfile
 
           in_dir = os.environ["IN_DIR"]
@@ -1554,8 +1481,6 @@ jobs:
           staged_arch = os.environ["ARCHIVE_NAME"]
           live_arch = os.environ["LIVE_ARCH"]
           live_sha = os.environ["LIVE_SHA"]
-          prefix = os.environ["ASSET_PREFIX"]
-          sha_name = os.environ["SHA_NAME"]
           max_files = int(os.environ["MAX_FILES"])
           max_file_bytes = int(os.environ["MAX_FILE_BYTES"])
           max_total_bytes = int(os.environ["MAX_TOTAL_BYTES"])
@@ -1656,12 +1581,10 @@ jobs:
                                       os.close(wfd)
                               tmap[sha] = (len(data), dst)
 
-          # Load staged archive first (authoritative active targets), then union concurrent live seeds
-          # for those active targets.
+          # Union all targets across both staged and concurrently published live archives so
+          # a target that discovered seeds only in the concurrent run is never dropped.
           load_archive(os.path.join(in_dir, staged_arch))
-          active_targets = set(per_target.keys())
           load_archive(live_path)
-          per_target = {k: v for k, v in per_target.items() if k in active_targets}
 
           queues: dict[str, list[tuple[int, str, str]]] = {}
           for tkey in sorted(per_target):
@@ -1690,7 +1613,7 @@ jobs:
               idx += 1
 
           selected.sort(key=lambda row: row[0])
-          tmp_out = os.path.join(union_dir, ".tmp-union.tar.gz")
+          tmp_out = os.path.join(union_dir, "merged.tar.gz")
           wfd = os.open(tmp_out, flags_w, 0o600)
           try:
               with os.fdopen(wfd, "wb") as raw_fh:
@@ -1722,70 +1645,70 @@ jobs:
                   if not chunk:
                       break
                   mh.update(chunk)
-          merged_sha = mh.hexdigest()
-          merged_name = f"{prefix}-{merged_sha}.tar.gz"
-          merged_path = os.path.join(union_dir, merged_name)
-          merged_sha_path = os.path.join(union_dir, sha_name)
-          os.rename(tmp_out, merged_path)
-
-          sfd = os.open(merged_sha_path, flags_w, 0o600)
-          try:
-              with os.fdopen(sfd, "wb") as sf:
-                  sfd = -1
-                  sf.write(f"{merged_sha}  {merged_name}\n".encode("ascii"))
-          finally:
-              if sfd >= 0:
-                  os.close(sfd)
-          print(f"{merged_sha} {merged_name} {merged_path} {merged_sha_path}")
-          PY
-                )
-                read -r final_sha final_archive_name final_archive_path final_sha_path <<< "$merged_info"
-                echo "Merged concurrent live corpus ($live_sha) with staged corpus ($EXPECTED_SHA256) -> $final_sha."
-              fi
-            fi
-
-            # Atomic pointer protocol: upload the immutable content-addressed archive first
-            # (never clobbering an already-uploaded identical immutable archive), then swap
-            # the single pointer sidecar second.
-            export FINAL_ARCHIVE_NAME="$final_archive_name"
-            archive_already_present=$(python3 - <<'PY'
-          import json, os
-          with open(os.environ["LIVE_ASSETS_JSON"], "r", encoding="utf-8") as fh:
-              assets = json.load(fh)
-          keep = os.environ["FINAL_ARCHIVE_NAME"]
-          found = any(isinstance(a, dict) and a.get("name") == keep and a.get("state") == "uploaded" for a in assets)
-          print("yes" if found else "no")
+          print(f"{mh.hexdigest()} {tmp_out}")
           PY
             )
-            if [ "$archive_already_present" != "yes" ]; then
-              timeout --kill-after=10 120 gh release upload "$CORPUS_TAG" \
-                --repo "$REPO" \
-                "$final_archive_path"
-            fi
-            timeout --kill-after=10 120 gh release upload "$CORPUS_TAG" \
-              --repo "$REPO" \
-              --clobber \
-              "$final_sha_path"
+            read -r final_sha final_archive_path <<< "$merged_info"
+            echo "Merged concurrent live corpus ($live_sha) with staged corpus ($EXPECTED_SHA256) -> $final_sha."
+          fi
 
-            # Best-effort garbage collection of superseded immutable archives for this prefix only.
-            mapfile -t stale_assets < <(python3 - <<'PY'
-          import json, os, re
+          if [ "$live_sha" = "$final_sha" ]; then
+            echo "Corpus unchanged (sha256=$final_sha matches latest generation); skipping upload."
+            rm -rf "$live_dir" "$union_dir" "$pub_dir" "$live_assets_json"
+            exit 0
+          fi
+
+          # Publish one immutable, monotonically numbered generation without overwriting existing assets.
+          next_gen=$(printf '%012d' "$((10#$max_gen + 1))")
+          pub_name="${ASSET_PREFIX}-${next_gen}-${final_sha}.tar.gz"
+          pub_path="$pub_dir/$pub_name"
+          cp "$final_archive_path" "$pub_path"
+          chmod 0600 "$pub_path"
+          timeout --kill-after=10 120 gh release upload "$CORPUS_TAG" \
+            --repo "$REPO" \
+            "$pub_path"
+
+          # Best-effort retention cleanup for this prefix: keep the newest 3 generations
+          # (the newly published one plus the 2 prior generations) AND never delete any
+          # generation created within the last 15 minutes so in-flight readers are never disrupted.
+          mapfile -t stale_assets < <(python3 - <<'PY'
+          import datetime, json, os, re
+
           with open(os.environ["LIVE_ASSETS_JSON"], "r", encoding="utf-8") as fh:
               assets = json.load(fh)
           prefix = os.environ["ASSET_PREFIX"]
-          keep = os.environ["FINAL_ARCHIVE_NAME"]
-          pat = re.compile(rf"^{re.escape(prefix)}-[0-9a-f]{{64}}\.tar\.gz$")
+          pat = re.compile(rf"^{re.escape(prefix)}-([0-9]{{12}})-([0-9a-f]{{64}})\.tar\.gz$")
+          now = datetime.datetime.now(datetime.timezone.utc)
+          grace = datetime.timedelta(minutes=15)
+
+          prior: list[tuple[int, str, str]] = []
           for item in assets:
-              if isinstance(item, dict):
-                  name = item.get("name")
-                  if isinstance(name, str) and pat.fullmatch(name) and name != keep:
-                      print(name)
+              if not isinstance(item, dict):
+                  continue
+              name = item.get("name")
+              if not isinstance(name, str):
+                  continue
+              m = pat.fullmatch(name)
+              if not m:
+                  continue
+              prior.append((int(m.group(1)), str(item.get("created_at") or ""), name))
+
+          # Keep the 2 newest prior generations (plus the newly uploaded one = 3 total).
+          prior.sort(key=lambda row: row[0], reverse=True)
+          for _, created_raw, name in prior[2:]:
+              if not created_raw:
+                  continue
+              try:
+                  created = datetime.datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+              except ValueError:
+                  continue
+              if now - created >= grace:
+                  print(name)
           PY
-            )
-            for stale in "${stale_assets[@]}"; do
-              timeout --kill-after=10 60 gh release delete-asset "$CORPUS_TAG" "$stale" --repo "$REPO" --yes || \
-                echo "::warning title=fuzz corpus::failed to prune superseded archive $stale"
-            done
-            rm -rf "$live_dir" "$union_dir" "$live_assets_json"
-          fi
-          echo "Published corpus release '$CORPUS_TAG' assets '$final_archive_name' and '$sha_name' (sha256=$final_sha)."
+          )
+          for stale in "${stale_assets[@]}"; do
+            timeout --kill-after=10 60 gh release delete-asset "$CORPUS_TAG" "$stale" --repo "$REPO" --yes || \
+              echo "::warning title=fuzz corpus::failed to prune expired generation $stale"
+          done
+          rm -rf "$live_dir" "$union_dir" "$pub_dir" "$live_assets_json"
+          echo "Published corpus release '$CORPUS_TAG' generation '$pub_name' (sha256=$final_sha)."

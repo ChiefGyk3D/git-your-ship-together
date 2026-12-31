@@ -1,26 +1,24 @@
 """PR-unwritable fuzz corpus persistence in python-fuzz.yml (issue #120).
 
-Verifies the dedicated GitHub prerelease asset design (zero Actions cache):
-- `fuzz` holds `contents: read` only, seeds read-only from the rolling prerelease
-  content-addressed archive referenced by its atomic pointer sidecar, and stages
-  a digest-bound 1-day artifact only on trusted default-branch `push`, `schedule`,
-  or `workflow_dispatch` runs (never `pull_request`).
+Verifies the dedicated GitHub prerelease asset design (zero Actions cache,
+zero `--clobber`):
+- `fuzz` holds `contents: read` only, selects the newest `uploaded` immutable
+  generation (`<prefix>-<12-digit-gen>-<sha256>.tar.gz`), verifies its SHA-256
+  and bounded USTAR members, and stages a digest-bound 1-day artifact only on
+  trusted default-branch `push`, `schedule`, or `workflow_dispatch` runs (never
+  `pull_request`).
 - `persist-corpus` checks out nothing, runs no caller code, uses a fixed
   GitHub-only egress allow-list and tag-scoped non-cancelling concurrency, and
   holds `contents: write` strictly to update a dedicated non-SemVer prerelease:
-  it unions concurrently published seeds under the lock, uploads the immutable
-  content-addressed archive first, swaps the pointer sidecar second, and prunes
-  superseded archives for that prefix.
-- Every bash/Python script is executed against stub `gh` and `python` binaries to
-  prove trust boundaries, case-sensitive default-branch checks, SemVer and
-  non-prerelease refusals, strict 404/exit-code validation, SHA-256 verification,
-  bounded streaming tar/USTAR extraction safety (rejecting PAX headers, symlinks,
-  traversal, and content-hash mismatches), fair-share round-robin bounding, and
-  per-target merge carry-forward.
+  it unions concurrently published seeds across all targets under the lock,
+  publishes one immutable monotonically numbered generation without `--clobber`,
+  and prunes only generations outside the 3-generation / 15-minute retention
+  window.
 """
 
 from __future__ import annotations
 
+import datetime
 import gzip
 import hashlib
 import io
@@ -197,7 +195,7 @@ def _write_stub_gh(bindir: Path, mode_script: str) -> Path:
 # --- Structural & security contract tests -----------------------------------
 
 
-def test_workflow_size_and_zero_actions_cache_for_corpus():
+def test_workflow_size_zero_actions_cache_and_zero_clobber():
     path = _workflow_path("python-fuzz.yml")
     raw = path.read_text(encoding="utf-8")
     assert len(raw.encode("utf-8")) < MAX_WORKFLOW_BYTES
@@ -208,6 +206,9 @@ def test_workflow_size_and_zero_actions_cache_for_corpus():
             uses = str(step.get("uses", ""))
             assert not uses.startswith("actions/cache"), (
                 f"python-fuzz.yml:{job_name} must never use actions/cache for corpus persistence"
+            )
+            assert "--clobber" not in str(step.get("run", "")), (
+                f"python-fuzz.yml:{job_name} must publish immutable generations without --clobber"
             )
 
 
@@ -379,11 +380,8 @@ def test_download_404_seeds_empty_cleanly(tmp_path):
 @pytest.mark.parametrize(
     "gh_script",
     [
-        # Timeout exit code 124 after printing 404 header must FAIL CLOSED (never treat as empty 404).
         'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{\\"message\\":\\"Not Found\\"}\\n"\nexit 124',
-        # Truncated non-JSON 404 body must FAIL CLOSED.
         'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{\\"mess"\nexit 1',
-        # Non-GitHub proxy 404 body must FAIL CLOSED.
         'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n<html>404</html>\\n"\nexit 1',
     ],
 )
@@ -393,14 +391,14 @@ def test_download_refuses_timeout_or_truncated_404(tmp_path, gh_script):
     assert list(work.iterdir()) == []
 
 
-def test_download_existing_release_without_matching_prefix_seeds_empty(tmp_path):
+def test_download_existing_release_without_matching_generation_seeds_empty(tmp_path):
     body = json.dumps({"tag_name": "fuzz-corpus", "draft": False, "prerelease": True, "assets": []})
     res, work, _, outputs = _run_download_step(
         tmp_path,
         f"printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{body}'",
     )
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "No corpus pointer" in res.stdout
+    assert "No uploaded corpus generation" in res.stdout
     assert outputs.get("seed_sha256") == ""
     assert list(work.iterdir()) == []
 
@@ -461,7 +459,7 @@ exit 99
 """
 
 
-def test_download_extracts_verified_archive_with_fair_share_round_robin(tmp_path):
+def test_download_picks_newest_uploaded_generation_and_fair_shares(tmp_path):
     t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
     t2 = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
     entries = []
@@ -475,20 +473,20 @@ def test_download_extracts_verified_archive_with_fair_share_round_robin(tmp_path
 
     archive_bytes = _build_corpus_tar_gz(entries)
     digest = hashlib.sha256(archive_bytes).hexdigest()
-    arch_name = f"fuzz-corpus-{digest}.tar.gz"
+    gen2_name = f"fuzz-corpus-000000000002-{digest}.tar.gz"
     fixture_dir = tmp_path / "remote"
     fixture_dir.mkdir()
-    (fixture_dir / arch_name).write_bytes(archive_bytes)
-    pointer_text = f"{digest}  {arch_name}\n"
-    (fixture_dir / "fuzz-corpus.tar.gz.sha256").write_text(pointer_text, encoding="utf-8")
+    (fixture_dir / gen2_name).write_bytes(archive_bytes)
 
+    # Gen 1 is older; Gen 3 is still in "starter" (in-flight upload) and MUST be ignored.
     meta = {
         "tag_name": "fuzz-corpus",
         "draft": False,
         "prerelease": True,
         "assets": [
-            {"name": arch_name, "state": "uploaded", "size": len(archive_bytes)},
-            {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": len(pointer_text)},
+            {"id": 1, "name": f"fuzz-corpus-000000000001-{'a' * 64}.tar.gz", "state": "uploaded", "size": 50},
+            {"id": 2, "name": gen2_name, "state": "uploaded", "size": len(archive_bytes)},
+            {"id": 3, "name": f"fuzz-corpus-000000000003-{'b' * 64}.tar.gz", "state": "starter", "size": 50},
         ],
     }
     res, work, seed, outputs = _run_download_step(
@@ -500,17 +498,64 @@ def test_download_extracts_verified_archive_with_fair_share_round_robin(tmp_path
     assert outputs.get("seed_sha256") == digest
     t1_files = list((work / t1).iterdir())
     t2_files = list((work / t2).iterdir())
-    assert len(t1_files) == 2, f"expected 2 fair-share files for t1, got {len(t1_files)}"
-    assert len(t2_files) == 2, f"expected 2 fair-share files for t2, got {len(t2_files)}"
+    assert len(t1_files) == 2
+    assert len(t2_files) == 2
     assert len(list((seed / t1).iterdir())) == 2
     assert len(list((seed / t2).iterdir())) == 2
     for f in t1_files + t2_files:
         assert stat.S_IMODE(f.lstat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize(
-    "kind", ["sha_mismatch", "symlink", "traversal", "content_hash_mismatch", "pax_headers", "non_content_addressed"]
-)
+def test_download_retries_once_on_transient_download_failure(tmp_path):
+    t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
+    payload = b"retry-seed"
+    archive_bytes = _build_corpus_tar_gz([(f"{t1}/{hashlib.sha256(payload).hexdigest()}", payload)])
+    digest = hashlib.sha256(archive_bytes).hexdigest()
+    gen2_name = f"fuzz-corpus-000000000002-{digest}.tar.gz"
+    fixture_dir = tmp_path / "remote"
+    fixture_dir.mkdir()
+    (fixture_dir / gen2_name).write_bytes(archive_bytes)
+
+    attempts_file = tmp_path / "attempts"
+    meta = json.dumps(
+        {
+            "tag_name": "fuzz-corpus",
+            "draft": False,
+            "prerelease": True,
+            "assets": [{"id": 2, "name": gen2_name, "state": "uploaded", "size": len(archive_bytes)}],
+        }
+    )
+    gh_script = f"""
+if [ "$1" = "api" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta}'
+  exit 0
+fi
+if [ "$1" = "release" ] && [ "$2" = "download" ]; then
+  if [ ! -f '{attempts_file}' ]; then
+    touch '{attempts_file}'
+    exit 1
+  fi
+  outdir=""
+  pat=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir) outdir="$2"; shift 2 ;;
+      --pattern) pat="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  cp "{fixture_dir}/$pat" "$outdir/"
+  exit 0
+fi
+exit 99
+"""
+    res, work, _, outputs = _run_download_step(tmp_path, gh_script)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs.get("seed_sha256") == digest
+    assert len(list((work / t1).iterdir())) == 1
+
+
+@pytest.mark.parametrize("kind", ["sha_mismatch", "symlink", "traversal", "content_hash_mismatch", "pax_headers"])
 def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
     t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
     payload = b"hello"
@@ -535,22 +580,17 @@ def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
         archive_bytes = _build_corpus_tar_gz([(good_name, payload)])
 
     real_digest = hashlib.sha256(archive_bytes).hexdigest()
-    pointer_digest = "f" * 64 if kind == "sha_mismatch" else real_digest
-    arch_name = "fuzz-corpus.tar.gz" if kind == "non_content_addressed" else f"fuzz-corpus-{pointer_digest}.tar.gz"
+    announced_digest = "f" * 64 if kind == "sha_mismatch" else real_digest
+    arch_name = f"fuzz-corpus-000000000001-{announced_digest}.tar.gz"
     fixture_dir = tmp_path / "remote"
     fixture_dir.mkdir()
     (fixture_dir / arch_name).write_bytes(archive_bytes)
-    pointer_text = f"{pointer_digest}  {arch_name}\n"
-    (fixture_dir / "fuzz-corpus.tar.gz.sha256").write_text(pointer_text, encoding="utf-8")
 
     meta = {
         "tag_name": "fuzz-corpus",
         "draft": False,
         "prerelease": True,
-        "assets": [
-            {"name": arch_name, "state": "uploaded", "size": len(archive_bytes)},
-            {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": len(pointer_text)},
-        ],
+        "assets": [{"id": 1, "name": arch_name, "state": "uploaded", "size": len(archive_bytes)}],
     }
     res, work, seed, _ = _run_download_step(tmp_path, _make_download_gh_stub(fixture_dir, meta))
     assert res.returncode != 0, f"expected failure for {kind}, got 0: {res.stdout}"
@@ -761,7 +801,7 @@ def _stage_valid_artifact(
     return in_dir, sha
 
 
-def test_publish_creates_prerelease_on_404(tmp_path):
+def test_publish_creates_prerelease_with_generation_1_on_404(tmp_path):
     in_dir, sha = _stage_valid_artifact(tmp_path)
     calls_log = tmp_path / "calls.log"
     gh_script = f"""
@@ -776,20 +816,33 @@ exit 0
     assert res.returncode == 0, res.stdout + res.stderr
     log = calls_log.read_text(encoding="utf-8")
     assert "release create fuzz-corpus --repo owner/repo --target main --prerelease" in log
+    assert f"fuzz-corpus-000000000001-{sha}.tar.gz" in log
+    assert "--clobber" not in log
 
 
-def test_publish_uploads_immutable_archive_before_pointer_and_prunes_stale(tmp_path):
+def test_publish_increments_generation_without_clobber_and_respects_retention_grace(tmp_path):
     in_dir, sha = _stage_valid_artifact(tmp_path)
-    old_sha = "1" * 64
-    other_prefix_sha = "2" * 64
+    now = datetime.datetime.now(datetime.UTC)
+    old_ts = (now - datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_ts = (now - datetime.timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    g1 = f"fuzz-corpus-000000000001-{'1' * 64}.tar.gz"  # expired (> 15m, outside top 3) -> PRUNE
+    g2 = f"fuzz-corpus-000000000002-{'2' * 64}.tar.gz"  # recent (< 15m, outside top 3) -> KEEP (grace)
+    g3 = f"fuzz-corpus-000000000003-{'3' * 64}.tar.gz"  # within top 3 -> KEEP
+    g4 = f"fuzz-corpus-000000000004-{'4' * 64}.tar.gz"  # newest prior -> KEEP
+    other = f"other-prefix-000000000001-{'5' * 64}.tar.gz"  # different prefix -> KEEP
+
     calls_log = tmp_path / "calls.log"
     meta = {
         "tag_name": "fuzz-corpus",
         "draft": False,
         "prerelease": True,
         "assets": [
-            {"name": f"fuzz-corpus-{old_sha}.tar.gz", "state": "uploaded", "size": 100},
-            {"name": f"other-prefix-{other_prefix_sha}.tar.gz", "state": "uploaded", "size": 100},
+            {"id": 1, "name": g1, "state": "uploaded", "size": 100, "created_at": old_ts},
+            {"id": 2, "name": g2, "state": "uploaded", "size": 100, "created_at": recent_ts},
+            {"id": 3, "name": g3, "state": "uploaded", "size": 100, "created_at": old_ts},
+            {"id": 4, "name": g4, "state": "uploaded", "size": 100, "created_at": old_ts},
+            {"id": 5, "name": other, "state": "uploaded", "size": 100, "created_at": old_ts},
         ],
     }
     gh_script = f"""
@@ -800,46 +853,48 @@ if [ "$1" = "api" ]; then
 fi
 exit 0
 """
-    res = _run_publish_step(tmp_path, gh_script, in_dir, sha, extra_env={"SEED_SHA256": old_sha})
+    res = _run_publish_step(tmp_path, gh_script, in_dir, sha, extra_env={"SEED_SHA256": "4" * 64})
     assert res.returncode == 0, res.stdout + res.stderr
     lines = calls_log.read_text(encoding="utf-8").splitlines()
     uploads = [ln for ln in lines if ln.startswith("release upload ")]
-    assert len(uploads) == 2, uploads
-    assert f"fuzz-corpus-{sha}.tar.gz" in uploads[0]
-    assert "fuzz-corpus.tar.gz.sha256" in uploads[1]
+    assert len(uploads) == 1, uploads
+    assert f"fuzz-corpus-000000000005-{sha}.tar.gz" in uploads[0]
+    assert "--clobber" not in uploads[0]
+
     deletes = [ln for ln in lines if ln.startswith("release delete-asset ")]
-    assert any(f"fuzz-corpus-{old_sha}.tar.gz" in d for d in deletes)
-    assert not any(f"other-prefix-{other_prefix_sha}.tar.gz" in d for d in deletes)
+    assert len(deletes) == 1, deletes
+    assert g1 in deletes[0]
+    assert not any(keep in " ".join(deletes) for keep in (g2, g3, g4, other))
 
 
-def test_publish_unions_concurrent_default_branch_seeds_without_lost_update(tmp_path):
+def test_publish_unions_concurrent_default_branch_seeds_across_disjoint_targets(tmp_path):
+    # Run A concurrently published a seed for Target B (t2); Run B staged seeds ONLY for Target A (t1).
+    # Union MUST preserve BOTH Target A and Target B seeds in the next immutable generation.
     t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
-    seed_a = b"concurrent-run-A-seed"
-    seed_b = b"staged-run-B-seed"
-    live_bytes = _build_corpus_tar_gz([(f"{t1}/{hashlib.sha256(seed_a).hexdigest()}", seed_a)])
+    t2 = hashlib.sha256(b"fuzz/fuzz_b.py").hexdigest()
+    seed_b_from_run_a = b"concurrent-run-A-target-B-seed"
+    seed_a_from_run_b = b"staged-run-B-target-A-seed"
+
+    live_bytes = _build_corpus_tar_gz([(f"{t2}/{hashlib.sha256(seed_b_from_run_a).hexdigest()}", seed_b_from_run_a)])
     live_sha = hashlib.sha256(live_bytes).hexdigest()
-    live_arch = f"fuzz-corpus-{live_sha}.tar.gz"
+    live_arch = f"fuzz-corpus-000000000001-{live_sha}.tar.gz"
 
     in_dir, staged_sha = _stage_valid_artifact(
-        tmp_path, entries=[(f"{t1}/{hashlib.sha256(seed_b).hexdigest()}", seed_b)]
+        tmp_path, entries=[(f"{t1}/{hashlib.sha256(seed_a_from_run_b).hexdigest()}", seed_a_from_run_b)]
     )
 
     remote_dir = tmp_path / "remote"
     remote_dir.mkdir()
     (remote_dir / live_arch).write_bytes(live_bytes)
-    live_ptr = f"{live_sha}  {live_arch}\n"
-    (remote_dir / "fuzz-corpus.tar.gz.sha256").write_text(live_ptr, encoding="utf-8")
 
     uploaded_dir = tmp_path / "uploaded"
     uploaded_dir.mkdir()
+    now_ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta = {
         "tag_name": "fuzz-corpus",
         "draft": False,
         "prerelease": True,
-        "assets": [
-            {"name": live_arch, "state": "uploaded", "size": len(live_bytes)},
-            {"name": "fuzz-corpus.tar.gz.sha256", "state": "uploaded", "size": len(live_ptr)},
-        ],
+        "assets": [{"id": 1, "name": live_arch, "state": "uploaded", "size": len(live_bytes), "created_at": now_ts}],
     }
     gh_script = f"""
 if [ "$1" = "api" ]; then
@@ -865,18 +920,17 @@ if [ "$1" = "release" ] && [ "$2" = "upload" ]; then
 fi
 exit 0
 """
-    # Run B seeded from an earlier snapshot ("0"*64), while run A published live_sha in the meantime.
     res = _run_publish_step(tmp_path, gh_script, in_dir, staged_sha, extra_env={"SEED_SHA256": "0" * 64})
     assert res.returncode == 0, res.stdout + res.stderr
     assert "Merged concurrent live corpus" in res.stdout
 
-    ptr = (uploaded_dir / "fuzz-corpus.tar.gz.sha256").read_text(encoding="utf-8").strip()
-    merged_sha, merged_name = ptr.split("  ", 1)
-    assert merged_sha not in (live_sha, staged_sha)
-    with tarfile.open(uploaded_dir / merged_name, "r:gz") as tf:
+    uploaded_files = list(uploaded_dir.iterdir())
+    assert len(uploaded_files) == 1
+    assert uploaded_files[0].name.startswith("fuzz-corpus-000000000002-")
+    with tarfile.open(uploaded_files[0], "r:gz") as tf:
         names = {m.name for m in tf.getmembers()}
-    assert f"{t1}/{hashlib.sha256(seed_a).hexdigest()}" in names, "concurrent run A seed was lost"
-    assert f"{t1}/{hashlib.sha256(seed_b).hexdigest()}" in names, "staged run B seed was lost"
+    assert f"{t1}/{hashlib.sha256(seed_a_from_run_b).hexdigest()}" in names, "staged target A seed missing"
+    assert f"{t2}/{hashlib.sha256(seed_b_from_run_a).hexdigest()}" in names, "concurrent target B seed was lost"
 
 
 @pytest.mark.parametrize(
@@ -898,8 +952,6 @@ def test_publish_refuses_untrusted_context_semver_or_digest_mismatch(tmp_path, b
 
 
 def test_publish_refuses_pax_headers_and_timeout_404(tmp_path):
-    # A 6 MiB PAX header compresses to a few kilobytes but exceeds both the PAX refusal
-    # and the bounded decompressed stream cap (~4 MiB for MAX_TOTAL_BYTES=4096).
     in_dir_pax, sha_pax = _stage_valid_artifact(
         tmp_path / "pax",
         tar_format=tarfile.PAX_FORMAT,

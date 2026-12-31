@@ -520,40 +520,43 @@ caller code, uses a fixed GitHub-only egress allow-list, and runs only on
 trusted default-branch `push`, `schedule`, and `workflow_dispatch` events.
 
 **PR-unwritable corpus persistence (issue #120).** By default
-(`corpus-persist: true`), `python-fuzz.yml` stores a minimized, bounded corpus
-as content-addressed release assets (`<corpus-asset-prefix>-<sha256>.tar.gz`)
-referenced by a single atomic pointer sidecar
-(`<corpus-asset-prefix>.tar.gz.sha256`) on a dedicated non-SemVer GitHub
-prerelease (default tag `fuzz-corpus`) instead of the GitHub Actions cache, so
-no pull request can poison or overwrite the shared corpus:
+(`corpus-persist: true`), `python-fuzz.yml` stores minimized, bounded corpus
+snapshots as immutable, monotonically numbered, content-addressed release
+assets (`<corpus-asset-prefix>-<12-digit-gen>-<sha256>.tar.gz`, uploaded
+without `--clobber`) on a dedicated non-SemVer GitHub prerelease (default tag
+`fuzz-corpus`) instead of the GitHub Actions cache, so no pull request can
+poison or overwrite the shared corpus and readers never hit a missing-pointer
+or split-upload window:
 
 - On every run (including pull requests), `fuzz` reads the rolling prerelease
-  using its read-only token, resolves the immutable archive from the pointer
-  sidecar, verifies the `.sha256` digest and every USTAR archive member under a
-  strict decompressed-stream byte cap (regular files only, zero PAX headers,
-  strict `<64-hex>/<64-hex>` paths, content hash matching filename, no
-  symlinks, hardlinks, traversal, or oversize entries), and seeds each target.
-  If the release or pointer does not exist yet (verified HTTP 404 JSON or
-  absent pointer), the run starts cleanly from an empty corpus.
+  using its read-only token, selects the highest `uploaded` generation for its
+  prefix, verifies the downloaded archive's SHA-256 against the digest in its
+  name (retrying once against a fresh listing on a transient download error),
+  validates every USTAR archive member under a strict decompressed-stream byte
+  cap (regular files only, zero PAX headers, strict `<64-hex>/<64-hex>` paths,
+  content hash matching filename, no symlinks, hardlinks, traversal, or
+  oversize entries), and seeds each target. If the release or generation does
+  not exist yet (verified HTTP 404 JSON or no uploaded generation), the run
+  starts cleanly from an empty corpus.
 - Only when `fuzz` succeeds on an exact case-sensitive match of the default
   branch (`refs/heads/<default_branch>`) on `push`, `schedule`, or
   `workflow_dispatch` (never `pull_request`), `fuzz` runs `libFuzzer -merge=1`
   per target (carrying forward a target's prior sanitized seeds if its merge
   fails or returns empty), applies `corpus-max-files`, `corpus-max-file-bytes`,
   and fair-share round-robin `corpus-max-total-bytes`, packs a deterministic
-  USTAR tarball plus `.sha256` pointer, and uploads a 1-day workflow artifact
-  bound by its SHA-256 job output.
+  USTAR tarball plus `.sha256`, and uploads a 1-day workflow artifact bound by
+  its SHA-256 job output.
 - The separate checkout-free `persist-corpus` job (serialized per
   `corpus-release-tag` with `cancel-in-progress: false`) re-verifies the exact
   default-branch trust boundary, rejects any SemVer-shaped tag (`^[Vv]?[0-9]+\.`)
   or non-prerelease release, re-checks the artifact's SHA-256 and bounded
   streaming tar members, unions any concurrently published default-branch seeds
-  under the concurrency lock so overlapping runs never lose discoveries,
-  uploads the immutable archive first, swaps the pointer sidecar second, and
-  prunes superseded archives for that prefix. If a repository calls
-  `python-fuzz.yml` from multiple jobs or a matrix, set a distinct
-  `corpus-asset-prefix` per job or matrix leg so assets do not overwrite each
-  other.
+  across all targets under the concurrency lock so overlapping runs never lose
+  discoveries, publishes the next immutable generation without `--clobber`, and
+  prunes only generations outside the 3-generation and 15-minute retention
+  window. If a repository calls `python-fuzz.yml` from multiple jobs or a
+  matrix, set a distinct `corpus-asset-prefix` per job or matrix leg so
+  generations stay isolated per caller.
 
 Add the job to the caller's `CI green` gate (`needs:`), or run it on a
 schedule, so a crash cannot merge unseen. A caller that opts in without
@@ -630,7 +633,7 @@ Inputs of `python-fuzz.yml`:
 | `allow-self-hosted` | `false` | On a runner that is not GitHub-hosted the job fails unless this is `true`, the caller's attestation that the runner is ephemeral, one job per VM and isolated; even then a self-hosted runner refuses fork pull requests and non-allowlisted events |
 | `corpus-persist` | `true` | Seed every run read-only from the rolling corpus prerelease asset and, on trusted default-branch `push`, `schedule`, and `workflow_dispatch` runs only (never `pull_request` and never the Actions cache), minimize and publish the bounded corpus from `persist-corpus` |
 | `corpus-release-tag` | `fuzz-corpus` | Dedicated non-SemVer GitHub prerelease tag storing the rolling corpus archive; must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and must not match `^[Vv]?[0-9]+\.` |
-| `corpus-asset-prefix` | `fuzz-corpus` | Asset filename prefix (`<prefix>-<sha256>.tar.gz` and `<prefix>.tar.gz.sha256`); set a distinct prefix per caller job or matrix leg when invoking `python-fuzz.yml` more than once in the same repository |
+| `corpus-asset-prefix` | `fuzz-corpus` | Asset filename prefix (`<prefix>-<12-digit-gen>-<sha256>.tar.gz`); set a distinct prefix per caller job or matrix leg when invoking `python-fuzz.yml` more than once in the same repository |
 | `corpus-max-files` | `1000` | Maximum regular corpus files kept per target (positive integer, hard cap `10000`) |
 | `corpus-max-file-bytes` | `65536` | Maximum size in bytes of any single corpus file (positive integer, hard cap `1048576`) |
 | `corpus-max-total-bytes` | `20971520` | Maximum total uncompressed corpus bytes across all targets (positive integer, hard cap `104857600`); fair-share round-robin prevents one target from starving others |
