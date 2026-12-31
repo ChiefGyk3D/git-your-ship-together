@@ -89,14 +89,29 @@ def _step_uses_violations(workflow_name: str, doc: dict) -> list[str]:
 
 
 def _composite_action_executes_script(action_doc: object, script_rel: str) -> bool:
-    """Return True only when a composite action's executable `run:` line invokes the pinned script."""
+    """Return True only when a single-step composite action terminates by `exec`ing the pinned script.
+
+    Rejects comments, heredocs (`<<` that are not `<<<` here-strings), earlier `exec` statements,
+    and extra steps so decoy lines cannot mask execution of a caller-workspace path.
+    """
     if not isinstance(action_doc, dict):
         return False
     runs = action_doc.get("runs")
     if not isinstance(runs, dict) or runs.get("using") != "composite":
         return False
     steps = runs.get("steps")
-    if not isinstance(steps, list):
+    if not isinstance(steps, list) or len(steps) != 1 or not isinstance(steps[0], dict):
+        return False
+    run_block = steps[0].get("run")
+    if not isinstance(run_block, str):
+        return False
+    if re.search(r"(?<!<)<<(?!<)", run_block):
+        return False
+
+    code_lines = [line.strip() for line in run_block.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if not code_lines:
+        return False
+    if any(re.match(r"^exec(?:\s|$)", line) for line in code_lines[:-1]):
         return False
 
     target = f'"$GITHUB_ACTION_PATH/../../../{script_rel}"'
@@ -104,19 +119,7 @@ def _composite_action_executes_script(action_doc: object, script_rel: str) -> bo
         re.compile(rf"^exec\s+python3\s+-I\s+{re.escape(target)}(?:\s|$)"),
         re.compile(rf"^exec\s+{re.escape(target)}(?:\s|$)"),
     )
-    for step in steps:
-        if not isinstance(step, dict):
-            continue
-        run_block = step.get("run")
-        if not isinstance(run_block, str):
-            continue
-        for raw_line in run_block.splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if any(pat.match(stripped) for pat in allowed_patterns):
-                return True
-    return False
+    return any(pat.match(code_lines[-1]) for pat in allowed_patterns)
 
 
 def _extract_first_py_heredoc(workflow_text: str) -> str:
@@ -192,23 +195,40 @@ def test_composite_actions_use_github_action_path_for_caller_scripts() -> None:
 
 
 def test_composite_action_exec_check_catches_comment_only_bypass() -> None:
-    """F4 negative control: mentioning `$GITHUB_ACTION_PATH` only in a `#` comment must fail."""
-    bypass_doc = {
+    """F4/F4-R2 negative controls: comment, heredoc-data, earlier-exec, and extra-step bypasses fail."""
+    bypass_runs = (
+        (
+            "set -euo pipefail\n"
+            '# exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
+            "exec python3 -I ./scripts/ci_gate.py\n"
+        ),
+        (
+            "set -euo pipefail\n"
+            "cat <<'EOF' >/dev/null\n"
+            'exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
+            "EOF\n"
+            "exec python3 -I ./scripts/ci_gate.py\n"
+        ),
+        (
+            "set -euo pipefail\n"
+            "exec python3 -I ./scripts/ci_gate.py\n"
+            'exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
+        ),
+    )
+    for run_script in bypass_runs:
+        doc = {"runs": {"using": "composite", "steps": [{"shell": "bash", "run": run_script}]}}
+        assert _composite_action_executes_script(doc, "scripts/ci_gate.py") is False
+
+    extra_step_doc = {
         "runs": {
             "using": "composite",
             "steps": [
-                {
-                    "shell": "bash",
-                    "run": (
-                        "set -euo pipefail\n"
-                        '# exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
-                        "exec python3 -I ./scripts/ci_gate.py\n"
-                    ),
-                }
+                {"shell": "bash", "run": "python3 -I ./scripts/ci_gate.py\n"},
+                {"shell": "bash", "run": 'exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'},
             ],
         }
     }
-    assert _composite_action_executes_script(bypass_doc, "scripts/ci_gate.py") is False
+    assert _composite_action_executes_script(extra_step_doc, "scripts/ci_gate.py") is False
 
 
 def test_every_reusable_workflow_stays_below_github_file_size_ceiling() -> None:
