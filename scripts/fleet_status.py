@@ -709,13 +709,18 @@ def parse_risk_register(text: str, today: dt.date) -> dict:
         if key in current_keys:
             raise LocalReadError(f"duplicate key {key!r} in risk register entry")
         current_keys.add(key)
+        if key in ("id", "review_by", "accepted"):
+            if BLOCK_SCALAR_VALUE.fullmatch(val) or val == "":
+                raise LocalReadError(f"scalar value required for {key!r} in risk register entry")
+            current[key] = _unquote_yaml_scalar(val)
+            return
         if BLOCK_SCALAR_VALUE.fullmatch(val):
             block_indent = key_indent
             return
         if val == "":
             sublist_indent = key_indent
             return
-        if key in ("id", "review_by", "owner", "accepted"):
+        if key == "owner":
             current[key] = _unquote_yaml_scalar(val)
 
     for line in text.splitlines():

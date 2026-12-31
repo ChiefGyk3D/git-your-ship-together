@@ -2176,8 +2176,30 @@ def test_copilot_5105783339_list_key_anchors_aliases_tags_and_flow_fail_closed(t
 
 @pytest.mark.parametrize(
     "bad_accepted",
-    ["2026-02-30", "not-a-date", "2026/12/21", '""'],
-    ids=["invalid-calendar-date", "non-date", "slash-date", "empty-quoted"],
+    [
+        "2026-02-30",
+        "not-a-date",
+        "2026/12/21",
+        '""',
+        "",
+        "# comment only",
+        "null",
+        "~",
+        "|\n      2026-12-21",
+        ">-\n      2026-12-21",
+    ],
+    ids=[
+        "invalid-calendar-date",
+        "non-date",
+        "slash-date",
+        "empty-quoted",
+        "blank",
+        "comment-only",
+        "yaml-null",
+        "yaml-tilde",
+        "literal-block-scalar",
+        "folded-block-scalar",
+    ],
 )
 def test_copilot_5105954154_invalid_accepted_date_in_risk_register_fails_closed(tmp_path, bad_accepted):
     today = dt.date(2026, 12, 31)
