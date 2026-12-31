@@ -65,7 +65,7 @@ Thirty-four reusable workflows and five composite actions:
 | File | What it does |
 |---|---|
 | `.github/workflows/python-ci.yml` | Lint, workflow lint, test matrix, coverage upload, optional CLI smoke test, single-arch container build with a check, one `CI green` gate job |
-| `.github/workflows/python-fuzz.yml` | Runs every Atheris target a repository keeps under `fuzz/` for a fixed time, fails on a crash or hang and uploads the input. The real fuzzing OpenSSF Scorecard's Fuzzing check looks for. Holds no token |
+| `.github/workflows/python-fuzz.yml` | Runs every Atheris target a repository keeps under `fuzz/` for a fixed time, persists a bounded minimized corpus outside anything a pull request can write (read-only restore on every run, default-branch-only save), fails on a crash or hang and uploads the input. The real fuzzing OpenSSF Scorecard's Fuzzing check looks for. Holds no token |
 | `.github/workflows/bash-ci.yml` | shellcheck and shfmt over every tracked script, an optional test command, an optional configuration lint (yamllint, ansible-lint), workflow lint, the same `CI green` gate. Holds no token |
 | `.github/workflows/tofu-ci.yml` | For OpenTofu or Terraform: fmt, validate without a backend, tflint and a Trivy configuration scan on every push and pull request, plus opt-in `tofu test` and `opa test` over policy-as-code; a plan on the default branch only, with credentials through the Doppler gate; the same `CI green` gate. Nothing applies |
 | `.github/workflows/arduino-ci.yml` | For firmware built with arduino-cli: compile every sketch for a board with pinned cores and libraries, keep the binaries as an artifact, host-side tests, workflow lint, the same `CI green` gate. Holds no token; the binaries reach a release through `artifact-release.yml` |
@@ -541,6 +541,19 @@ means libFuzzer found an input that hung or ran too long, not a crash; reproduce
 it with `python fuzz/fuzz_x.py timeout-<sha>`. The outer timeout remains a
 backstop for a target that hangs libFuzzer itself.
 
+**Corpus persistence (PR-unwritable).** When `corpus-cache` is `true` (the
+default) and the job runs in `block` mode, every run restores the latest corpus
+saved on the default branch using `actions/cache/restore` (read-only, no
+post-step save), sanitizes it with `O_NOFOLLOW` regular-file-only checks and
+count/size bounds into a working directory, and seeds each target from its
+per-target SHA-256 subdirectory. Pull requests and non-default branches never
+save back to the cache. Only passing runs on the default branch triggered by
+`push`, `schedule`, or `workflow_dispatch` minimize each target's corpus with
+libFuzzer `-merge=1`, re-sanitize and bound it (`corpus-max-files`,
+`corpus-max-file-bytes`, `corpus-max-total-bytes`), and persist it via
+`actions/cache/save` under a run-scoped key in the default-branch cache scope.
+Audit-mode jobs never restore or save any cache.
+
 Atheris is installed from one pinned version under `--require-hashes` with
 `--only-binary`, so nothing is built on the runner. It publishes manylinux
 wheels for x86_64 only, for CPython 3.12, 3.13 and 3.14 (measured with `pip
@@ -570,6 +583,10 @@ Inputs of `python-fuzz.yml`:
 | `allowed-endpoints` | the measured list | harden-runner allow-list for `block`: GitHub and PyPI. Measured by this repository's own `fixture fuzz` job in `block` mode |
 | `extra-allowed-endpoints` | empty | Appended to the list, for hosts only this repository reaches |
 | `timeout-minutes` | `30` | Job timeout; targets run one after another, so raise it with `seconds-per-target` |
+| `corpus-cache` | `true` | Persist minimized fuzz corpus in the default-branch Actions cache on trusted default-branch runs (`push`, `schedule`, `workflow_dispatch`) and seed all runs read-only via `actions/cache/restore`; pull requests and non-default branches never save, and audit-mode jobs never use the cache |
+| `corpus-max-files` | `1000` | Maximum number of regular corpus files kept per target after minimization (positive integer, capped at `10000`) |
+| `corpus-max-file-bytes` | `65536` | Maximum size in bytes of any single corpus file restored or saved (positive integer, capped at `1048576`) |
+| `corpus-max-total-bytes` | `20971520` | Maximum total corpus size in bytes kept across all targets before saving (positive integer, capped at `104857600`) |
 
 ### DAST (OWASP ZAP)
 
@@ -3947,6 +3964,7 @@ The tests are the contract, one file per thing they hold still:
 | `tests/test_risk_register.py` | The register's shape, its dates, no duplicate advisory, every repository named is in the baseline list, and no entry has expired |
 | `tests/test_dast.py` | `dast.yml`'s contract, its steps run under bash (refusals, a service that blocks, detaches, dies or never answers; the `fail-on` threshold and the SARIF against canned ZAP reports; the scan step against a fake `docker`, so each `scan-type` is shown to run its ZAP script with its flags), and, in the `dast-live` CI job, the real ZAP image against `fixture/dast/server.py`: the baseline with and without its headers, the full scan against a page that reflects its query and one that escapes it, the api scan against its OpenAPI definition, the anonymous and the signed-in full scan against the login fixture |
 | `tests/test_fuzz.py` | `python-fuzz.yml`'s inputs and pin, and its run step executed under bash against tiny targets: a missing directory, no match, a passing target, a crashing one and a hanging one (which must fail the step and leave its `timeout-*` input) |
+| `tests/test_fuzz_corpus.py` | `python-fuzz.yml`'s PR-unwritable corpus persistence (#120): exact `if:` trust-boundary evaluation proving `pull_request`, non-default branches, tags, and `audit`-mode runs never save; `actions/cache/restore` and `actions/cache/save` SHA pin parity; `prepare`, `run`, and `finalize` (`-merge=1`) executed under bash rejecting symlinks, FIFOs, traversal names, and oversized files while enforcing file-count and total-byte bounds; `shellcheck -s bash`, `env:`-only wiring, and `zizmor --persona pedantic` |
 | `tests/test_python_support.py` | `.github/python-support.json` is the one list of supported CPython versions with their security-support end dates; `python-ci.yml`'s default matrix, `scripts/new-repo.sh`'s fallback and the README row equal it; every `python-version` input default is a listed version; no listed version is past its end date (the clock is a parameter, so the tests name the date); the tool-lock newest minor and oldest floors come from it, and no expired grace entry is allowed |
 | `tests/test_tool_locks.py` | No `run:` step of any workflow or composite action runs a `pip install` without `--require-hashes`; `security.yml` carries `.github/requirements/*.txt` verbatim; every lock line has a hash; the Snyk install step, run under bash with a recording `pip`, installs a hashed lock under `--require-hashes` and refuses an unhashed one without calling pip |
 | `tests/test_advanced_security.py` | `advanced-security`: the validation job runs under bash against 26 invalid values (case variants, empty, whitespace, unicode lookalikes, substitution strings), each failing with a clear error and nothing executed; it always runs and has no checkout; no job has `needs`, so the scans always run; the job conditions skip only on `false` (every other value, invalid ones included, runs the scans and fails the check); the SARIF uploads are gated, the scans are not; the summary note runs for real; job count is pinned |

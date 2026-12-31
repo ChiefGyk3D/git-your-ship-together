@@ -1,7 +1,8 @@
 # python-fuzz
 
 **What it does.** Runs every [Atheris](https://github.com/google/atheris) fuzz target a repository keeps under `fuzz/` for a
-fixed time per target, fails the job on a crash and uploads the crashing input. Holds no token.
+fixed time per target, seeds runs read-only from a bounded, minimized default-branch corpus that pull requests cannot
+write, fails the job on a crash or hang, and uploads the crashing input. Holds no token.
 
 **Why it exists.** OpenSSF Scorecard's Fuzzing check credits a Python repository for exactly one thing: an `import atheris` in a
 `*.py` file in the tree (or OSS-Fuzz, ClusterFuzzLite, OneFuzz). Hypothesis does not count. This workflow makes that credit
@@ -55,6 +56,13 @@ if __name__ == "__main__":
 - Atheris is installed from one pinned version under `--require-hashes` with `--only-binary`, so nothing is built on the
   runner. It publishes x86_64 manylinux wheels for CPython 3.12 to 3.14 only, so the default Python is `3.14` and `runner`
   must be x86_64 Linux. A test fails when the workflow's pin and `requirements-dev.in` disagree.
+- **Bounded, PR-unwritable corpus persistence (`corpus-cache`, default `true`).** In `block` mode, every run restores
+  the latest default-branch corpus read-only via `actions/cache/restore` (which has no post-step save) and sanitizes it
+  with `O_NOFOLLOW`, regular-file-only checks, content-hash naming, and count/size bounds before seeding each target.
+  Pull requests and non-default branches never save back to the cache. Only passing default-branch runs (`push`,
+  `schedule`, or `workflow_dispatch` on `refs/heads/<default_branch>`) minimize each target's corpus with libFuzzer
+  `-merge=1`, re-sanitize and bound it (`corpus-max-files`, `corpus-max-file-bytes`, `corpus-max-total-bytes`), and
+  persist it via `actions/cache/save`. Audit-mode jobs never restore or save any cache.
 - Add the job to the caller's `CI green` `needs:` (or run it on a schedule) so a crash cannot merge unseen. The Hammunition suite's callers run
   it for 30 seconds on a pull request and 600 seconds weekly.
 
@@ -75,4 +83,6 @@ jobs:
 
 ## What it refuses to do
 
-It never holds a token, never treats a missing target as a pass, and never builds Atheris from source on the runner.
+It never holds a token beyond `contents: read`, never treats a missing target as a pass, never builds Atheris from
+source on the runner, never saves a fuzz corpus from a pull request, non-default branch, failed fuzz run, or audit-mode
+job, and never follows symlinks or keeps non-regular or oversized corpus inputs.

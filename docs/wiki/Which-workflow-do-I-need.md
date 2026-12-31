@@ -13,7 +13,7 @@ the workflow's YAML so it cannot drift; the README is the authority.
 | OpenTofu / Terraform | `tofu-ci.yml` | [tofu-ci](Workflow-tofu-ci.md) |
 | Arduino / ESP32 firmware | `arduino-ci.yml` | [arduino-ci](Workflow-arduino-ci.md) |
 | Node.js code (`node --test` matrix) | `node-ci.yml` | [node-ci](Workflow-node-ci.md) |
-| Atheris fuzz targets (or wants Scorecard's Fuzzing credit) | `python-fuzz.yml` | [python-fuzz](Workflow-python-fuzz.md) |
+| Atheris fuzz targets (or wants Scorecard's Fuzzing credit, with bounded PR-unwritable corpus persistence) | `python-fuzz.yml` | [python-fuzz](Workflow-python-fuzz.md) |
 | A Dockerfile to publish (with hadolint, non-root, Trivy, and opt-in runtime and reproducible-build hardening probes) | `container-release.yml` | [container-release](Workflow-container-release.md) |
 | A published image you want checked from outside | `verify-published.yml` | [verify-published](Workflow-verify-published.md) |
 | A package for PyPI | `python-package-release.yml` | [python-package-release](Workflow-python-package-release.md) |
