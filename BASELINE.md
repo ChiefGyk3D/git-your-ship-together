@@ -284,28 +284,35 @@ follows one to another host. `examples/dependabot-template.yml` is the starting
 point (GitHub Actions, pip, docker, npm and gomod).
 
 **Dependency manifests are pinned.** `dependencies-pinned` walks the repository
-tree and verifies every recognized dependency manifest:
+tree, fetches every recognized dependency manifest at `?ref=<default_branch>`,
+and verifies each file's Git blob SHA-1 against the tree snapshot:
 - `requirements*.txt` and `requirements/*.txt`: every requirement uses an exact
   `==` or `===` pin without wildcards, a 40-hex commit-SHA HTTPS `git+https://`
-  reference, or a SHA-256-hashed `https://` archive URL; remote `-r`/`-c`
-  includes and `-r` includes outside checked requirements manifests fail.
+  reference, a SHA-256-hashed `https://` archive URL, or a local path confined
+  inside the repository; remote `-r`/`-c` includes and `-r` includes outside
+  checked requirements manifests fail.
 - `pyproject.toml`: `[project].dependencies`, `[project.optional-dependencies]`,
   `[dependency-groups]` and `[tool.poetry]` dependencies must be exact-pinned
-  unless a non-empty regular sibling lockfile (`uv.lock`, `poetry.lock`,
-  `pdm.lock`, `Pipfile.lock`, or a pinned `requirements.txt` /
-  `requirements-lock.txt`) sits in the same directory (`[build-system].requires`,
+  (or use a repository-confined local `path`) unless every unpinned package is
+  pinned in a fetched, parsed, blob-SHA-verified sibling lockfile (`uv.lock`,
+  `poetry.lock`, `pdm.lock`, `Pipfile.lock`, or a pinned `requirements.txt` /
+  `requirements-lock.txt`) in the same directory (`[build-system].requires`,
   `requires-python` and Poetry's `python` constraint are not flagged).
 - `package.json`: `dependencies`, `devDependencies` and `optionalDependencies`
   must use exact SemVer versions (no `^`, `~`, `*`, `x`, ranges or `latest`),
-  exact `npm:` aliases, 40-hex git SHAs, or local `file:` references.
-- `Dockerfile` and `Containerfile` (including `Dockerfile.*` and
-  `*.dockerfile`): every external image in `FROM`, `COPY --from=` and
-  `RUN --mount=...,from=` must be pinned by `@sha256:` digest (`scratch` and
-  previously defined build stages pass).
-Repositories with no recognized dependency manifests pass. Symlink or submodule
-manifests, files over 512 KiB, more than 100 manifests, NUL bytes, duplicate
-JSON keys, truncated trees, and malformed manifests report `UNKNOWN`, never
-`PASS`.
+  exact `npm:` aliases, 40-hex git SHAs, or repository-confined `file:` paths.
+- `Dockerfile` and `Containerfile` (including `Dockerfile.*`, `Dockerfile-*`,
+  `Containerfile.*`, `Containerfile-*`, `*.dockerfile` and `*.containerfile`):
+  every external image in `FROM`, `COPY --from=` and `RUN --mount=...,from=`
+  must be pinned by literal `@sha256:` digest (`scratch` and previously defined
+  build stages pass; build-time `$ARG` variables in image references fail).
+Repositories with no recognized dependency manifests pass. Missing tree
+metadata (`type`, `mode`, `size`, `sha`), symlink or submodule manifests or
+lockfiles, blob SHA mismatches since the tree snapshot, manifests over 512 KiB
+(or lockfiles over 2 MiB), more than 100 manifests, NUL bytes, duplicate JSON
+keys, deep JSON nesting (>32), truncated trees, and malformed manifests or
+lockfiles report `UNKNOWN`, never `PASS`. URLs in failure messages are redacted
+so credentials never appear in audit logs.
 
 Checked: `workflows-pinned`, `uses-shared-workflows`, `dependabot-config`,
 `dependabot-ecosystem`, `dependencies-pinned`. The

@@ -38,6 +38,7 @@ def file_payload(path: str, content: str | bytes, **overrides: object) -> dict[s
     body: dict[str, object] = {
         "type": "file",
         "path": path,
+        "sha": audit._git_blob_sha(raw),
         "encoding": "base64",
         "size": len(raw),
         "content": base64.b64encode(raw).decode("ascii"),
@@ -46,21 +47,36 @@ def file_payload(path: str, content: str | bytes, **overrides: object) -> dict[s
     return body
 
 
+def blob_entry(path: str, content: str | bytes = b"x", **overrides: object) -> dict[str, object]:
+    raw = content.encode("utf-8") if isinstance(content, str) else content
+    entry: dict[str, object] = {
+        "path": path,
+        "type": "blob",
+        "mode": "100644",
+        "size": len(raw),
+        "sha": audit._git_blob_sha(raw),
+    }
+    entry.update(overrides)
+    return entry
+
+
 def make_fetcher(
     tree_items: list[dict[str, object]],
     files: dict[str, tuple[int, dict[str, object]]],
     *,
     repo: str = REPO_NAME,
+    branch: str = "main",
     truncated: bool = False,
     tree_code: int = 200,
     tree_body: object | None = None,
 ) -> audit.Fetcher:
+    ref_q = urllib.parse.quote(branch, safe="")
     answers: dict[str, tuple[int, dict | list]] = {
-        f"/repos/{repo}/git/trees/main?recursive=1": (
+        f"/repos/{repo}/git/trees/{ref_q}?recursive=1": (
             tree_code,
             tree_body if tree_body is not None else {"tree": tree_items, "truncated": truncated},
         ),
-        **{f"/repos/{repo}/contents/{urllib.parse.quote(path)}": resp for path, resp in files.items()},
+        **{f"/repos/{repo}/contents/{urllib.parse.quote(path)}?ref={ref_q}": resp for path, resp in files.items()},
     }
 
     def fetch(path: str, payload: dict | None = None) -> tuple[int, dict | list]:
@@ -77,11 +93,9 @@ def run_check(
     extra_tree: list[dict[str, object]] | None = None,
     raw_responses: dict[str, tuple[int, dict[str, object]]] | None = None,
     truncated: bool = False,
+    branch: str = "main",
 ) -> audit.Result:
-    tree_items: list[dict[str, object]] = [
-        {"path": path, "type": "blob", "mode": "100644", "size": len(val.encode() if isinstance(val, str) else val)}
-        for path, val in files.items()
-    ]
+    tree_items: list[dict[str, object]] = [blob_entry(path, val) for path, val in files.items()]
     if extra_tree:
         tree_items.extend(extra_tree)
     responses: dict[str, tuple[int, dict[str, object]]] = {
@@ -89,7 +103,11 @@ def run_check(
     }
     if raw_responses:
         responses.update(raw_responses)
-    return audit.check_dependencies_pinned(REPO_NAME, make_fetcher(tree_items, responses, truncated=truncated), "main")
+    return audit.check_dependencies_pinned(
+        REPO_NAME,
+        make_fetcher(tree_items, responses, branch=branch, truncated=truncated),
+        branch,
+    )
 
 
 # --- manifest classification --------------------------------------------------
@@ -111,14 +129,13 @@ def run_check(
         ("Dockerfile", "dockerfile"),
         ("dockerfile", "dockerfile"),
         ("Dockerfile.prod", "dockerfile"),
+        ("Dockerfile.txt", "dockerfile"),
         ("Dockerfile-alpine", "dockerfile"),
         ("app.dockerfile", "dockerfile"),
         ("Containerfile", "dockerfile"),
         ("Containerfile.dev", "dockerfile"),
         ("service.containerfile", "dockerfile"),
         ("requirements-dev.in", None),
-        ("Dockerfile.md", None),
-        ("Dockerfile.txt", None),
         ("README.md", None),
         ("package-lock.json", None),
     ],
@@ -131,7 +148,7 @@ def test_manifest_kind_classification(path: str, expected: str | None):
 
 
 def test_repo_with_no_dependency_manifests_passes():
-    result = run_check({}, extra_tree=[{"path": "README.md", "type": "blob", "mode": "100644", "size": 10}])
+    result = run_check({}, extra_tree=[blob_entry("README.md", "hello")])
     assert result.status == audit.PASS
     assert "no dependency manifests" in result.detail
 
@@ -154,9 +171,10 @@ def test_pinned_requirements_variants_pass():
         "./local-pkg\n"
     )
     req_dev = "-r requirements.txt\npytest==9.2.0\n"
-    result = run_check({"requirements.txt": req, "requirements-dev.txt": req_dev})
+    sub_req = "-e ..\npytest==9.2.0\n"
+    result = run_check({"requirements.txt": req, "requirements-dev.txt": req_dev, "sub/requirements.txt": sub_req})
     assert result.status == audit.PASS, result.detail
-    assert "2 dependency manifest(s)" in result.detail
+    assert "3 dependency manifest(s)" in result.detail
 
 
 @pytest.mark.parametrize(
@@ -175,6 +193,8 @@ def test_pinned_requirements_variants_pass():
         "pkg @ https://example.com/pkg-1.0.0.whl",
         "pkg==1.0.0 --hash=sha256:tooshort",
         "-e git+https://github.com/org/repo.git@main#egg=pkg",
+        "-e ../outside",
+        "-e /etc/passwd",
         "-r https://example.com/reqs.txt",
         "-c https://example.com/constraints.txt",
         "-r unpinned.in",
@@ -223,8 +243,7 @@ def test_malformed_requirements_are_unknown(bad_text: str):
 def test_pinned_dockerfiles_pass():
     df = (
         "# syntax=docker/dockerfile:1\n"
-        f"ARG BASE=mirror.gcr.io/library/alpine:3.25@{DIGEST}\n"
-        "FROM --platform=$BUILDPLATFORM ${BASE} AS builder\n"
+        f"FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/alpine:3.25@{DIGEST} AS builder\n"
         "RUN echo --from=not-a-flag\n"
         f"FROM mirror.gcr.io/library/python:3.14-slim@{DIGEST}\n"
         "COPY --chown=1000:1000 --from=builder /out /out\n"
@@ -239,20 +258,22 @@ def test_pinned_dockerfiles_pass():
 
 
 @pytest.mark.parametrize(
-    "dockerfile",
+    ("filename", "dockerfile"),
     [
-        "FROM alpine:3.25\n",
-        "FROM\talpine:3.25\n",
-        "FROM alpine:latest\n",
-        "FROM alpine\n",
-        "FROM alpine:3.25@sha256:deadbeef\n",
-        "ARG BASE=alpine:3.25\nFROM ${BASE}\n",
-        "ARG BASE\nFROM ${BASE}\n",
-        "FROM ${UNSET_IMAGE}\n",
-        "FROM builder\n",
-        f"FROM alpine:3.25@{DIGEST}\nCOPY --from=golang:1.22 /bin/go /bin/go\n",
-        f"FROM alpine:3.25@{DIGEST}\nCOPY --from=1 /a /b\n",
-        f"FROM alpine:3.25@{DIGEST}\nRUN --mount=type=bind,from=alpine:3.25,target=/m ls\n",
+        ("Dockerfile", "FROM alpine:3.25\n"),
+        ("Dockerfile", "FROM\talpine:3.25\n"),
+        ("Dockerfile", "FROM alpine:latest\n"),
+        ("Dockerfile", "FROM alpine\n"),
+        ("Dockerfile", "FROM alpine:3.25@sha256:deadbeef\n"),
+        ("Dockerfile", f"ARG BASE=alpine:3.25@{DIGEST}\nFROM ${{BASE}}\n"),
+        ("Dockerfile", "ARG BASE=alpine:3.25\nFROM ${BASE}\n"),
+        ("Dockerfile", "ARG BASE\nFROM ${BASE}\n"),
+        ("Dockerfile", "FROM ${UNSET_IMAGE}\n"),
+        ("Dockerfile", "FROM builder\n"),
+        ("Dockerfile", f"FROM alpine:3.25@{DIGEST}\nCOPY --from=golang:1.22 /bin/go /bin/go\n"),
+        ("Dockerfile", f"FROM alpine:3.25@{DIGEST}\nCOPY --from=1 /a /b\n"),
+        ("Dockerfile", f"FROM alpine:3.25@{DIGEST}\nRUN --mount=type=bind,from=alpine:3.25,target=/m ls\n"),
+        ("Dockerfile.txt", "FROM alpine:latest\n"),
     ],
     ids=[
         "tag-only",
@@ -260,6 +281,7 @@ def test_pinned_dockerfiles_pass():
         "latest-tag",
         "bare-image",
         "short-digest",
+        "overridable-arg-with-digest-default",
         "arg-unpinned-default",
         "arg-no-default",
         "unset-var",
@@ -267,12 +289,13 @@ def test_pinned_dockerfiles_pass():
         "copy-from-unpinned-image",
         "copy-from-invalid-stage-index",
         "run-mount-from-unpinned",
+        "dockerfile-dot-txt",
     ],
 )
-def test_unpinned_dockerfile_fails(dockerfile: str):
-    result = run_check({"Dockerfile": dockerfile})
-    assert result.status == audit.FAIL, (dockerfile, result)
-    assert "Dockerfile:" in result.detail
+def test_unpinned_dockerfile_fails(filename: str, dockerfile: str):
+    result = run_check({filename: dockerfile})
+    assert result.status == audit.FAIL, (filename, dockerfile, result)
+    assert f"{filename}:" in result.detail
 
 
 @pytest.mark.parametrize(
@@ -319,7 +342,7 @@ def test_pinned_package_json_passes():
         "optionalDependencies": {"fsevents": "2.3.3"},
         "peerDependencies": {"react": ">=18.0.0"},
     }
-    result = run_check({"package.json": json.dumps(pkg)})
+    result = run_check({"sub/package.json": json.dumps(pkg)})
     assert result.status == audit.PASS, result.detail
 
 
@@ -339,6 +362,9 @@ def test_pinned_package_json_passes():
         "github:owner/repo#main",
         "github:owner/repo",
         "https://example.com/pkg.tgz",
+        "file:../outside",
+        "file:../../outside",
+        "file:/etc/passwd",
         123,
     ],
 )
@@ -388,7 +414,7 @@ def test_pyproject_pinned_or_empty_without_lockfile_passes():
         f'internal = {{git = "https://github.com/org/repo.git", rev = "{COMMIT_SHA}"}}\n'
         'local = {path = "../local"}\n'
     )
-    result = run_check({"pyproject.toml": pinned})
+    result = run_check({"sub/pyproject.toml": pinned})
     assert result.status == audit.PASS, result.detail
 
 
@@ -401,8 +427,19 @@ def test_pyproject_pinned_or_empty_without_lockfile_passes():
         '[tool.poetry.dependencies]\npython = "^3.12"\nrequests = "^2.31"\n',
         '[tool.poetry.group.dev.dependencies]\npytest = "~8.0"\n',
         '[tool.poetry.dependencies]\ninternal = {git = "https://github.com/org/repo.git", branch = "main"}\n',
+        '[tool.poetry.dependencies]\nesc = {path = "../../outside"}\n',
+        '[tool.poetry.dependencies]\nabs = {path = "/etc/passwd"}\n',
     ],
-    ids=["project-deps", "optional-deps", "dep-groups", "poetry-caret", "poetry-group", "poetry-unpinned-git"],
+    ids=[
+        "project-deps",
+        "optional-deps",
+        "dep-groups",
+        "poetry-caret",
+        "poetry-group",
+        "poetry-unpinned-git",
+        "poetry-escaping-path",
+        "poetry-abs-path",
+    ],
 )
 def test_unpinned_pyproject_without_lockfile_fails(toml_text: str):
     result = run_check({"pyproject.toml": toml_text})
@@ -410,45 +447,62 @@ def test_unpinned_pyproject_without_lockfile_fails(toml_text: str):
     assert "pyproject.toml" in result.detail
 
 
-@pytest.mark.parametrize("lock_name", ["uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock"])
-def test_unpinned_pyproject_with_sibling_lockfile_passes(lock_name: str):
-    toml_text = '[project]\nname = "a"\ndependencies = ["requests>=2.31"]\n'
-    result = run_check(
-        {"pyproject.toml": toml_text},
-        extra_tree=[{"path": lock_name, "type": "blob", "mode": "100644", "size": 42}],
-    )
+UV_LOCK_VALID = 'version = 1\n\n[[package]]\nname = "requests"\nversion = "2.32.3"\n'
+POETRY_LOCK_VALID = '[metadata]\nlock-version = "2.0"\n\n[[package]]\nname = "requests"\nversion = "2.32.3"\n'
+PDM_LOCK_VALID = '[metadata]\nlock_version = "4.5"\n\n[[package]]\nname = "requests"\nversion = "2.32.3"\n'
+PIPFILE_LOCK_VALID = json.dumps(
+    {"_meta": {"hash": {"sha256": "a" * 64}}, "default": {"requests": {"version": "==2.32.3"}}}
+)
+
+
+@pytest.mark.parametrize(
+    ("lock_name", "lock_content"),
+    [
+        ("uv.lock", UV_LOCK_VALID),
+        ("poetry.lock", POETRY_LOCK_VALID),
+        ("pdm.lock", PDM_LOCK_VALID),
+        ("Pipfile.lock", PIPFILE_LOCK_VALID),
+    ],
+)
+def test_unpinned_pyproject_with_verified_sibling_lockfile_passes(lock_name: str, lock_content: str):
+    toml_text = '[project]\nname = "a"\ndependencies = ["Requests[security]>=2.31"]\n'
+    result = run_check({"pyproject.toml": toml_text, lock_name: lock_content})
     assert result.status == audit.PASS, result.detail
 
 
-def test_unpinned_pyproject_with_pinned_sibling_requirements_txt_passes():
-    toml_text = '[project]\nname = "a"\ndependencies = ["requests>=2.31"]\n'
-    result = run_check({"pyproject.toml": toml_text, "requirements.txt": "requests==2.32.3\n"})
-    assert result.status == audit.PASS, result.detail
+def test_unpinned_pyproject_with_pinned_sibling_requirements_txt_passes_only_when_covered():
+    toml_one = '[project]\nname = "a"\ndependencies = ["requests>=2.31"]\n'
+    assert run_check({"pyproject.toml": toml_one, "requirements.txt": "requests==2.32.3\n"}).status == audit.PASS
+    toml_two = '[project]\nname = "a"\ndependencies = ["requests>=2.31", "httpx>=0.27"]\n'
+    res_missing = run_check({"pyproject.toml": toml_two, "requirements.txt": "requests==2.32.3\n"})
+    assert res_missing.status == audit.FAIL and "httpx" in res_missing.detail
 
 
-def test_lockfile_bypasses_do_not_excuse_unpinned_pyproject():
+def test_lockfile_bypasses_are_rejected():
     toml_text = '[project]\nname = "a"\ndependencies = ["requests>=2.31"]\n'
-    # Empty 0-byte uv.lock
-    res_empty = run_check(
-        {"pyproject.toml": toml_text},
-        extra_tree=[{"path": "uv.lock", "type": "blob", "mode": "100644", "size": 0}],
-    )
+    # 1-byte garbage uv.lock fails closed as UNKNOWN, never PASS
+    res_garbage = run_check({"pyproject.toml": toml_text, "uv.lock": "x"})
+    assert res_garbage.status == audit.UNKNOWN, res_garbage
+    # Valid TOML uv.lock with no packages fails closed as UNKNOWN
+    res_no_pkg = run_check({"pyproject.toml": toml_text, "uv.lock": "version = 1\n"})
+    assert res_no_pkg.status == audit.UNKNOWN, res_no_pkg
+    # Valid uv.lock pinning only a different package FAILS
+    other_lock = 'version = 1\n\n[[package]]\nname = "other"\nversion = "1.0.0"\n'
+    res_missing = run_check({"pyproject.toml": toml_text, "uv.lock": other_lock})
+    assert res_missing.status == audit.FAIL and "requests" in res_missing.detail
+    # Empty 0-byte uv.lock does not excuse unpinned pyproject.toml
+    res_empty = run_check({"pyproject.toml": toml_text}, extra_tree=[blob_entry("uv.lock", b"")])
     assert res_empty.status == audit.FAIL
-    # Symlink uv.lock
-    res_symlink = run_check(
-        {"pyproject.toml": toml_text},
-        extra_tree=[{"path": "uv.lock", "type": "blob", "mode": "120000", "size": 10}],
-    )
-    assert res_symlink.status == audit.FAIL
+    # Symlink uv.lock reports UNKNOWN/FAIL (never PASS)
+    res_symlink = run_check({"pyproject.toml": toml_text}, extra_tree=[blob_entry("uv.lock", "x", mode="120000")])
+    assert res_symlink.status == audit.FAIL and "uv.lock" in res_symlink.detail
     # Lockfile in root does not excuse sub/pyproject.toml
-    res_other_dir = run_check(
-        {"sub/pyproject.toml": toml_text},
-        extra_tree=[{"path": "uv.lock", "type": "blob", "mode": "100644", "size": 100}],
-    )
+    res_other_dir = run_check({"sub/pyproject.toml": toml_text, "uv.lock": UV_LOCK_VALID})
     assert res_other_dir.status == audit.FAIL
-    # Comment-only empty requirements.txt does not excuse unpinned pyproject.toml
-    res_empty_req = run_check({"pyproject.toml": toml_text, "requirements.txt": "# empty\n"})
-    assert res_empty_req.status == audit.FAIL
+    # Escaping Poetry path fails even beside a valid lockfile
+    esc_poetry = '[tool.poetry.dependencies]\nesc = {path = "../../outside"}\n'
+    res_esc = run_check({"pyproject.toml": esc_poetry, "uv.lock": UV_LOCK_VALID})
+    assert res_esc.status == audit.FAIL and "escapes" in res_esc.detail
 
 
 def test_malformed_pyproject_is_unknown_even_with_sibling_lockfile():
@@ -458,14 +512,72 @@ def test_malformed_pyproject_is_unknown_even_with_sibling_lockfile():
         '[project]\ndependencies = ["a==1"]\ndependencies = ["b==2"]\n',
         "[dependency-groups]\ndev = [{other = 1}]\n",
     ):
-        result = run_check(
-            {"pyproject.toml": bad_toml},
-            extra_tree=[{"path": "uv.lock", "type": "blob", "mode": "100644", "size": 42}],
-        )
+        result = run_check({"pyproject.toml": bad_toml, "uv.lock": UV_LOCK_VALID})
         assert result.status == audit.UNKNOWN, (bad_toml, result)
 
 
-# --- hostile tree / Contents API / bounds / sanitization ----------------------
+# --- credential redaction, snapshot binding, bounds & hostile trees -----------
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"requirements.txt": "pkg @ https://alice:SUPERSECRET_TOKEN@example.com/pkg.whl?token=ANOTHER_SECRET\n"},
+        {"requirements.txt": "-r https://alice:SUPERSECRET_TOKEN@example.com/reqs.txt?token=ANOTHER_SECRET\n"},
+        {"requirements.txt": "-c https://alice:SUPERSECRET_TOKEN@example.com/c.txt?token=ANOTHER_SECRET\n"},
+        {"requirements.txt": "-e git+https://alice:SUPERSECRET_TOKEN@example.com/repo.git@main\n"},
+        {
+            "pyproject.toml": (
+                '[project]\nname = "a"\n'
+                'dependencies = ["pkg @ https://alice:SUPERSECRET_TOKEN@example.com/pkg.whl?token=ANOTHER_SECRET"]\n'
+            )
+        },
+        {
+            "package.json": json.dumps(
+                {"dependencies": {"pkg": "https://alice:SUPERSECRET_TOKEN@example.com/pkg.tgz?token=ANOTHER_SECRET"}}
+            )
+        },
+        {"Dockerfile": "FROM https://alice:SUPERSECRET_TOKEN@example.com/img:latest\n"},
+    ],
+    ids=["req-url", "req-r", "req-c", "req-e", "pyproject-url", "package-json-url", "dockerfile-url"],
+)
+def test_url_credentials_are_redacted_from_failure_reports(files: dict[str, str]):
+    result = run_check(files)
+    assert result.status == audit.FAIL, result
+    for leaked in ("SUPERSECRET_TOKEN", "ANOTHER_SECRET", "alice"):
+        assert leaked not in result.detail, result.detail
+
+
+def test_tree_snapshot_blob_sha_mismatch_is_unknown():
+    # Tree advertises unpinned file sha, but Contents API returns a pinned replacement (moving branch race).
+    unpinned = b"requests>=2.0\n"
+    pinned = b"requests==2.32.3\n"
+    tree = [blob_entry("requirements.txt", unpinned)]
+    # Case 1: Contents API returns matching path but new blob sha and pinned content
+    res_new_sha = audit.check_dependencies_pinned(
+        REPO_NAME,
+        make_fetcher(tree, {"requirements.txt": (200, file_payload("requirements.txt", pinned))}),
+        "main",
+    )
+    assert res_new_sha.status == audit.UNKNOWN and "changed since repository tree snapshot" in res_new_sha.detail
+    # Case 2: Contents API spoofs the old sha header while returning different bytes
+    spoofed = file_payload("requirements.txt", pinned, sha=audit._git_blob_sha(unpinned))
+    res_spoof = audit.check_dependencies_pinned(
+        REPO_NAME,
+        make_fetcher(tree, {"requirements.txt": (200, spoofed)}),
+        "main",
+    )
+    assert res_spoof.status == audit.UNKNOWN and "changed since repository tree snapshot" in res_spoof.detail
+
+
+def test_bounded_issue_accumulation_stops_early_on_large_unpinned_manifest():
+    big_unpinned = "x\n" * 200_000  # 400 KiB (< MAX_MANIFEST_BYTES)
+    issues = audit._BoundedIssues(limit=audit.MAX_PIN_PROBLEMS)
+    found, pinned = audit.requirements_pin_problems("requirements.txt", big_unpinned, issues=issues)
+    assert len(found) == audit.MAX_PIN_PROBLEMS
+    assert len(issues.items) == audit.MAX_PIN_PROBLEMS
+    assert issues.has_more is True
+    assert pinned == set()
 
 
 @pytest.mark.parametrize(
@@ -474,19 +586,16 @@ def test_malformed_pyproject_is_unknown_even_with_sibling_lockfile():
         (403, {"message": "Forbidden"}),
         (200, {"tree": [], "truncated": True}),
         (200, {"tree": "not-a-list", "truncated": False}),
-        (200, {"tree": [{"path": "../escape/requirements.txt", "type": "blob"}], "truncated": False}),
-        (200, {"tree": [{"path": "sub\\requirements.txt", "type": "blob"}], "truncated": False}),
-        (200, {"tree": [{"path": "requirements.txt", "type": "blob", "mode": "120000"}], "truncated": False}),
-        (200, {"tree": [{"path": "requirements.txt", "type": "blob", "mode": "040000"}], "truncated": False}),
+        (200, {"tree": [blob_entry("../escape/requirements.txt")], "truncated": False}),
+        (200, {"tree": [blob_entry("sub\\requirements.txt")], "truncated": False}),
+        (200, {"tree": [blob_entry("requirements.txt", mode="120000")], "truncated": False}),
+        (200, {"tree": [blob_entry("requirements.txt", mode="040000")], "truncated": False}),
         (200, {"tree": [{"path": "requirements.txt", "type": "commit", "mode": "160000"}], "truncated": False}),
-        (200, {"tree": [{"path": "requirements.txt", "type": "blob", "size": -1}], "truncated": False}),
-        (
-            200,
-            {
-                "tree": [{"path": "requirements.txt", "type": "blob", "size": audit.MAX_MANIFEST_BYTES + 1}],
-                "truncated": False,
-            },
-        ),
+        (200, {"tree": [blob_entry("requirements.txt", size=-1)], "truncated": False}),
+        (200, {"tree": [{"path": "uv.lock", "size": 100}], "truncated": False}),
+        (200, {"tree": [{"path": "uv.lock", "type": "blob", "size": 100}], "truncated": False}),
+        (200, {"tree": [{"path": "uv.lock", "type": "blob", "mode": "100644", "size": 100}], "truncated": False}),
+        (200, {"tree": [blob_entry("requirements.txt", size=audit.MAX_MANIFEST_BYTES + 1)], "truncated": False}),
     ],
     ids=[
         "http-403",
@@ -498,6 +607,9 @@ def test_malformed_pyproject_is_unknown_even_with_sibling_lockfile():
         "non-regular-mode",
         "submodule-commit",
         "negative-size",
+        "missing-type-and-mode",
+        "missing-mode",
+        "missing-sha",
         "oversized-tree-entry",
     ],
 )
@@ -511,45 +623,44 @@ def test_hostile_contents_answers_are_unknown():
     # Symlink in Contents API
     res_sym = run_check(
         {},
-        extra_tree=[{"path": "requirements.txt", "type": "blob", "mode": "100644"}],
+        extra_tree=[blob_entry("requirements.txt", "a==1\n")],
         raw_responses={"requirements.txt": (200, file_payload("requirements.txt", "a==1\n", type="symlink"))},
     )
     assert res_sym.status == audit.UNKNOWN
     # HTTP 403 reading manifest
     res_403 = run_check(
         {},
-        extra_tree=[{"path": "requirements.txt", "type": "blob", "mode": "100644"}],
+        extra_tree=[blob_entry("requirements.txt", "a==1\n")],
         raw_responses={"requirements.txt": (403, {"message": "denied"})},
     )
     assert res_403.status == audit.UNKNOWN
-    # Oversized decoded bytes when tree omits size
+    # Oversized decoded bytes when tree lies about size
     big = b"a==1\n" * ((audit.MAX_MANIFEST_BYTES // 5) + 10)
     res_big = run_check(
         {},
-        extra_tree=[{"path": "requirements.txt", "type": "blob", "mode": "100644"}],
+        extra_tree=[blob_entry("requirements.txt", big, size=100)],
         raw_responses={"requirements.txt": (200, file_payload("requirements.txt", big))},
     )
     assert res_big.status == audit.UNKNOWN
     # Non-UTF-8 bytes
     res_bin = run_check(
         {},
-        extra_tree=[{"path": "requirements.txt", "type": "blob", "mode": "100644"}],
+        extra_tree=[blob_entry("requirements.txt", b"\xff\xfe")],
         raw_responses={"requirements.txt": (200, file_payload("requirements.txt", b"\xff\xfe"))},
     )
     assert res_bin.status == audit.UNKNOWN
 
 
 def test_manifest_file_count_cap_reports_unknown_and_still_fails_on_unpinned():
-    tree_items = [
-        {"path": f"dir{i:03d}/package.json", "type": "blob", "mode": "100644", "size": 2}
-        for i in range(audit.MAX_MANIFEST_FILES + 5)
-    ]
-    files = {item["path"]: (200, file_payload(str(item["path"]), "{}")) for item in tree_items}
+    tree_items = [blob_entry(f"dir{i:03d}/package.json", "{}") for i in range(audit.MAX_MANIFEST_FILES + 5)]
+    files = {str(item["path"]): (200, file_payload(str(item["path"]), "{}")) for item in tree_items}
     res_unknown = audit.check_dependencies_pinned(REPO_NAME, make_fetcher(tree_items, files), "main")
     assert res_unknown.status == audit.UNKNOWN
     assert "exceeding limit" in res_unknown.detail
 
-    files["dir000/package.json"] = (200, file_payload("dir000/package.json", '{"dependencies":{"x":"^1.0.0"}}'))
+    bad_pkg = '{"dependencies":{"x":"^1.0.0"}}'
+    tree_items[0] = blob_entry("dir000/package.json", bad_pkg)
+    files["dir000/package.json"] = (200, file_payload("dir000/package.json", bad_pkg))
     res_fail = audit.check_dependencies_pinned(REPO_NAME, make_fetcher(tree_items, files), "main")
     assert res_fail.status == audit.FAIL
     assert "dir000/package.json" in res_fail.detail and "exceeding limit" in res_fail.detail
@@ -567,7 +678,7 @@ def test_problem_list_is_bounded_and_fail_takes_precedence_over_unread():
     many_unpinned = "\n".join(f"pkg{i}>=1.0.0" for i in range(audit.MAX_PIN_PROBLEMS + 5)) + "\n"
     result = run_check(
         {"requirements.txt": many_unpinned},
-        extra_tree=[{"path": "broken/package.json", "type": "blob", "mode": "100644"}],
+        extra_tree=[blob_entry("broken/package.json", "{}")],
         raw_responses={"broken/package.json": (403, {"message": "denied"})},
     )
     assert result.status == audit.FAIL
@@ -617,9 +728,10 @@ def test_gyst_own_repository_manifests_pass_dependencies_pinned():
         if not full.is_file() or full.is_symlink():
             continue
         raw = full.read_bytes()
-        tree_items.append({"path": rel, "type": "blob", "mode": "100644", "size": len(raw)})
-        if audit.manifest_kind(rel) is not None:
-            manifest_count += 1
+        tree_items.append(blob_entry(rel, raw))
+        if audit.manifest_kind(rel) is not None or rel.rpartition("/")[2] in audit.PYTHON_LOCKFILE_NAMES:
+            if audit.manifest_kind(rel) is not None:
+                manifest_count += 1
             responses[rel] = (200, file_payload(rel, raw))
     assert manifest_count >= 14, f"expected GYST's manifests to be collected, got {manifest_count}"
     gyst = "ChiefGyk3D/git-your-ship-together"
