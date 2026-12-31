@@ -6,7 +6,8 @@ only when something changed, from the default branch only.
 **Why it exists.** A wiki written by hand drifts from the code it describes. A wiki that is a generated mirror of something else, usually
 the docs, cannot. Every run replaces every page, so a page the generator stops writing disappears. It came from Hammunition's `wiki.yml`,
 split into two jobs so the write token is never beside the generator. This wiki is published by it; see
-[Adopting GYST in your own project](Adopting-GYST-in-your-own-project.md).
+[Adopting GYST in your own project](Adopting-GYST-in-your-own-project.md). For how GYST's built-in wiki builder (`#165`, `scripts/wiki_build.py`) is
+delivered at the called workflow's SHA inside `generate`, see [Called-workflow script delivery](Called-workflow-script-delivery.md).
 
 ## Jobs and trust boundaries
 
