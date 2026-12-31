@@ -460,9 +460,12 @@ permissions are in the README's "The weekly audit".
 ## Adding a repository
 
 `scripts/new-repo.sh OWNER/NAME` does all of it: the caller files with one
-CI job per language, the pull request, every setting above, the line in
-`baseline/repos.txt`. The Doppler identity is the one step it prints for a
-person. Then run the audit until it is clean. A repository that is not in the
+CI job per language, the pull request, every setting above, and the follow-up
+command to add the repository to `baseline/repos.txt` without leaving
+uncommitted edits in the GYST checkout. Doppler is omitted unless the
+repository needs it (`--doppler`, `--doppler-identity`, Pages deploy, or
+detected use), in which case it prints the dashboard steps for a person. Then
+run the audit until it is clean. A repository that is not in the
 list is not covered by the baseline. For its security policy, copy
 `baseline/SECURITY.template.md` into the repository as `SECURITY.md` and fill
 in the repository name, latest supported tag and project-specific scope before

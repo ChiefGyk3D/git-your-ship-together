@@ -2,23 +2,26 @@
 # Adopt a repository into the shared workflows and the baseline, or start a
 # new one. Reads the repository as it is, writes the caller workflows from
 # what it finds, commits them on a branch, pushes over SSH, opens the pull
-# request, applies every BASELINE.md setting through the API, and appends
-# the repository to baseline/repos.txt for the audit to confirm.
+# request, applies every BASELINE.md setting through the API, and prints the
+# follow-up command to add the repository to baseline/repos.txt (without
+# leaving an uncommitted edit in this checkout).
 #
 #   scripts/new-repo.sh OWNER/NAME [--path DIR]
 #                       [--language|--lang python|bash|tofu|arduino|pages]...
 #                       [--container|--no-container] [--package|--no-package]
-#                       [--pypi] [--doppler-identity UUID] [--pin vX.Y.Z]
-#                       [--dry-run --out DIR [--sha SHA]]
+#                       [--pypi] [--doppler] [--doppler-identity UUID]
+#                       [--pin vX.Y.Z] [--dry-run --out DIR [--sha SHA]]
 #
 # What it reads: pyproject.toml, requirements*.txt, ruff and mypy config,
 # the Dockerfile, the shell scripts and their indent, *.tf modules, *.ino
-# sketches, hugo.toml, a yamllint config, an ansible/ directory, and the
-# workflows already there (a PyPI publish step there turns PyPI on; the rest
-# are replaced and listed in the pull request).
-# What it asks a person for: the Doppler service account and identity, which
-# are made in the Doppler dashboard; pass --doppler-identity once you have
-# the UUID and the variable is set, or run again with just that flag.
+# sketches, hugo.toml, a yamllint config, an ansible/ directory, test files
+# (pytest vs stdlib unittest), and the workflows already there (a PyPI publish
+# step turns PyPI on; Doppler references turn Doppler on; replaced workflows
+# and their run commands are listed in the pull request).
+# What it asks a person for: when Doppler is used (--doppler, --doppler-identity,
+# Pages deploy, or detected Doppler use), the Doppler service account and
+# identity are made in the Doppler dashboard; pass --doppler-identity once you
+# have the UUID and the variable is set, or run again with just that flag.
 #
 # --dry-run writes the files under --out and prints the settings it would
 # apply, touching neither GitHub nor the repository's git history. That is
@@ -30,17 +33,38 @@
 set -euo pipefail
 
 SHARED="ChiefGyk3D/git-your-ship-together"
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 BRANCH="ci/git-your-ship-together"
 
 usage() {
-  sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print } else { exit } }' "${BASH_SOURCE[0]}" >&2
   exit 2
 }
 
 die() {
   echo "error: $*" >&2
   exit 1
+}
+
+require_gyst_checkout() {
+  local d req
+  local -a req_dirs=(".githooks" "baseline" ".github" ".github/workflows")
+  local -a req_files=(
+    ".githooks/pre-commit"
+    "baseline/selected-actions.json"
+    "baseline/repos.txt"
+    ".github/workflows/python-ci.yml"
+  )
+  for d in "${req_dirs[@]}"; do
+    if [ -L "$HERE/$d" ] || [ ! -d "$HERE/$d" ]; then
+      die "must run from a $SHARED checkout (missing directory $d under $HERE); do not run a copied script"
+    fi
+  done
+  for req in "${req_files[@]}"; do
+    if [ -L "$HERE/$req" ] || [ ! -f "$HERE/$req" ]; then
+      die "must run from a $SHARED checkout (missing $req under $HERE); do not run a copied script"
+    fi
+  done
 }
 
 # ---- arguments -------------------------------------------------------------
@@ -55,6 +79,7 @@ dry_run=false
 want_container=""
 want_package=""
 want_pypi=""
+want_doppler=false
 declare -a languages=()
 
 while [ $# -gt 0 ]; do
@@ -94,9 +119,14 @@ while [ $# -gt 0 ]; do
       want_pypi=true
       shift
       ;;
+    --doppler)
+      want_doppler=true
+      shift
+      ;;
     --doppler-identity)
       [ $# -ge 2 ] || die "$1 requires a value"
       identity=$2
+      want_doppler=true
       shift 2
       ;;
     --pin)
@@ -178,9 +208,14 @@ has_arduino=false
 has_pages=false
 dockerfile=""
 package=false
+installable=false
+flat_layout_skipped=false
 pypi=false
+use_doppler=false
 py_versions=""
 install_cmd=""
+test_cmd="pytest"
+uses_pytest=true
 lint_install=""
 lint_cmd=""
 smoke_cmd=""
@@ -196,6 +231,7 @@ config_install=""
 config_cmd=""
 declare -a old_workflows=()
 declare -a kept_workflows=()
+declare -a dropped_checks=()
 declare -a tracked_files=()
 default_branch="main"
 
@@ -374,84 +410,584 @@ detect() {
   if [ "$want_container" = false ]; then dockerfile=""; fi
   if [ "$want_container" = true ] && [ -z "$dockerfile" ]; then die "--container but no Dockerfile found"; fi
 
-  # Package: a build system in pyproject.toml. PyPI only where a workflow
-  # already publishes there; a Trusted Publisher has to exist first.
-  if $has_python && is_safe_file pyproject.toml && grep -q '^\[build-system\]' "$path/pyproject.toml"; then
-    package=true
-  fi
-  if [ "$want_package" = false ]; then package=false; fi
-  if [ "$want_package" = true ]; then package=true; fi
   if [ ! -L "$path/.github" ] && [ ! -L "$path/.github/workflows" ] && [ -d "$path/.github/workflows" ] &&
     grep -rlq 'gh-action-pypi-publish' "$path/.github/workflows" 2>/dev/null; then
     pypi=true
   fi
   if [ "$want_pypi" = true ]; then pypi=true; fi
 
+  detect_old_workflows
+  detect_dropped_checks
+  detect_doppler
+
   if $has_python; then detect_python; fi
+  if [ "$want_package" = false ]; then
+    package=false
+    installable=false
+  fi
+  if [ "$want_package" = true ]; then
+    package=true
+    installable=true
+  fi
   if $has_bash; then detect_bash; fi
   if $has_tofu; then detect_tofu; fi
   if $has_arduino; then detect_arduino; fi
   if $has_pages; then detect_pages; fi
   detect_config_lint
-  detect_old_workflows
+}
+
+detect_doppler() {
+  use_doppler=false
+  if $want_doppler || $has_pages; then
+    use_doppler=true
+    return 0
+  fi
+  if is_safe_file doppler.yaml || is_safe_file .doppler.yaml; then
+    use_doppler=true
+    return 0
+  fi
+  if [ ! -L "$path/.github" ] && [ ! -L "$path/.github/workflows" ] && [ -d "$path/.github/workflows" ]; then
+    local f
+    for f in "$path"/.github/workflows/*.yml "$path"/.github/workflows/*.yaml; do
+      if [ -L "$f" ] || [ ! -f "$f" ]; then
+        continue
+      fi
+      if head -c 262144 -- "$f" | grep -Ev '^[[:space:]]*#' | grep -Eq 'DOPPLER_IDENTITY_ID|DOPPLER_TOKEN|doppler-project|dopplerhq/'; then
+        use_doppler=true
+        return 0
+      fi
+    done
+  fi
+}
+
+detect_dropped_checks() {
+  dropped_checks=()
+  [ ${#old_workflows[@]} -gt 0 ] || return 0
+  local line
+  while IFS= read -r -d '' line; do
+    dropped_checks+=("$line")
+  done < <(
+    python3 - "$path" "${old_workflows[@]}" <<'PY'
+import os
+import re
+import stat
+import sys
+import unicodedata
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+root = Path(sys.argv[1]).resolve(strict=True)
+names = sys.argv[2:22]  # cap at 20 replaced workflows
+MAX_BYTES = 262144
+MAX_ITEMS = 50
+MAX_LEN = 160
+
+
+def sanitize(text: str) -> str:
+    cleaned = []
+    for ch in text:
+        if ch in ("\r", "\n", "\t", "\u0085", "\u2028", "\u2029"):
+            cleaned.append(" ")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            continue
+        else:
+            cleaned.append(ch)
+    s = re.sub(r"\s+", " ", "".join(cleaned)).strip()
+    if len(s) > MAX_LEN:
+        s = s[: MAX_LEN - 3] + "..."
+    return s
+
+
+def read_safe(base: Path, rel_parts: list[str]) -> bytes | None:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    odir = getattr(os, "O_DIRECTORY", 0)
+    cur_fd = -1
+    try:
+        cur_fd = os.open(base, os.O_RDONLY | odir)
+        for seg in rel_parts[:-1]:
+            if seg in ("", ".", ".."):
+                return None
+            nxt = os.open(seg, os.O_RDONLY | nofollow | odir, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        leaf = rel_parts[-1]
+        if leaf in ("", ".", ".."):
+            return None
+        fd = os.open(leaf, os.O_RDONLY | nofollow, dir_fd=cur_fd)
+    except OSError:
+        return None
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read(MAX_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+results: list[str] = []
+seen: set[str] = set()
+truncated = 0
+
+for name in names:
+    raw = read_safe(root, [".github", "workflows", name])
+    if raw is None or len(raw) > MAX_BYTES:
+        entry = f"{sanitize(name)}: (skipped: unreadable or oversized; inspect manually)"
+        if entry not in seen:
+            seen.add(entry)
+            results.append(entry)
+        continue
+    if yaml is None:
+        entry = f"{sanitize(name)}: (PyYAML not installed; inspect manually)"
+        if entry not in seen:
+            seen.add(entry)
+            results.append(entry)
+        continue
+    try:
+        doc = yaml.safe_load(raw.decode("utf-8", errors="replace"))
+    except yaml.YAMLError:
+        entry = f"{sanitize(name)}: (could not parse YAML; inspect manually)"
+        if entry not in seen:
+            seen.add(entry)
+            results.append(entry)
+        continue
+    if not isinstance(doc, dict):
+        continue
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        continue
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            run_val = step.get("run")
+            if not isinstance(run_val, str) or not run_val.strip():
+                continue
+            label = sanitize(str(job_id))
+            step_name = step.get("name")
+            if isinstance(step_name, str) and step_name.strip():
+                label = f"{label}/{sanitize(step_name)}"
+            for raw_line in run_val.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                cmd = sanitize(stripped)
+                if not cmd:
+                    continue
+                entry = f"{sanitize(name)} ({label}): {cmd}"
+                if entry in seen:
+                    continue
+                seen.add(entry)
+                if len(results) < MAX_ITEMS:
+                    results.append(entry)
+                else:
+                    truncated += 1
+
+if truncated:
+    results.append(f"... ({truncated} more commands truncated; inspect replaced workflows)")
+
+out = sys.stdout.buffer
+for item in results:
+    out.write(item.encode("utf-8") + b"\0")
+PY
+  )
 }
 
 detect_python() {
-  local pp="$path/pyproject.toml"
-  # Versions: the classifiers when present, else from requires-python (clamped to 3.12) to 3.15.
-  if is_safe_file pyproject.toml; then
-    py_versions=$(
-      python3 - "$pp" <<'PY'
-import re, sys, tomllib
-data = tomllib.load(open(sys.argv[1], "rb"))
-project = data.get("project", {})
-versions = sorted({m.group(1) for c in project.get("classifiers", []) for m in [re.search(r"Python :: (3\.\d+)$", c)] if m}, key=lambda v: int(v.split(".")[1]))
-if not versions:
-    m = re.search(r">=\s*3\.(\d+)", project.get("requires-python", ""))
-    low = int(m.group(1)) if m else 12
-    versions = [f"3.{n}" for n in range(max(low, 12), 16)]
-print(", ".join(f'"{v}"' for v in versions))
-PY
+  local has_pp=false
+  local has_setup_py=false
+  local has_req=false
+  local has_req_dev=false
+  is_safe_file pyproject.toml && has_pp=true
+  is_safe_file setup.py && has_setup_py=true
+  is_safe_file requirements.txt && has_req=true
+  is_safe_file requirements-dev.txt && has_req_dev=true
+
+  # Single-pass Python metadata, layout, and test-runner inspection (no symlinks).
+  local py_inspect
+  py_inspect=$(
+    cat <<'PY'
+import os
+import re
+import stat
+import sys
+import tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve(strict=True)
+has_pp = sys.argv[2] == "true"
+has_req = sys.argv[3] == "true"
+has_req_dev = sys.argv[4] == "true"
+tracked = [p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]
+
+MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_TEST_BYTES = 262144
+MAX_TEST_FILES = 200
+
+FLAT_EXCLUDED = frozenset({
+    "tests",
+    "test",
+    "docs",
+    "doc",
+    "build",
+    "dist",
+    "scripts",
+    "examples",
+    "benchmarks",
+    "tools",
+    "tasks",
+    "fabfile",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    "htmlcov",
+    "vendor",
+    "fixtures",
+    "fixture",
+})
+
+
+def read_regular(rel: str, limit: int) -> bytes | None:
+    parts = rel.split("/")
+    if not parts or any(seg in ("", ".", "..") for seg in parts):
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    odir = getattr(os, "O_DIRECTORY", 0)
+    cur_fd = -1
+    try:
+        cur_fd = os.open(root, os.O_RDONLY | odir)
+        for seg in parts[:-1]:
+            nxt = os.open(seg, os.O_RDONLY | nofollow | odir, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        fd = os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=cur_fd)
+    except OSError:
+        return None
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(limit + 1)
+            return None if len(data) > limit else data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+py_versions = ""
+declares_pkg = False
+flat_layout_ambiguous = False
+has_dev_extra = False
+has_mypy_pp = False
+smoke_script = ""
+uses_pytest = False
+uses_unittest = False
+req_hashed = False
+req_dev_hashed = False
+req_has_pytest = False
+req_dev_has_pytest = False
+
+if has_pp:
+    raw_pp = read_regular("pyproject.toml", MAX_MANIFEST_BYTES)
+    if raw_pp is None:
+        print("error: could not read pyproject.toml (missing, symlink, or >1 MiB)", file=sys.stderr)
+        sys.exit(1)
+    try:
+        data = tomllib.loads(raw_pp.decode("utf-8"))
+    except Exception as err:
+        print(f"error: could not parse pyproject.toml: {err}", file=sys.stderr)
+        sys.exit(1)
+
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+    build_sys = data.get("build-system") if isinstance(data.get("build-system"), dict) else {}
+
+    classifiers = project.get("classifiers") if isinstance(project.get("classifiers"), list) else []
+    versions = sorted(
+        {
+            m.group(1)
+            for c in classifiers
+            if isinstance(c, str)
+            for m in [re.search(r"Python :: (3\.\d+)$", c)]
+            if m
+        },
+        key=lambda v: int(v.split(".")[1]),
     )
-  fi
+    if not versions:
+        req_py = project.get("requires-python") if isinstance(project.get("requires-python"), str) else ""
+        m = re.search(r">=\s*3\.(\d+)", req_py)
+        low = int(m.group(1)) if m else 12
+        versions = [f"3.{n}" for n in range(max(low, 12), 16)]
+    py_versions = ", ".join(f'"{v}"' for v in versions)
+
+    opt_deps = project.get("optional-dependencies") if isinstance(project.get("optional-dependencies"), dict) else {}
+    has_dev_extra = "dev" in opt_deps
+    has_mypy_pp = "mypy" in tool
+    if "pytest" in tool:
+        uses_pytest = True
+
+    dep_lists: list[object] = []
+    if isinstance(project.get("dependencies"), list):
+        dep_lists.append(project["dependencies"])
+    for vals in opt_deps.values():
+        if isinstance(vals, list):
+            dep_lists.append(vals)
+    for deps in dep_lists:
+        for dep in deps:
+            if isinstance(dep, str) and re.match(r"^\s*pytest(?:[^A-Za-z0-9_-]|$)", dep, re.I):
+                uses_pytest = True
+
+    scripts = project.get("scripts") if isinstance(project.get("scripts"), dict) else {}
+    first_script = next(iter(scripts), "")
+    if isinstance(first_script, str) and re.fullmatch(r"[A-Za-z0-9._-]+", first_script):
+        smoke_script = first_script
+
+    has_build_sys = bool(build_sys.get("build-backend") or build_sys.get("requires"))
+    poetry = tool.get("poetry") if isinstance(tool.get("poetry"), dict) else {}
+    setuptools_cfg = tool.get("setuptools") if isinstance(tool.get("setuptools"), dict) else {}
+    has_pkg_meta = (
+        (isinstance(project.get("name"), str) and bool(project["name"].strip()))
+        or (isinstance(poetry.get("name"), str) and bool(poetry["name"].strip()))
+        or isinstance(tool.get("flit"), dict)
+        or isinstance(tool.get("hatch"), dict)
+        or bool(setuptools_cfg)
+    )
+    declares_pkg = has_build_sys and has_pkg_meta
+
+    if declares_pkg:
+        backend = str(build_sys.get("build-backend") or "")
+        is_setuptools = (not backend) or ("setuptools" in backend)
+        explicit_layout = any(k in setuptools_cfg for k in ("packages", "py-modules", "package-dir"))
+        src_dir = root / "src"
+        has_src_layout = src_dir.is_dir() and not src_dir.is_symlink()
+        if is_setuptools and not explicit_layout and not has_src_layout:
+            top_dirs: list[str] = []
+            try:
+                for entry in os.scandir(root):
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    dname = entry.name
+                    if dname.startswith(".") or dname.endswith(".egg-info") or dname in FLAT_EXCLUDED:
+                        continue
+                    top_dirs.append(dname)
+            except OSError:
+                top_dirs = []
+            if len(top_dirs) >= 2:
+                flat_layout_ambiguous = True
+
+
+def scan_req(rel: str) -> tuple[bool, bool]:
+    raw = read_regular(rel, MAX_MANIFEST_BYTES)
+    if raw is None:
+        return False, False
+    text = raw.decode("utf-8", errors="replace")
+    hashed = "--hash=sha256:" in text
+    has_pt = any(
+        re.match(r"^\s*pytest(?:[^A-Za-z0-9_-]|$)", line, re.I)
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    return hashed, has_pt
+
+
+if has_req:
+    req_hashed, req_has_pytest = scan_req("requirements.txt")
+if has_req_dev:
+    req_dev_hashed, req_dev_has_pytest = scan_req("requirements-dev.txt")
+if req_has_pytest or req_dev_has_pytest:
+    uses_pytest = True
+
+for marker in ("pytest.ini", ".pytest.ini", "conftest.py", "tests/conftest.py", "test/conftest.py"):
+    if marker in tracked:
+        uses_pytest = True
+
+unittest_dirs: set[str] = set()
+scanned = 0
+for rel in tracked:
+    if not rel.endswith(".py"):
+        continue
+    parts = rel.split("/")
+    base = parts[-1]
+    if not (parts[0] in ("tests", "test") or base.startswith("test_") or base.endswith("_test.py") or base == "tests.py"):
+        continue
+    if scanned >= MAX_TEST_FILES:
+        break
+    scanned += 1
+    raw = read_regular(rel, MAX_TEST_BYTES)
+    if raw is None:
+        continue
+    text = raw.decode("utf-8", errors="replace")
+    if re.search(r"^\s*(?:import\s+pytest\b|from\s+pytest\b)", text, re.M):
+        uses_pytest = True
+    if re.search(r"^\s*(?:import\s+unittest\b|from\s+unittest\b)", text, re.M):
+        uses_unittest = True
+        unittest_dirs.add(parts[0] if len(parts) > 1 else ".")
+
+test_runner = "pytest"
+unittest_dir = ""
+if not uses_pytest and uses_unittest:
+    test_runner = "unittest"
+    if unittest_dirs == {"tests"}:
+        unittest_dir = "tests"
+    elif unittest_dirs == {"test"}:
+        unittest_dir = "test"
+
+for k, v in (
+    ("py_versions", py_versions),
+    ("declares_pkg", "true" if declares_pkg else "false"),
+    ("flat_layout_ambiguous", "true" if flat_layout_ambiguous else "false"),
+    ("has_dev_extra", "true" if has_dev_extra else "false"),
+    ("has_mypy_pp", "true" if has_mypy_pp else "false"),
+    ("smoke_script", smoke_script),
+    ("test_runner", test_runner),
+    ("unittest_dir", unittest_dir),
+    ("req_hashed", "true" if req_hashed else "false"),
+    ("req_dev_hashed", "true" if req_dev_hashed else "false"),
+    ("req_has_pytest", "true" if req_has_pytest else "false"),
+):
+    print(f"{k}={v}")
+PY
+  )
+  local info
+  info=$(
+    if [ ${#tracked_files[@]} -gt 0 ]; then
+      printf '%s\0' "${tracked_files[@]}"
+    fi | python3 -c "$py_inspect" "$path" "$has_pp" "$has_req" "$has_req_dev"
+  ) || exit 1
+
+  local declares_pkg=false flat_layout_ambiguous=false has_dev_extra=false
+  local has_mypy_pp=false smoke_script=""
+  local test_runner="pytest" unittest_dir=""
+  local req_hashed=false req_dev_hashed=false req_has_pytest=false
+  local k v
+  while IFS='=' read -r k v; do
+    case $k in
+      py_versions) py_versions=$v ;;
+      declares_pkg) declares_pkg=$v ;;
+      flat_layout_ambiguous) flat_layout_ambiguous=$v ;;
+      has_dev_extra) has_dev_extra=$v ;;
+      has_mypy_pp) has_mypy_pp=$v ;;
+      smoke_script) smoke_script=$v ;;
+      test_runner) test_runner=$v ;;
+      unittest_dir) unittest_dir=$v ;;
+      req_hashed) req_hashed=$v ;;
+      req_dev_hashed) req_dev_hashed=$v ;;
+      req_has_pytest) req_has_pytest=$v ;;
+    esac
+  done <<<"$info"
+
   [ -n "$py_versions" ] || py_versions='"3.12", "3.13", "3.14", "3.15"'
 
-  # Install: a hash-pinned dev lock, a dev extra, or the project itself.
-  if is_safe_file requirements-dev.txt; then
-    if grep -q -- '--hash=sha256:' "$path/requirements-dev.txt"; then
+  # Package & editable install: only when the project declares a package (build
+  # backend + package metadata, or setup.py) and does not hit setuptools'
+  # ambiguous flat-layout discovery.
+  if $declares_pkg && ! $flat_layout_ambiguous; then
+    package=true
+    installable=true
+  elif $flat_layout_ambiguous; then
+    package=false
+    installable=false
+    flat_layout_skipped=true
+  elif $has_setup_py; then
+    package=false
+    installable=true
+  else
+    package=false
+    installable=false
+  fi
+  if [ "$want_package" = false ]; then
+    package=false
+    installable=false
+  elif [ "$want_package" = true ]; then
+    package=true
+    installable=true
+  fi
+
+  # Test runner: detected unittest vs pytest.
+  if [ "$test_runner" = "unittest" ]; then
+    uses_pytest=false
+    if [ -n "$unittest_dir" ]; then
+      test_cmd="python -m unittest discover -s $unittest_dir -v"
+    else
+      test_cmd="python -m unittest discover -v"
+    fi
+  else
+    uses_pytest=true
+    test_cmd="pytest"
+  fi
+
+  # Install: a hash-pinned dev lock, a dev extra, requirements.txt, or editable
+  # install only when installable; stdlib-only non-package repos install nothing.
+  if $has_req_dev; then
+    if $req_dev_hashed; then
       install_cmd='pip install --require-hashes -r requirements-dev.txt'
     else
       install_cmd='pip install -r requirements-dev.txt'
     fi
-    if is_safe_file pyproject.toml; then install_cmd="$install_cmd"$'\n''pip install --no-deps -e .'; fi
-  elif is_safe_file pyproject.toml && python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); sys.exit(0 if "dev" in d.get("project", {}).get("optional-dependencies", {}) else 1)' "$pp"; then
+    if $installable; then install_cmd="$install_cmd"$'\n''pip install --no-deps -e .'; fi
+  elif $installable && $has_dev_extra; then
     install_cmd='pip install -e ".[dev]"'
-  elif is_safe_file requirements.txt; then
-    install_cmd='pip install -r requirements.txt'$'\n''pip install pytest'
+  elif $has_req; then
+    if $req_hashed; then
+      install_cmd='pip install --require-hashes -r requirements.txt'
+    else
+      install_cmd='pip install -r requirements.txt'
+    fi
+    if $uses_pytest && ! $req_has_pytest; then
+      install_cmd="$install_cmd"$'\n''pip install pytest'
+    fi
+  elif $installable; then
+    install_cmd='pip install -e .'
+    if $uses_pytest; then
+      install_cmd="$install_cmd"$'\n''pip install pytest'
+    fi
   else
-    install_cmd='pip install -e .'$'\n''pip install pytest'
+    if $uses_pytest; then
+      install_cmd='pip install pytest'
+    else
+      install_cmd='true'
+    fi
   fi
 
-  # Lint: ruff where it is configured, mypy beside it where it is.
-  local ruff=false mypy=false
-  if is_safe_file ruff.toml || is_safe_file .ruff.toml || { is_safe_file pyproject.toml && grep -q '^\[tool.ruff' "$pp"; }; then ruff=true; fi
-  if is_safe_file mypy.ini || { is_safe_file pyproject.toml && grep -q '^\[tool.mypy\]' "$pp"; }; then mypy=true; fi
-  if $ruff && $mypy; then
-    lint_install="$install_cmd"
-    lint_cmd='ruff check .'$'\n''ruff format --check . || echo "::warning title=ruff format::formatting drift (advisory)"'$'\n''mypy'
-  elif $ruff; then
-    lint_install='pip install "ruff==0.17.3"'
-    lint_cmd='ruff check .'$'\n''ruff format --check . || echo "::warning title=ruff format::formatting drift (advisory)"'
+  # Lint: enforce ruff check and ruff format strictly (no advisory fallback);
+  # add mypy where configured.
+  local mypy=false
+  if is_safe_file mypy.ini || $has_mypy_pp; then mypy=true; fi
+  if $mypy; then
+    if $has_req_dev || { $installable && $has_dev_extra; }; then
+      lint_install="$install_cmd"
+    else
+      lint_install='pip install "ruff==0.17.3" mypy'
+    fi
+    lint_cmd='ruff check .'$'\n''ruff format --check .'$'\n''mypy'
   else
     lint_install='pip install "ruff==0.17.3"'
-    lint_cmd='ruff check .'
+    lint_cmd='ruff check .'$'\n''ruff format --check .'
   fi
 
-  # Smoke: the first console script, asked for its help.
-  if is_safe_file pyproject.toml; then
-    local script
-    script=$(python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); s = d.get("project", {}).get("scripts", {}); print(next(iter(s), ""))' "$pp")
-    if [ -n "$script" ]; then smoke_cmd="$script --help"; fi
+  # Smoke: the first console script, asked for its help (only when installable).
+  if $installable && [ -n "$smoke_script" ]; then
+    smoke_cmd="$smoke_script --help"
   fi
 }
 
@@ -699,15 +1235,27 @@ write_ci() {
       echo "    permissions:"
       echo "      contents: read"
       echo "      pull-requests: read   # the classify job lists the changed files"
-      echo "      id-token: write   # Doppler OIDC (see the shared repository's README)"
-      echo "    secrets:"
-      echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
+      echo "      id-token: write   # OIDC (Codecov upload)"
       echo "    with:"
       echo "      python-versions: '[$py_versions]'"
-      echo "      install-command: |"
-      echo "        python -m pip install --upgrade pip"
-      indent 8 <<<"$install_cmd"
-      echo "      test-command: pytest"
+      if [ "$install_cmd" = "true" ]; then
+        echo "      install-command: 'true'"
+      else
+        echo "      install-command: |"
+        echo "        python -m pip install --upgrade pip"
+        indent 8 <<<"$install_cmd"
+      fi
+      if [ ${#dropped_checks[@]} -gt 0 ]; then
+        echo "      # Commands from replaced workflows (review and carry over any custom checks):"
+        local dc
+        for dc in "${dropped_checks[@]}"; do
+          echo "      #   $dc"
+        done
+      fi
+      echo "      test-command: $test_cmd"
+      if ! $uses_pytest; then
+        echo "      xdist: false   # stdlib unittest; pytest-xdist is not used"
+      fi
       echo "      lint-install-command: |"
       indent 8 <<<"$lint_install"
       echo "      lint-command: |"
@@ -724,9 +1272,6 @@ write_ci() {
         echo "      docker-build: false"
       fi
       echo "      egress-policy: block"
-      echo "      doppler-project: ci"
-      echo "      doppler-config: ci"
-      echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
     fi
     if $has_bash; then
       if $wrote_job; then echo; fi
@@ -742,6 +1287,13 @@ write_ci() {
       echo "      pull-requests: read   # the classify job lists the changed files"
       echo "    with:"
       echo "      shfmt-args: -i $shfmt_indent -ci"
+      if ! $has_python && [ ${#dropped_checks[@]} -gt 0 ]; then
+        echo "      # Commands from replaced workflows (review and carry over any custom checks):"
+        local dc
+        for dc in "${dropped_checks[@]}"; do
+          echo "      #   $dc"
+        done
+      fi
       if [ -n "$shell_test_hint" ]; then
         echo "      # Shell tests seen: $shell_test_hint. Name the runner:"
         echo "      # test-command: ./tests/run.sh"
@@ -765,9 +1317,11 @@ write_ci() {
       echo "    permissions:"
       echo "      contents: read"
       echo "      pull-requests: read   # the classify job lists the changed files"
-      echo "      id-token: write       # Doppler OIDC (plan job, off pull requests only)"
-      echo "    secrets:"
-      echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
+      echo "      id-token: write       # plan job OIDC (off pull requests only)"
+      if $use_doppler; then
+        echo "    secrets:"
+        echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
+      fi
       echo "    with:"
       echo "      directories: '$tofu_dirs'"
       if $tofu_test_hint; then
@@ -783,9 +1337,11 @@ write_ci() {
       fi
       has_workflow_lint=true
       echo "      egress-policy: block"
-      echo "      doppler-project: ci"
-      echo "      doppler-config: ci"
-      echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
+      if $use_doppler; then
+        echo "      doppler-project: ci"
+        echo "      doppler-config: ci"
+        echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
+      fi
     fi
     if $has_arduino; then
       if $wrote_job; then echo; fi
@@ -873,9 +1429,13 @@ write_security() {
     echo "      contents: read"
     echo "      security-events: write  # SARIF uploads to the Security tab"
     echo "      pull-requests: write    # dependency-review PR summary comment"
-    echo "      id-token: write         # Doppler OIDC and Scorecard publishing"
-    echo "    secrets:"
-    echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
+    if $use_doppler; then
+      echo "      id-token: write         # Doppler OIDC and Scorecard publishing"
+      echo "    secrets:"
+      echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
+    else
+      echo "      id-token: write         # Scorecard publishing"
+    fi
     echo "    with:"
     if ! $has_python; then
       echo "      codeql-languages: actions   # no Python here; CodeQL fails on a language with no source"
@@ -885,9 +1445,11 @@ write_security() {
     fi
     echo "      scorecard: true"
     echo "      egress-policy: block"
-    echo "      doppler-project: ci"
-    echo "      doppler-config: ci"
-    echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
+    if $use_doppler; then
+      echo "      doppler-project: ci"
+      echo "      doppler-config: ci"
+      echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
+    fi
   } >"$file"
 }
 
@@ -962,11 +1524,17 @@ write_release() {
       echo "    permissions:"
       echo "      contents: read"
       echo "      packages: write         # push the image to GHCR"
-      echo "      id-token: write         # Doppler OIDC, keyless signing and provenance"
+      if $use_doppler; then
+        echo "      id-token: write         # Doppler OIDC, keyless signing and provenance"
+      else
+        echo "      id-token: write         # keyless signing and provenance"
+      fi
       echo "      attestations: write     # SLSA provenance record"
       echo "      security-events: write  # Trivy SARIF upload"
-      echo "    secrets:"
-      echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
+      if $use_doppler; then
+        echo "    secrets:"
+        echo '      DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only'
+      fi
       echo "    with:"
       echo "      dockerfile: $dockerfile"
       echo "      push: \${{ startsWith(github.ref, 'refs/tags/v') }}"
@@ -974,9 +1542,11 @@ write_release() {
       echo "        # Replace with a real check of the image; this only proves it is not root."
       echo '        test "$(docker run --rm --entrypoint id "$IMAGE" -u)" != "0"'
       echo "      egress-policy: block"
-      echo "      doppler-project: ci"
-      echo "      doppler-config: ci"
-      echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
+      if $use_doppler; then
+        echo "      doppler-project: ci"
+        echo "      doppler-config: ci"
+        echo '      doppler-identity-id: ${{ vars.DOPPLER_IDENTITY_ID }}'
+      fi
     fi
   } >"$file"
 }
@@ -1232,6 +1802,7 @@ detected_languages_display() {
 }
 
 pr_body() {
+  local dc safe_dc
   cat <<EOF
 Written by \`scripts/new-repo.sh\` in $SHARED, pinned to $pin.
 
@@ -1240,9 +1811,21 @@ What it found and wrote:
 - Languages: $(detected_languages_display)
 - Container release: ${dockerfile:-none}
 - Package release: $($package && echo "yes (PyPI: $pypi)" || echo no)
+- Doppler: $($use_doppler && echo "yes" || echo "no")
 - Required checks: $(required_checks | paste -sd, | sed 's/,/, /g')
 $(if [ ${#old_workflows[@]} -gt 0 ]; then echo "- Replaced: ${old_workflows[*]}"; fi)
 $(if [ ${#kept_workflows[@]} -gt 0 ]; then echo "- Left alone: ${kept_workflows[*]}"; fi)
+EOF
+  if [ ${#dropped_checks[@]} -gt 0 ]; then
+    echo
+    echo "Commands from replaced workflows to verify or carry over:"
+    echo
+    for dc in "${dropped_checks[@]}"; do
+      safe_dc=${dc//\`/\'}
+      echo "- \`$safe_dc\`"
+    done
+  fi
+  cat <<EOF
 
 Before merging: read the caller files once; every command in them came from what the repository already ran. A \`domain not allowed: <host>\` line in a job log names a host to add to \`extra-allowed-endpoints\`. Branch protection now requires the checks above.
 
@@ -1252,7 +1835,33 @@ Before merging: read the caller files once; every command in them came from what
 EOF
 }
 
+repos_txt_listed() {
+  grep -Fqx -- "$repo" "$HERE/baseline/repos.txt"
+}
+
+repos_txt_followup() {
+  if repos_txt_listed; then
+    return 0
+  fi
+  local branch_slug
+  branch_slug=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')
+  [ -n "$branch_slug" ] || branch_slug="repo"
+  cat <<EOF
+
+To add $repo to $SHARED's baseline/repos.txt (this checkout was not modified):
+  git fetch origin
+  git checkout -b baseline/add-$branch_slug origin/main
+  printf '%s\n' '$repo' >> baseline/repos.txt
+  git add baseline/repos.txt
+  git commit -m "Add $repo to baseline/repos.txt"
+  git push -u origin baseline/add-$branch_slug
+  gh pr create --repo $SHARED --head baseline/add-$branch_slug --base main --title "Add $repo to baseline/repos.txt" --body "Track $repo in the baseline repository list."
+EOF
+}
+
 # ---- main ------------------------------------------------------------------
+
+require_gyst_checkout
 
 if ! $dry_run; then
   command -v gh >/dev/null || die "gh is needed"
@@ -1279,9 +1888,22 @@ if $has_arduino; then echo "sketches:     $arduino_sketches"; fi
 if $has_pages; then echo "pages:        $pages_project"; fi
 echo "container:    ${dockerfile:-no}"
 echo "package:      $package (pypi: $pypi)"
+if $flat_layout_skipped; then echo "editable:     skipped (ambiguous flat layout with multiple top-level dirs)"; fi
+echo "doppler:      $use_doppler"
 echo "config lint:  ${config_cmd:-no}"
 echo "replaces:     ${old_workflows[*]:-nothing}"
 echo "leaves alone: ${kept_workflows[*]:-nothing}"
+if [ ${#dropped_checks[@]} -gt 0 ]; then
+  echo "dropped checks:"
+  for dc in "${dropped_checks[@]}"; do
+    echo "  - $dc"
+  done
+fi
+if repos_txt_listed; then
+  echo "repos.txt:    already listed"
+else
+  echo "repos.txt:    not listed (not modified; see follow-up command)"
+fi
 
 if $dry_run; then
   write_files
@@ -1291,6 +1913,7 @@ if $dry_run; then
   echo
   echo "would apply:"
   settings_plan
+  repos_txt_followup
   exit 0
 fi
 
@@ -1299,20 +1922,16 @@ prepare_branch
 write_files
 commit_and_pr
 apply_settings
+repos_txt_followup
 
-repos_file="$HERE/baseline/repos.txt"
-if ! grep -qx "$repo" "$repos_file"; then
-  echo "$repo" >>"$repos_file"
-  echo "appended $repo to baseline/repos.txt; commit that here"
-fi
-
-repo_id=$(gh api "repos/$repo" --jq .id 2>/dev/null || echo '<repo-id>')
-owner_id=$(gh api "users/$owner" --jq .id 2>/dev/null || echo '<owner-id>')
-doppler_scope="the ci project's ci environment and nothing else"
-if $has_pages; then
-  doppler_scope="the ci project's ci environment and the $pages_project project's ci config (holding CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID) and nothing else"
-fi
-cat <<EOF
+if $use_doppler && [ -z "$identity" ]; then
+  repo_id=$(gh api "repos/$repo" --jq .id 2>/dev/null || echo '<repo-id>')
+  owner_id=$(gh api "users/$owner" --jq .id 2>/dev/null || echo '<owner-id>')
+  doppler_scope="the ci project's ci environment and nothing else"
+  if $has_pages; then
+    doppler_scope="the ci project's ci environment and the $pages_project project's ci config (holding CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID) and nothing else"
+  fi
+  cat <<EOF
 
 Done. What is left is Doppler, made in the dashboard (README, Doppler setup):
   1. Workplace → Team → Service Accounts → create gha-$name, Viewer on
@@ -1328,3 +1947,16 @@ Done. What is left is Doppler, made in the dashboard (README, Doppler setup):
   3. scripts/new-repo.sh $repo --path $path --doppler-identity <UUID>
 Then: python scripts/audit_baseline.py $repo
 EOF
+elif $use_doppler; then
+  cat <<EOF
+
+Done. DOPPLER_IDENTITY_ID set.
+Then: python scripts/audit_baseline.py $repo
+EOF
+else
+  cat <<EOF
+
+Done. Doppler was not wired in (no CI secrets detected; re-run with --doppler-identity <UUID> if needed).
+Then: python scripts/audit_baseline.py $repo
+EOF
+fi
