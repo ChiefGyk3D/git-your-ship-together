@@ -274,6 +274,10 @@ def test_python_fuzz_keeps_read_only_permissions_block_egress_env_only_and_bash_
             continue
         assert step.get("shell") == "bash", f"step {step.get('name')!r} must declare shell: bash"
         assert "${{" not in str(step["run"]), f"step {step.get('name')!r} interpolates template into run:"
+    # Daybreak R2-1: finalize runs sequential per-target merges, so its timeout scales with inputs.timeout-minutes.
+    assert (
+        _step_by_name("Minimize and bound fuzz corpus for save")["timeout-minutes"] == "${{ inputs.timeout-minutes }}"
+    )
 
 
 def test_every_run_step_in_python_fuzz_passes_shellcheck():
