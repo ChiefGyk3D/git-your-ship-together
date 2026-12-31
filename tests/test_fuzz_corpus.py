@@ -301,12 +301,19 @@ def test_every_run_step_in_python_fuzz_passes_shellcheck():
 
 
 def test_python_fuzz_passes_zizmor_pedantic():
-    # CI enforces pedantic zizmor over every workflow (including python-fuzz.yml) in its own `zizmor` job.
+    # CI enforces pedantic zizmor over every workflow (including python-fuzz.yml) in its own unconditional `zizmor` job.
     ci_doc = yaml.safe_load((WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8"))
     zizmor_job = ci_doc["jobs"]["zizmor"]
+    assert "if" not in zizmor_job and zizmor_job.get("continue-on-error") is not True
     zizmor_step = next(s for s in zizmor_job["steps"] if str(s.get("uses", "")).startswith("zizmorcore/zizmor-action@"))
+    assert "if" not in zizmor_step and zizmor_step.get("continue-on-error") is not True
     assert zizmor_step["with"]["persona"] == "pedantic"
-    assert "zizmor" in ci_doc["jobs"]["ci-green"]["needs"]
+    assert zizmor_step["with"].get("inputs") in (None, ".")
+    gate = ci_doc["jobs"]["ci-green"]
+    assert "zizmor" in gate["needs"]
+    gate_with = next(s["with"] for s in gate["steps"] if "required-jobs" in (s.get("with") or {}))
+    assert "zizmor" in str(gate_with["required-jobs"]).split()
+    assert "zizmor" not in str(gate_with.get("skippable-jobs", "")).split()
 
     zizmor = shutil.which("zizmor")
     if zizmor is None:
