@@ -559,7 +559,16 @@ exit 99
 
 
 @pytest.mark.parametrize(
-    "kind", ["sha_mismatch", "symlink", "traversal", "content_hash_mismatch", "pax_headers", "gnu_longname"]
+    "kind",
+    [
+        "sha_mismatch",
+        "symlink",
+        "traversal",
+        "content_hash_mismatch",
+        "pax_headers",
+        "gnu_longname",
+        "single_eof_block",
+    ],
 )
 def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
     t1 = hashlib.sha256(b"fuzz/fuzz_a.py").hexdigest()
@@ -584,6 +593,14 @@ def test_download_rejects_tampered_or_hostile_archives(tmp_path, kind):
     elif kind == "gnu_longname":
         # 129-char `<64-hex>/<64-hex>` under GNU_FORMAT emits a GNU 'L' long-name header.
         archive_bytes = _build_corpus_tar_gz([(good_name, payload)], tar_format=tarfile.GNU_FORMAT)
+    elif kind == "single_eof_block":
+        # Valid USTAR member followed by only ONE 512-byte zero block instead of two.
+        raw_tar = gzip.decompress(_build_corpus_tar_gz([(good_name, payload)]))
+        truncated = raw_tar[: 512 + 512] + (b"\x00" * 512)
+        buf = io.BytesIO()
+        with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+            gz.write(truncated)
+        archive_bytes = buf.getvalue()
     else:
         archive_bytes = _build_corpus_tar_gz([(good_name, payload)])
 

@@ -383,7 +383,8 @@ jobs:
               if item.get("state") != "uploaded":
                   continue
               sz = item.get("size")
-              if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0 or sz > max_total + 1048576:
+              max_arch_bytes = min(max_total + 100000 * 1024 + 1048576, 268435456)
+              if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0 or sz > max_arch_bytes:
                   sys.stderr.write(f"corpus archive {name} size is out of bounds\n")
                   sys.exit(2)
               aid = item.get("id")
@@ -446,8 +447,9 @@ jobs:
           max_file_bytes = int(os.environ["MAX_FILE_BYTES"])
           max_total_bytes = int(os.environ["MAX_TOTAL_BYTES"])
           effective_file_cap = min(max_file_bytes, max_total_bytes)
-          max_compressed = max_total_bytes + 1048576
-          max_decompressed = min(max_total_bytes * 2 + 4 * 1024 * 1024, 268435456)
+          max_members = 100000
+          max_compressed = min(max_total_bytes + max_members * 1024 + 1048576, 268435456)
+          max_decompressed = min(max_total_bytes + max_members * 1024 + 4 * 1024 * 1024, 268435456)
           gh_out = os.environ["GITHUB_OUTPUT"]
 
           present = sorted(os.listdir(dl_dir))
@@ -525,12 +527,17 @@ jobs:
                   if len(hdr) != 512:
                       raise ValueError("truncated USTAR header")
                   if hdr == b"\x00" * 512:
+                      zero_blocks = 1
                       while True:
                           tail = read_exact(stream, 512)
                           if not tail:
-                              return
+                              break
                           if len(tail) != 512 or tail != b"\x00" * 512:
                               raise ValueError("trailing non-zero data after tar EOF block")
+                          zero_blocks += 1
+                      if zero_blocks < 2:
+                          raise ValueError("truncated USTAR EOF marker (expected at least two zero blocks)")
+                      return
                   count += 1
                   if count > max_members:
                       raise ValueError("archive exceeds member count cap")
@@ -577,7 +584,6 @@ jobs:
                       yield prefix, name, size, None
 
           per_target_meta: dict[str, list[tuple[int, str]]] = {}
-          max_members = 200000
 
           # Pass 1: strict POSIX USTAR-only metadata validation under a decompressed byte cap
           # (rejects PAX x/g headers, GNU L/K long-name headers, links, devices, and traversal).
@@ -983,12 +989,15 @@ jobs:
               )
               queues[target_key] = rows[:max_files]
 
+          max_total_members = 100000
           selected: list[tuple[str, str, int, str]] = []
           used_bytes = 0
           idx = 0
-          while queues:
+          while queues and len(selected) < max_total_members:
               progressed = False
               for target_key in list(queues):
+                  if len(selected) >= max_total_members:
+                      break
                   items = queues[target_key]
                   if idx >= len(items):
                       del queues[target_key]
@@ -1242,8 +1251,9 @@ jobs:
           max_file_bytes = int(os.environ["MAX_FILE_BYTES"])
           max_total_bytes = int(os.environ["MAX_TOTAL_BYTES"])
           effective_cap = min(max_file_bytes, max_total_bytes)
-          max_compressed = max_total_bytes + 1048576
-          max_decompressed = min(max_total_bytes * 2 + 4 * 1024 * 1024, 268435456)
+          max_members = 100000
+          max_compressed = min(max_total_bytes + max_members * 1024 + 1048576, 268435456)
+          max_decompressed = min(max_total_bytes + max_members * 1024 + 4 * 1024 * 1024, 268435456)
 
           if not os.path.isdir(in_dir) or os.path.islink(in_dir):
               sys.stderr.write("artifact input directory is missing or a symlink\n")
@@ -1336,14 +1346,18 @@ jobs:
                           if len(hdr) != 512:
                               raise ValueError("truncated USTAR header")
                           if hdr == b"\x00" * 512:
+                              zero_blocks = 1
                               while True:
                                   tail = read_exact(bounded, 512)
                                   if not tail:
                                       break
                                   if len(tail) != 512 or tail != b"\x00" * 512:
                                       raise ValueError("trailing non-zero data after tar EOF block")
+                                  zero_blocks += 1
+                              if zero_blocks < 2:
+                                  raise ValueError("truncated USTAR EOF marker (expected at least two zero blocks)")
                               break
-                          if len(seen) >= 200000:
+                          if len(seen) >= max_members:
                               raise ValueError("archive exceeds member cap")
                           if hdr[257:265] != b"ustar\x0000":
                               raise ValueError("non-USTAR tar header rejected")
@@ -1528,7 +1542,8 @@ jobs:
               if not m:
                   continue
               sz = item.get("size")
-              if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0 or sz > max_total + 1048576:
+              max_arch_bytes = min(max_total + 100000 * 1024 + 1048576, 268435456)
+              if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0 or sz > max_arch_bytes:
                   continue
               aid = item.get("id")
               aid_num = aid if isinstance(aid, int) and not isinstance(aid, bool) else 0
@@ -1614,8 +1629,9 @@ jobs:
           max_file_bytes = int(os.environ["MAX_FILE_BYTES"])
           max_total_bytes = int(os.environ["MAX_TOTAL_BYTES"])
           effective_cap = min(max_file_bytes, max_total_bytes)
-          max_compressed = max_total_bytes + 1048576
-          max_decompressed = min(max_total_bytes * 2 + 4 * 1024 * 1024, 268435456)
+          max_members = 100000
+          max_compressed = min(max_total_bytes + max_members * 1024 + 1048576, 268435456)
+          max_decompressed = min(max_total_bytes + max_members * 1024 + 4 * 1024 * 1024, 268435456)
           hex64 = re.compile(r"^[0-9a-f]{64}$")
           flags_r = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
           flags_w = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -1688,13 +1704,18 @@ jobs:
                           if len(hdr) != 512:
                               raise ValueError("truncated USTAR header")
                           if hdr == b"\x00" * 512:
+                              zero_blocks = 1
                               while True:
                                   tail = read_exact(bounded, 512)
                                   if not tail:
-                                      return
+                                      break
                                   if len(tail) != 512 or tail != b"\x00" * 512:
                                       raise ValueError("trailing non-zero data after tar EOF block")
-                          if len(seen_local) >= 200000:
+                                  zero_blocks += 1
+                              if zero_blocks < 2:
+                                  raise ValueError("truncated USTAR EOF marker (expected at least two zero blocks)")
+                              return
+                          if len(seen_local) >= max_members:
                               raise ValueError("member cap exceeded")
                           if hdr[257:265] != b"ustar\x0000" or hdr[156:157] != b"0":
                               raise ValueError("disallowed non-USTAR tar member")
@@ -1761,9 +1782,11 @@ jobs:
           selected: list[tuple[str, str, int, str]] = []
           used_bytes = 0
           idx = 0
-          while queues:
+          while queues and len(selected) < max_members:
               progressed = False
               for tkey in list(queues):
+                  if len(selected) >= max_members:
+                      break
                   items = queues[tkey]
                   if idx >= len(items):
                       del queues[tkey]
