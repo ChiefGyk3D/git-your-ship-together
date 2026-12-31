@@ -377,12 +377,13 @@ def test_reference_links_single_line_and_two_line_definitions() -> None:
 def test_wiki_style_name_links_extensionless_and_double_bracket() -> None:
     move_map = {
         "wiki/Old-Name.md": "wiki/New-Name.md",
+        "wiki/a]b.md": "wiki/New-Bracket.md",
         "wiki/Home.md": "wiki/Home.md",
     }
     post = frozenset(move_map.values())
     md = (
         "See [Old](Old-Name) and [Sec](Old-Name#details).\n"
-        "Wiki: [[Old-Name]], [[Old-Name#top]], [[Old-Name|Friendly]], [[Old-Name#top|Friendly]].\n"
+        "Wiki: [[Old-Name]], [[Old-Name#top]], [[Old-Name|Friendly]], [[Old-Name#top|Friendly]], [[a]b.md]].\n"
         "Code: `[[Old-Name]]` and `[Old](Old-Name)`.\n"
     )
     rewritten, broken = docmove.rewrite_markdown(
@@ -396,7 +397,10 @@ def test_wiki_style_name_links_extensionless_and_double_bracket() -> None:
     )
     assert broken == []
     assert "See [Old](New-Name) and [Sec](New-Name#details)." in rewritten
-    assert "Wiki: [[New-Name]], [[New-Name#top]], [[New-Name|Friendly]], [[New-Name#top|Friendly]]." in rewritten
+    assert (
+        "Wiki: [[New-Name]], [[New-Name#top]], [[New-Name|Friendly]], [[New-Name#top|Friendly]], [[New-Bracket.md]]."
+        in rewritten
+    )
     assert "Code: `[[Old-Name]]` and `[Old](Old-Name)`." in rewritten
 
 

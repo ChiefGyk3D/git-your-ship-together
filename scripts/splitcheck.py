@@ -74,7 +74,8 @@ HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 BACKTICK_RUN_RE = re.compile(r"\\.|`+", re.DOTALL)
-INLINE_TOKEN_RE = re.compile(rf"\\.|`+|\[\[[^\[\]\r\n]{{1,{MAX_WIKILINK_LEN}}}\]\]|\]\(", re.DOTALL)
+WIKILINK_ATOM = rf"\[\[(?:[^\[\]\r\n]|\](?!\])){{1,{MAX_WIKILINK_LEN}}}\]\]"
+INLINE_TOKEN_RE = re.compile(rf"\\.|`+|{WIKILINK_ATOM}|\]\(", re.DOTALL)
 
 BIDI_CONTROL_CHARS: frozenset[str] = frozenset(
     {

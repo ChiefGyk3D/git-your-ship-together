@@ -147,7 +147,7 @@ def test_link_only_edits_and_provenance_comments_pass(tmp_path: Path) -> None:
     src = tmp_path / "source.md"
     out = tmp_path / "out.md"
     src.write_text(
-        "Read [Install](../docs/install.md#steps) and [[Old-Wiki|Guide]].\n\n"
+        "Read [Install](../docs/install.md#steps) and [[Old-Wiki|Guide]] and [[a]b.md]].\n\n"
         "[ref1]: ../docs/a.md\n"
         "[ref2]:\n"
         "  ../docs/b.md\n",
@@ -155,7 +155,7 @@ def test_link_only_edits_and_provenance_comments_pass(tmp_path: Path) -> None:
     )
     out.write_text(
         "<!-- docmove: source=source.md -->\n"
-        'Read [Install](Install-Guide.md#steps "Install") and [[New-Wiki|Guide]].\n\n'
+        'Read [Install](Install-Guide.md#steps "Install") and [[New-Wiki|Guide]] and [[New-Bracket.md]].\n\n'
         "<!-- multi-line\n"
         "provenance note -->\n"
         "[ref1]: Page-A.md\n"
