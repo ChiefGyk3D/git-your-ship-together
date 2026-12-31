@@ -424,8 +424,8 @@ def _validate_map_source_path(
     if "//" in src_path or src_path.startswith("./"):
         raise WikiError(f"pages.map key {src_path!r} must be a canonical repo-relative path")
     segs = tuple(src_path.split("/"))
-    if len(segs) < 2 or len(segs) > MAX_DIR_DEPTH:
-        raise WikiError(f"pages.map key {src_path!r} must be inside a configured source directory")
+    if len(segs) < 2 or len(segs) - 1 > MAX_DIR_DEPTH:
+        raise WikiError(f"pages.map key {src_path!r} must be inside a configured source directory within depth bounds")
     for seg in segs[:-1]:
         if not seg or seg in (".", "..") or not _SAFE_SEGMENT.fullmatch(seg):
             raise WikiError(f"pages.map key {src_path!r} contains a disallowed path segment {seg!r}")
@@ -925,6 +925,8 @@ def _walk_source_fd(
                 os.close(sub_fd)
         elif stat.S_ISREG(found.st_mode):
             size = max(found.st_size, 0)
+            if size > config.max_file_bytes:
+                raise WikiError(f"{rel} exceeds the {config.max_file_bytes}-byte file size limit")
             walk_state[1] += size
             if walk_state[1] > config.max_total_bytes:
                 raise WikiError(f"{prefix} exceeds total size limit ({config.max_total_bytes} bytes)")
@@ -2169,15 +2171,15 @@ def _repo_url_from_env(
 
     server_raw = cli_server_url if cli_server_url is not None else _env_value(environ, "GITHUB_SERVER_URL")
     repo_raw = _env_value(environ, "GITHUB_REPOSITORY")
-    server_clean = (
+    resolved_server: str | None = (
         validate_server_url(server_raw, "--server-url" if cli_server_url is not None else "GITHUB_SERVER_URL")
         if server_raw is not None
         else None
     )
     slug = validate_repo_slug(repo_raw, "GITHUB_REPOSITORY") if repo_raw is not None else None
-    if server_clean is not None and slug is not None:
-        return validate_repo_url(f"{server_clean}/{slug[0]}/{slug[1]}")
-    if server_clean is not None:
+    if resolved_server is not None and slug is not None:
+        return validate_repo_url(f"{resolved_server}/{slug[0]}/{slug[1]}")
+    if resolved_server is not None:
         raise WikiError("GITHUB_SERVER_URL/--server-url requires GITHUB_REPOSITORY (or --owner and --repo)")
     if slug is not None:
         raise WikiError("GITHUB_REPOSITORY requires GITHUB_SERVER_URL or --server-url")

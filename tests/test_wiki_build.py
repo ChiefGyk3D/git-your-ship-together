@@ -2070,3 +2070,59 @@ def test_daybreak_v2_exclude_redaction_internal_dot_source_and_max_files_with_si
     (r_dot / "wiki.toml").write_text('sources = ["docs/./sub"]\n', encoding="utf-8")
     with pytest.raises(wb.WikiError, match="canonical relative"):
         wb.load_wiki_config(r_dot, Path("wiki.toml"))
+
+
+def test_copilot_635_deepest_pages_map_entry_and_walk_per_file_size_cap(tmp_path: Path) -> None:
+    """PR #635 threads 5105781920 and 5105781963: directory-depth parity in pages.map and walk max_file_bytes."""
+    # Thread 5105781920: 32-component directory chain (docs + 31 subdirs) + leaf home.md (33 total segments) is valid;
+    # 33-component directory chain + leaf (34 total segments) is rejected.
+    max_dir_chain = "/".join(["docs", *(f"d{i}" for i in range(wb.MAX_DIR_DEPTH - 1))])
+    deepest_file = f"{max_dir_chain}/home.md"
+    r_depth = _make_tree(
+        tmp_path / "depth_ok",
+        {
+            "wiki.toml": (
+                f'sources = ["docs"]\nrecursive = true\n[pages]\nrule = "map"\n[pages.map]\n"{deepest_file}" = "Home"\n'
+            ),
+            deepest_file: "# Deepest Home\n",
+        },
+    )
+    cfg = wb.load_wiki_config(r_depth, Path("wiki.toml"))
+    out = wb.render(
+        wb.BuildConfig(
+            root=r_depth,
+            sources=cfg.sources,
+            recursive=cfg.recursive,
+            page_name_rule=cfg.page_name_rule,
+            page_map=cfg.page_map,
+            commit=SHA,
+        )
+    )
+    assert "Home.md" in out and "# Deepest Home" in out["Home.md"]
+
+    too_deep_file = f"{max_dir_chain}/extra/home.md"
+    r_too_deep = _make_tree(
+        tmp_path / "depth_bad",
+        {
+            "wiki.toml": (
+                'sources = ["docs"]\nrecursive = true\n[pages]\nrule = "map"\n'
+                f'[pages.map]\n"{too_deep_file}" = "Home"\n'
+            ),
+            too_deep_file: "# Too Deep\n",
+        },
+    )
+    with pytest.raises(wb.WikiError, match="depth bounds"):
+        wb.load_wiki_config(r_too_deep, Path("wiki.toml"))
+
+    # Thread 5105781963: Non-Markdown regular file exceeding max_file_bytes is rejected during the walk
+    # even when total bytes remain under max_total_bytes (both recursive=False and recursive=True).
+    r_bin = _make_tree(
+        tmp_path / "bin_cap",
+        {
+            "docs/home.md": "# H\n",
+            "docs/assets/large.bin": b"x" * 300,
+        },
+    )
+    for rec in (False, True):
+        with pytest.raises(wb.WikiError, match="file size limit"):
+            wb.render(wb.BuildConfig(root=r_bin, recursive=rec, max_file_bytes=200, max_total_bytes=2000))
