@@ -74,7 +74,7 @@ from its own caller job, and requires every gate. See
 | `artifact-release.yml` | Yes, publish job only | No | Builds and checks only | GitHub release |
 | `security.yml` | `security-events`, plus `id-token` for Snyk and Scorecard | For `SNYK_TOKEN` | Yes (no Snyk, no secrets) | SARIF to the Security tab |
 | `dast.yml` | `security-events` on the upload job only; the job that runs your service holds `contents: read` | No | Yes (not the upload, from a fork) | SARIF to the Security tab |
-| `dependabot-auto-merge.yml` | `contents`/`pull-requests` write; checks nothing out | No | Dependabot PRs | Merges |
+| `dependabot-auto-merge.yml` | `contents`/`pull-requests` write (plus optional App token for `.github/workflows/`); checks nothing out | No (`AUTO_MERGE_APP_PRIVATE_KEY` is an optional Dependabot secret) | Dependabot PRs | Merges |
 | `project-sync.yml` | App token via Doppler; checks nothing out | Yes (the App's key) | `pull_request_target` | Board updates |
 | `docs-pages.yml` | `pages`/`id-token` on the deploy job only | No | Builds only | GitHub Pages |
 | `pages-deploy.yml` | `id-token` on the deploy job only; the build job holds `contents: read` | Yes (the Cloudflare token and account id, over OIDC, read by one step) | Builds only | Cloudflare Pages |
