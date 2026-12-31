@@ -74,6 +74,12 @@ LIST_MARKER_RE = re.compile(r"^([ \t]*)(?:[-+*]|[0-9]{1,9}[.)])[ \t]+")
 HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+BACKTICK_RUN_RE = re.compile(r"\\.|`+", re.DOTALL)
+INLINE_TOKEN_RE = re.compile(rf"\\.|`+|\[\[[^\[\]\r\n]{{1,{MAX_WIKILINK_LEN}}}\]\]|\]\(", re.DOTALL)
+PROSE_TOKEN_RE = re.compile(
+    rf"(?m)^ {{0,3}}\[(?:\\.|[^\[\]\\]){{1,{MAX_REF_LABEL_LEN}}}\]:"
+    rf"|\\.|`+|\[\[[^\[\]\r\n]{{1,{MAX_WIKILINK_LEN}}}\]\]|\]\("
+)
 
 BIDI_CONTROL_CHARS: frozenset[str] = frozenset(
     {
@@ -1169,7 +1175,8 @@ def _split_markdown_blocks(text: str) -> list[tuple[str, str]]:
             in_paragraph = False
             continue
 
-        indent = _leading_indent(line_no_nl)
+        first_ch = line_no_nl[0]
+        indent = _leading_indent(line_no_nl) if first_ch in (" ", "\t") else 0
         if in_indented_code:
             if indent >= 4:
                 _emit("code", raw_line)
@@ -1183,20 +1190,27 @@ def _split_markdown_blocks(text: str) -> list[tuple[str, str]]:
                 _emit("code", raw_line)
                 continue
 
-        list_match = LIST_MARKER_RE.match(line_no_nl)
-        if list_match:
-            list_indent = _leading_indent(line_no_nl[: list_match.end()])
-        elif indent == 0:
+        if first_ch in (" ", "\t", "-", "+", "*") or first_ch.isdigit():
+            list_match = LIST_MARKER_RE.match(line_no_nl)
+            if list_match:
+                list_indent = _leading_indent(line_no_nl[: list_match.end()])
+            elif indent == 0:
+                list_indent = None
+        else:
             list_indent = None
 
-        opened = _parse_fence_open(line_no_nl)
-        if opened is not None:
-            fence = opened
-            in_paragraph = False
-            _emit("code", raw_line)
-            continue
+        if first_ch in (" ", "`", "~", ">"):
+            opened = _parse_fence_open(line_no_nl)
+            if opened is not None:
+                fence = opened
+                in_paragraph = False
+                _emit("code", raw_line)
+                continue
 
-        in_paragraph = not (HEADING_RE.match(line_no_nl) or THEMATIC_BREAK_RE.match(line_no_nl))
+        if first_ch in (" ", "#", "-", "*", "_"):
+            in_paragraph = not (HEADING_RE.match(line_no_nl) or THEMATIC_BREAK_RE.match(line_no_nl))
+        else:
+            in_paragraph = True
         _emit("prose", raw_line)
 
     if buf_kind is not None:
@@ -1206,21 +1220,13 @@ def _split_markdown_blocks(text: str) -> list[tuple[str, str]]:
 
 def _build_backtick_index(text: str) -> dict[int, list[tuple[int, int]]]:
     """Pre-index backtick runs by length for O(N) inline code span matching."""
+    if "`" not in text:
+        return {}
     runs: dict[int, list[tuple[int, int]]] = {}
-    i = 0
-    n = len(text)
-    while i < n:
-        if text[i] == "\\":
-            i += 2
-            continue
-        if text[i] == "`":
-            j = i
-            while j < n and text[j] == "`":
-                j += 1
-            runs.setdefault(j - i, []).append((i, j))
-            i = j
-        else:
-            i += 1
+    for m in BACKTICK_RUN_RE.finditer(text):
+        tok = m.group(0)
+        if tok[0] == "`":
+            runs.setdefault(len(tok), []).append(m.span())
     return runs
 
 
@@ -1541,21 +1547,6 @@ def _rewrite_link_target(
     return f"{rel_new}{query}{frag}"
 
 
-def _find_wikilink_end(text: str, start: int) -> int:
-    """Return index of closing ']]' for a wikilink starting at '[[' or -1 in bounded O(1) time."""
-    n = len(text)
-    limit = min(n, start + 2 + MAX_WIKILINK_LEN)
-    i = start + 2
-    while i < limit:
-        ch = text[i]
-        if ch in ("[", "\n", "\r"):
-            return -1
-        if ch == "]" and i + 1 < limit and text[i + 1] == "]":
-            return i
-        i += 1
-    return -1
-
-
 def _rewrite_wikilink_inner(
     inner: str,
     *,
@@ -1667,17 +1658,56 @@ def _rewrite_prose_chunk(
     src_label: str,
     broken_links: list[str],
 ) -> str:
-    """Single-pass O(N) scanner over a non-code Markdown chunk."""
+    """Single-pass O(N) token-jumping scanner over a non-code Markdown chunk."""
+    has_ref = "]:" in chunk
+    has_wiki = "[[" in chunk and "]]" in chunk
+    has_inline = "[" in chunk and "](" in chunk and ")" in chunk
+    if not has_ref and not has_wiki and not has_inline:
+        return chunk
+
     runs = _build_backtick_index(chunk)
     cursors: dict[int, int] = dict.fromkeys(runs, 0)
+    token_re = PROSE_TOKEN_RE if has_ref else INLINE_TOKEN_RE
     out: list[str] = []
     i = 0
     n = len(chunk)
 
     while i < n:
-        # At line start: check single-line or two-line reference link definitions.
-        if i == 0 or chunk[i - 1] == "\n":
-            ref = _parse_ref_def(chunk, i)
+        match = token_re.search(chunk, i)
+        if match is None:
+            out.append(chunk[i:])
+            break
+        start, end = match.span()
+        if start > i:
+            out.append(chunk[i:start])
+        tok = match.group(0)
+
+        # Backslash escape
+        if tok[0] == "\\":
+            out.append(tok)
+            i = end
+            continue
+
+        # Inline code span (matching backtick run length)
+        if tok[0] == "`":
+            k = end - start
+            lst = runs.get(k, [])
+            cur = cursors.get(k, 0)
+            while cur < len(lst) and lst[cur][0] <= start:
+                cur += 1
+            cursors[k] = cur
+            if cur < len(lst):
+                close_end = lst[cur][1]
+                out.append(chunk[start:close_end])
+                i = close_end
+            else:
+                out.append(tok)
+                i = end
+            continue
+
+        # Reference link definition at line start: [label]:
+        if tok.endswith("]:"):
+            ref = _parse_ref_def(chunk, start)
             if ref is not None:
                 dest_start, dest_end, next_pos, _is_angle = ref
                 old_target = chunk[dest_start:dest_end]
@@ -1692,62 +1722,39 @@ def _rewrite_prose_chunk(
                     src_label=src_label,
                     broken_links=broken_links,
                 )
-                out.append(chunk[i:dest_start])
+                out.append(chunk[start:dest_start])
                 out.append(new_target)
                 out.append(chunk[dest_end:next_pos])
                 i = next_pos
                 continue
-
-        # Backslash escape
-        if chunk[i] == "\\" and i + 1 < n:
-            out.append(chunk[i : i + 2])
-            i += 2
-            continue
-
-        # Inline code span (matching backtick run length)
-        if chunk[i] == "`":
-            j = i
-            while j < n and chunk[j] == "`":
-                j += 1
-            k = j - i
-            lst = runs.get(k, [])
-            cur = cursors.get(k, 0)
-            while cur < len(lst) and lst[cur][0] <= i:
-                cur += 1
-            cursors[k] = cur
-            if cur < len(lst):
-                close_end = lst[cur][1]
-                out.append(chunk[i:close_end])
-                i = close_end
-            else:
-                out.append(chunk[i:j])
-                i = j
+            bracket_pos = chunk.find("[", start, end)
+            advance_to = bracket_pos + 1 if bracket_pos != -1 else start + 1
+            out.append(chunk[start:advance_to])
+            i = advance_to
             continue
 
         # Wikilink [[Target]] / [[Target|Alias]]
-        if chunk.startswith("[[", i):
-            close_idx = _find_wikilink_end(chunk, i)
-            if close_idx != -1:
-                inner = chunk[i + 2 : close_idx]
-                rewritten_inner = _rewrite_wikilink_inner(
-                    inner,
-                    old_dir=old_dir,
-                    move_map=move_map,
-                    post_move_files=post_move_files,
-                    subfolder=subfolder,
-                    strict=strict,
-                    src_label=src_label,
-                    broken_links=broken_links,
-                )
-                out.append("[[")
-                out.append(rewritten_inner)
-                out.append("]]")
-                i = close_idx + 2
-                continue
+        if tok.startswith("[["):
+            inner = tok[2:-2]
+            rewritten_inner = _rewrite_wikilink_inner(
+                inner,
+                old_dir=old_dir,
+                move_map=move_map,
+                post_move_files=post_move_files,
+                subfolder=subfolder,
+                strict=strict,
+                src_label=src_label,
+                broken_links=broken_links,
+            )
+            out.append("[[")
+            out.append(rewritten_inner)
+            out.append("]]")
+            i = end
+            continue
 
         # Inline link/image destination: ](...)
-        if chunk[i] == "]" and i + 1 < n and chunk[i + 1] == "(":
-            parsed = _parse_inline_destination(chunk, i + 1)
+        if tok == "](":
+            parsed = _parse_inline_destination(chunk, start + 1)
             if parsed is not None:
                 dest_start, dest_end, close_paren, _is_angle = parsed
                 old_target = chunk[dest_start:dest_end]
@@ -1762,14 +1769,17 @@ def _rewrite_prose_chunk(
                     src_label=src_label,
                     broken_links=broken_links,
                 )
-                out.append(chunk[i:dest_start])
+                out.append(chunk[start:dest_start])
                 out.append(new_target)
                 out.append(chunk[dest_end : close_paren + 1])
                 i = close_paren + 1
                 continue
+            out.append(tok)
+            i = end
+            continue
 
-        out.append(chunk[i])
-        i += 1
+        out.append(tok)
+        i = end
 
     return "".join(out)
 
@@ -1821,6 +1831,8 @@ def rewrite_literal_paths(text: str, move_map: dict[str, str]) -> str:
 
 
 def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
+    if not in_comment and "<!--" not in line:
+        return (line, False)
     runs = _build_backtick_index(line)
     cursors: dict[int, int] = dict.fromkeys(runs, 0)
     out: list[str] = []
@@ -1866,53 +1878,60 @@ def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
 
 
 def _normalize_inline_links_for_check(line: str) -> str:
+    has_wiki = "[[" in line and "]]" in line
+    has_inline = "](" in line and ")" in line
+    if not has_wiki and not has_inline:
+        return line
     runs = _build_backtick_index(line)
     cursors: dict[int, int] = dict.fromkeys(runs, 0)
     out: list[str] = []
     i = 0
     n = len(line)
     while i < n:
-        if line[i] == "\\" and i + 1 < n:
-            out.append(line[i : i + 2])
-            i += 2
+        match = INLINE_TOKEN_RE.search(line, i)
+        if match is None:
+            out.append(line[i:])
+            break
+        start, end = match.span()
+        if start > i:
+            out.append(line[i:start])
+        tok = match.group(0)
+        if tok[0] == "\\":
+            out.append(tok)
+            i = end
             continue
-        if line[i] == "`":
-            j = i
-            while j < n and line[j] == "`":
-                j += 1
-            k = j - i
+        if tok[0] == "`":
+            k = end - start
             lst = runs.get(k, [])
             cur = cursors.get(k, 0)
-            while cur < len(lst) and lst[cur][0] <= i:
+            while cur < len(lst) and lst[cur][0] <= start:
                 cur += 1
             cursors[k] = cur
             if cur < len(lst):
                 close_end = lst[cur][1]
-                out.append(line[i:close_end])
+                out.append(line[start:close_end])
                 i = close_end
             else:
-                out.append(line[i:j])
-                i = j
+                out.append(tok)
+                i = end
             continue
-        if line.startswith("[[", i):
-            close_idx = _find_wikilink_end(line, i)
-            if close_idx != -1:
-                inner = line[i + 2 : close_idx]
-                if "|" in inner:
-                    _, alias = inner.split("|", 1)
-                    out.append(f"[[<LINK>|{alias}]]")
-                else:
-                    out.append("[[<LINK>]]")
-                i = close_idx + 2
-                continue
-        if line[i] == "]" and i + 1 < n and line[i + 1] == "(":
-            parsed = _parse_inline_destination(line, i + 1)
+        if tok.startswith("[["):
+            inner = tok[2:-2]
+            if "|" in inner:
+                _, alias = inner.split("|", 1)
+                out.append(f"[[<LINK>|{alias}]]")
+            else:
+                out.append("[[<LINK>]]")
+            i = end
+            continue
+        if tok == "](":
+            parsed = _parse_inline_destination(line, start + 1)
             if parsed is not None:
                 out.append("](<LINK>)")
                 i = parsed[2] + 1
                 continue
-        out.append(line[i])
-        i += 1
+        out.append(tok)
+        i = end
     return "".join(out)
 
 

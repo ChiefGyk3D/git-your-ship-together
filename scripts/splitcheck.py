@@ -73,6 +73,8 @@ LIST_MARKER_RE = re.compile(r"^([ \t]*)(?:[-+*]|[0-9]{1,9}[.)])[ \t]+")
 HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+BACKTICK_RUN_RE = re.compile(r"\\.|`+", re.DOTALL)
+INLINE_TOKEN_RE = re.compile(rf"\\.|`+|\[\[[^\[\]\r\n]{{1,{MAX_WIKILINK_LEN}}}\]\]|\]\(", re.DOTALL)
 
 BIDI_CONTROL_CHARS: frozenset[str] = frozenset(
     {
@@ -561,26 +563,20 @@ def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
 
 def _build_backtick_index(text: str) -> dict[int, list[tuple[int, int]]]:
     """Pre-index backtick runs by length for guaranteed O(N) inline code span scanning."""
+    if "`" not in text:
+        return {}
     runs: dict[int, list[tuple[int, int]]] = {}
-    i = 0
-    n = len(text)
-    while i < n:
-        if text[i] == "\\":
-            i += 2
-            continue
-        if text[i] == "`":
-            j = i
-            while j < n and text[j] == "`":
-                j += 1
-            runs.setdefault(j - i, []).append((i, j))
-            i = j
-        else:
-            i += 1
+    for m in BACKTICK_RUN_RE.finditer(text):
+        tok = m.group(0)
+        if tok[0] == "`":
+            runs.setdefault(len(tok), []).append(m.span())
     return runs
 
 
 def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
     """Strip HTML comments outside inline code spans in linear time."""
+    if not in_comment and "<!--" not in line:
+        return (line, False)
     runs = _build_backtick_index(line)
     cursors: dict[int, int] = dict.fromkeys(runs, 0)
     out: list[str] = []
@@ -703,72 +699,62 @@ def _find_inline_dest_end(text: str, open_paren: int) -> int:
     return -1
 
 
-def _find_wikilink_end(text: str, start: int) -> int:
-    """Return index of closing ']]' for a wikilink starting at '[[' or -1 in bounded O(1) time."""
-    n = len(text)
-    limit = min(n, start + 2 + MAX_WIKILINK_LEN)
-    i = start + 2
-    while i < limit:
-        ch = text[i]
-        if ch in ("[", "\n", "\r"):
-            return -1
-        if ch == "]" and i + 1 < limit and text[i + 1] == "]":
-            return i
-        i += 1
-    return -1
-
-
 def _normalize_inline_links(line: str) -> str:
     """Normalize Markdown inline links and wikilinks outside inline code spans in linear time."""
+    has_wiki = "[[" in line and "]]" in line
+    has_inline = "](" in line and ")" in line
+    if not has_wiki and not has_inline:
+        return line
     runs = _build_backtick_index(line)
     cursors: dict[int, int] = dict.fromkeys(runs, 0)
     out: list[str] = []
     i = 0
     n = len(line)
     while i < n:
-        if line[i] == "\\" and i + 1 < n:
-            out.append(line[i : i + 2])
-            i += 2
+        match = INLINE_TOKEN_RE.search(line, i)
+        if match is None:
+            out.append(line[i:])
+            break
+        start, end = match.span()
+        if start > i:
+            out.append(line[i:start])
+        tok = match.group(0)
+        if tok[0] == "\\":
+            out.append(tok)
+            i = end
             continue
-        if line[i] == "`":
-            j = i
-            while j < n and line[j] == "`":
-                j += 1
-            k = j - i
+        if tok[0] == "`":
+            k = end - start
             lst = runs.get(k, [])
             cur = cursors.get(k, 0)
-            while cur < len(lst) and lst[cur][0] <= i:
+            while cur < len(lst) and lst[cur][0] <= start:
                 cur += 1
             cursors[k] = cur
             if cur < len(lst):
                 close_end = lst[cur][1]
-                out.append(line[i:close_end])
+                out.append(line[start:close_end])
                 i = close_end
             else:
-                out.append(line[i:j])
-                i = j
+                out.append(tok)
+                i = end
             continue
-        # Wikilink: [[Target]] or [[Target|Alias]]
-        if line.startswith("[[", i):
-            close_idx = _find_wikilink_end(line, i)
-            if close_idx != -1:
-                inner = line[i + 2 : close_idx]
-                if "|" in inner:
-                    _, alias = inner.split("|", 1)
-                    out.append(f"[[<LINK>|{alias}]]")
-                else:
-                    out.append("[[<LINK>]]")
-                i = close_idx + 2
-                continue
-        # Closing bracket followed by '(' -> inline link destination
-        if line[i] == "]" and i + 1 < n and line[i + 1] == "(":
-            end_paren = _find_inline_dest_end(line, i + 1)
+        if tok.startswith("[["):
+            inner = tok[2:-2]
+            if "|" in inner:
+                _, alias = inner.split("|", 1)
+                out.append(f"[[<LINK>|{alias}]]")
+            else:
+                out.append("[[<LINK>]]")
+            i = end
+            continue
+        if tok == "](":
+            end_paren = _find_inline_dest_end(line, start + 1)
             if end_paren != -1:
                 out.append("](<LINK>)")
                 i = end_paren + 1
                 continue
-        out.append(line[i])
-        i += 1
+        out.append(tok)
+        i = end
     return "".join(out)
 
 
@@ -906,7 +892,8 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
             continue
 
         # Check indented code block
-        indent = _leading_indent(raw_line)
+        first_ch = raw_line[0]
+        indent = _leading_indent(raw_line) if first_ch in (" ", "\t") else 0
         if in_indented_code:
             if indent >= 4:
                 results.append((lineno, raw_line.rstrip()))
@@ -921,14 +908,17 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
                 continue
 
         # Reset list_indent if a non-indented non-list line begins
-        list_match = LIST_MARKER_RE.match(raw_line)
-        if list_match:
-            list_indent = _leading_indent(raw_line[: list_match.end()])
-        elif indent == 0:
+        if first_ch in (" ", "\t", "-", "+", "*") or first_ch.isdigit():
+            list_match = LIST_MARKER_RE.match(raw_line)
+            if list_match:
+                list_indent = _leading_indent(raw_line[: list_match.end()])
+            elif indent == 0:
+                list_indent = None
+        else:
             list_indent = None
 
         # Check opening fence (outside HTML comment)
-        if not in_html_comment:
+        if not in_html_comment and first_ch in (" ", "`", "~", ">"):
             opened = _parse_fence_open(raw_line)
             if opened is not None:
                 fence = opened
@@ -952,8 +942,8 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
                 continue
 
         # Check single-line or two-line reference definition: "[ref]: dest" or "[ref]:"
-        ref_hdr = _match_ref_def_header(cleaned)
-        if ref_hdr is not None and not in_paragraph:
+        ref_hdr = _match_ref_def_header(cleaned) if not in_paragraph and "]:" in cleaned else None
+        if ref_hdr is not None:
             label_part, rest = ref_hdr
             if rest.strip() == "":
                 awaiting_ref_dest = True
@@ -964,7 +954,10 @@ def extract_normalized_lines(text: str) -> list[tuple[int, str]]:
             continue
 
         # Update paragraph tracking
-        in_paragraph = not (HEADING_RE.match(cleaned) or THEMATIC_BREAK_RE.match(cleaned))
+        if cleaned[0] in (" ", "#", "-", "*", "_"):
+            in_paragraph = not (HEADING_RE.match(cleaned) or THEMATIC_BREAK_RE.match(cleaned))
+        else:
+            in_paragraph = True
 
         normalized = _normalize_inline_links(cleaned).strip()
         if normalized:
