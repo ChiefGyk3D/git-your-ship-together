@@ -145,8 +145,10 @@ def validate_commit(commit: str) -> str:
 
 def validate_repo_url(repo_url: str) -> str:
     """Validate an https:// repository URL without echoing credentials or raw values on error."""
+    if not repo_url or len(repo_url) > MAX_REPO_URL_LEN or _has_ctrl(repo_url):
+        raise WikiError("--repo-url must be a valid https://host/owner/repo URL (no credentials, query, or fragment)")
     cleaned = repo_url.rstrip("/")
-    if not cleaned or len(cleaned) > MAX_REPO_URL_LEN or _has_ctrl(cleaned) or not _REPO_URL_RE.fullmatch(cleaned):
+    if not cleaned or not _REPO_URL_RE.fullmatch(cleaned):
         raise WikiError("--repo-url must be a valid https://host/owner/repo URL (no credentials, query, or fragment)")
     path_part = cleaned.split("://", 1)[1].split("/", 1)[1]
     if any(seg in (".", "..") for seg in path_part.split("/")):
@@ -1427,8 +1429,10 @@ def _repo_url_from_env(environ: Mapping[str, str]) -> str | None:
     server = environ.get("GITHUB_SERVER_URL", "").strip()
     repo = environ.get("GITHUB_REPOSITORY", "").strip()
     if server and repo:
+        if len(server) > MAX_REPO_URL_LEN or _has_ctrl(server):
+            raise WikiError("GITHUB_SERVER_URL must be a valid https://host URL")
         server_clean = server.rstrip("/")
-        if _has_ctrl(server_clean) or not _SERVER_URL_RE.fullmatch(server_clean):
+        if not _SERVER_URL_RE.fullmatch(server_clean):
             raise WikiError("GITHUB_SERVER_URL must be a valid https://host URL")
         if not _REPO_SLUG_RE.fullmatch(repo):
             raise WikiError("GITHUB_REPOSITORY must be owner/repo")

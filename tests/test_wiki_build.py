@@ -1008,6 +1008,7 @@ def test_invalid_commit_refused(tmp_path: Path, bad_sha: str) -> None:
         "https://github.com/org/repo/a/b",
         "https://github.com/org/repo/extra/",
         f"https://{'a' * 500}.example.com/org/repo",
+        "https://github.com/org/repo" + ("/" * 512),
         "https://github.com/org/repo?x=1",
         "https://github.com/org/repo#frag",
         "https://github.com/../repo",
