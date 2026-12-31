@@ -762,11 +762,11 @@ def evaluate_metadata(
         source_parts = ["License-Expression"]
         display_parts = [expr_text]
         if parsed_hdrs:
-            hdr_node, hdr_label = parsed_hdrs[0]
-            combined_nodes.append(hdr_node)
+            expr_hdr_node, expr_hdr_label = parsed_hdrs[0]
+            combined_nodes.append(expr_hdr_node)
             source_parts.append("License")
-            if hdr_label.lower() != expr_text.lower():
-                display_parts.append(f"license={hdr_label}")
+            if expr_hdr_label.lower() != expr_text.lower():
+                display_parts.append(f"license={expr_hdr_label}")
         elif unparseable_hdrs:
             source_parts.append("License")
             if unparseable_denied:
@@ -831,7 +831,8 @@ def evaluate_metadata(
             detail=_format_detail("DENIED", unparseable_denied, []),
         )
 
-    hdr_node, hdr_label = parsed_hdrs[0] if parsed_hdrs else (None, "")
+    hdr_node: ExprNode | None = parsed_hdrs[0][0] if parsed_hdrs else None
+    hdr_label = parsed_hdrs[0][1] if parsed_hdrs else ""
 
     # If a single-line License header parsed only into unrecognized words (e.g. "Dual License"),
     # defer to valid classifiers when present; otherwise keep it for fail-closed UNKNOWN reporting.
