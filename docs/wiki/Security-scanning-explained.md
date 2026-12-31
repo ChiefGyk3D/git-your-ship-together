@@ -1,6 +1,6 @@
 # Security scanning explained
 
-**What this is.** `security.yml` runs eight kinds of scan, plus Trivy inside the
+**What this is.** `security.yml` runs nine kinds of scan, plus Trivy inside the
 container release. Each catches a different class of problem, and none of them
 catches what another does. This page says what each one finds, where the result
 lands, how to dismiss a finding without lying to yourself, and what has been
@@ -15,7 +15,7 @@ with a published advisory, a dependency added today under a licence you cannot
 ship, a workflow file that can be injected, a project whose practices an outsider
 would distrust. One tool per class, each reporting to the same place.
 
-## The eight scans
+## The nine scans
 
 | Scan | What it catches | Misses | Where it lands |
 |---|---|---|---|
@@ -23,6 +23,7 @@ would distrust. One tool per class, each reporting to the same place.
 | **gitleaks** | A credential shape anywhere in the **full git history**, not just the latest commit. The pinned binary (MIT; no licence key under any account) exits 1 on a finding and uploads SARIF | A secret in a shape it has no rule for; a secret outside git | Code scanning, category `gitleaks` |
 | **Dependency audit** | A dependency version with a published advisory. pip-audit reads your requirements file with `--strict`; `audit-command` runs `npm audit`, `govulncheck`, `cargo audit` or similar | An advisory not yet published; your own code | The job log and exit code (a gate) |
 | **Dependency review** | On a pull request only: a dependency the change *adds or bumps* that is vulnerable at `moderate` or above, or under a denied licence (AGPL, GPL, LGPL-3.0, SSPL by default) | Anything already in the base branch | A comment on the pull request |
+| **License audit** | Whole-tree Python dependency license audit across every installed package in `pip-audit-requirements` via `scripts/check_licenses.py` (stdlib only, same default denylist as dependency review). Catches denied or missing/unrecognized licenses already present in the lock on pull requests, pushes, and schedules | Non-Python ecosystems; dependencies not listed in `pip-audit-requirements`; packages exempted via `license-audit-allow-packages` | The job log, step summary, and exit code (a gate) |
 | **Semgrep** | Pattern rules: `p/github-actions` and `p/secrets` always, plus `p/python` when tracked `*.py` files exist, `p/dockerfile` when tracked Dockerfiles (`Dockerfile`, `Dockerfile.*`, `*.dockerfile`) exist, and `p/terraform` when tracked `*.tf` files exist. Services can opt in to `p/owasp-top-ten` via `semgrep-config` (replacing the defaults with the full list of desired packs). Catches things like a world-writable `chmod`, root container users, Terraform misconfigurations, or risky workflow constructs | What no rule describes. There is no `p/bash` pack (measured, issue #66: a 404), so ShellCheck in [bash-ci](Workflow-bash-ci.md) covers shell | Code scanning, category `semgrep` |
 | **Snyk Code** | A second opinion on your source, from a different engine | Needs `SNYK_TOKEN`; runs on a trusted ref only | Code scanning (SARIF) |
 | **Snyk Open Source** | Vulnerable dependencies, scanned from a `pip freeze` of what the lock installed | Same token; see below | Code scanning (SARIF) |
@@ -108,6 +109,7 @@ Every job has `contents: read` and a few have more:
 | Snyk | `security-events: write`, `id-token: write` | SARIF, and the Doppler fetch for `SNYK_TOKEN` |
 | Scorecard | `security-events: write`, `id-token: write` | SARIF, and publishing the result with the job's identity |
 | Dependency audit | none | Reads a file |
+| License audit | none | Installs hashed locks into `$RUNNER_TEMP` and audits package metadata |
 
 gitleaks holds no `id-token` and fetches nothing from Doppler: since issue #90 it
 runs the binary, not the licence-gated action, so there is no credential in that job.

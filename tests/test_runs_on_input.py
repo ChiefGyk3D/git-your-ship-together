@@ -329,6 +329,14 @@ JOB_SCHEDULING = {
         ),
         "needs": "classify",
     },
+    ("security.yml", "license-audit"): {
+        "if": (
+            "${{ !cancelled() && inputs.license-audit && inputs.pip-audit-requirements != '' "
+            "&& !(inputs.skip-docs-only && github.event_name == 'pull_request' "
+            "&& needs.classify.result == 'success' && needs.classify.outputs.docs-only == 'true') }}"
+        ),
+        "needs": "classify",
+    },
     ("security.yml", "gitleaks"): {"if": "inputs.gitleaks"},
     ("security.yml", "scorecard"): {
         "if": "inputs.scorecard && github.event_name != 'pull_request' && "
@@ -355,6 +363,7 @@ JOB_SCHEDULING = {
             "gitleaks",
             "dependency-audit",
             "dependency-review",
+            "license-audit",
             "semgrep",
             "snyk",
             "scorecard",

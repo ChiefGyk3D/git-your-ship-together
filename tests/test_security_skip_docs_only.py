@@ -33,7 +33,7 @@ INPUTS = triggers(DOC)["workflow_call"]["inputs"]
 JOBS = jobs(DOC)
 SCRIPT = (REPO / "scripts" / "classify_changes.py").read_text()
 
-SKIPPABLE_SCANS = {"codeql", "dependency-audit", "dependency-review", "semgrep"}
+SKIPPABLE_SCANS = {"codeql", "dependency-audit", "dependency-review", "license-audit", "semgrep"}
 NON_SKIPPABLE_JOBS = {"advanced-security-check", "gitleaks", "snyk", "scorecard"}
 SKIP_CLAUSE = (
     "!(inputs.skip-docs-only && github.event_name == 'pull_request' "
@@ -66,6 +66,7 @@ def run_gate(
     gitleaks: bool = True,
     dep_audit: bool = True,
     dep_review: bool = True,
+    license_audit: bool = True,
     semgrep: bool = True,
     snyk: bool = False,
     snyk_on: str = "schedule",
@@ -87,6 +88,7 @@ def run_gate(
         "GITLEAKS_ENABLED": str(gitleaks).lower(),
         "DEPENDENCY_AUDIT_ENABLED": str(dep_audit).lower(),
         "DEPENDENCY_REVIEW_ENABLED": str(dep_review).lower(),
+        "LICENSE_AUDIT_ENABLED": str(license_audit).lower(),
         "SEMGREP_ENABLED": str(semgrep).lower(),
         "SNYK_ENABLED": str(snyk).lower(),
         "SNYK_ON": snyk_on,
@@ -110,6 +112,7 @@ def full_needs(**overrides: str | tuple[str, dict[str, str]]) -> dict[str, dict[
         "gitleaks": {"result": "success", "outputs": {}},
         "dependency-audit": {"result": "success", "outputs": {}},
         "dependency-review": {"result": "success", "outputs": {}},
+        "license-audit": {"result": "success", "outputs": {}},
         "semgrep": {"result": "success", "outputs": {}},
         "snyk": {"result": "skipped", "outputs": {}},
         "scorecard": {"result": "skipped", "outputs": {}},
@@ -586,6 +589,7 @@ def test_gate_docs_only_pr_passes_and_records_explicit_reason(tmp_path):
         **{
             "dependency-audit": "skipped",
             "dependency-review": "skipped",
+            "license-audit": "skipped",
             "semgrep": "skipped",
         },
     )
@@ -593,7 +597,7 @@ def test_gate_docs_only_pr_passes_and_records_explicit_reason(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert "::notice title=security-gate::Security green (docs-only):" in done.stdout
     assert "every changed path is on the docs-only list" in done.stdout
-    for scan in ("codeql", "dependency-audit", "dependency-review", "semgrep"):
+    for scan in ("codeql", "dependency-audit", "dependency-review", "license-audit", "semgrep"):
         assert scan in done.stdout and scan in summary
     assert "gitleaks" in done.stdout and "gitleaks" in summary
     assert "docs-only=true" in summary
@@ -660,6 +664,7 @@ def test_gate_fails_closed_if_gitleaks_or_advanced_security_check_is_skipped_on_
             **{
                 "dependency-audit": "skipped",
                 "dependency-review": "skipped",
+                "license-audit": "skipped",
                 "semgrep": "skipped",
                 must_run: "skipped",
             },
@@ -677,6 +682,7 @@ def test_gate_fails_closed_if_gitleaks_or_advanced_security_check_is_skipped_on_
         "gitleaks",
         "dependency-audit",
         "dependency-review",
+        "license-audit",
         "semgrep",
         "snyk",
         "scorecard",
@@ -742,6 +748,7 @@ def test_gate_sanitizes_classifier_reason_against_workflow_command_injection(tmp
         **{
             "dependency-audit": "skipped",
             "dependency-review": "skipped",
+            "license-audit": "skipped",
             "semgrep": "skipped",
         },
     )
