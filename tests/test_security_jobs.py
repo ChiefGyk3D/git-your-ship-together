@@ -246,6 +246,10 @@ def test_semgrep_content_selection_matches_this_repository_fixture(tmp_path):
             ["p/python", "p/owasp-top-ten", "p/secrets"],
         ),
         (
+            "p/python\r\np/owasp-top-ten\r\n\r\np/secrets\r\n",
+            ["p/python", "p/owasp-top-ten", "p/secrets"],
+        ),
+        (
             "p/secrets rules/*.yml",
             ["p/secrets", "rules/*.yml"],
         ),
@@ -265,13 +269,14 @@ def test_semgrep_explicit_config_override_supports_multiline_and_blocks_glob_exp
     assert capture.read_text().splitlines() == _expected_semgrep_args(expected, continue_on_error=False)
 
 
-def test_semgrep_whitespace_only_config_falls_back_to_auto_detection(tmp_path):
+@pytest.mark.parametrize("configs", ["   \n\t  ", "\r", " \r\n\t "])
+def test_semgrep_whitespace_only_config_falls_back_to_auto_detection(tmp_path, configs):
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
     (tmp_path / "Dockerfile").write_text("FROM scratch\n")
     subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
 
     capture = tmp_path / "scan-args"
-    done = _run_semgrep_scan_stub(tmp_path, configs="   \n\t  ", capture=capture)
+    done = _run_semgrep_scan_stub(tmp_path, configs=configs, capture=capture)
     assert done.returncode == 0, done.stdout + done.stderr
     assert capture.read_text().splitlines() == _expected_semgrep_args(
         ["p/dockerfile", "p/github-actions", "p/secrets"],

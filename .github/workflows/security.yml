@@ -2598,7 +2598,7 @@ jobs:
           selected_configs=()
           if [ -n "$CONFIGS" ]; then
             while IFS= read -r line || [ -n "$line" ]; do
-              if read -r -a line_configs <<< "$line"; then
+              if IFS=$' \t\r' read -r -a line_configs <<< "$line"; then
                 if [ "${#line_configs[@]}" -gt 0 ]; then
                   selected_configs+=("${line_configs[@]}")
                 fi
