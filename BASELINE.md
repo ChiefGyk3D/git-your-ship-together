@@ -293,26 +293,30 @@ and verifies each file's Git blob SHA-1 against the tree snapshot:
   checked requirements manifests fail.
 - `pyproject.toml`: `[project].dependencies`, `[project.optional-dependencies]`,
   `[dependency-groups]` and `[tool.poetry]` dependencies must be exact-pinned
-  (or use a repository-confined local `path`) unless every unpinned package is
-  pinned in a fetched, parsed, blob-SHA-verified sibling lockfile (`uv.lock`,
-  `poetry.lock`, `pdm.lock`, `Pipfile.lock`, or a pinned `requirements.txt` /
-  `requirements-lock.txt`) in the same directory (`[build-system].requires`,
-  `requires-python` and Poetry's `python` constraint are not flagged).
+  (or use a repository-confined non-symlink local `path`) unless every unpinned
+  version-range dependency is pinned in a fetched, parsed, blob-SHA-verified
+  sibling lockfile (`uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`, or a
+  pinned `requirements.txt` / `requirements-lock.txt`) in the same directory;
+  unpinned direct URLs and VCS refs fail even beside a lockfile
+  (`[build-system].requires`, `requires-python` and Poetry's `python` constraint
+  are not flagged).
 - `package.json`: `dependencies`, `devDependencies` and `optionalDependencies`
   must use exact SemVer versions (no `^`, `~`, `*`, `x`, ranges or `latest`),
-  exact `npm:` aliases, 40-hex git SHAs, or repository-confined `file:` paths.
+  exact `npm:` aliases, 40-hex git SHAs, or repository-confined non-symlink
+  `file:` paths.
 - `Dockerfile` and `Containerfile` (including `Dockerfile.*`, `Dockerfile-*`,
   `Containerfile.*`, `Containerfile-*`, `*.dockerfile` and `*.containerfile`):
   every external image in `FROM`, `COPY --from=` and `RUN --mount=...,from=`
   must be pinned by literal `@sha256:` digest (`scratch` and previously defined
   build stages pass; build-time `$ARG` variables in image references fail).
 Repositories with no recognized dependency manifests pass. Missing tree
-metadata (`type`, `mode`, `size`, `sha`), symlink or submodule manifests or
-lockfiles, blob SHA mismatches since the tree snapshot, manifests over 512 KiB
-(or lockfiles over 2 MiB), more than 100 manifests, NUL bytes, duplicate JSON
-keys, deep JSON nesting (>32), truncated trees, and malformed manifests or
-lockfiles report `UNKNOWN`, never `PASS`. URLs in failure messages are redacted
-so credentials never appear in audit logs.
+metadata (`type`, `mode`, `size`, `sha`), duplicate tree paths, symlink or
+submodule manifests or lockfiles, empty lockfiles, blob SHA mismatches since
+the tree snapshot, manifests over 512 KiB (or lockfiles over 2 MiB), more than
+100 manifests, NUL bytes, duplicate JSON keys, deep JSON nesting (>32),
+truncated trees, and malformed manifests or lockfiles report `UNKNOWN`, never
+`PASS`. URLs and query strings in failure messages are redacted so credentials
+never appear in audit logs.
 
 Checked: `workflows-pinned`, `uses-shared-workflows`, `dependabot-config`,
 `dependabot-ecosystem`, `dependencies-pinned`. The

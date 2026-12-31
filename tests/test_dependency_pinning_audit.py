@@ -490,9 +490,27 @@ def test_lockfile_bypasses_are_rejected():
     other_lock = 'version = 1\n\n[[package]]\nname = "other"\nversion = "1.0.0"\n'
     res_missing = run_check({"pyproject.toml": toml_text, "uv.lock": other_lock})
     assert res_missing.status == audit.FAIL and "requests" in res_missing.detail
-    # Empty 0-byte uv.lock does not excuse unpinned pyproject.toml
+    # Empty 0-byte uv.lock fails closed (even beside a pinned requirements.txt, never PASS)
     res_empty = run_check({"pyproject.toml": toml_text}, extra_tree=[blob_entry("uv.lock", b"")])
-    assert res_empty.status == audit.FAIL
+    assert res_empty.status == audit.FAIL and "empty lockfile" in res_empty.detail
+    res_empty_with_req = run_check(
+        {"pyproject.toml": toml_text, "requirements.txt": "requests==2.32.3\n"},
+        extra_tree=[blob_entry("uv.lock", b"")],
+    )
+    assert res_empty_with_req.status == audit.UNKNOWN and "empty lockfile" in res_empty_with_req.detail
+    # Mutable direct URL or unpinned VCS ref in pyproject.toml FAILS even beside a valid lockfile
+    url_toml = '[project]\nname = "a"\ndependencies = ["requests @ https://example.com/mutable.whl"]\n'
+    res_url = run_check({"pyproject.toml": url_toml, "uv.lock": UV_LOCK_VALID})
+    assert res_url.status == audit.FAIL
+    vcs_toml = '[project]\nname = "a"\ndependencies = ["requests @ git+https://github.com/org/repo.git@main"]\n'
+    res_vcs = run_check({"pyproject.toml": vcs_toml, "uv.lock": UV_LOCK_VALID})
+    assert res_vcs.status == audit.FAIL
+    poetry_url = '[tool.poetry.dependencies]\nrequests = {url = "https://example.com/mutable.whl"}\n'
+    res_p_url = run_check({"pyproject.toml": poetry_url, "poetry.lock": POETRY_LOCK_VALID})
+    assert res_p_url.status == audit.FAIL
+    poetry_git = '[tool.poetry.dependencies]\nrequests = {git = "https://github.com/org/repo.git", branch = "main"}\n'
+    res_p_git = run_check({"pyproject.toml": poetry_git, "poetry.lock": POETRY_LOCK_VALID})
+    assert res_p_git.status == audit.FAIL
     # Symlink uv.lock reports UNKNOWN/FAIL (never PASS)
     res_symlink = run_check({"pyproject.toml": toml_text}, extra_tree=[blob_entry("uv.lock", "x", mode="120000")])
     assert res_symlink.status == audit.FAIL and "uv.lock" in res_symlink.detail
@@ -524,6 +542,7 @@ def test_malformed_pyproject_is_unknown_even_with_sibling_lockfile():
     [
         {"requirements.txt": "pkg @ https://alice:SUPERSECRET_TOKEN@example.com/pkg.whl?token=ANOTHER_SECRET\n"},
         {"requirements.txt": "-r https://alice:SUPERSECRET_TOKEN@example.com/reqs.txt?token=ANOTHER_SECRET\n"},
+        {"requirements.txt": "-r local?token=ANOTHER_SECRET\n"},
         {"requirements.txt": "-c https://alice:SUPERSECRET_TOKEN@example.com/c.txt?token=ANOTHER_SECRET\n"},
         {"requirements.txt": "-e git+https://alice:SUPERSECRET_TOKEN@example.com/repo.git@main\n"},
         {
@@ -539,7 +558,16 @@ def test_malformed_pyproject_is_unknown_even_with_sibling_lockfile():
         },
         {"Dockerfile": "FROM https://alice:SUPERSECRET_TOKEN@example.com/img:latest\n"},
     ],
-    ids=["req-url", "req-r", "req-c", "req-e", "pyproject-url", "package-json-url", "dockerfile-url"],
+    ids=[
+        "req-url",
+        "req-r",
+        "req-r-local-query",
+        "req-c",
+        "req-e",
+        "pyproject-url",
+        "package-json-url",
+        "dockerfile-url",
+    ],
 )
 def test_url_credentials_are_redacted_from_failure_reports(files: dict[str, str]):
     result = run_check(files)
@@ -571,13 +599,49 @@ def test_tree_snapshot_blob_sha_mismatch_is_unknown():
 
 
 def test_bounded_issue_accumulation_stops_early_on_large_unpinned_manifest():
-    big_unpinned = "x\n" * 200_000  # 400 KiB (< MAX_MANIFEST_BYTES)
+    # A malformed continuation AFTER the 21st failing line is never even reached because parsing streams lazily.
+    early_stop_text = "x\n" * (audit.MAX_PIN_PROBLEMS + 5) + "trailing \\\n"
     issues = audit._BoundedIssues(limit=audit.MAX_PIN_PROBLEMS)
-    found, pinned = audit.requirements_pin_problems("requirements.txt", big_unpinned, issues=issues)
+    found, pinned = audit.requirements_pin_problems("requirements.txt", early_stop_text, issues=issues)
     assert len(found) == audit.MAX_PIN_PROBLEMS
     assert len(issues.items) == audit.MAX_PIN_PROBLEMS
     assert issues.has_more is True
     assert pinned == set()
+
+
+def test_local_paths_pointing_at_or_through_repository_symlinks_fail():
+    symlink_vendor = [blob_entry("vendor", b"/outside", mode="120000")]
+    res_pkg = run_check(
+        {"package.json": json.dumps({"dependencies": {"x": "file:vendor"}})},
+        extra_tree=symlink_vendor,
+    )
+    assert res_pkg.status == audit.FAIL
+    res_pkg_nested = run_check(
+        {"package.json": json.dumps({"dependencies": {"x": "file:vendor/sub"}})},
+        extra_tree=symlink_vendor,
+    )
+    assert res_pkg_nested.status == audit.FAIL
+    res_req = run_check({"requirements.txt": "-e ./vendor\n"}, extra_tree=symlink_vendor)
+    assert res_req.status == audit.FAIL
+    res_req_local = run_check({"requirements.txt": "./vendor/pkg\n"}, extra_tree=symlink_vendor)
+    assert res_req_local.status == audit.FAIL
+    res_poetry = run_check(
+        {"pyproject.toml": '[tool.poetry.dependencies]\nx = {path = "vendor"}\n', "poetry.lock": POETRY_LOCK_VALID},
+        extra_tree=symlink_vendor,
+    )
+    assert res_poetry.status == audit.FAIL
+
+
+def test_duplicate_tree_paths_fail_closed_as_unknown():
+    unpinned = b"requests>=2.0\n"
+    pinned = b"requests==2.32.3\n"
+    tree = [blob_entry("requirements.txt", unpinned), blob_entry("requirements.txt", pinned)]
+    res = audit.check_dependencies_pinned(
+        REPO_NAME,
+        make_fetcher(tree, {"requirements.txt": (200, file_payload("requirements.txt", pinned))}),
+        "main",
+    )
+    assert res.status == audit.UNKNOWN and "duplicate path" in res.detail
 
 
 @pytest.mark.parametrize(
