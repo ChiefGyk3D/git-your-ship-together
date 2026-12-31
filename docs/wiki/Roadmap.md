@@ -373,6 +373,17 @@ Two baseline follow-ups filed with it:
 - **#125** Baseline audit: a security-policy check that every repository carries `SECURITY.md`.
 - **#126** Roll the gitleaks pre-commit hook out to every repository in `baseline/repos.txt`.
 
+## Open: hardened wiki builder and leak scan
+
+Tracked under epic **#165** (shared docs-to-wiki builder, publish-side tree gate, and identifier-class leak scan):
+
+- **#166** Called-workflow script delivery decision. Complete (`docs/wiki/Called-workflow-script-delivery.md`).
+- **#167** `scripts/wiki_build.py` stdlib-only core builder lifted from SAFO. Complete (#625).
+- **#168** `wiki.toml`: strict config loading and `as-is`, `capitalize`, and `map` page-name rules. Complete.
+- **#169** Recursive source folders and linear-time exclude list with descriptor-relative traversal. Complete.
+- **#172** Remove hard-coded repo slugs and branch names; strict CLI/environment validation for owner, repo, ref, and SHA. Complete.
+- **#170**, **#171**, **#173** through **#180** Image handling, page options, publish tree gate, identifier leak scan, workflow wiring, `--check-links-only`, fuzzing, `gen_wiki.py` refactor, and docs remain open.
+
 ## What needs the lab: gaps GitHub-hosted runners cannot close
 
 Everything above runs on GitHub's runners, and most of CI security should: a job that

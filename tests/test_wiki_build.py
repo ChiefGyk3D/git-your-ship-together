@@ -1272,3 +1272,752 @@ def test_rendered_output_expansion_is_bounded_by_file_and_total_caps(tmp_path: P
     with pytest.raises(wb.WikiError, match="rendered output exceeds"):
         wb.generate(make_config(repo, max_file_bytes=2000, max_total_bytes=500, include_notice=False))
     assert not (repo / "wiki-out").exists()
+
+
+# ---------------------------------------------------------------------------
+# Issue #168: strict wiki.toml config and page-name rules (as-is, capitalize, map)
+# ---------------------------------------------------------------------------
+
+
+def _make_tree(tmp_path: Path, files: dict[str, str | bytes]) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding="utf-8")
+    return repo
+
+
+def test_wiki_toml_loads_from_root_subdir_and_dot_github(tmp_path: Path) -> None:
+    toml_text = (
+        'sources = ["docs"]\n'
+        "recursive = false\n"
+        'exclude = ["docs/draft.md"]\n\n'
+        "[pages]\n"
+        'rule = "as-is"\n'
+        "drop_h1 = true\n"
+        "strip_frontmatter = false\n"
+        "include_notice = false\n"
+    )
+    for rel_cfg in ("wiki.toml", "docs/wiki.toml", ".github/wiki.toml"):
+        repo = _make_tree(
+            tmp_path / rel_cfg.replace("/", "_").replace(".", "dot_"),
+            {
+                rel_cfg: toml_text,
+                "docs/Home.md": "---\ntitle: T\n---\n\n# Home\n\nSee [Guide](my-guide.md).\n",
+                "docs/my-guide.md": "# Guide\n\nBody.\n",
+                "docs/draft.md": "# Draft\n",
+            },
+        )
+        rc = wb.main(["--config", rel_cfg, "--out", "wiki-out"], root=repo, env={})
+        assert rc == 0
+        out = {p.name: p.read_text(encoding="utf-8") for p in (repo / "wiki-out").iterdir()}
+        assert set(out) == {"Home.md", "my-guide.md", "_Sidebar.md"}
+        assert "title: T" in out["Home.md"]
+        assert "# Home" not in out["Home.md"]
+        assert "See [Guide](my-guide)." in out["Home.md"]
+        assert not out["my-guide.md"].startswith("> Generated from")
+        assert wb.main(["--config", rel_cfg, "--check", "--out", "wiki-out"], root=repo, env={}) == 0
+
+
+@pytest.mark.parametrize(
+    ("bad_toml", "match"),
+    [
+        ("", "'sources' is required"),
+        ("sources = []\n", "non-empty list"),
+        ('sources = "docs"\n', "non-empty list"),
+        ("sources = [123]\n", "non-empty string"),
+        ('sources = [""]\n', "non-empty string"),
+        ('sources = ["docs", "docs"]\n', "duplicate source"),
+        ('sources = ["docs", "docs/sub"]\n', "overlapping source"),
+        ('sources = ["docs/"]\n', "canonical relative"),
+        ('sources = ["./docs"]\n', "canonical relative"),
+        ('sources = ["docs//sub"]\n', "canonical relative"),
+        ('sources = ["../outside"]\n', "disallowed path"),
+        ('sources = ["/etc"]\n', "normalized relative"),
+        ('sources = [".git"]\n', "disallowed path"),
+        ('sources = ["docs"]\nunknown_top = true\n', "unknown top-level"),
+        ('sources = ["docs"]\nrecursive = 1\n', "must be a boolean"),
+        ('sources = ["docs"]\nrecursive = "true"\n', "must be a boolean"),
+        ('sources = ["docs"]\nexclude = "docs/a.md"\n', "must be a list"),
+        ('sources = ["docs"]\nexclude = [""]\n', "non-empty string"),
+        ('sources = ["docs"]\nexclude = [42]\n', "non-empty string"),
+        ('sources = ["docs"]\npages = "bad"\n', "TOML table"),
+        ('sources = ["docs"]\n[pages]\nunknown_nested = 1\n', "unknown key"),
+        ('sources = ["docs"]\n[pages]\nrule = ""\n', "pages.rule"),
+        ('sources = ["docs"]\n[pages]\nrule = "bogus"\n', "pages.rule"),
+        ('sources = ["docs"]\n[pages]\nrule = 1\n', "pages.rule"),
+        ('sources = ["docs"]\n[pages]\ndrop_h1 = "yes"\n', "must be a boolean"),
+        ('sources = ["docs"]\n[pages]\nstrip_frontmatter = 0\n', "must be a boolean"),
+        ('sources = ["docs"]\n[pages]\ninclude_notice = 1\n', "must be a boolean"),
+        ('sources = ["docs"]\n[pages]\nrule = "map"\n', r"\[pages\.map\] is required"),
+        ('sources = ["docs"]\n[pages]\nrule = "map"\n[pages.map]\n', r"\[pages\.map\] is required"),
+        (
+            'sources = ["docs"]\n[pages]\nrule = "as-is"\n[pages.map]\n"docs/home.md" = "Home"\n',
+            "only allowed when pages.rule is 'map'",
+        ),
+        (
+            'sources = ["docs"]\n[pages]\nrule = "map"\n[pages.map]\n"docs/home.md" = 123\n',
+            "must be strings",
+        ),
+        (
+            'sources = ["docs"]\n[pages]\nrule = "map"\n[pages.map.nested]\na = "b"\n',
+            "must be strings",
+        ),
+        ('sources = ["docs"]\nsources = ["docs"]\n', "invalid TOML"),
+        ("sources = [\n", "invalid TOML"),
+    ],
+)
+def test_wiki_toml_rejects_unknown_keys_bad_types_and_invalid_toml(tmp_path: Path, bad_toml: str, match: str) -> None:
+    repo = _make_tree(tmp_path, {"wiki.toml": bad_toml, "docs/home.md": "# H\n"})
+    with pytest.raises(wb.WikiError, match=match):
+        wb.load_wiki_config(repo, Path("wiki.toml"))
+
+
+def test_wiki_toml_rejects_deep_nesting_nul_non_utf8_bare_cr_oversize_symlink_fifo_and_escapes(
+    tmp_path: Path,
+) -> None:
+    # Deep nesting -> RecursionError wrapped as WikiError
+    deep = "a = " + ("[" * 2000) + ("]" * 2000) + "\n"
+    r_deep = _make_tree(tmp_path / "deep", {"wiki.toml": deep})
+    with pytest.raises(wb.WikiError, match="invalid TOML"):
+        wb.load_wiki_config(r_deep, Path("wiki.toml"))
+
+    # NUL byte, non-UTF-8, bare CR
+    r_bin = _make_tree(tmp_path / "bin", {"nul.toml": b'sources = ["docs"]\x00\n', "bad.toml": b"\xff\xfe\n"})
+    (r_bin / "cr.toml").write_bytes(b'sources = ["docs"]\r\nfoo = 1\r')
+    with pytest.raises(wb.WikiError, match="NUL byte"):
+        wb.load_wiki_config(r_bin, Path("nul.toml"))
+    with pytest.raises(wb.WikiError, match="UTF-8"):
+        wb.load_wiki_config(r_bin, Path("bad.toml"))
+    with pytest.raises(wb.WikiError, match="carriage return"):
+        wb.load_wiki_config(r_bin, Path("cr.toml"))
+
+    # Oversized config file
+    r_big = _make_tree(tmp_path / "big", {"wiki.toml": 'sources = ["docs"]\n# ' + ("x" * 500) + "\n"})
+    with pytest.raises(wb.WikiError, match="file size limit"):
+        wb.load_wiki_config(r_big, Path("wiki.toml"), max_bytes=200)
+
+    # Symlinked config file
+    outside = tmp_path / "outside.toml"
+    outside.write_text('sources = ["docs"]\n', encoding="utf-8")
+    r_sym = _make_tree(tmp_path / "sym", {"docs/home.md": "# H\n"})
+    (r_sym / "wiki.toml").symlink_to(outside)
+    with pytest.raises(wb.WikiError, match="symbolic link"):
+        wb.load_wiki_config(r_sym, Path("wiki.toml"))
+
+    # Symlinked parent directory (.github -> outside dir)
+    out_dir = tmp_path / "out_dir"
+    out_dir.mkdir()
+    (out_dir / "wiki.toml").write_text('sources = ["docs"]\n', encoding="utf-8")
+    r_psym = _make_tree(tmp_path / "psym", {"docs/home.md": "# H\n"})
+    (r_psym / ".github").symlink_to(out_dir, target_is_directory=True)
+    with pytest.raises(wb.WikiError, match="symbolic link"):
+        wb.load_wiki_config(r_psym, Path(".github/wiki.toml"))
+
+    # FIFO config file (must not hang)
+    r_fifo = _make_tree(tmp_path / "fifo", {"docs/home.md": "# H\n"})
+    os.mkfifo(r_fifo / "wiki.toml")
+    with pytest.raises(wb.WikiError, match="not a regular file"):
+        wb.load_wiki_config(r_fifo, Path("wiki.toml"))
+
+    # Directory named wiki.toml
+    r_dir = _make_tree(tmp_path / "dir", {"docs/home.md": "# H\n"})
+    (r_dir / "wiki.toml").mkdir()
+    with pytest.raises(wb.WikiError, match="not a regular file"):
+        wb.load_wiki_config(r_dir, Path("wiki.toml"))
+
+    # Path escapes and disallowed hidden locations
+    r_esc = _make_tree(tmp_path / "esc", {"docs/home.md": "# H\n"})
+    for bad_cfg in (
+        Path("../outside.toml"),
+        outside,
+        Path(".git/config"),
+        Path(".secret/wiki.toml"),
+        Path(".wiki.toml"),
+        Path("-wiki.toml"),
+        r_esc,
+    ):
+        with pytest.raises(wb.WikiError):
+            wb.load_wiki_config(r_esc, bad_cfg)
+
+    # --out overlapping --config is refused
+    r_ov = _make_tree(tmp_path / "ov", {"wiki-out/wiki.toml": 'sources = ["docs"]\n', "docs/home.md": "# H\n"})
+    assert wb.main(["--config", "wiki-out/wiki.toml", "--out", "wiki-out"], root=r_ov, env={}) == 1
+
+
+def test_page_name_rules_as_is_capitalize_and_map(tmp_path: Path) -> None:
+    # as-is preserves exact stem casing; requires Home.md (home.md stays lowercase 'home')
+    r_asis = _make_tree(
+        tmp_path / "asis",
+        {
+            "docs/Home.md": "# Home\n[g](getting-started.md) [r](README.md)\n",
+            "docs/getting-started.md": "# Getting Started\n",
+            "docs/README.md": "# Readme\n",
+        },
+    )
+    out = wb.render(wb.BuildConfig(root=r_asis, page_name_rule="as-is", commit=SHA))
+    assert set(out) == {"Home.md", "getting-started.md", "README.md", "_Sidebar.md"}
+    assert "[g](getting-started) [r](README)" in out["Home.md"]
+
+    r_asis_no_home = _make_tree(tmp_path / "asis_no_home", {"docs/home.md": "# H\n"})
+    with pytest.raises(wb.WikiError, match="Home page is missing"):
+        wb.render(wb.BuildConfig(root=r_asis_no_home, page_name_rule="as-is", commit=SHA))
+
+    # capitalize maps home.md -> Home and lower-case stems to capitalized stems
+    r_cap = _make_tree(
+        tmp_path / "cap",
+        {"docs/home.md": "# Home\n[g](getting-started.md)\n", "docs/getting-started.md": "# G\n"},
+    )
+    out_cap = wb.render(wb.BuildConfig(root=r_cap, page_name_rule="capitalize", commit=SHA))
+    assert set(out_cap) == {"Home.md", "Getting-started.md", "_Sidebar.md"}
+    assert "[g](Getting-started)" in out_cap["Home.md"]
+
+    # map maps explicit repo-relative source paths -> wiki page names across subfolders
+    r_map = _make_tree(
+        tmp_path / "map",
+        {
+            "wiki.toml": (
+                'sources = ["docs"]\n'
+                "recursive = true\n"
+                'exclude = ["docs/drafts/**"]\n\n'
+                "[pages]\n"
+                'rule = "map"\n\n'
+                "[pages.map]\n"
+                '"docs/index.md" = "Home"\n'
+                '"docs/guides/setup.md" = "Install-Guide"\n'
+                '"docs/ref/api.md" = "Reference-API"\n'
+            ),
+            "docs/index.md": '# Index\nSee [Setup](guides/setup.md#step-1 "Step 1") and [API](ref/api.md).\n',
+            "docs/guides/setup.md": "# Setup\nBack to [Home](../index.md) or [Draft](../drafts/wip.md).\n",
+            "docs/ref/api.md": "# API\nSee [Setup](../guides/setup.md).\n",
+            "docs/drafts/wip.md": "# WIP\n",
+        },
+    )
+    env = {"GITHUB_SERVER_URL": "https://forge.example", "GITHUB_REPOSITORY": "acme/docs", "GITHUB_SHA": SHA}
+    assert wb.main(["--config", "wiki.toml", "--out", "wiki-out"], root=r_map, env=env) == 0
+    got = {p.name: p.read_text(encoding="utf-8") for p in (r_map / "wiki-out").iterdir()}
+    assert set(got) == {"Home.md", "Install-Guide.md", "Reference-API.md", "_Sidebar.md"}
+    assert '[Setup](Install-Guide#step-1 "Step 1")' in got["Home.md"]
+    assert "[API](Reference-API)" in got["Home.md"]
+    assert "[Home](Home)" in got["Install-Guide.md"]
+    assert f"[Draft](https://forge.example/acme/docs/blob/{SHA}/docs/drafts/wip.md)" in got["Install-Guide.md"]
+    assert "[Setup](Install-Guide)" in got["Reference-API.md"]
+
+
+def test_map_rule_rejects_collisions_missing_sources_unmapped_files_and_bad_names(tmp_path: Path) -> None:
+    # Case-insensitive collision in pages.map
+    r_col = _make_tree(
+        tmp_path / "col",
+        {
+            "wiki.toml": (
+                'sources = ["docs"]\n[pages]\nrule = "map"\n[pages.map]\n"docs/a.md" = "Setup"\n"docs/b.md" = "setup"\n'
+            ),
+            "docs/a.md": "# A\n",
+            "docs/b.md": "# B\n",
+        },
+    )
+    with pytest.raises(wb.WikiError, match="ignoring case"):
+        wb.load_wiki_config(r_col, Path("wiki.toml"))
+
+    # Missing mapped source file
+    r_miss = _make_tree(
+        tmp_path / "miss",
+        {
+            "wiki.toml": (
+                'sources = ["docs"]\n[pages]\nrule = "map"\n[pages.map]\n'
+                '"docs/home.md" = "Home"\n"docs/gone.md" = "Gone"\n'
+            ),
+            "docs/home.md": "# H\n",
+        },
+    )
+    assert wb.main(["--config", "wiki.toml", "--check"], root=r_miss, env={}) == 1
+    cfg_miss = wb.load_wiki_config(r_miss, Path("wiki.toml"))
+    with pytest.raises(wb.WikiError, match="missing source"):
+        wb.render(
+            wb.BuildConfig(
+                root=r_miss,
+                sources=cfg_miss.sources,
+                page_name_rule="map",
+                page_map=cfg_miss.page_map,
+            )
+        )
+
+    # Unmapped discovered source file fails closed
+    r_unmap = _make_tree(
+        tmp_path / "unmap",
+        {
+            "docs/home.md": "# H\n",
+            "docs/extra.md": "# Extra\n",
+        },
+    )
+    with pytest.raises(wb.WikiError, match="not listed in pages.map"):
+        wb.render(
+            wb.BuildConfig(
+                root=r_unmap,
+                page_name_rule="map",
+                page_map={"docs/home.md": "Home"},
+            )
+        )
+
+    # Mapped source that is also excluded, outside sources, in subdir with recursive=False, or invalid page name
+    bad_configs = [
+        (
+            'sources = ["docs"]\nexclude = ["docs/a.md"]\n[pages]\nrule = "map"\n[pages.map]\n"docs/a.md" = "Home"\n',
+            "excluded",
+        ),
+        (
+            'sources = ["docs"]\n[pages]\nrule = "map"\n[pages.map]\n"other/home.md" = "Home"\n',
+            "outside configured sources",
+        ),
+        (
+            'sources = ["docs"]\nrecursive = false\n[pages]\nrule = "map"\n[pages.map]\n"docs/sub/home.md" = "Home"\n',
+            "subdirectory while recursive is false",
+        ),
+        (
+            'sources = ["docs"]\n[pages]\nrule = "map"\n[pages.map]\n"docs/home.md" = "Home.md"\n',
+            r"\.md extension",
+        ),
+        (
+            'sources = ["docs"]\n[pages]\nrule = "map"\n[pages.map]\n"docs/home.md" = "_Sidebar"\n',
+            "not a valid wiki page name",
+        ),
+        (
+            'sources = ["docs"]\n[pages]\nrule = "map"\n[pages.map]\n"docs/home.md" = "Has Space"\n',
+            "not a valid wiki page name",
+        ),
+    ]
+    for idx, (toml_body, match) in enumerate(bad_configs):
+        repo = _make_tree(tmp_path / f"bad_map_{idx}", {"wiki.toml": toml_body, "docs/home.md": "# H\n"})
+        with pytest.raises(wb.WikiError, match=match):
+            wb.load_wiki_config(repo, Path("wiki.toml"))
+
+
+# ---------------------------------------------------------------------------
+# Issue #169: recursive source folders, exclude list, cross-folder links, security
+# ---------------------------------------------------------------------------
+
+
+def test_recursive_sources_cross_folder_links_and_exclude_blob_rewrites(tmp_path: Path) -> None:
+    repo = _make_tree(
+        tmp_path,
+        {
+            "docs/home.md": (
+                "# Home\n\n"
+                "- [Install](guides/install.md#prereqs)\n"
+                '- [Topic](../extra/topic.md "Cross Source")\n'
+                "- [Draft](drafts/wip.md#todo)\n"
+                "- [Sample](configs/app.yaml)\n"
+                "- [Root README](../README.md)\n"
+            ),
+            "docs/guides/install.md": (
+                "# Install\n\n"
+                'See [Other](../other/file.md#section "The File") and [Home](../home.md).\n'
+                "Also [SingleGlob](../notes/skip.md) and [NestedKeep](../notes/sub/keep.md).\n"
+                "Also [Wip](../a/wip/secret.md) and [Tmp](../tmp1.md).\n"
+            ),
+            "docs/other/file.md": "# Other File\n\nBack to [Install](../guides/install.md).\n",
+            "docs/notes/skip.md": "# Skip\n",
+            "docs/notes/sub/keep.md": "# Keep\n",
+            "docs/drafts/wip.md": "# Draft WIP\n",
+            "docs/drafts/weird name.md": "# Should be ignored because excluded\n",
+            "docs/a/wip/secret.md": "# Excluded via **/wip/**\n",
+            "docs/tmp1.md": "# Excluded via ?\n",
+            "docs/configs/app.yaml": "mode: safe\n",
+            "extra/topic.md": "# Topic\n\nSee [Other](../docs/other/file.md).\n",
+            "README.md": "# Repo Root\n",
+            "docs/_sidebar.md": (
+                "## Start\n- [Home](home.md)\n- [Install](guides/install.md)\n- [Cross](../extra/topic.md)\n"
+            ),
+        },
+    )
+    cfg = wb.BuildConfig(
+        root=repo,
+        sources=(Path("docs"), Path("extra")),
+        recursive=True,
+        exclude=("docs/drafts", "docs/notes/*.md", "**/wip/**", "docs/tmp?.md"),
+        commit=SHA,
+        repo_url=REPO_URL,
+    )
+    out = wb.render(cfg)
+    assert set(out) == {"Home.md", "Install.md", "File.md", "Keep.md", "Topic.md", "_Sidebar.md"}
+
+    blob = f"{REPO_URL}/blob/{SHA}"
+    assert "[Install](Install#prereqs)" in out["Home.md"]
+    assert '[Topic](Topic "Cross Source")' in out["Home.md"]
+    assert f"[Draft]({blob}/docs/drafts/wip.md#todo)" in out["Home.md"]
+    assert f"[Sample]({blob}/docs/configs/app.yaml)" in out["Home.md"]
+    assert f"[Root README]({blob}/README.md)" in out["Home.md"]
+
+    assert '[Other](File#section "The File")' in out["Install.md"]
+    assert "[Home](Home)" in out["Install.md"]
+    assert f"[SingleGlob]({blob}/docs/notes/skip.md)" in out["Install.md"]
+    assert "[NestedKeep](Keep)" in out["Install.md"]
+    assert f"[Wip]({blob}/docs/a/wip/secret.md)" in out["Install.md"]
+    assert f"[Tmp]({blob}/docs/tmp1.md)" in out["Install.md"]
+
+    assert "[Other](File)" in out["Topic.md"]
+    assert "- [Install](Install)" in out["_Sidebar.md"]
+    assert "- [Cross](Topic)" in out["_Sidebar.md"]
+
+
+def test_recursive_cross_folder_case_insensitive_collision_and_multiple_sidebars_refused(tmp_path: Path) -> None:
+    r_col = _make_tree(
+        tmp_path / "col",
+        {
+            "docs/home.md": "# H\n",
+            "docs/a/setup.md": "# A\n",
+            "docs/b/Setup.md": "# B\n",
+        },
+    )
+    with pytest.raises(wb.WikiError, match="ignoring case"):
+        wb.render(wb.BuildConfig(root=r_col, recursive=True, commit=SHA))
+
+    r_sb = _make_tree(
+        tmp_path / "sb",
+        {
+            "docs/home.md": "# H\n",
+            "docs/_sidebar.md": "## A\n- [H](home.md)\n",
+            "extra/t.md": "# T\n",
+            "extra/_sidebar.md": "## B\n- [T](t.md)\n",
+        },
+    )
+    with pytest.raises(wb.WikiError, match=r"multiple _sidebar\.md"):
+        wb.render(wb.BuildConfig(root=r_sb, sources=(Path("docs"), Path("extra")), recursive=True, commit=SHA))
+
+
+def test_recursive_walk_refuses_nested_symlinks_fifos_hidden_git_toctou_and_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = tmp_path / "secret.md"
+    secret.write_text("# Secret\n", encoding="utf-8")
+    out_dir = tmp_path / "outside_dir"
+    out_dir.mkdir()
+
+    # Symlinked dir inside nested subfolder (even when excluded)
+    r1 = _make_tree(tmp_path / "r1", {"docs/home.md": "# H\n", "docs/drafts/a.md": "# A\n"})
+    (r1 / "docs" / "drafts" / "linkdir").symlink_to(out_dir, target_is_directory=True)
+    with pytest.raises(wb.WikiError, match="symbolic link"):
+        wb.render(wb.BuildConfig(root=r1, recursive=True, exclude=("docs/drafts/**",)))
+
+    # Symlinked file inside nested subfolder
+    r2 = _make_tree(tmp_path / "r2", {"docs/home.md": "# H\n", "docs/sub/a.md": "# A\n"})
+    (r2 / "docs" / "sub" / "leak.md").symlink_to(secret)
+    with pytest.raises(wb.WikiError, match="symbolic link"):
+        wb.render(wb.BuildConfig(root=r2, recursive=True))
+
+    # Non-.md FIFO inside nested subfolder (must not hang)
+    r3 = _make_tree(tmp_path / "r3", {"docs/home.md": "# H\n", "docs/sub/a.md": "# A\n"})
+    os.mkfifo(r3 / "docs" / "sub" / "pipe.dat")
+    with pytest.raises(wb.WikiError, match="not a regular file"):
+        wb.render(wb.BuildConfig(root=r3, recursive=True))
+
+    # Hidden .git directory and .git gitlink file inside source tree
+    r4 = _make_tree(tmp_path / "r4", {"docs/home.md": "# H\n", "docs/sub/.git/HEAD": "ref: refs/heads/x\n"})
+    with pytest.raises(wb.WikiError, match=r"\.git"):
+        wb.render(wb.BuildConfig(root=r4, recursive=True))
+
+    r5 = _make_tree(tmp_path / "r5", {"docs/home.md": "# H\n", "docs/sub/.git": "gitdir: ../x\n"})
+    with pytest.raises(wb.WikiError, match=r"\.git"):
+        wb.render(wb.BuildConfig(root=r5, recursive=True))
+
+    # Hidden directory inside source tree
+    r6 = _make_tree(tmp_path / "r6", {"docs/home.md": "# H\n", "docs/sub/.hidden/a.md": "# A\n"})
+    with pytest.raises(wb.WikiError, match="hidden directory"):
+        wb.render(wb.BuildConfig(root=r6, recursive=True))
+
+    # Max depth enforced across recursive walk
+    r7 = _make_tree(tmp_path / "r7", {"docs/home.md": "# H\n", "docs/a/b/c/deep.md": "# Deep\n"})
+    with pytest.raises(wb.WikiError, match="maximum directory depth"):
+        wb.render(wb.BuildConfig(root=r7, recursive=True, max_dir_depth=3))
+
+    # Cumulative max_files across multiple recursive sources
+    r8 = _make_tree(
+        tmp_path / "r8",
+        {"docs/home.md": "# H\n", "docs/sub/a.md": "# A\n", "extra/b.md": "# B\n"},
+    )
+    with pytest.raises(wb.WikiError, match="maximum file count"):
+        wb.render(wb.BuildConfig(root=r8, sources=(Path("docs"), Path("extra")), recursive=True, max_files=2))
+
+    # Cumulative max_total_bytes across multiple recursive sources
+    r9 = _make_tree(
+        tmp_path / "r9",
+        {"docs/home.md": "# H\n" + ("a" * 120), "extra/sub/b.md": "# B\n" + ("b" * 120)},
+    )
+    with pytest.raises(wb.WikiError, match="total size limit"):
+        wb.render(wb.BuildConfig(root=r9, sources=(Path("docs"), Path("extra")), recursive=True, max_total_bytes=200))
+
+    # TOCTOU swap of nested directory between Phase 1 listing and Phase 2 read
+    r10 = _make_tree(tmp_path / "r10", {"docs/home.md": "# H\n", "docs/sub/a.md": "# A\n"})
+
+    def swap_nested() -> None:
+        (r10 / "docs" / "sub").rename(r10 / "docs" / "sub_moved")
+        (r10 / "docs" / "sub").symlink_to(out_dir, target_is_directory=True)
+
+    monkeypatch.setattr(wb, "_after_listing", swap_nested)
+    with pytest.raises(wb.WikiError, match="changed while"):
+        wb.render(wb.BuildConfig(root=r10, recursive=True))
+
+
+@pytest.mark.parametrize(
+    "bad_pat",
+    [
+        "",
+        "/docs/a.md",
+        "-docs/a.md",
+        "docs/a/",
+        "docs//a.md",
+        "docs/../a.md",
+        "./docs/a.md",
+        "docs\\a.md",
+        "docs/a\nb.md",
+        "docs/a**b.md",
+        "docs/*/*/*/*/*/*/*/*/*",
+        "a" * 257,
+    ],
+)
+def test_invalid_exclude_patterns_fail_closed(bad_pat: str) -> None:
+    with pytest.raises(wb.WikiError):
+        wb.validate_exclude_pattern(bad_pat)
+
+
+def test_exclude_matcher_is_linear_time_under_adversarial_wildcards() -> None:
+    # Worst-case wildcard shapes must finish in milliseconds (no regex backtracking).
+    started = time.monotonic()
+    for _ in range(200):
+        assert not wb._match_segment("a" * 200 + "b", "*a*a*a*a*a*a*a*c")
+        assert not wb._match_segments(("a",) * 30 + ("b",), ("**", "a", "**", "a", "**", "c"))
+    assert time.monotonic() - started < 1.0
+
+
+# ---------------------------------------------------------------------------
+# Issue #172: zero hard-coded repo slugs/branches and strict env validation
+# ---------------------------------------------------------------------------
+
+
+def test_wiki_build_has_zero_hardcoded_repo_slugs_or_branch_names() -> None:
+    source = SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(SCRIPT))
+    forbidden_substrings = (
+        "chiefgyk3d",
+        "git-your-ship-together",
+        "scrum-around-and-find-out",
+        "github.com",
+    )
+    forbidden_exact = {"main", "master"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            lowered = node.value.lower()
+            for token in forbidden_substrings:
+                assert token not in lowered, f"hard-coded slug/host {token!r} found in literal {node.value!r}"
+            assert lowered.strip() not in forbidden_exact, f"hard-coded branch name {node.value!r} found in literal"
+
+
+def test_env_driven_repo_ref_and_sha_validation_and_hostile_rejection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = home_with(tmp_path, "[f](../examples/x.yaml)", {"examples/x.yaml": b"a: 1\n"})
+
+    # 1. Valid GITHUB_SERVER_URL + GITHUB_REPOSITORY + GITHUB_REF_NAME (no SHA)
+    env_ref = {
+        "GITHUB_SERVER_URL": "https://forge.example:8443/",
+        "GITHUB_REPOSITORY": "acme/widgets",
+        "GITHUB_REF_NAME": "release/2.0",
+    }
+    assert wb.main(["--out", "wiki-ref"], root=repo, env=env_ref) == 0
+    text_ref = (repo / "wiki-ref" / "Home.md").read_text(encoding="utf-8")
+    assert "https://forge.example:8443/acme/widgets/blob/release/2.0/examples/x.yaml" in text_ref
+    assert text_ref.startswith("> Generated from docs/home.md at an unknown commit.")
+
+    # 2. CLI --owner + --repo + --server-url + --ref
+    assert (
+        wb.main(
+            [
+                "--out",
+                "wiki-cli",
+                "--server-url",
+                "https://code.example",
+                "--owner",
+                "team-one",
+                "--repo",
+                "project.x",
+                "--ref",
+                "v1.2.3",
+            ],
+            root=repo,
+            env={},
+        )
+        == 0
+    )
+    text_cli = (repo / "wiki-cli" / "Home.md").read_text(encoding="utf-8")
+    assert "https://code.example/team-one/project.x/blob/v1.2.3/examples/x.yaml" in text_cli
+
+    # 3. Missing env fails closed when blob URLs are needed (never defaults to main or any repo)
+    assert wb.main(["--check"], root=repo, env={}) == 1
+    assert "--repo-url" in capsys.readouterr().err
+
+    assert (
+        wb.main(
+            ["--check"],
+            root=repo,
+            env={"GITHUB_SERVER_URL": "https://forge.example", "GITHUB_REPOSITORY": "acme/widgets"},
+        )
+        == 1
+    )
+    assert "--commit or --branch" in capsys.readouterr().err
+
+    # 4. Pure intra-wiki build succeeds with completely empty env
+    intra = make_repo(tmp_path / "intra", {"home.md": "# H\n[a](alpha.md)\n", "alpha.md": "# A\n"})
+    assert wb.main(["--out", "wiki-out"], root=intra, env={}) == 0
+    intra_home = (intra / "wiki-out" / "Home.md").read_text(encoding="utf-8")
+    assert "[a](Alpha)" in intra_home and "at an unknown commit." in intra_home
+
+    # 5. Hostile env vars fail closed EVEN on intra-wiki build and EVEN when partner var is absent
+    hostile_envs = [
+        {"GITHUB_REPOSITORY": "only-one-segment"},
+        {"GITHUB_REPOSITORY": "a/b/c"},
+        {"GITHUB_REPOSITORY": "../repo"},
+        {"GITHUB_REPOSITORY": "org/.."},
+        {"GITHUB_REPOSITORY": "org/.hidden"},
+        {"GITHUB_REPOSITORY": "-org/repo"},
+        {"GITHUB_REPOSITORY": "org/repo."},
+        {"GITHUB_REPOSITORY": "   "},
+        {"GITHUB_SERVER_URL": "http://insecure.example"},
+        {"GITHUB_SERVER_URL": "https://user:secret@forge.example"},
+        {"GITHUB_SERVER_URL": "https://forge.example:0"},
+        {"GITHUB_SERVER_URL": "https://forge.example:70000"},
+        {"GITHUB_SERVER_URL": "https://forge.example/extra/path"},
+        {"GITHUB_SERVER_URL": "   "},
+        {"GITHUB_REF_NAME": "../evil"},
+        {"GITHUB_REF_NAME": "   "},
+        {"GITHUB_SHA": SHA, "GITHUB_REF_NAME": "bad..ref"},
+        {"GITHUB_SHA": "not-a-sha"},
+        {"GITHUB_SHA": "   "},
+        {"WIKI_REPO_URL": "   "},
+    ]
+    for bad_env in hostile_envs:
+        assert wb.main(["--check"], root=intra, env=bad_env) == 1, bad_env
+        err = capsys.readouterr().err
+        assert "secret" not in err
+
+    # 6. Partial or conflicting CLI owner/repo flags fail closed
+    assert wb.main(["--check", "--owner", "acme"], root=intra, env={}) == 1
+    assert wb.main(["--check", "--owner", "acme", "--repo", "widgets"], root=intra, env={}) == 1
+    assert (
+        wb.main(
+            ["--check", "--repo-url", REPO_URL, "--owner", "acme", "--repo", "widgets"],
+            root=intra,
+            env={},
+        )
+        == 1
+    )
+
+
+def test_daybreak_r1_unknown_toml_keys_partial_env_dir_names_and_cli_source_canonical(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression tests for Daybreak Round 1 findings R1-1 through R1-4."""
+    # R1-1: Unknown top-level and [pages] keys never echo secret-shaped key names in errors.
+    secret_val = "SECRET_TOKEN_VALUE_4242"
+    r_k1 = _make_tree(
+        tmp_path / "r1_1_top",
+        {"wiki.toml": f'sources = ["docs"]\n"token={secret_val}" = 1\n', "docs/home.md": "# H\n"},
+    )
+    assert wb.main(["--config", "wiki.toml", "--check"], root=r_k1, env={}) == 1
+    captured = capsys.readouterr()
+    assert "unknown top-level key" in captured.err
+    assert secret_val not in captured.err and secret_val not in captured.out
+
+    r_k2 = _make_tree(
+        tmp_path / "r1_1_pages",
+        {"wiki.toml": f'sources = ["docs"]\n[pages]\n"api_key={secret_val}" = 1\n', "docs/home.md": "# H\n"},
+    )
+    assert wb.main(["--config", "wiki.toml", "--check"], root=r_k2, env={}) == 1
+    captured = capsys.readouterr()
+    assert "unknown key" in captured.err
+    assert secret_val not in captured.err and secret_val not in captured.out
+
+    # R1-2: Partial GitHub environment fails closed even on intra-wiki builds.
+    intra = make_repo(tmp_path / "r1_2", {"home.md": "# H\n[a](alpha.md)\n", "alpha.md": "# A\n"})
+    assert wb.main(["--check"], root=intra, env={"GITHUB_SERVER_URL": "https://forge.example"}) == 1
+    assert "GITHUB_REPOSITORY" in capsys.readouterr().err
+    assert wb.main(["--check"], root=intra, env={"GITHUB_REPOSITORY": "acme/widgets"}) == 1
+    assert "GITHUB_SERVER_URL" in capsys.readouterr().err
+    assert wb.main(["--check", "--server-url", "https://forge.example"], root=intra, env={}) == 1
+    assert "GITHUB_REPOSITORY" in capsys.readouterr().err
+
+    # R1-3: Directory names with control characters or unsafe Markdown syntax cannot forge notice headings.
+    r_ctrl_dir = _make_tree(tmp_path / "r1_3_ctrl", {"docs/home.md": "# H\n"})
+    (r_ctrl_dir / "docs" / "a\n# Forged").mkdir()
+    (r_ctrl_dir / "docs" / "a\n# Forged" / "evil.md").write_text("# Evil\n", encoding="utf-8")
+    with pytest.raises(wb.WikiError, match="control character"):
+        wb.render(wb.BuildConfig(root=r_ctrl_dir, recursive=True))
+
+    r_space_dir = _make_tree(tmp_path / "r1_3_space", {"docs/home.md": "# H\n"})
+    (r_space_dir / "docs" / "a # Forged").mkdir()
+    (r_space_dir / "docs" / "a # Forged" / "evil.md").write_text("# Evil\n", encoding="utf-8")
+    with pytest.raises(wb.WikiError, match="disallowed directory name"):
+        wb.render(wb.BuildConfig(root=r_space_dir, recursive=True))
+
+    # R1-4: CLI --source enforces canonical relative paths matching wiki.toml.
+    r_src = _make_tree(tmp_path / "r1_4", {"docs/sub/home.md": "# H\n"})
+    for bad_src in ("docs//sub", "./docs/sub", "docs/sub/"):
+        assert wb.main(["--check", "--source", bad_src], root=r_src, env={}) == 1
+        assert "canonical relative" in capsys.readouterr().err
+    assert wb.main(["--check", "--source", "docs/sub"], root=r_src, env={}) == 0
+
+
+def test_non_recursive_allows_nested_non_markdown_links_as_repo_urls_while_refusing_nested_md(
+    tmp_path: Path,
+) -> None:
+    """PR #632 thread 5105676835: non-recursive mode rewrites nested non-page files to repo URLs."""
+    repo = _make_tree(
+        tmp_path / "non_rec",
+        {
+            "docs/home.md": (
+                "# Home\n\n"
+                "- [Config](nested/config.yaml#top)\n"
+                "- [Dir](nested)\n"
+                "- [Excluded](nested/excluded.md)\n"
+                "![Diagram](nested/diagram.png)\n"
+            ),
+            "docs/nested/config.yaml": "mode: safe\n",
+            "docs/nested/excluded.md": "# Excluded\n",
+            "docs/nested/diagram.png": b"png",
+        },
+    )
+    out = wb.render(
+        wb.BuildConfig(
+            root=repo,
+            recursive=False,
+            exclude=("docs/nested/excluded.md",),
+            commit=SHA,
+            repo_url=REPO_URL,
+        )
+    )
+    home = out["Home.md"]
+    assert f"[Config]({REPO_URL}/blob/{SHA}/docs/nested/config.yaml#top)" in home
+    assert f"[Dir]({REPO_URL}/tree/{SHA}/docs/nested)" in home
+    assert f"[Excluded]({REPO_URL}/blob/{SHA}/docs/nested/excluded.md)" in home
+    assert f"![Diagram]({REPO_URL}/blob/{SHA}/docs/nested/diagram.png?raw=true)" in home
+
+    # Missing repo URL or ref still fails closed for nested non-Markdown files.
+    with pytest.raises(wb.WikiError, match="--repo-url"):
+        wb.render(wb.BuildConfig(root=repo, recursive=False, exclude=("docs/nested/excluded.md",), commit=SHA))
+    with pytest.raises(wb.WikiError, match="--commit or --branch"):
+        wb.render(wb.BuildConfig(root=repo, recursive=False, exclude=("docs/nested/excluded.md",), repo_url=REPO_URL))
+
+    # Non-excluded nested .md files remain rejected when recursive=False.
+    repo_md = _make_tree(
+        tmp_path / "non_rec_md",
+        {
+            "docs/home.md": "# Home\n[Sub](nested/unpublished.md)\n",
+            "docs/nested/unpublished.md": "# Unpublished\n",
+        },
+    )
+    with pytest.raises(wb.WikiError, match="not a wiki page"):
+        wb.render(wb.BuildConfig(root=repo_md, recursive=False, commit=SHA, repo_url=REPO_URL))
