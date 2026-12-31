@@ -11,14 +11,16 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 from urllib.request import Request, urlopen
 
 import pytest
 import test_gitleaks_scope
 import yaml
-from test_workflows import README, WORKFLOWS, jobs, load, steps_of, triggers, without_runner_check
+from test_workflows import README, REPO, WORKFLOWS, jobs, load, steps_of, triggers, without_runner_check
 
 DOC = load(WORKFLOWS / "security.yml")
 INPUTS = triggers(DOC)["workflow_call"]["inputs"]
@@ -74,16 +76,61 @@ def test_semgrep_uses_its_own_egress_policy():
 
 def test_semgrep_scan_command():
     scan = next(s for s in steps_of(SEMGREP) if s.get("name") == "Scan (Semgrep)")
+    assert scan.get("shell") == "bash"
     run = scan["run"]
     assert "--metrics=off" in run and "--sarif --output semgrep.sarif" in run
     assert '--config "$config"' in run
     assert 'if [ "$CONTINUE" != "true" ]; then args+=(--error); fi' in run
     assert scan["env"]["CONFIGS"] == "${{ inputs.semgrep-config }}"
+    assert DEFAULT_PACKS == [
+        "p/dockerfile",
+        "p/github-actions",
+        "p/python",
+        "p/secrets",
+        "p/terraform",
+    ]
     install = next(s for s in steps_of(SEMGREP) if s.get("name") == "Install Semgrep")
     assert "--require-hashes" in install["run"] and "inputs." not in install["run"]
     assert install["env"]["REQUESTED_VERSION"] == "${{ inputs.semgrep-version }}", (
         "the input is only compared with the lock"
     )
+
+
+def _run_semgrep_scan_stub(
+    cwd: Path,
+    *,
+    configs: str = "",
+    continue_on_error: bool = False,
+    capture: Path,
+) -> subprocess.CompletedProcess[str]:
+    scan = next(s for s in steps_of(SEMGREP) if s.get("name") == "Scan (Semgrep)")
+    return subprocess.run(
+        ["bash", "-c", 'semgrep() { printf "%s\\n" "$@" > "$SCAN_ARGS"; }\n' + scan["run"]],
+        cwd=cwd,
+        env={
+            **os.environ,
+            "CONFIGS": configs if configs != "" else INPUTS["semgrep-config"]["default"],
+            "CONTINUE": str(continue_on_error).lower(),
+            "SCAN_ARGS": str(capture),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+def _expected_semgrep_args(expected_configs: list[str], *, continue_on_error: bool) -> list[str]:
+    return [
+        "scan",
+        "--metrics=off",
+        "--sarif",
+        "--output",
+        "semgrep.sarif",
+        *(arg for config in expected_configs for arg in ("--config", config)),
+        *([] if continue_on_error else ["--error"]),
+        ".",
+    ]
 
 
 @pytest.mark.parametrize("python_file", [None, "app.py", "src/app.py"])
@@ -97,35 +144,181 @@ def test_semgrep_defaults_follow_repository_content(tmp_path, python_file, confi
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("print('hello')\n")
     subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
-    # An untracked dependency must not turn a shell-only caller into a Python repository.
+    # Untracked files must not change pack auto-selection.
     (tmp_path / "untracked.py").write_text("print('dependency')\n")
-    scan = next(s for s in steps_of(SEMGREP) if s.get("name") == "Scan (Semgrep)")
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "untracked.tf").write_text('terraform { required_version = ">= 1.6" }\n')
     capture = tmp_path / "scan-args"
-    subprocess.run(
-        ["bash", "-c", 'semgrep() { printf "%s\\n" "$@" > "$SCAN_ARGS"; }\n' + scan["run"]],
-        cwd=tmp_path,
-        env={
-            **os.environ,
-            "CONFIGS": configs or INPUTS["semgrep-config"]["default"],
-            "CONTINUE": str(continue_on_error).lower(),
-            "SCAN_ARGS": str(capture),
-        },
-        check=True,
-    )
+    done = _run_semgrep_scan_stub(tmp_path, configs=configs, continue_on_error=continue_on_error, capture=capture)
+    assert done.returncode == 0, done.stdout + done.stderr
     expected_configs = (
         configs.split() if configs else ((["p/python"] if python_file else []) + ["p/github-actions", "p/secrets"])
     )
+    assert capture.read_text().splitlines() == _expected_semgrep_args(
+        expected_configs, continue_on_error=continue_on_error
+    )
+
+
+@pytest.mark.parametrize(
+    ("tracked_files", "expected_packs"),
+    [
+        # Shell-only with lookalike names and directories named like targets must not trigger extra packs.
+        (
+            [
+                "greet.sh",
+                "sub/notDockerfile",
+                "sub/MyDockerfile.txt",
+                "docs-Dockerfile",
+                "infra/main.tfvars",
+                "Dockerfile/readme.txt",
+                "sub/Dockerfile.d/readme.txt",
+                "sub/foo.dockerfile/readme.txt",
+                "sub/dir.tf/readme.txt",
+            ],
+            ["p/github-actions", "p/secrets"],
+        ),
+        (["app.py"], ["p/python", "p/github-actions", "p/secrets"]),
+        (["Dockerfile"], ["p/dockerfile", "p/github-actions", "p/secrets"]),
+        (["docker/Dockerfile"], ["p/dockerfile", "p/github-actions", "p/secrets"]),
+        (["Dockerfile.prod"], ["p/dockerfile", "p/github-actions", "p/secrets"]),
+        (["containers/Dockerfile.dev"], ["p/dockerfile", "p/github-actions", "p/secrets"]),
+        (["app.dockerfile"], ["p/dockerfile", "p/github-actions", "p/secrets"]),
+        (["sub/deep/svc.dockerfile"], ["p/dockerfile", "p/github-actions", "p/secrets"]),
+        (["main.tf"], ["p/terraform", "p/github-actions", "p/secrets"]),
+        (["infra/vpc.tf"], ["p/terraform", "p/github-actions", "p/secrets"]),
+        (
+            [
+                "src/app.py",
+                "scripts/tool.py",
+                "Dockerfile",
+                "Dockerfile.prod",
+                "services/api.dockerfile",
+                "main.tf",
+                "infra/vpc.tf",
+            ],
+            ["p/python", "p/dockerfile", "p/terraform", "p/github-actions", "p/secrets"],
+        ),
+    ],
+)
+def test_semgrep_content_pack_selection_covers_dockerfile_terraform_and_combined(
+    tmp_path, tracked_files, expected_packs
+):
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    for rel in tracked_files:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# fixture\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    # Untracked Dockerfile / Terraform / Python files must never affect selection.
+    (tmp_path / "untracked.py").write_text("x = 1\n")
+    (tmp_path / "untracked.dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "untracked.tf").write_text("locals {}\n")
+
+    capture = tmp_path / "scan-args"
+    done = _run_semgrep_scan_stub(tmp_path, capture=capture)
+    assert done.returncode == 0, done.stdout + done.stderr
     args = capture.read_text().splitlines()
-    assert args == [
-        "scan",
-        "--metrics=off",
-        "--sarif",
-        "--output",
-        "semgrep.sarif",
-        *(arg for config in expected_configs for arg in ("--config", config)),
-        *([] if continue_on_error else ["--error"]),
-        ".",
-    ]
+    assert args == _expected_semgrep_args(expected_packs, continue_on_error=False)
+    selected = [args[i + 1] for i, token in enumerate(args) if token == "--config"]
+    assert len(selected) == len(set(selected)), f"duplicate packs selected: {selected}"
+
+
+def test_semgrep_content_selection_matches_this_repository_fixture(tmp_path):
+    """GYST itself carries tracked Python, Dockerfiles (fixture/) and OpenTofu (fixture/tofu/)."""
+    capture = tmp_path / "scan-args"
+    done = _run_semgrep_scan_stub(REPO, capture=capture)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert capture.read_text().splitlines() == _expected_semgrep_args(
+        ["p/python", "p/dockerfile", "p/terraform", "p/github-actions", "p/secrets"],
+        continue_on_error=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("configs", "expected"),
+    [
+        (
+            "p/python p/owasp-top-ten p/github-actions p/secrets",
+            ["p/python", "p/owasp-top-ten", "p/github-actions", "p/secrets"],
+        ),
+        (
+            "p/python\np/owasp-top-ten\n\np/secrets\n",
+            ["p/python", "p/owasp-top-ten", "p/secrets"],
+        ),
+        (
+            "p/python\r\np/owasp-top-ten\r\n\r\np/secrets\r\n",
+            ["p/python", "p/owasp-top-ten", "p/secrets"],
+        ),
+        (
+            "p/secrets rules/*.yml",
+            ["p/secrets", "rules/*.yml"],
+        ),
+    ],
+)
+def test_semgrep_explicit_config_override_supports_multiline_and_blocks_glob_expansion(tmp_path, configs, expected):
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    for rel in ("app.py", "Dockerfile", "main.tf", "rules/a.yml", "rules/b.yml"):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# fixture\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+
+    capture = tmp_path / "scan-args"
+    done = _run_semgrep_scan_stub(tmp_path, configs=configs, capture=capture)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert capture.read_text().splitlines() == _expected_semgrep_args(expected, continue_on_error=False)
+
+
+@pytest.mark.parametrize("configs", ["   \n\t  ", "\r", " \r\n\t "])
+def test_semgrep_whitespace_only_config_falls_back_to_auto_detection(tmp_path, configs):
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+
+    capture = tmp_path / "scan-args"
+    done = _run_semgrep_scan_stub(tmp_path, configs=configs, capture=capture)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert capture.read_text().splitlines() == _expected_semgrep_args(
+        ["p/dockerfile", "p/github-actions", "p/secrets"],
+        continue_on_error=False,
+    )
+
+
+def test_semgrep_auto_detection_fails_closed_outside_git_repository(tmp_path):
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    capture = tmp_path / "scan-args"
+    done = _run_semgrep_scan_stub(tmp_path, capture=capture)
+    assert done.returncode != 0
+    assert not capture.exists(), "semgrep must not run when git ls-files fails"
+
+
+def test_semgrep_scan_step_passes_shellcheck():
+    shellcheck = shutil.which("shellcheck")
+    if shellcheck is None:
+        if os.environ.get("CI"):
+            pytest.fail("shellcheck is required in CI")
+        pytest.skip("shellcheck not installed")
+    done = subprocess.run(
+        [shellcheck, "-s", "bash", "-"],
+        input=SCAN["run"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_semgrep_content_packs_and_owasp_opt_in_are_documented():
+    desc = INPUTS["semgrep-config"]["description"]
+    readme_text = README.read_text()
+    wiki_security = (REPO / "docs" / "wiki" / "Workflow-security.md").read_text()
+    wiki_explained = (REPO / "docs" / "wiki" / "Security-scanning-explained.md").read_text()
+    for pack in ("p/dockerfile", "p/terraform", "p/owasp-top-ten"):
+        assert pack in desc, f"{pack} missing from security.yml semgrep-config description"
+        assert pack in readme_text, f"{pack} missing from README.md"
+        assert pack in wiki_security, f"{pack} missing from docs/wiki/Workflow-security.md"
+        assert pack in wiki_explained, f"{pack} missing from docs/wiki/Security-scanning-explained.md"
 
 
 @pytest.mark.parametrize("pack", DEFAULT_PACKS)
