@@ -17,6 +17,9 @@ repository and the issue tracker are right and this page has a bug.
 - hadolint, a non-root check and `trivy-exit-code: "1"` by default in the container release (2026-10-03).
 - The gitleaks binary pinned by sha256 in place of the licence-gated action (#90, closed), after the
   Hammunition suite moved into an organization.
+- Weekly fleet CI health pass in `fleet-status.yml` and `scripts/fleet_status.py` (#205): GYST caller pins,
+  local action pin lag against GYST's canonical pins, stuck in-progress runs (`>20m`), risk-register and
+  security-exception expiry countdowns, and upstream pinned action release checks.
 
 ## Unreleased
 
