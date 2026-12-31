@@ -146,7 +146,8 @@ def test_only_the_expected_jobs_read_the_input():
 
 def test_the_check_job_is_the_only_one_added_and_the_job_count_grows_by_exactly_one():
     assert [n for n in JOBS if "advanced-security" in n] == [CHECK]
-    assert len(JOBS) == 10  # classify, check, codeql, gitleaks, dep-audit, dep-review, semgrep, snyk, scorecard, gate
+    # classify, check, codeql, gitleaks, dep-audit, dep-review, license-audit, semgrep, snyk, scorecard, gate
+    assert len(JOBS) == 11
 
 
 def gated_job_runs(value: str) -> bool:

@@ -1,10 +1,10 @@
 # security
 
 **What it does.** The repository's security scans in one workflow: CodeQL (the `actions` language included by default),
-gitleaks over the full history, a dependency audit, dependency review on pull requests, Semgrep, optional Snyk Code and Snyk
-Open Source, and optional OpenSSF Scorecard. Results land in the Security tab as SARIF. What each scan catches, where it
-reports and how to dismiss a finding honestly is on [Security scanning explained](Security-scanning-explained.md); this
-page is the reference for calling it.
+gitleaks over the full history, a dependency audit, dependency review on pull requests, a full-tree Python dependency
+license audit, Semgrep, optional Snyk Code and Snyk Open Source, and optional OpenSSF Scorecard. Results land in the
+Security tab as SARIF. What each scan catches, where it reports and how to dismiss a finding honestly is on
+[Security scanning explained](Security-scanning-explained.md); this page is the reference for calling it.
 
 **Why it exists.** The threat is a secret or a compromise leaving a CI job, and the ways in differ, so there is one scan per
 class. Only one job is Python-shaped, and only by default: the dependency audit runs pip-audit when
@@ -21,6 +21,7 @@ it with `codeql-languages: actions` and `pip-audit-requirements: ""` and changes
 | Secret scan (gitleaks) | `contents: read`, `security-events: write` | Every event (never skips on docs-only PRs). No `id-token`, no Doppler, no secret |
 | Dependency audit | `contents: read` | Every event (skips on docs-only PRs when `skip-docs-only: true`) |
 | Dependency review | `contents: read`, `pull-requests: write` | Pull requests only (skips on docs-only PRs when `skip-docs-only: true`) |
+| License audit | `contents: read` | Every event when `license-audit: true` and `pip-audit-requirements` is non-empty (skips on docs-only PRs when `skip-docs-only: true`) |
 | Semgrep | `contents: read`, `security-events: write` | Every event, with its own egress policy and list (skips on docs-only PRs when `skip-docs-only: true`) |
 | Snyk | `contents: read`, `security-events: write`, `id-token: write` | Never on a pull request; the weekly schedule and manual runs by default |
 | Scorecard | `contents: read`, `security-events: write`, `id-token: write` | The default branch (push or schedule) only |
@@ -40,6 +41,8 @@ A pull request's tree scan can only match a `file:rule:line` ignore entry, not t
 When a gitleaks history or working-tree scan finds a secret shape, the separate reporting step runs `scripts/gitleaks_findings.py`, which reads the scan's redacted JSON reports and lists at most 100 findings in the job log and job summary using only the rule id, file, start line and entropy, plus the short commit id for history findings. Control characters are escaped; matched text, secret values and other content fields are not printed. The redacted JSON reports are also available for 5 days in the `gitleaks-findings` artifact, even when `gitleaks-upload-sarif: false` or `advanced-security: false` makes code scanning unavailable.
 
 When Semgrep finds an issue, a separate post-scan step runs `scripts/semgrep_findings.py`, which lists at most 100 findings in the job log and job summary using only the rule id, file, start line and severity and writes the safe retained JSON. Control characters are escaped, and matched code, messages and snippets are never printed. A redacted JSON report containing only those four fields for at most 100 findings is retained for 5 days in the `semgrep-findings` artifact, even when the scan fails or `advanced-security: false` makes code scanning unavailable. The raw `semgrep.sarif` stays local to the job except for the existing code scanning upload when enabled. These reporting steps do not mask or replace the scan's exit code.
+
+The `license-audit` job closes the gap left by `dependency-review` (which checks only newly added pull-request dependencies): it validates every file in `pip-audit-requirements`, requires exact index-resolved `name==version` requirements with per-requirement `--hash` pins (refusing direct URLs, source archive URLs, VCS or local paths, and pip option overrides such as `--no-binary`, `--only-binary`, `-r`, `-c`, `-e`, or `-f`), installs wheels only into an isolated `$RUNNER_TEMP/license-audit-site` directory under `--require-hashes --only-binary=:all: --no-compile` (so source-distribution build backends never execute in the security job), and runs an inlined byte-identical copy of `scripts/check_licenses.py` (`python3 -I`, stdlib only) to evaluate PEP 639 `License-Expression`, `Classifier` (`License ::`) entries, and legacy `License` headers (cross-checking legacy headers and classifiers even when `License-Expression` is present, and failing closed on unparseable legacy headers alongside `License-Expression`) against `license-audit-deny-licenses`, failing closed on denied licenses, duplicate headers, classifier limit breaches, empty installs, and unrecognized/missing metadata when `license-audit-fail-on-unknown` is `true`.
 
 ## Choosing the runner
 
@@ -66,12 +69,12 @@ that review is a convention, not an enforced rule.
 
 ## Docs-only skip and explicit `Security green` gate (issue #462)
 
-Set `skip-docs-only: true` to skip the four heavy code and dependency scans (`codeql`, `dependency-audit`,
-`dependency-review`, `semgrep`) on a pull request that changes only documentation. Default is `false`, so existing
+Set `skip-docs-only: true` to skip the five heavy code and dependency scans (`codeql`, `dependency-audit`,
+`dependency-review`, `license-audit`, `semgrep`) on a pull request that changes only documentation. Default is `false`, so existing
 callers see no change until they opt in. See [Docs-only fast path and parallel CI](Docs-only-fast-path.md) for the
 shared classifier rules and threat notes.
 
-- **What skips vs. what always runs.** Only `codeql`, `dependency-audit`, `dependency-review` and `semgrep` skip, and
+- **What skips vs. what always runs.** Only `codeql`, `dependency-audit`, `dependency-review`, `license-audit` and `semgrep` skip, and
   only when `inputs.skip-docs-only` is true, `github.event_name == 'pull_request'`, `classify` succeeds and
   `needs.classify.outputs.docs-only == 'true'`. `classify` binds the decision to both `base.sha` and `head.sha` (and
   `changed_files`) before and after listing files, and cross-checks every changed path (including renames) against
