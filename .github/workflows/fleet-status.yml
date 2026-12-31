@@ -1,8 +1,10 @@
 # Fleet status: scripts/fleet_status.py over the repositories of this repository's owner, once a week and on demand.
-# One page of counts: which callers pin an old GYST release, how many Dependabot alerts are open by severity, which
-# default branches are unprotected and what checks the protected ones require, and whether the newest push to each
-# default branch is green. Counts only: no advisory text, package name or secret is read into the report. NOT a
-# reusable workflow; no caller uses it. Nothing is written to any repository.
+# One page of counts: which callers pin an old GYST release, which repositories lag GYST's canonical local action pins
+# (including harden-runner), how many Dependabot alerts are open by severity, which default branches are unprotected
+# and what checks the protected ones require, whether the newest push to each default branch is green, how many
+# in-progress runs are stuck (>20 minutes), days left on risk-register and security exceptions, and upstream releases
+# for pinned actions. Counts only: no advisory text, package name or secret is read into the report. NOT a reusable
+# workflow; no caller uses it. Nothing is written to any repository.
 #
 # The credential. There is none to add. The job holds the default job token (`contents: read`) and nothing else: no
 # secret, no Doppler, no GitHub App. With that token the report covers what the token can read, which is this
