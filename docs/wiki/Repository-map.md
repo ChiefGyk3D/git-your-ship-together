@@ -137,6 +137,7 @@ publish).
 | `scripts/repin.sh` | Re-pins a repository's GYST references to a release, pin-only, optionally as a pull request ([repin](Script-repin.md)) |
 | `examples/dependabot-gyst.yml` | Dependabot template for a caller: a group for GYST references and the 7-day cooldown ([repin](Script-repin.md)) |
 | `examples/dependabot-template.yml` | Dependabot template for any new repository: Actions, pip, docker, npm and gomod, each with a 7-day cooldown that the weekly audit reads ([baseline](Baseline-and-the-weekly-audit.md)) |
+| `scripts/check-claude-gitlinks.sh` | Canonical stdlib bash check inlined byte for byte into `python-ci.yml`, `bash-ci.yml`, `tofu-ci.yml`, `node-ci.yml` and `arduino-ci.yml`: fails on any mode-160000 gitlink at or under `.claude/` and with `--require-ignore` fails when `.claude/worktrees/` is not ignored by a repository `.gitignore` (exit 2 outside a git checkout or on unreadable git state) |
 | `scripts/wait-ci.sh` | The CI watcher: pinned head SHA, exit codes 0 to 6, optional pinned squash merge ([wait-ci](Action-wait-ci.md)) |
 | `scripts/parallel_ci_plan.py` | The input validation and path rules `parallel-ci.yml` inlines byte for byte; also runnable locally |
 | `scripts/parallel_ci_gate.py` | The gate rule `parallel-ci.yml` and `ci-gate.yml` inline byte for byte |

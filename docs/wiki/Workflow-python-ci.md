@@ -137,6 +137,11 @@ row, and a test checks that the example grants every permission the workflow dec
   schemas), injects `--config` into `ruff check` and `ruff format` invocations inside `lint-command`, and exports
   `RUFF_CONFIG` for callers that invoke `python -m ruff` explicitly. For mypy, pass
   `typecheck-command: mypy --config-file vendor/gyst/mypy.toml src` or copy `[tool.mypy]` into `pyproject.toml`.
+- **`.claude/` gitlink check (`claude-gitlink-check`, `require-claude-worktrees-ignore`, `#217`).** Right after checkout,
+  the always-required `lint` job runs an inlined byte-for-byte copy of `scripts/check-claude-gitlinks.sh`
+  (`claude-gitlink-check: true` by default) to reject any mode-160000 gitlink at or under `.claude/` while allowing normal
+  submodules outside `.claude/`. Set `require-claude-worktrees-ignore: true` to also fail when `.claude/worktrees/` is not
+  ignored by a repository `.gitignore`.
 
 <!-- inputs -->
 

@@ -108,6 +108,12 @@ FIXED_GROUPS = {
     ("pages-deploy.yml", "deploy"): "pages-deploy",
     # Keyed on the GHCR image only (the plan's serialize output), never on the ref, github.workflow or the commit.
     ("container-release.yml", "merge"): "container-release-${{ needs.plan.outputs.serialize }}",
+    # Serializes auto-merge enable/disable per pull request without cancelling an in-progress cleanup;
+    # uses a distinct `gyst-` prefix rather than `github.workflow`.
+    (
+        "dependabot-auto-merge.yml",
+        "auto-merge",
+    ): "gyst-dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}",
 }
 
 
