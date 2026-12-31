@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -127,6 +128,9 @@ def _composite_action_executes_script(
 
     pinned_r, pinned_w = os.pipe()
     decoy_r, decoy_w = os.pipe()
+    os.set_blocking(pinned_r, False)
+    os.set_blocking(decoy_r, False)
+    returncode: int | None = None
     try:
         try:
             pinned_script = action_repo / script_rel
@@ -151,27 +155,43 @@ def _composite_action_executes_script(
                 "GITHUB_ACTION_PATH": str(action_path),
                 **(extra_env or {}),
             }
-            done = subprocess.run(
+            proc = subprocess.Popen(
                 ["bash", "-euo", "pipefail", "-c", run_block],
                 cwd=caller_ws,
                 env=env,
                 pass_fds=(pinned_w, decoy_w),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
+            try:
+                returncode = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                returncode = None
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                if proc.poll() is None:
+                    proc.wait(timeout=5)
         finally:
             os.close(pinned_w)
             os.close(decoy_w)
 
-        pinned_out = os.read(pinned_r, 64)
-        decoy_out = os.read(decoy_r, 64)
+        def _drain_nonblocking(fd: int) -> bytes:
+            try:
+                return os.read(fd, 64)
+            except BlockingIOError:
+                return b""
+
+        pinned_out = _drain_nonblocking(pinned_r)
+        decoy_out = _drain_nonblocking(decoy_r)
     finally:
         os.close(pinned_r)
         os.close(decoy_r)
 
-    return done.returncode == 0 and pinned_out == b"PINNED_OK" and decoy_out == b""
+    return returncode == 0 and pinned_out == b"PINNED_OK" and decoy_out == b""
 
 
 def _extract_first_py_heredoc(workflow_text: str) -> str:
@@ -313,6 +333,25 @@ def test_composite_action_exec_check_catches_comment_only_bypass(tmp_path: Path)
         }
     }
     assert _composite_action_executes_script(extra_step_doc, "scripts/ci_gate.py", tmp_path / "extra-step") is False
+
+    # Background child inheriting open pipe FDs must never block the non-blocking pipe drain or leak processes.
+    bg_doc = {
+        "runs": {
+            "using": "composite",
+            "steps": [
+                {
+                    "shell": "bash",
+                    "run": (
+                        "set -euo pipefail\n"
+                        "sleep 60 >/dev/null 2>&1 &\n"
+                        "python3 -I ./scripts/ci_gate.py\n"
+                        'exec python3 -I "$GITHUB_ACTION_PATH/../../../scripts/ci_gate.py"\n'
+                    ),
+                }
+            ],
+        }
+    }
+    assert _composite_action_executes_script(bg_doc, "scripts/ci_gate.py", tmp_path / "bg-child") is False
 
 
 def test_every_reusable_workflow_stays_below_github_file_size_ceiling() -> None:
