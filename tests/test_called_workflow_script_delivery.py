@@ -367,7 +367,7 @@ def test_composite_action_exec_check_catches_comment_only_bypass(tmp_path: Path)
             try:
                 tail = stat_path.read_text(encoding="utf-8").rsplit(")", 1)[1].lstrip()
                 return tail.startswith(("Z", "X"))
-            except OSError:
+            except FileNotFoundError:
                 return True
         return False
 
