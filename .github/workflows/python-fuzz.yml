@@ -294,11 +294,12 @@ jobs:
           chmod 0700 "$CORPUS_WORK_DIR" "$CORPUS_SEED_DIR" "$CORPUS_DL_DIR"
 
           resp_file="$CORPUS_DL_DIR/release-response.http"
+          err_file="$CORPUS_DL_DIR/release-response.err"
 
           fetch_and_verify() {
             rm -rf "${CORPUS_DL_DIR:?}/"*
             set +e
-            timeout --kill-after=10 60 gh api --include "repos/$REPO/releases/tags/$CORPUS_TAG" > "$resp_file" 2>&1
+            timeout --kill-after=10 60 gh api --include "repos/$REPO/releases/tags/$CORPUS_TAG" > "$resp_file" 2> "$err_file"
             api_rc=$?
             set -e
             export RESP_FILE="$resp_file"
@@ -417,7 +418,7 @@ jobs:
             fi
 
             read -r _ expected_digest archive_name <<< "$status_action"
-            rm -f "$resp_file"
+            rm -f "$resp_file" "$err_file"
 
             # Download the single immutable content-addressed generation; a transient download
             # failure returns 3 so the outer loop retries once against a fresh API listing.
@@ -1408,19 +1409,20 @@ jobs:
           PY
 
           resp_file="$RUNNER_TEMP/persist-release-response.http"
+          err_file="$RUNNER_TEMP/persist-release-response.err"
           live_assets_json="$RUNNER_TEMP/persist-live-assets.json"
           export LIVE_ASSETS_JSON="$live_assets_json"
           pub_dir="$RUNNER_TEMP/persist-pub"
           live_dir="$RUNNER_TEMP/persist-live-dl"
           union_dir="$RUNNER_TEMP/persist-union"
-          rm -rf "$pub_dir" "$live_dir" "$union_dir" "$resp_file" "$live_assets_json"
+          rm -rf "$pub_dir" "$live_dir" "$union_dir" "$resp_file" "$err_file" "$live_assets_json"
           mkdir -p "$pub_dir" "$live_dir" "$union_dir"
           chmod 0700 "$pub_dir" "$live_dir" "$union_dir"
 
           inspect_release() {
-            rm -f "$resp_file" "$live_assets_json"
+            rm -f "$resp_file" "$err_file" "$live_assets_json"
             api_rc=0
-            timeout --kill-after=10 60 gh api --include "repos/$REPO/releases/tags/$CORPUS_TAG" > "$resp_file" 2>&1 || api_rc=$?
+            timeout --kill-after=10 60 gh api --include "repos/$REPO/releases/tags/$CORPUS_TAG" > "$resp_file" 2> "$err_file" || api_rc=$?
             export RESP_FILE="$resp_file"
             export LIVE_ASSETS_JSON="$live_assets_json"
             export API_RC="$api_rc"
@@ -1477,7 +1479,7 @@ jobs:
               json.dump(assets, out)
           print("UPLOAD")
           PY
-            rm -f "$resp_file"
+            rm -f "$resp_file" "$err_file"
           }
 
           candidate_path="$IN_DIR/$archive_name"

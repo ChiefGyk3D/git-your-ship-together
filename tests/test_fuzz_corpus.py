@@ -369,9 +369,12 @@ def _run_download_step(tmp_path: Path, gh_script: str, extra_env: dict[str, str]
 
 
 def test_download_404_seeds_empty_cleanly(tmp_path):
+    # Match live `gh api --include` 404 behavior: JSON body on stdout (no trailing newline)
+    # plus `gh: Not Found (HTTP 404)` on stderr.
     res, work, seed, outputs = _run_download_step(
         tmp_path,
-        'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{\\"message\\":\\"Not Found\\"}\\n"\nexit 1',
+        'printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{\\"message\\":\\"Not Found\\",\\"status\\":\\"404\\"}"\n'
+        'printf "gh: Not Found (HTTP 404)\\n" >&2\nexit 1',
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert "starting from an empty corpus" in res.stdout
@@ -852,7 +855,8 @@ def test_publish_creates_prerelease_with_generation_1_on_404(tmp_path):
 echo "$@" >> '{calls_log}'
 if [ "$1" = "api" ]; then
   if [ ! -f '{created_flag}' ]; then
-    printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{{"message":"Not Found"}}\\n'
+    printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{{"message":"Not Found","status":"404"}}'
+    printf 'gh: Not Found (HTTP 404)\\n' >&2
     exit 1
   fi
   printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' '{meta}'
